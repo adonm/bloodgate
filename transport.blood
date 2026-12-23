@@ -1,0 +1,324 @@
+namespace bloodgate
+
+@derive(Eq, Show)
+pub enum TransportError {
+    BadUrl { detail: str },
+    Tls { detail: str },
+    Connect { detail: str },
+    Rpc { code: str, status: u16, detail: str },
+    H2 { detail: str },
+    Framing { detail: str },
+    Closed,
+}
+
+/// Validate a Cursor agent Run origin: must be `https://*.cursor.sh` (or explicit local override).
+pub fn is_allowed_agent_host(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    if !lower.ends_with(".cursor.sh") { return false }
+    if lower.len() <= 10u64 { return false }
+    true
+}
+
+pub fn normalize_agent_origin(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let with_scheme = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed
+    } else {
+        "https://$trimmed"
+    }
+    let u = try { http.parse_url(with_scheme)? } catch { _ => return .None }
+    if !(u.scheme is .Https) { return .None }
+    if !is_allowed_agent_host(u.host) { return .None }
+    if u.port == 443u16 {
+        .Some("https://${u.host}")
+    } else {
+        .Some("https://${u.host}:${u.port}")
+    }
+}
+
+/// Run a Connect unary JSON RPC on `api_base` over `http.Client`.
+pub fn unary_connect_json(
+    api_base: str,
+    procedure: str,
+    body_json: str,
+    token: str,
+    ids: DeviceIds,
+    timeout_ms: u64,
+) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { TransportError } {
+    let base = if api_base.ends_with("/") { api_base[0u64..(api_base.len() - 1u64)].clone() } else { api_base.clone() }
+    let proc_path = if procedure.starts_with("/") { procedure.clone() } else { "/${procedure}" }
+    let url = "${base}${proc_path}"
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("content-type", "application/json")?
+            .with_header("authorization", "Bearer $token")?
+            .with_header("connect-protocol-version", CONNECT_PROTOCOL_VERSION)?
+            .with_header("x-cursor-client-type", "cli")?
+            .with_header("x-cursor-client-version", CURSOR_CLIENT_VERSION)?
+            .with_header("x-cursor-checksum", create_cursor_checksum_header(wall_epoch_ms(), ids))?
+            .with_header("x-ghost-mode", "true")?
+            .with_header("x-request-id", new_uuid_v4())?
+            .with_text_body(body_json)
+            .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+    } catch {
+        e => fail .Connect { detail: "invalid unary request: ${std.text.show(e)}" },
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail .Connect { detail: "unary RPC network error: ${std.text.show(e)}" },
+    }
+    let text = try { std.text.from_utf8(resp.body)? } catch {
+        _ => fail .Connect { detail: "unary response is not valid UTF-8" },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let cur = std.json.Cursor.new(text)
+        let code = try { cur.opt_str("code")? ?? "unknown" } catch { _ => "unknown" }
+        let msg = try { cur.opt_str("message")? ?? text.clone() } catch { _ => text.clone() }
+        fail .Rpc { code, status: resp.status, detail: msg }
+    }
+    text
+}
+
+/// Resolve the region-specific Run stream origin via `GetServerConfig`.
+pub fn fetch_agent_url(api_base: str, token: str, ids: DeviceIds) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { TransportError } {
+    let raw = unary_connect_json(
+        api_base,
+        SERVER_CONFIG_PROC,
+        r#"{"telem_enabled":false}"#,
+        token,
+        ids,
+        10_000u64,
+    )?
+    let cur = std.json.Cursor.new(raw)
+    let cfg = try { cur.opt_field("agentUrlConfig")? } catch { _ => .None }
+    let .Some(c) = cfg else {
+        fail .Connect { detail: "GetServerConfig missing agentUrlConfig" }
+    }
+    let a = try { c.opt_str("agentnUrl")? } catch { _ => .None }
+    let b = try { c.opt_str("agentUrl")? } catch { _ => .None }
+    let raw_url: str = match a {
+        .Some(s) => s,
+        .None => b ?? "",
+    }
+    normalize_agent_origin(raw_url)
+        ?? fail .Connect { detail: "GetServerConfig returned invalid agent URL: $raw_url" }
+}
+
+/// Full-duplex bidirectional HTTP/2 Connect-RPC stream over `http.H2Socket` (`H2Config.streaming()`).
+/// Note: Blood `pkg/tls` is pre-alpha and unaudited; ALPN `h2` over TLS 1.3 is used for HTTPS
+/// and h2c prior-knowledge is supported for local loopback mock servers in tests.
+pub struct BidiRunClient {
+    priv socket: http.H2Socket,
+    priv stream_id: u32,
+    priv frames: FrameBuffer,
+    priv unreleased_bytes: u64 = 0u64,
+    pub compress: bool = true,
+    pub response_status: u16 = 0u16,
+    pub remote_closed: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum BidiEvent {
+    Frame(ConnectFrame),
+    Headers { status: u16 },
+    Timeout,
+    EndOfStream,
+    Reset { code: u32 },
+}
+
+priv fn parse_h2_status(headers: Vec<http.H2Field>) -> u16 {
+    for i in 0..headers.len() {
+        let name = try { std.text.from_utf8_slice(headers[i].name.view_of())? } catch { _ => continue }
+        if name == ":status" {
+            let val = try { std.text.from_utf8_slice(headers[i].value.view_of())? } catch { _ => continue }
+            return try { std.num.parse_u64(val)?.to_u16() } catch { _ => 0u16 }
+        }
+    }
+    0u16
+}
+
+/// Open a full-duplex HTTP/2 Connect-RPC stream to `<origin>/agent.v1.AgentService/Run`.
+pub fn BidiRunClient.open(
+    origin: str,
+    token: str,
+    ids: DeviceIds,
+    compress: bool,
+    allow_insecure_local: bool,
+    connect_timeout_ms: u64,
+) -> BidiRunClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { TransportError } {
+    let url = try { http.parse_url(origin)? } catch {
+        _ => fail .BadUrl { detail: "invalid agent origin: $origin" },
+    }
+    let is_http = url.scheme is .Http
+    let roots = if is_http {
+        tls.TrustStore.new()
+    } else {
+        try { tls.TrustStore.system()? } catch {
+            e => fail .Tls { detail: "failed to load system TLS roots: ${std.text.show(e)}" },
+        }
+    }
+    let policy = http.H2Policy {
+        allow_http: allow_insecure_local,
+        allow_private_ips: allow_insecure_local,
+    }
+    let cfg = http.H2Config {
+        mode: .Streaming,
+        max_send_body: 32 * 1024 * 1024u64,
+        max_send_buffered: 64 * 1024 * 1024u64,
+        initial_stream_window: http.H2_STREAM_WINDOW,
+        connection_window: http.H2_CONNECTION_WINDOW,
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), connect_timeout_ms)
+    let socket = try { http.H2Socket.connect(url, policy, roots, cfg, deadline)? } catch {
+        e => fail .Connect { detail: "H2 connect to $origin failed: ${std.text.show(e)}" },
+    }
+    let scheme: str = if is_http { "http" } else { "https" }
+    let default_port: u16 = if is_http { 80u16 } else { 443u16 }
+    let authority: str = if url.port == default_port { url.host } else { "${url.host}:${url.port}" }
+    let headers = build_run_h2_headers(scheme, authority, token, ids, compress)
+    let stream_id = try { socket.open_stream(move headers, false)? } catch {
+        e => {
+            http.H2Socket.close(move socket)
+            fail .H2 { detail: "open_stream failed: ${std.text.show(e)}" }
+        },
+    }
+    try { socket.flush(deadline)? } catch {
+        e => {
+            http.H2Socket.close(move socket)
+            fail .Connect { detail: "initial H2 flush failed: ${std.text.show(e)}" }
+        },
+    }
+    BidiRunClient {
+        socket,
+        stream_id,
+        frames: FrameBuffer.new(),
+        compress,
+    }
+}
+
+/// Write a protobuf payload as a 5-byte Connect-RPC frame onto the open stream and flush.
+pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { TransportError } {
+    if c.remote_closed { fail .Closed }
+    let framed = encode_run_frame(payload, c.compress)
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    try { c.socket.send_data(c.stream_id, framed.view_of(), false)? } catch {
+        e => fail .H2 { detail: "send_data failed: ${std.text.show(e)}" },
+    }
+    try { c.socket.flush(deadline)? } catch {
+        e => fail .Connect { detail: "flush failed: ${std.text.show(e)}" },
+    }
+}
+
+/// Half-close the client side of the Run stream (END_STREAM on empty DATA).
+pub fn BidiRunClient.finish_send(mut c: BidiRunClient, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let _ = try { c.socket.send_data(c.stream_id, b"", true)? } catch { _ => () }
+    let _ = try { c.socket.flush(deadline)? } catch { _ => () }
+}
+
+/// Poll for the next Connect frame or lifecycle event within `wait_ms`.
+pub fn BidiRunClient.poll_event(mut c: BidiRunClient, wait_ms: u64) -> BidiEvent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { TransportError } {
+    // First drain any already-buffered complete frame.
+    let buffered = try { c.frames.next_frame()? } catch {
+        e => fail .Framing { detail: std.text.show(e) },
+    }
+    if buffered is .Some(frame) { return .Frame(frame) }
+    if c.remote_closed { return .EndOfStream }
+
+    let deadline = http.read_deadline(std.sys.Clock.now(), wait_ms)
+    loop {
+        let step = try { c.socket.poll_stream(deadline)? } catch {
+            http.FetchError.Timeout {} => return .Timeout,
+            http.H2Error { stream, code } => fail .H2 { detail: "poll_stream H2 error stream=$stream code=${std.text.show(code)}" },
+            e => fail .Connect { detail: "poll_stream transport error: ${std.text.show(e)}" },
+        }
+        match step {
+            .Timeout => return .Timeout,
+            .Eof => {
+                c.remote_closed = true
+                return .EndOfStream
+            },
+            .Progress => continue,
+            .Event(ev) => {
+                match ev {
+                    .Headers { stream, headers, end_stream } => {
+                        if stream != c.stream_id { continue }
+                        c.response_status = parse_h2_status(headers)
+                        if end_stream { c.remote_closed = true }
+                        return .Headers { status: c.response_status }
+                    },
+                    .Data { stream, bytes, end_stream } => {
+                        if stream != c.stream_id { continue }
+                        let n = bytes.len()
+                        if n > 0u64 {
+                            c.frames.push(bytes.view_of())
+                            if !end_stream {
+                                c.unreleased_bytes += n
+                                if c.unreleased_bytes >= 32_768u64 {
+                                    let rel = c.unreleased_bytes
+                                    c.unreleased_bytes = 0u64
+                                    let _ = try { c.socket.release_stream_capacity(stream, rel)? } catch { _ => () }
+                                }
+                            }
+                        }
+                        if end_stream { c.remote_closed = true }
+                        let maybe = try { c.frames.next_frame()? } catch {
+                            e => fail .Framing { detail: std.text.show(e) },
+                        }
+                        if maybe is .Some(frame) { return .Frame(frame) }
+                        if end_stream { return .EndOfStream }
+                        continue
+                    },
+                    .Trailers { stream, .. } => {
+                        if stream != c.stream_id { continue }
+                        c.remote_closed = true
+                        return .EndOfStream
+                    },
+                    .Reset { stream, code } => {
+                        if stream != c.stream_id { continue }
+                        c.remote_closed = true
+                        return .Reset { code }
+                    },
+                    .GoAway { .. } => {
+                        if c.remote_closed { return .EndOfStream }
+                        continue
+                    },
+                    .Informational { .. } => continue,
+                }
+            },
+        }
+    }
+}
+
+pub fn BidiRunClient.cancel_and_close(move c: BidiRunClient)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let BidiRunClient { socket, stream_id, .. } = move c
+    socket.reset(stream_id, http.H2Code.Cancel)
+    let dl = http.read_deadline(std.sys.Clock.now(), 500u64)
+    let _ = try { socket.flush(dl)? } catch { _ => () }
+    http.H2Socket.close(move socket)
+}
+
+pub fn BidiRunClient.close(move c: BidiRunClient)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let BidiRunClient { socket, .. } = move c
+    http.H2Socket.close(move socket)
+}
+
+test "normalize agent origin validation" {
+    assert normalize_agent_origin("agentn.us.api5.cursor.sh") == .Some("https://agentn.us.api5.cursor.sh")
+    assert normalize_agent_origin("https://agentn.eu.api5.cursor.sh/foo") == .Some("https://agentn.eu.api5.cursor.sh")
+    assert normalize_agent_origin("http://agentn.us.api5.cursor.sh") is .None
+    assert normalize_agent_origin("https://evil.example.com") is .None
+}

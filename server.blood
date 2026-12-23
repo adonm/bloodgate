@@ -1,0 +1,624 @@
+namespace bloodgate
+
+priv const MAX_HEADER_BYTES: u64 = 65_536u64
+priv const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024u64
+priv const MAX_WS_FRAME_BYTES: u64 = 16 * 1024 * 1024u64
+
+priv struct HttpInboundRequest {
+    pub method: http.Method,
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub upgrade: bool,
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    for i in 0u64..(buf.len - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn parse_headers_from_span(raw: [u8], span: std.bytes.Span) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let off: u64 = span.off.to_u64()
+    let len: u64 = span.len.to_u64()
+    if off + len > raw.len { return out }
+    let text = try { std.text.from_utf8_slice(raw[off..(off + len)])? } catch { _ => return out }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon: Option<u64> = try { Option.Some(line.find(":")?) } catch { _ => .None }
+        let .Some(idx) = colon else { continue }
+        let name = std.text.ascii_lower_str(line[0..idx].trim())
+        let val = line[(idx + 1u64)..line.len()].trim()
+        out.push((name, val))
+    }
+    out
+}
+
+priv fn header_value(headers: Vec<(str, str)>, lower_name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if headers[i].0 == lower_name { return .Some(headers[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn find_crlf(buf: [u8], start: u64) -> Option<u64> {
+    if buf.len < start + 2u64 { return .None }
+    for i in start..(buf.len - 1u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    let semi: Option<u64> = try { Option.Some(trimmed.find(";")?) } catch { _ => .None }
+    let hex = match semi {
+        .Some(idx) => trimmed[0..idx].trim(),
+        .None => trimmed,
+    }
+    if hex.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10u8).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10u8).to_u64() }
+            else { return .None }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+/// Decode an HTTP/1.1 chunked body from `rx[start..]`. Returns `.Some(bytes)` once the final `0\r\n\r\n` chunk arrives.
+priv fn try_decode_chunked(rx: [u8], start: u64) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = start
+    loop {
+        let .Some(line_end) = find_crlf(rx, pos) else { return .None }
+        let line = try { std.text.from_utf8_slice(rx[pos..line_end])? } catch { _ => return .None }
+        let .Some(chunk_len) = parse_hex_u64(line) else { return .None }
+        let data_start = line_end + 2u64
+        if chunk_len == 0u64 {
+            // Expect trailing CRLF (or trailer lines ending in CRLFCRLF)
+            if rx.len < data_start + 2u64 { return .None }
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        let data_end = data_start + chunk_len
+        if rx.len < data_end + 2u64 { return .None }
+        if out.len() + chunk_len > MAX_BODY_BYTES { return .None }
+        out.push_bytes(rx[data_start..data_end])
+        pos = data_end + 2u64
+    }
+}
+
+priv fn read_http_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<HttpInboundRequest>
+    needs { std.sys.Net } {
+    // 1. Read until `\r\n\r\n`
+    let header_end: u64 = 0u64
+    loop {
+        if find_header_end(rx.view_of()) is .Some(end) {
+            header_end = end
+            break
+        }
+        if rx.len() >= MAX_HEADER_BYTES { return .None }
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch { _ => return .None }
+        if n == 0u64 { return .None }
+    }
+
+    let head = try { http.parse_head(rx.view_of(), header_end)? } catch { _ => return .None }
+    let target_off: u64 = head.target.off.to_u64()
+    let target_slice = rx.view_range(target_off, target_off + head.path_len.to_u64())
+    let path = try { std.text.from_utf8_slice(target_slice)? } catch { _ => return .None }
+    let headers = parse_headers_from_span(rx.view_of(), head.headers)
+
+    let body: Vec<u8> = []
+    if head.chunked {
+        loop {
+            if try_decode_chunked(rx.view_of(), header_end) is .Some(decoded) {
+                body = decoded
+                break
+            }
+            if rx.len() >= header_end + MAX_BODY_BYTES { return .None }
+            let n = try { std.sys.Net.recv_upto(fd, mut rx, 32_768u64)? } catch { _ => return .None }
+            if n == 0u64 { return .None }
+        }
+    } else if head.content_length > 0u64 {
+        if head.content_length > MAX_BODY_BYTES { return .None }
+        let need_total = header_end + head.content_length
+        while rx.len() < need_total {
+            let rem = need_total - rx.len()
+            let want = if rem > 65_536u64 { 65_536u64 } else { rem }
+            let n = try { std.sys.Net.recv_upto(fd, mut rx, want)? } catch { _ => return .None }
+            if n == 0u64 { return .None }
+        }
+        let body_slice = rx.view_range(header_end, need_total)
+        let bvec: Vec<u8> = Vec.with_capacity(body_slice.len)
+        for i in 0..body_slice.len { bvec.push(body_slice[i]) }
+        body = bvec
+    }
+
+    .Some(HttpInboundRequest {
+        method: head.method,
+        path,
+        headers,
+        body,
+        upgrade: head.upgrade,
+    })
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        101u16 => "Switching Protocols",
+        200u16 => "OK",
+        204u16 => "No Content",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        409u16 => "Conflict",
+        429u16 => "Too Many Requests",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        _ => "Error",
+    }
+}
+
+priv fn send_json_response(fd: std.os.Fd, status: u16, json_body: str, extra_headers: Vec<(str, str)>)
+    needs { std.sys.Net } {
+    let body_bytes = std.bytes.of_str(json_body)
+    let out = std.bytes.Bytes.with_capacity(256u64 + body_bytes.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(status))
+    out.push_str("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body_bytes.len())
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n")
+    for i in 0..extra_headers.len() {
+        out.push_str(extra_headers[i].0)
+        out.push_str(": ")
+        out.push_str(extra_headers[i].1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body_bytes.view_of())
+    let _ = try { std.sys.Net.send(fd, out.view_of())? } catch { _ => () }
+}
+
+priv fn send_error_response(fd: std.os.Fd, err: HttpErrorResponse) needs { std.sys.Net } {
+    let headers: Vec<(str, str)> = [
+        ("x-should-retry", if err.should_retry { "true" } else { "false" }),
+    ]
+    if err.retry_after_ms is .Some(ms) {
+        headers.push(("retry-after-ms", "${ms}"))
+    }
+    send_json_response(fd, err.status, encode_openai_error_json(err), headers)
+}
+
+priv fn send_cors_preflight(fd: std.os.Fd) needs { std.sys.Net } {
+    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id\r\nConnection: close\r\n\r\n"
+    let _ = try { std.sys.Net.send(fd, resp)? } catch { _ => () }
+}
+
+priv fn send_sse_headers(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+    try { std.sys.Net.send(fd, head)?; true } catch { _ => false }
+}
+
+// ── WebSocket Responses Channel (`responses_websockets=2026-02-06`) ──
+
+priv fn send_ws_frame(fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let encoded = http.ws_encode_frame(true, opcode, payload, .None)
+    try { std.sys.Net.send(fd, encoded.view_of())?; true } catch { _ => false }
+}
+
+priv fn send_ws_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    let b = std.bytes.of_str(text)
+    send_ws_frame(fd, http.WS_OPCODE_TEXT, b.view_of())
+}
+
+priv fn send_ws_error(fd: std.os.Fd, err: HttpErrorResponse) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"type":"error","status":"#)
+    out.push_u64(err.status.to_u64())
+    out.push_str(r#","should_retry":"#)
+    out.push_str(if err.should_retry { "true" } else { "false" })
+    out.push_str(r#","error":{"type":"#)
+    std.json.push_str(mut out, err.error_type)
+    out.push_str(r#","code":"#)
+    std.json.push_str(mut out, err.error_code)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, err.message)
+    out.push_str(r#"}}"#)
+    let txt = try { out.to_str()? } catch { _ => r#"{"type":"error"}"# }
+    send_ws_text(fd, txt)
+}
+
+priv fn handle_ws_responses(
+    fd: std.os.Fd,
+    req: HttpInboundRequest,
+    handles: view ProxyHandles,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
+    let .Some(ws_key) = header_value(req.headers, "sec-websocket-key") else {
+        send_error_response(fd, bad_request_error("missing_websocket_key", "Missing Sec-WebSocket-Key header"))
+        return
+    }
+    let accept = http.websocket_accept_key(ws_key)
+    let hs = std.bytes.Bytes.new()
+    hs.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    hs.push_str(accept)
+    hs.push_str("\r\nOpenAI-Beta: responses_websockets=2026-02-06\r\n")
+    if header_value(req.headers, "sec-websocket-protocol") is .Some(proto_hdr) {
+        let first_proto = proto_hdr.split(",")[0].trim()
+        if !first_proto.is_empty() {
+            hs.push_str("Sec-WebSocket-Protocol: ")
+            hs.push_str(first_proto)
+            hs.push_str("\r\n")
+        }
+    }
+    hs.push_str("\r\n")
+    let ok = try { std.sys.Net.send(fd, hs.view_of())?; true } catch { _ => false }
+    if !ok { return }
+
+    let ws_buf = std.bytes.Bytes.new()
+    let frag_buf = std.bytes.Bytes.new()
+
+    loop {
+        match http.ws_decode_frame(ws_buf.view_of(), MAX_WS_FRAME_BYTES) {
+            .Incomplete => {
+                let n = try { std.sys.Net.recv_upto(fd, mut ws_buf, 32_768u64)? } catch { _ => break }
+                if n == 0u64 { break }
+            },
+            .TooLarge { .. } => {
+                let _ = send_ws_frame(fd, http.WS_OPCODE_CLOSE, b"")
+                break
+            },
+            .Malformed => {
+                let _ = send_ws_frame(fd, http.WS_OPCODE_CLOSE, b"")
+                break
+            },
+            .Frame { frame, consumed } => {
+                // Compact consumed prefix from ws_buf.
+                let rest = ws_buf.view_range(consumed, ws_buf.len())
+                let next_buf = std.bytes.Bytes.with_capacity(rest.len)
+                next_buf.push_bytes(rest)
+                ws_buf = next_buf
+
+                if frame.opcode == http.WS_OPCODE_PING {
+                    if !send_ws_frame(fd, http.WS_OPCODE_PONG, frame.payload.view_of()) { break }
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let _ = send_ws_frame(fd, http.WS_OPCODE_CLOSE, b"")
+                    break
+                }
+                if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        frag_buf.clear()
+                    }
+                    frag_buf.push_bytes(frame.payload.view_of())
+                    if !frame.fin { continue }
+                    let msg_str = try { frag_buf.to_str()? } catch { _ => "" }
+                    frag_buf.clear()
+                    if msg_str.trim().is_empty() { continue }
+
+                    let cur = std.json.Cursor.new(msg_str)
+                    let ev_type = try { cur.opt_str("type")? ?? "response.create" } catch { _ => "" }
+                    if ev_type == "response.create" {
+                        // Support both `{ type: "response.create", model, input, ... }` and nested `{ type: "response.create", response: { ... } }`.
+                        let payload_str: str = match try { cur.opt_field("response")? } catch { _ => .None } {
+                            .Some(rc) => {
+                                let raw_s = try { rc.raw()? } catch { _ => b"" }
+                                try { std.text.from_utf8_slice(raw_s)? } catch { _ => msg_str.clone() }
+                            },
+                            .None => msg_str.clone(),
+                        }
+                        let parsed = try { parse_responses_request(payload_str)? } catch {
+                            e => {
+                                if !send_ws_error(fd, bad_request_error("invalid_request", e.message)) { break }
+                                continue
+                            },
+                        }
+                        parsed.stream = true
+                        let turn_res = execute_responses_turn(parsed, handles) { ev =>
+                            send_ws_text(fd, ev.json)
+                        }
+                        match turn_res {
+                            .Ok(_) => (),
+                            .Err(err) => {
+                                if !send_ws_error(fd, err) { break }
+                            },
+                        }
+                    } else if ev_type == "response.cancel" {
+                        if try { cur.opt_str("response_id")? } catch { _ => .None } is .Some(rid) {
+                            let found = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+                                pool.checkout_by_response(rid)
+                            }
+                            match move found {
+                                .Some(e) => HeldRunEntry.abort_and_release(move e, "cancelled via websocket"),
+                                .None => (),
+                            }
+                        }
+                    } else {
+                        if !send_ws_error(fd, bad_request_error("unsupported_event", "Unsupported WebSocket event type: $ev_type")) {
+                            break
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+// ── Per-Connection Request Dispatcher ──
+
+priv fn handle_client_connection(
+    move fd: std.os.Fd,
+    handles: view ProxyHandles,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rx = std.bytes.Bytes.new()
+    let .Some(req) = read_http_request(fd, mut rx) else { return }
+
+    if req.method is .Options {
+        send_cors_preflight(fd)
+        return
+    }
+
+    // WebSocket upgrade on `/v1/responses` or `/responses`
+    if req.upgrade && (req.path == "/v1/responses" || req.path == "/responses") {
+        handle_ws_responses(fd, req, handles)
+        return
+    }
+
+    if req.method is .Get {
+        if req.path == "/health" || req.path == "/" {
+            send_json_response(fd, 200u16, r#"{"status":"ok","service":"bloodgate","version":"0.1.0","backends":["cursor"]}"#, [])
+            return
+        }
+        if req.path == "/v1/models" || req.path == "/models" {
+            let tok = try { resolve_proxy_token(handles.state, false)? } catch {
+                e => { send_error_response(fd, e); return },
+            }
+            let models = try { resolve_proxy_models(handles.state, tok)? } catch {
+                e => { send_error_response(fd, e); return },
+            }
+            let json = format_openai_models_json(models, wall_epoch_ms())
+            send_json_response(fd, 200u16, json, [])
+            return
+        }
+        if req.path == "/usage" || req.path == "/v1/usage" {
+            let tok = try { resolve_proxy_token(handles.state, false)? } catch {
+                e => { send_error_response(fd, e); return },
+            }
+            let (api_base, web_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                (st.config.api_base.clone(), st.config.website_base.clone(), st.device_ids.clone())
+            }
+            let snap = try { fetch_cursor_usage(api_base, web_base, tok, ids)? } catch {
+                e => { send_error_response(fd, classify_transport_error(e)); return },
+            }
+            send_json_response(fd, 200u16, encode_usage_snapshot_json(snap), [])
+            return
+        }
+        send_error_response(fd, HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "not_found",
+            message: "Unknown endpoint: ${req.path}",
+        })
+        return
+    }
+
+    if req.method is .Post && (req.path == "/v1/responses" || req.path == "/responses") {
+        let body_str = try { std.text.from_utf8(req.body)? } catch {
+            _ => {
+                send_error_response(fd, bad_request_error("invalid_utf8", "Request body is not valid UTF-8"))
+                return
+            },
+        }
+        let parsed = try { parse_responses_request(body_str)? } catch {
+            e => {
+                send_error_response(fd, bad_request_error("invalid_request", e.message))
+                return
+            },
+        }
+        // Fallback prompt_cache_key from `x-opencode-session-id` header if body omitted it.
+        if parsed.prompt_cache_key is .None {
+            if header_value(req.headers, "x-opencode-session-id") is .Some(sid) {
+                if !sid.is_empty() { parsed.prompt_cache_key = .Some(sid) }
+            }
+        }
+
+        if parsed.stream {
+            let sent_head: bool = false
+            let turn_res = execute_responses_turn(parsed, handles) { ev =>
+                if !sent_head {
+                    if !send_sse_headers(fd) { return false }
+                    sent_head = true
+                }
+                let frame = format_sse_event(ev)
+                try { std.sys.Net.send(fd, frame)?; true } catch { _ => false }
+            }
+            match turn_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    if !sent_head {
+                        send_error_response(fd, err)
+                    }
+                },
+            }
+            return
+        }
+
+        let turn_res = execute_responses_turn(parsed, handles) { _ => true }
+        match turn_res {
+            .Ok(resp_json) => send_json_response(fd, 200u16, resp_json, []),
+            .Err(err) => send_error_response(fd, err),
+        }
+        return
+    }
+
+    send_error_response(fd, HttpErrorResponse {
+        status: 405u16,
+        should_retry: false,
+        error_type: "invalid_request_error",
+        error_code: "method_not_allowed",
+        message: "Method not allowed for ${req.path}",
+    })
+}
+
+priv fn conn_worker_loop(
+    conn_rx: view std.sync.Channel<std.os.Fd>,
+    handles: view ProxyHandles,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
+    loop {
+        let fd = try { conn_rx.recv()? } catch { _ => break }
+        handle_client_connection(move fd, handles)
+    }
+}
+
+/// Bind a TCP listener on `<host>:<port>` (port 0 chooses an ephemeral port).
+pub fn bind_proxy_listener(host: str, port: u16) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { std.sys.IoError } {
+    let ip = if host == "localhost" || host == "127.0.0.1" || host.is_empty() {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        try { std.sys.Ipv4Addr.parse(host)? } catch { _ => std.sys.Ipv4Addr.LOCALHOST }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
+}
+
+/// Run the full proxy server (HTTP/1.1 + SSE + WebSocket + Held-Run workers) on an already-bound listener
+/// until `stop` becomes `true`. Cleanly drains and closes all workers, held Runs, and sockets on exit.
+pub fn run_proxy_server_on_listener(
+    move listener: std.os.Fd,
+    config: ProxyConfig,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+    let ids = derive_device_ids()
+    let run_workers = if config.run_workers == 0u64 { 4u64 } else { config.run_workers }
+    let conn_workers = if config.conn_workers == 0u64 { 8u64 } else { config.conn_workers }
+
+    // Preload credentials (including OpenCode 2.6+ opencode.db via bsqlite) on the main thread before forking workers.
+    let initial_state = ProxyState.new(config, ids)
+    let preload: Option<StoredCredential> = try { .Some(load_stored_credential(config.auth_file_override)?) } catch { _ => .None }
+    if preload is .Some(cred) {
+        initial_state.auth.credential = .Some(cred)
+    }
+    let state_shared = std.sync.Shared.new_mutex(move initial_state)
+    let held_shared = std.sync.Shared.new_mutex(HeldRunPool.new())
+    let spawn_ch = std.sync.Channel.unbounded<SpawnRunRequest>()
+    let spawn_tx = spawn_ch.sink()
+    let conn_ch = std.sync.Channel.unbounded<std.os.Fd>()
+    let conn_tx = conn_ch.sink()
+
+    provide { std.sys.Env.Snapshot } {
+    scope {
+        // Pool 1: Live Cursor Run workers
+        let rw_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..run_workers {
+            let t = fork {
+                let st_ref = std.sync.Shared.share(state_shared)
+                run_worker_loop(spawn_ch, st_ref)
+                std.sync.Shared.release_mutex(move st_ref)
+            }
+            Vec.push_linear(mut rw_tasks, move t)
+        }
+
+        // Pool 2: HTTP / SSE / WebSocket connection workers
+        let cw_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..conn_workers {
+            let t = fork {
+                let h_ref = ProxyHandles {
+                    state: std.sync.Shared.share(state_shared),
+                    held: std.sync.Shared.share(held_shared),
+                    spawn_tx: std.sync.Sink.share(spawn_tx),
+                }
+                conn_worker_loop(conn_ch, h_ref)
+                ProxyHandles.release(move h_ref)
+            }
+            Vec.push_linear(mut cw_tasks, move t)
+        }
+
+        // Accept loop with 100ms poll timeout so `stop` exits cleanly without blocking forever.
+        let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+        match poller_opt {
+            .Some(poller) => {
+                let _ = try {
+                    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                } catch { _ => () }
+                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+                while !(stop.with { a => a.load(.Acquire) }) {
+                    let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))? } catch { _ => 0u64 }
+                    if ready == 0u64 { continue }
+                    let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                    match move cfd_opt {
+                        .Some(cfd) => {
+                            if conn_tx.try_send(move cfd) is .Err(se) {
+                                match move se {
+                                    .Full { item } => std.sys.Net.close_quiet(move item),
+                                    .Closed { item } => std.sys.Net.close_quiet(move item),
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+            },
+            .None => {
+                while !(stop.with { a => a.load(.Acquire) }) {
+                    let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                    match move cfd_opt {
+                        .Some(cfd) => {
+                            if conn_tx.try_send(move cfd) is .Err(se) {
+                                match move se {
+                                    .Full { item } => std.sys.Net.close_quiet(move item),
+                                    .Closed { item } => std.sys.Net.close_quiet(move item),
+                                }
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            },
+        }
+
+        // Clean shutdown: close connection queue, abort all held Runs, close Run queue, join all workers!
+        std.sync.Sink.close(conn_tx)
+        std.sync.Channel.close(conn_ch)
+        std.sync.Shared.with_mutex(held_shared) { mut pool =>
+            let _ = pool.reap_expired(std.u64.MAX, 0u64)
+        }
+        std.sync.Sink.close(spawn_tx)
+        std.sync.Channel.close(spawn_ch)
+
+        Vec.drain_with(move cw_tasks) { move t => std.tasks.Task.join_ok(move t) }
+        Vec.drain_with(move rw_tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    }
+
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Sink.release(move conn_tx)
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Sink.release(move spawn_tx)
+    std.sync.Channel.close_drain(move spawn_ch) { move r => SpawnRunRequest.drop_unused(move r) }
+    std.sync.Shared.release_mutex_with(move held_shared) { move pool => HeldRunPool.release_all(move pool) }
+    std.sync.Shared.release_mutex(move state_shared)
+}

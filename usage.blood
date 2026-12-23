@@ -1,0 +1,588 @@
+namespace bloodgate
+
+pub const DASHBOARD_GET_USAGE_PROC: str = "aiserver.v1.DashboardService/GetCurrentPeriodUsage"
+pub const DASHBOARD_GET_PLAN_PROC: str = "aiserver.v1.DashboardService/GetPlanInfo"
+pub const DASHBOARD_GET_EVENTS_PROC: str = "aiserver.v1.DashboardService/GetFilteredUsageEvents"
+pub const DASHBOARD_GET_ME_PROC: str = "aiserver.v1.DashboardService/GetMe"
+pub const USAGE_SPEND_DAYS: u64 = 7u64
+priv const USAGE_EVENTS_PAGE_SIZE: u64 = 1000u64
+priv const USAGE_EVENTS_MAX_PAGES: u64 = 50u64
+priv const WEEK_MS: u64 = 7u64 * 24u64 * 60u64 * 60u64 * 1000u64
+
+@derive(Eq, Show)
+pub struct UsageLane {
+    pub id: str,
+    pub label: str,
+    pub used_percent: f64,
+    pub spent_usd: Option<f64> = .None,
+    pub limit_usd: Option<f64> = .None,
+}
+
+@derive(Eq, Show, Copy)
+pub struct UsageExtra {
+    pub used_usd: f64,
+    pub limit_usd: Option<f64> = .None,
+    pub pooled: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct UsagePlan {
+    pub name: str,
+    pub price: Option<str> = .None,
+    pub included_usd: Option<f64> = .None,
+}
+
+@derive(Eq, Show, Copy)
+pub struct UsageSpend {
+    pub days: u64,
+    pub since_ms: u64,
+    pub metered_usd: Option<f64> = .None,
+    pub cost_usd: Option<f64> = .None,
+    pub tokens: u64 = 0u64,
+    pub requests: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct CursorUsageSnapshot {
+    pub version: u64 = 1u64,
+    pub fetched_at_ms: u64,
+    pub period: str = "monthly",
+    pub window_start_ms: Option<u64> = .None,
+    pub resets_at_ms: Option<u64> = .None,
+    pub lanes: Vec<UsageLane> = [],
+    pub extra: Option<UsageExtra> = .None,
+    pub plan: Option<UsagePlan> = .None,
+    pub message: Option<str> = .None,
+    pub spend: Option<UsageSpend> = .None,
+}
+
+priv fn cursor_field_any(cur: std.json.Cursor, camel: str, snake: str) -> Option<std.json.Cursor> {
+    match try { cur.opt_field(camel)? } catch { _ => .None } {
+        .Some(c) => .Some(c),
+        .None => try { cur.opt_field(snake)? } catch { _ => .None },
+    }
+}
+
+priv fn json_num_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<f64> {
+    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+    let kind = try { c.kind()? } catch { _ => return .None }
+    match kind {
+        .Number => try { .Some(c.as_f64()?) } catch { _ => .None },
+        .Str => {
+            let s = try { c.as_str()? } catch { _ => return .None }
+            try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_u64_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<u64> {
+    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+    let kind = try { c.kind()? } catch { _ => return .None }
+    match kind {
+        .Number => try { .Some(c.as_u64()?) } catch { _ => {
+            let f = try { c.as_f64()? } catch { _ => return .None }
+            if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+        } },
+        .Str => {
+            let s = try { c.as_str()? } catch { _ => return .None }
+            try { .Some(std.num.parse_u64(s.trim())?) } catch { _ => .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_str_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<str> {
+    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+    let s = try { c.as_str()? } catch { _ => return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn clamp_pct(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
+}
+
+priv fn make_lane(
+    id: str,
+    label: str,
+    spent_cents: Option<f64>,
+    limit_cents: Option<f64>,
+    reported_pct: Option<f64>,
+) -> Option<UsageLane> {
+    let pct_opt: Option<f64> = match reported_pct {
+        .Some(p) => .Some(p),
+        .None => match (spent_cents, limit_cents) {
+            (.Some(s), .Some(l)) => if l > 0.0 { .Some((s / l) * 100.0) } else { .None },
+            _ => .None,
+        },
+    }
+    let .Some(pct) = pct_opt else { return .None }
+    let spent_usd: Option<f64> = match spent_cents {
+        .Some(s) => .Some(s / 100.0),
+        .None => .None,
+    }
+    let limit_usd: Option<f64> = match limit_cents {
+        .Some(l) => if l > 0.0 { .Some(l / 100.0) } else { .None },
+        .None => .None,
+    }
+    .Some(UsageLane {
+        id: id.clone(),
+        label: label.clone(),
+        used_percent: clamp_pct(pct),
+        spent_usd,
+        limit_usd,
+    })
+}
+
+priv fn is_cookie_safe(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Build Cursor's dashboard web session cookie from the Bearer JWT (`WorkosCursorSessionToken`).
+pub fn build_cursor_session_cookie(token: str) -> Option<str> {
+    let .Some(sub) = decode_jwt_sub(token) else { return .None }
+    let parts = sub.split("|")
+    if parts.is_empty() { return .None }
+    let user_id = parts[parts.len() - 1u64]
+    if !is_cookie_safe(user_id) || !is_cookie_safe(token) { return .None }
+    .Some("WorkosCursorSessionToken=${user_id}%3A%3A${token}")
+}
+
+/// Normalize `GetCurrentPeriodUsage` + optional `GetPlanInfo` JSON responses into `CursorUsageSnapshot`.
+pub fn normalize_cursor_usage(usage_json: str, plan_json: Option<str>, now_ms: u64) -> CursorUsageSnapshot {
+    let ucur = std.json.Cursor.new(usage_json)
+    let period: str = "monthly"
+    let plan_entry: Option<UsagePlan> = .None
+    let plan_cycle_end: Option<u64> = .None
+    let weekly_reset: Option<u64> = .None
+
+    if plan_json is .Some(pj) {
+        let pcur = std.json.Cursor.new(pj)
+        if cursor_field_any(pcur, "planInfo", "plan_info") is .Some(pi) {
+            if json_str_opt(pi, "includedUsagePeriod", "included_usage_period") is .Some(per) {
+                if per == "INCLUDED_USAGE_PERIOD_WEEKLY" { period = "weekly" }
+            } else if json_u64_opt(pi, "includedUsagePeriod", "included_usage_period") == .Some(2u64) {
+                period = "weekly"
+            }
+            plan_cycle_end = json_u64_opt(pi, "billingCycleEnd", "billing_cycle_end")
+            weekly_reset = json_u64_opt(pi, "includedUsageResetsAt", "included_usage_resets_at")
+            if json_str_opt(pi, "planName", "plan_name") is .Some(pname) {
+                let price = json_str_opt(pi, "price", "price")
+                let inc_cents = json_num_opt(pi, "includedAmountCents", "included_amount_cents")
+                let inc_usd: Option<f64> = match inc_cents {
+                    .Some(c) => if c > 0.0 { .Some(c / 100.0) } else { .None },
+                    .None => .None,
+                }
+                plan_entry = .Some(UsagePlan { name: pname, price, included_usd: inc_usd })
+            }
+        }
+    }
+
+    let rep_start = json_u64_opt(ucur, "billingCycleStart", "billing_cycle_start")
+    let rep_end = json_u64_opt(ucur, "billingCycleEnd", "billing_cycle_end")
+    let cycle_known = match (rep_start, rep_end) {
+        (.Some(s), .Some(e)) => e > s,
+        _ => true,
+    }
+    let cycle_start: Option<u64> = if cycle_known { rep_start } else { .None }
+    let known_end: Option<u64> = if cycle_known { rep_end } else { .None }
+    let cycle_end: Option<u64> = match known_end {
+        .Some(e) => .Some(e),
+        .None => plan_cycle_end,
+    }
+    let resets_at: Option<u64> = if period == "weekly" { weekly_reset } else { cycle_end }
+    let window_start: Option<u64> = if period == "weekly" {
+        match weekly_reset {
+            .Some(w) => if w > WEEK_MS { .Some(w - WEEK_MS) } else { .None },
+            .None => .None,
+        }
+    } else { cycle_start }
+
+    let lanes: Vec<UsageLane> = []
+    let has_separate: bool = false
+    if cursor_field_any(ucur, "planUsage", "plan_usage") is .Some(pu) {
+        let included = json_num_opt(pu, "includedSpend", "included_spend") ?? 0.0
+        let limit = json_num_opt(pu, "limit", "limit") ?? 0.0
+        let total_pct = json_num_opt(pu, "totalPercentUsed", "total_percent_used")
+        let auto_pct = json_num_opt(pu, "autoPercentUsed", "auto_percent_used")
+        let api_pct = json_num_opt(pu, "apiPercentUsed", "api_percent_used")
+        has_separate = total_pct.is_some() || auto_pct.is_some() || api_pct.is_some()
+
+        let limit_opt: Option<f64> = if limit > 0.0 { .Some(limit) } else { .None }
+        if make_lane("total", "Total", .Some(included), limit_opt, total_pct) is .Some(l) {
+            lanes.push(move l)
+        }
+        if make_lane(
+            "cursor",
+            "Cursor",
+            json_num_opt(pu, "autoSpend", "auto_spend"),
+            json_num_opt(pu, "autoLimit", "auto_limit"),
+            auto_pct,
+        ) is .Some(l) {
+            lanes.push(move l)
+        }
+        if make_lane(
+            "thirdParty",
+            "Third Party",
+            json_num_opt(pu, "apiSpend", "api_spend"),
+            json_num_opt(pu, "apiLimit", "api_limit"),
+            api_pct,
+        ) is .Some(l) {
+            lanes.push(move l)
+        }
+    }
+
+    let extra_entry: Option<UsageExtra> = .None
+    if cursor_field_any(ucur, "spendLimitUsage", "spend_limit_usage") is .Some(su) {
+        let ind_lim = json_num_opt(su, "individualLimit", "individual_limit")
+        let pool_lim = json_num_opt(su, "pooledLimit", "pooled_limit")
+        if ind_lim is .None && pool_lim is .Some(pl) {
+            let pused = json_num_opt(su, "pooledUsed", "pooled_used") ?? 0.0
+            extra_entry = .Some(UsageExtra {
+                used_usd: pused / 100.0,
+                limit_usd: if pl > 0.0 { .Some(pl / 100.0) } else { .None },
+                pooled: true,
+            })
+        } else {
+            let iused = json_num_opt(su, "individualUsed", "individual_used") ?? 0.0
+            let has_lim = match ind_lim { .Some(l) => l > 0.0, .None => false }
+            if iused > 0.0 || has_lim {
+                extra_entry = .Some(UsageExtra {
+                    used_usd: iused / 100.0,
+                    limit_usd: match ind_lim { .Some(l) => if l > 0.0 { .Some(l / 100.0) } else { .None }, .None => .None },
+                    pooled: false,
+                })
+            }
+        }
+    }
+
+    let enabled = try { ucur.opt_bool("enabled")? ?? false } catch { _ => false }
+    let message: Option<str> = if enabled {
+        let auto_msg: Option<str> = if has_separate {
+            json_str_opt(ucur, "autoModelSelectedDisplayMessage", "auto_model_selected_display_message")
+        } else { Option.None }
+        match auto_msg {
+            .Some(m) => .Some(m),
+            .None => json_str_opt(ucur, "displayMessage", "display_message"),
+        }
+    } else { Option.None }
+
+    CursorUsageSnapshot {
+        version: 1u64,
+        fetched_at_ms: now_ms,
+        period,
+        window_start_ms: window_start,
+        resets_at_ms: resets_at,
+        lanes,
+        extra: extra_entry,
+        plan: plan_entry,
+        message,
+        spend: .None,
+    }
+}
+
+/// Complete an Enterprise snapshot (whose RPC had no `planUsage`) with `/api/usage-summary`.
+pub fn apply_usage_summary(move snap: CursorUsageSnapshot, summary_json: str) -> CursorUsageSnapshot {
+    let scur = std.json.Cursor.new(summary_json)
+    if snap.lanes.is_empty() {
+        let ind = try { scur.opt_field("individualUsage")? } catch { _ => .None }
+        if ind is .Some(ic) {
+            if try { ic.opt_field("plan")? } catch { _ => .None } is .Some(p) {
+                let lim = json_num_opt(p, "limit", "limit")
+                let used = json_num_opt(p, "used", "used")
+                if make_lane("total", "Total", used, lim, json_num_opt(p, "totalPercentUsed", "total_percent_used")) is .Some(l) {
+                    snap.lanes.push(move l)
+                }
+                if make_lane("cursor", "Cursor", .None, .None, json_num_opt(p, "autoPercentUsed", "auto_percent_used")) is .Some(l) {
+                    snap.lanes.push(move l)
+                }
+                if make_lane("thirdParty", "Third Party", .None, .None, json_num_opt(p, "apiPercentUsed", "api_percent_used")) is .Some(l) {
+                    snap.lanes.push(move l)
+                }
+            }
+            if snap.lanes.is_empty() {
+                if try { ic.opt_field("overall")? } catch { _ => .None } is .Some(ov) {
+                    let lim = json_num_opt(ov, "limit", "limit")
+                    let used = json_num_opt(ov, "used", "used")
+                    if make_lane("total", "Total", used, lim, .None) is .Some(l) {
+                        snap.lanes.push(move l)
+                    }
+                }
+            }
+        }
+        if snap.lanes.is_empty() {
+            if try { scur.opt_field("teamUsage")? } catch { _ => .None } is .Some(tc) {
+                if try { tc.opt_field("pooled")? } catch { _ => .None } is .Some(po) {
+                    let lim = json_num_opt(po, "limit", "limit")
+                    let used = json_num_opt(po, "used", "used")
+                    if make_lane("total", "Team", used, lim, .None) is .Some(l) {
+                        snap.lanes.push(move l)
+                    }
+                }
+            }
+        }
+    }
+    snap
+}
+
+/// Fetch recent 7-day usage spend from `GetFilteredUsageEvents` (paged, verified against total count).
+priv fn fetch_recent_spend(
+    api_base: str,
+    token: str,
+    ids: DeviceIds,
+    now_ms: u64,
+) -> Option<UsageSpend> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let since_ms: u64 = if now_ms > WEEK_MS { now_ms - WEEK_MS } else { 0u64 }
+    let seen_ids: Set<str> = Set.new()
+    let total_tokens: u64 = 0u64
+    let total_requests: u64 = 0u64
+    let metered_cents: f64 = 0.0
+    let metered_ok: bool = true
+    let cost_cents: f64 = 0.0
+    let timed: u64 = 0u64
+    let expected_opt: Option<u64> = .None
+    let observed: u64 = 0u64
+
+    for page in 1u64..=USAGE_EVENTS_MAX_PAGES {
+        let body = "{\"startDate\":\"${since_ms}\",\"endDate\":\"${now_ms}\",\"page\":${page},\"pageSize\":${USAGE_EVENTS_PAGE_SIZE}}"
+        let raw = try {
+            unary_connect_json(api_base, DASHBOARD_GET_EVENTS_PROC, body, token, ids, 20_000u64)?
+        } catch { _ => return .None }
+        let cur = std.json.Cursor.new(raw)
+        let expected = json_u64_opt(cur, "totalUsageEventsCount", "total_usage_events_count") ?? 0u64
+        match expected_opt {
+            .Some(prev) => if prev != expected { return .None },
+            .None => expected_opt = .Some(expected),
+        }
+        let rows_opt = cursor_field_any(cur, "usageEventsDisplay", "usage_events_display")
+        let row_count: u64 = 0u64
+        if rows_opt is .Some(arr) {
+            let it = arr
+            while try { it.next_elem()? } catch { _ => .None } is .Some(ev) {
+                row_count += 1u64
+                if json_str_opt(ev, "usageEventId", "usage_event_id") is .Some(eid) {
+                    if seen_ids.contains(eid) { continue }
+                    let _ = seen_ids.insert(move eid)
+                }
+                observed += 1u64
+                if json_u64_opt(ev, "timestamp", "timestamp") is .None { continue }
+                timed += 1u64
+                match json_num_opt(ev, "chargedCents", "charged_cents") {
+                    .Some(cc) => if cc >= 0.0 { metered_cents += cc } else { metered_ok = false },
+                    .None => metered_ok = false,
+                }
+                if cursor_field_any(ev, "tokenUsage", "token_usage") is .Some(tu) {
+                    let inp = json_u64_opt(tu, "inputTokens", "input_tokens") ?? 0u64
+                    let outp = json_u64_opt(tu, "outputTokens", "output_tokens") ?? 0u64
+                    let cw = json_u64_opt(tu, "cacheWriteTokens", "cache_write_tokens") ?? 0u64
+                    let cr = json_u64_opt(tu, "cacheReadTokens", "cache_read_tokens") ?? 0u64
+                    let used = inp + outp + cw + cr
+                    if used > 0u64 {
+                        total_tokens += used
+                        total_requests += 1u64
+                        let tc = json_num_opt(tu, "totalCents", "total_cents") ?? 0.0
+                        if tc >= 0.0 { cost_cents += tc }
+                    }
+                }
+            }
+        }
+        if row_count < USAGE_EVENTS_PAGE_SIZE {
+            if observed != expected { return .None }
+            return .Some(UsageSpend {
+                days: USAGE_SPEND_DAYS,
+                since_ms,
+                metered_usd: if metered_ok && timed > 0u64 { .Some(metered_cents / 100.0) } else { .None },
+                cost_usd: .Some(cost_cents / 100.0),
+                tokens: total_tokens,
+                requests: total_requests,
+            })
+        }
+    }
+    .None
+}
+
+priv fn fetch_dashboard_summary_fallback(
+    api_base: str,
+    website_base: str,
+    token: str,
+    ids: DeviceIds,
+) -> Option<str> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let .Some(cookie) = build_cursor_session_cookie(token) else { return .None }
+    let team_suffix: str = ""
+    let me_raw: Option<str> = try {
+        .Some(unary_connect_json(api_base, DASHBOARD_GET_ME_PROC, "{}", token, ids, 5_000u64)?)
+    } catch { _ => .None }
+    if me_raw is .Some(m) {
+        let mc = std.json.Cursor.new(m)
+        if json_u64_opt(mc, "teamId", "team_id") is .Some(tid) {
+            if tid > 0u64 { team_suffix = "?teamId=${tid}" }
+        }
+    }
+    let url = "${website_base}/api/usage-summary${team_suffix}"
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_header("accept", "application/json")?
+            .with_header("cookie", cookie)?
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+    } catch { _ => return .None }
+    let resp = try { http.Client.execute(req)? } catch { _ => return .None }
+    if resp.status < 200u16 || resp.status >= 300u16 { return .None }
+    try { .Some(std.text.from_utf8(resp.body)?) } catch { _ => .None }
+}
+
+/// Fetch live Cursor plan usage and recent spend snapshot.
+pub fn fetch_cursor_usage(
+    api_base: str,
+    website_base: str,
+    token: str,
+    ids: DeviceIds,
+) -> CursorUsageSnapshot
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { TransportError } {
+    let now_ms = wall_epoch_ms()
+    let usage_raw = unary_connect_json(api_base, DASHBOARD_GET_USAGE_PROC, "{}", token, ids.clone(), 10_000u64)?
+    let plan_raw: Option<str> = try {
+        .Some(unary_connect_json(api_base, DASHBOARD_GET_PLAN_PROC, "{}", token, ids.clone(), 10_000u64)?)
+    } catch { _ => .None }
+    let snap = normalize_cursor_usage(usage_raw, plan_raw, now_ms)
+    if snap.lanes.is_empty() {
+        if fetch_dashboard_summary_fallback(api_base, website_base, token, ids.clone()) is .Some(summary) {
+            snap = apply_usage_summary(move snap, summary)
+        }
+    }
+    snap.spend = fetch_recent_spend(api_base, token, ids, now_ms)
+    snap
+}
+
+priv fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_str(std.text.show(v))
+}
+
+/// Serialize `CursorUsageSnapshot` to JSON for `GET /usage`.
+pub fn encode_usage_snapshot_json(s: CursorUsageSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"version":"#)
+    out.push_u64(s.version)
+    out.push_str(r#","fetchedAt":"#)
+    out.push_u64(s.fetched_at_ms)
+    out.push_str(r#","period":"#)
+    std.json.push_str(mut out, s.period)
+    if s.window_start_ms is .Some(ws) {
+        out.push_str(r#","windowStart":"#)
+        out.push_u64(ws)
+    }
+    if s.resets_at_ms is .Some(ra) {
+        out.push_str(r#","resetsAt":"#)
+        out.push_u64(ra)
+    }
+    out.push_str(r#","lanes":["#)
+    for i in 0..s.lanes.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let l = s.lanes[i].clone()
+        out.push_str(r#"{"id":"#)
+        std.json.push_str(mut out, l.id)
+        out.push_str(r#","label":"#)
+        std.json.push_str(mut out, l.label)
+        out.push_str(r#","usedPercent":"#)
+        push_f64(mut out, l.used_percent)
+        if l.spent_usd is .Some(su) {
+            out.push_str(r#","spentUsd":"#)
+            push_f64(mut out, su)
+        }
+        if l.limit_usd is .Some(lu) {
+            out.push_str(r#","limitUsd":"#)
+            push_f64(mut out, lu)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if s.extra is .Some(ex) {
+        out.push_str(r#","extra":{"usedUsd":"#)
+        push_f64(mut out, ex.used_usd)
+        if ex.limit_usd is .Some(lu) {
+            out.push_str(r#","limitUsd":"#)
+            push_f64(mut out, lu)
+        }
+        out.push_str(r#","pooled":"#)
+        out.push_str(if ex.pooled { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    if s.plan is .Some(pl) {
+        out.push_str(r#","plan":{"name":"#)
+        std.json.push_str(mut out, pl.name)
+        if pl.price is .Some(pr) {
+            out.push_str(r#","price":"#)
+            std.json.push_str(mut out, pr)
+        }
+        if pl.included_usd is .Some(iu) {
+            out.push_str(r#","includedUsd":"#)
+            push_f64(mut out, iu)
+        }
+        out.push_byte('}')
+    }
+    if s.message is .Some(msg) {
+        out.push_str(r#","message":"#)
+        std.json.push_str(mut out, msg)
+    }
+    if s.spend is .Some(sp) {
+        out.push_str(r#","spend":{"days":"#)
+        out.push_u64(sp.days)
+        out.push_str(r#","since":"#)
+        out.push_u64(sp.since_ms)
+        if sp.metered_usd is .Some(mu) {
+            out.push_str(r#","meteredUsd":"#)
+            push_f64(mut out, mu)
+        }
+        if sp.cost_usd is .Some(cu) {
+            out.push_str(r#","costUsd":"#)
+            push_f64(mut out, cu)
+        }
+        out.push_str(r#","tokens":"#)
+        out.push_u64(sp.tokens)
+        out.push_str(r#","requests":"#)
+        out.push_u64(sp.requests)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+test "normalize cursor usage snapshot and encode json" {
+    let usage_raw = r#"{
+        "enabled": true,
+        "billingCycleStart": "1700000000000",
+        "billingCycleEnd": "1702592000000",
+        "displayMessage": "Pro usage active",
+        "planUsage": {
+            "includedSpend": 1250,
+            "limit": 5000,
+            "totalPercentUsed": 25.0,
+            "autoPercentUsed": 10.0,
+            "apiPercentUsed": 30.0
+        },
+        "spendLimitUsage": {
+            "individualUsed": 300,
+            "individualLimit": 10000
+        }
+    }"#
+    let plan_raw = r#"{"planInfo":{"planName":"Pro","price":"$20/mo","includedAmountCents":2000}}"#
+    let snap = normalize_cursor_usage(usage_raw, .Some(plan_raw), 1701000000000u64)
+    assert snap.period == "monthly"
+    assert snap.lanes.len() == 3u64
+    assert snap.lanes[0].id == "total"
+    assert snap.plan is .Some(_)
+    assert snap.extra is .Some(_)
+    let json = encode_usage_snapshot_json(snap)
+    assert json.contains("Pro usage active")
+    assert json.contains("thirdParty")
+}

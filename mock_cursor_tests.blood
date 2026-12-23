@@ -1,0 +1,701 @@
+namespace bloodgate
+
+// ── Test helpers: protobuf builders for mock Cursor AgentServerMessage frames ──
+
+priv fn mock_asm_request_context(exec_id: u32) -> Vec<u8> {
+    let esm = proto.Writer.new()
+    esm.uint32(1u32, exec_id)
+    esm.message(10u32, b"")
+    let asm = proto.Writer.new()
+    asm.message(2u32, esm.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_mcp_call(exec_id: u32, tool_name: str, call_id: str, arg_key: str, arg_val: str) -> Vec<u8> {
+    let val_pb = encode_json_str_as_pb_value("\"${arg_val}\"")
+    let entry_w = proto.Writer.new()
+    entry_w.present_string(1u32, arg_key)
+    entry_w.message(2u32, val_pb.view_of())
+    let mcp = proto.Writer.new()
+    mcp.string(1u32, "proxy-${tool_name}")
+    mcp.message(2u32, entry_w.finish().view_of())
+    mcp.string(3u32, call_id)
+    mcp.string(4u32, "proxy")
+    mcp.string(5u32, tool_name)
+    let esm = proto.Writer.new()
+    esm.uint32(1u32, exec_id)
+    esm.string(15u32, "exec-${exec_id}")
+    esm.message(11u32, mcp.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(2u32, esm.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_thinking(text: str) -> Vec<u8> {
+    let t = proto.Writer.new()
+    t.string(1u32, text)
+    let iu = proto.Writer.new()
+    iu.message(4u32, t.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(1u32, iu.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_text(text: str) -> Vec<u8> {
+    let t = proto.Writer.new()
+    t.string(1u32, text)
+    let iu = proto.Writer.new()
+    iu.message(1u32, t.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(1u32, iu.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_checkpoint(data: [u8]) -> Vec<u8> {
+    let asm = proto.Writer.new()
+    asm.bytes(3u32, data)
+    asm.finish()
+}
+
+priv fn mock_asm_kv_set(id: u32, blob_id: [u8], blob_data: [u8]) -> Vec<u8> {
+    let sr = proto.Writer.new()
+    sr.bytes(1u32, blob_id)
+    sr.bytes(2u32, blob_data)
+    let kv = proto.Writer.new()
+    kv.uint32(1u32, id)
+    kv.message(3u32, sr.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(4u32, kv.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_turn_ended(inp: u32, outp: u32, cache_read: u32, reasoning: u32) -> Vec<u8> {
+    let te = proto.Writer.new()
+    te.uint32(1u32, inp)
+    te.uint32(2u32, outp)
+    te.uint32(3u32, cache_read)
+    te.uint32(5u32, reasoning)
+    let iu = proto.Writer.new()
+    iu.message(14u32, te.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(1u32, iu.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_h2_send_frame(mut sock: http.H2Socket, stream_id: u32, flags: u8, payload: [u8], end_stream: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let framed = encode_connect_frame(flags, payload)
+    let _ = try { sock.send_data(stream_id, framed.view_of(), end_stream)? } catch { _ => () }
+    let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+    let _ = try { sock.flush(dl)? } catch { _ => () }
+    if end_stream {
+        // Wait briefly for client to drain final frames and close before tearing down the socket.
+        let wait_dl = http.read_deadline(std.sys.Clock.now(), 500u64)
+        let _ = try { sock.poll_stream(wait_dl)? } catch { _ => .Eof }
+    }
+}
+
+priv fn mock_h2_wait_frame(mut sock: http.H2Socket, mut fb: FrameBuffer, stream_id: u32) -> Option<ConnectFrame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ticks: u64 = 0u64
+    while ticks < 100u64 {
+        ticks += 1u64
+        let next_f = try { fb.next_frame()? } catch { _ => .None }
+        if next_f is .Some(f) { return .Some(f) }
+        let dl = http.read_deadline(std.sys.Clock.now(), 100u64)
+        let step = try { sock.poll_stream(dl)? } catch { _ => return .None }
+        match step {
+            .Timeout => continue,
+            .Progress => continue,
+            .Eof => return .None,
+            .Event(ev) => match ev {
+                .Data { stream, bytes, .. } => {
+                    if stream == stream_id && !bytes.is_empty() {
+                        fb.push(bytes.view_of())
+                        let _ = try { sock.release_stream_capacity(stream, bytes.len())? } catch { _ => () }
+                    }
+                },
+                _ => (),
+            },
+        }
+    }
+    .None
+}
+
+priv fn mock_h2_accept_stream(mut sock: http.H2Socket, mut fb: FrameBuffer) -> Option<u32>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ticks: u64 = 0u64
+    while ticks < 100u64 {
+        ticks += 1u64
+        let dl = http.read_deadline(std.sys.Clock.now(), 100u64)
+        let step = try { sock.poll_stream(dl)? } catch { _ => return .None }
+        match step {
+            .Timeout => continue,
+            .Progress => continue,
+            .Eof => return .None,
+            .Event(ev) => match ev {
+                .Headers { stream, .. } => {
+                    let resp_h: Vec<http.H2Field> = [
+                        http.H2Field.new(":status", "200"),
+                        http.H2Field.new("content-type", "application/connect+proto"),
+                    ]
+                    let _ = try { sock.send_headers(stream, move resp_h, false)? } catch { _ => return .None }
+                    let fl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+                    let _ = try { sock.flush(fl)? } catch { _ => return .None }
+                    return .Some(stream)
+                },
+                .Data { stream, bytes, .. } => {
+                    if !bytes.is_empty() {
+                        fb.push(bytes.view_of())
+                        let _ = try { sock.release_stream_capacity(stream, bytes.len())? } catch { _ => () }
+                    }
+                },
+                _ => (),
+            },
+        }
+    }
+    .None
+}
+
+priv fn mock_extract_checkpoint_from_run_req(payload: [u8]) -> Vec<u8> {
+    let r = try { proto.Reader.new(payload, cursor_proto_opts())? } catch { _ => return [] }
+    while try { r.next(payload)? } catch { _ => .None } is .Some(f) {
+        if f.number() == 1u32 {
+            let rr = try { r.child(payload, f)? } catch { _ => return [] }
+            while try { rr.next(payload)? } catch { _ => .None } is .Some(rf) {
+                if rf.number() == 1u32 {
+                    return try { rr.bytes(payload, rf)? } catch { _ => [] }
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn mock_extract_mcp_output(payload: [u8]) -> Option<str> {
+    let r = try { proto.Reader.new(payload, cursor_proto_opts())? } catch { _ => return .None }
+    while try { r.next(payload)? } catch { _ => .None } is .Some(f) {
+        if f.number() == 2u32 {
+            let er = try { r.child(payload, f)? } catch { _ => return .None }
+            while try { er.next(payload)? } catch { _ => .None } is .Some(ef) {
+                if ef.number() == 11u32 {
+                    let mr = try { er.child(payload, ef)? } catch { _ => return .None }
+                    while try { mr.next(payload)? } catch { _ => .None } is .Some(mf) {
+                        if mf.number() == 1u32 {
+                            let sr = try { mr.child(payload, mf)? } catch { _ => return .None }
+                            while try { sr.next(payload)? } catch { _ => .None } is .Some(sf) {
+                                if sf.number() == 1u32 {
+                                    let ir = try { sr.child(payload, sf)? } catch { _ => return .None }
+                                    while try { ir.next(payload)? } catch { _ => .None } is .Some(itf) {
+                                        if itf.number() == 1u32 {
+                                            let tr = try { ir.child(payload, itf)? } catch { _ => return .None }
+                                            while try { tr.next(payload)? } catch { _ => .None } is .Some(tf) {
+                                                if tf.number() == 1u32 {
+                                                    return try { .Some(tr.string(payload, tf)?) } catch { _ => .None }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn http_raw_exchange(port: u16, request: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = try { std.sys.Net.connect(addr, .None)? } catch { _ => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try { std.sys.Net.send(fd, request)? } catch { _ => return "" }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut out, 32_768u64)? } catch { _ => break }
+        if n == 0u64 { break }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+priv fn make_post_req(path: str, body: str) -> str {
+    let b = std.bytes.of_str(body)
+    "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn extract_response_id_from_sse(raw: str) -> str {
+    let marker = "\"response\":{\"id\":\""
+    let idx: Option<u64> = try { Option.Some(raw.find(marker)?) } catch { _ => .None }
+    let .Some(pos) = idx else { return "" }
+    let rest = raw[(pos + marker.len())..raw.len()]
+    let end: Option<u64> = try { Option.Some(rest.find("\"")?) } catch { _ => .None }
+    let .Some(q) = end else { return "" }
+    rest[0..q].clone()
+}
+
+priv fn make_fake_auth_file(dir: str) -> str needs { std.sys.Fs } {
+    let payload_b64 = std.enc.base64_str(r#"{"sub":"auth0|test_user","exp":4000000000}"#, std.enc.Base64.UrlNoPad)
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.${payload_b64}.sig"
+    let path = std.path.join(dir, "auth.json")
+    let content = "{\"cursor\":{\"type\":\"oauth\",\"access\":\"${jwt}\",\"refresh\":\"${jwt}\",\"expires\":4000000000000}}"
+    let _ = try { std.sys.write_text(path, content)? } catch { _ => () }
+    path
+}
+
+priv fn run_proxy_for_test(
+    port_tx: view std.sync.Channel<u16>,
+    mock_port: u16,
+    auth_path: str,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let cfg = ProxyConfig {
+        host: "127.0.0.1",
+        port: p,
+        api_base: "http://127.0.0.1:1",
+        agent_origin_override: .Some("http://127.0.0.1:${mock_port}"),
+        auth_file_override: .Some(auth_path.clone()),
+        allow_insecure_local: true,
+        compress_runs: false,
+        run_workers: 2u64,
+        conn_workers: 4u64,
+    }
+    let _ = port_tx.try_send(p)
+    run_proxy_server_on_listener(move listener, cfg, stop)
+}
+
+priv fn run_mock_sse_server(port_tx: view std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    let cfd = try { std.sys.Net.accept(listener)? } catch { _ => { std.sys.Net.close_quiet(move listener); return } }
+    std.sys.Net.close_quiet(move listener)
+    let h2 = try { http.H2Socket.accept(move cfd, http.H2Config.streaming())? } catch { _ => return }
+    let fb = FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // AgentRunRequest
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_request_context(1u32).view_of(), false)
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // RequestContextResult
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // ExecStreamClose
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_kv_set(10u32, b"blob-k1", b"blob-v1").view_of(), false)
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // SetBlobResult
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_thinking("step by step").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_text("Hello from Blood!").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_checkpoint(b"cp-1").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_turn_ended(100u32, 25u32, 42u32, 17u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, b"{}", true)
+    }
+    http.H2Socket.close(move h2)
+}
+
+priv fn run_mock_tools_server(
+    port_tx: view std.sync.Channel<u16>,
+    out_ref: view std.sync.Shared<std.sync.Mutex<str>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    let cfd = try { std.sys.Net.accept(listener)? } catch { _ => { std.sys.Net.close_quiet(move listener); return } }
+    std.sys.Net.close_quiet(move listener)
+    let h2 = try { http.H2Socket.accept(move cfd, http.H2Config.streaming())? } catch { _ => return }
+    let fb = FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // AgentRunRequest
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_tool_1", "path", "README.md").view_of(), false)
+        let got_output: str = ""
+        let tries: u64 = 0u64
+        while tries < 20u64 && got_output.is_empty() {
+            tries += 1u64
+            let .Some(fr) = mock_h2_wait_frame(mut h2, mut fb, sid) else { break }
+            let pl = try { decode_connect_payload(fr)? } catch { _ => continue }
+            if mock_extract_mcp_output(pl.view_of()) is .Some(txt) {
+                got_output = txt
+            }
+        }
+        std.sync.Shared.with_mutex(out_ref) { mut s => s = got_output }
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_text("Done reading README!").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_turn_ended(50u32, 10u32, 0u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, b"{}", true)
+    }
+    http.H2Socket.close(move h2)
+}
+
+priv fn run_mock_readonly_server(
+    port_tx: view std.sync.Channel<u16>,
+    cp_ref: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    for turn in 0u64..3u64 {
+        let cfd = try { std.sys.Net.accept(listener)? } catch { _ => break }
+        let h2 = try { http.H2Socket.accept(move cfd, http.H2Config.streaming())? } catch { _ => break }
+        let fb = FrameBuffer.new()
+        if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+            if mock_h2_wait_frame(mut h2, mut fb, sid) is .Some(fr) {
+                let pl = try { decode_connect_payload(fr)? } catch { _ => [] }
+                let cp = mock_extract_checkpoint_from_run_req(pl.view_of())
+                let cp_str = try { std.text.from_utf8(cp)? } catch { _ => "" }
+                std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp_str) }
+            }
+            let next_cp = if turn == 0u64 { "cp-v1" } else if turn == 1u64 { "cp-ephemeral" } else { "cp-v2" }
+            mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str(next_cp).view_of()).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_text("ok-${turn}").view_of(), false)
+            mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, b"{}", true)
+        }
+        http.H2Socket.close(move h2)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn run_mock_refusal_server(port_tx: view std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    let cfd = try { std.sys.Net.accept(listener)? } catch { _ => { std.sys.Net.close_quiet(move listener); return } }
+    std.sys.Net.close_quiet(move listener)
+    let h2 = try { http.H2Socket.accept(move cfd, http.H2Config.streaming())? } catch { _ => return }
+    let fb = FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
+        let err_json = r#"{"error":{"code":"unauthenticated","message":"Provider refused to serve this request based on its content"}}"#
+        mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, std.bytes.of_str(err_json).view_of(), true)
+    }
+    http.H2Socket.close(move h2)
+}
+
+priv fn run_mock_ws_server(port_tx: view std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    for turn in 0u64..2u64 {
+        let cfd = try { std.sys.Net.accept(listener)? } catch { _ => break }
+        let h2 = try { http.H2Socket.accept(move cfd, http.H2Config.streaming())? } catch { _ => break }
+        let fb = FrameBuffer.new()
+        if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+            let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
+            mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str("ws-cp-${turn}").view_of()).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_text("WS reply ${turn}").view_of(), false)
+            mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_turn_ended(20u32, 8u32, 0u32, 0u32).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, b"{}", true)
+        }
+        http.H2Socket.close(move h2)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+// ── End-to-End Integration Tests ──
+
+test "e2e streaming responses SSE with reasoning, text, KV blobs, and usage" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-sse-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_sse_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let body = r#"{"model":"claude-4.5-sonnet","stream":true,"prompt_cache_key":"sess-1","reasoning":{"effort":"high"},"input":"Hi!"}"#
+            let raw = http_raw_exchange(proxy_port, make_post_req("/v1/responses", body))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert mock_port > 0u16
+            assert proxy_port > 0u16
+            assert raw.contains("HTTP/1.1 200 OK")
+            assert raw.contains("text/event-stream")
+            assert raw.contains("event: response.created")
+            assert raw.contains("event: response.reasoning_summary_text.delta")
+            assert raw.contains("step by step")
+            assert raw.contains("event: response.output_text.delta")
+            assert raw.contains("Hello from Blood!")
+            assert raw.contains("event: response.completed")
+            assert raw.contains("\"cached_tokens\":42")
+            assert raw.contains("\"reasoning_tokens\":17")
+        }
+        }
+    }
+}
+
+test "e2e held run tool loop continuation over single live H2 stream" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-tools-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let received_tool_out = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move received_tool_out)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork {
+                let out_ref = std.sync.Shared.share(received_tool_out)
+                run_mock_tools_server(mock_port_ch, out_ref)
+                std.sync.Shared.release_mutex(move out_ref)
+            }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let req1 = r#"{"model":"claude-4.5-sonnet","stream":true,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":"Read README.md"}"#
+            let raw1 = http_raw_exchange(proxy_port, make_post_req("/v1/responses", req1))
+            let resp1_id = extract_response_id_from_sse(raw1)
+
+            let req2 = "{\"model\":\"claude-4.5-sonnet\",\"stream\":true,\"previous_response_id\":\"${resp1_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_tool_1\",\"output\":\"Hello from README\"}]}"
+            let raw2 = http_raw_exchange(proxy_port, make_post_req("/v1/responses", req2))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            let seen_tool = std.sync.Shared.with_mutex(received_tool_out) { mut s => s.clone() }
+            assert raw1.contains("function_call")
+            assert raw1.contains("call_tool_1")
+            assert resp1_id.starts_with("resp_")
+            assert seen_tool == "Hello from README"
+            assert raw2.contains("Done reading README!")
+        }
+        }
+    }
+}
+
+test "e2e store=false read-only isolation preserves sticky checkpoint" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-ro-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let seen_cps = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen_cps)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork {
+                let cp_ref = std.sync.Shared.share(seen_cps)
+                run_mock_readonly_server(mock_port_ch, cp_ref)
+                std.sync.Shared.release_mutex(move cp_ref)
+            }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let r1 = http_raw_exchange(proxy_port, make_post_req("/v1/responses", r#"{"model":"m","stream":false,"store":true,"prompt_cache_key":"warm-k","input":"turn 1"}"#))
+            let r2 = http_raw_exchange(proxy_port, make_post_req("/v1/responses", r#"{"model":"m","stream":false,"store":false,"prompt_cache_key":"warm-k","input":"btw question"}"#))
+            let r3 = http_raw_exchange(proxy_port, make_post_req("/v1/responses", r#"{"model":"m","stream":false,"store":true,"prompt_cache_key":"warm-k","input":"turn 3"}"#))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            let cps = std.sync.Shared.with_mutex(seen_cps) { mut v => v.clone() }
+            assert r1.contains("ok-0")
+            assert r2.contains("ok-1")
+            assert r3.contains("ok-2")
+            assert cps.len() == 3u64
+            assert cps[0] == ""
+            assert cps[1] == "cp-v1"
+            assert cps[2] == "cp-v1"
+        }
+        }
+    }
+}
+
+test "e2e error mapping x-should-retry false on content refusal" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-err-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_refusal_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let raw = http_raw_exchange(proxy_port, make_post_req("/v1/responses", r#"{"model":"m","stream":true,"input":"blocked"}"#))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw.contains("HTTP/1.1 400 Bad Request")
+            assert raw.contains("x-should-retry: false")
+            assert raw.contains("content_filter")
+        }
+        }
+    }
+}
+
+priv fn run_ws_client_session(proxy_port: u16) -> (str, str, str, str) needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: proxy_port }
+    let ws_fd = try { std.sys.Net.connect(addr, .None)? } catch { _ => return ("", "", "", "") }
+    defer std.sys.Net.close_quiet(move ws_fd)
+
+    let upgrade = "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOpenAI-Beta: responses_websockets=2026-02-06\r\n\r\n"
+    let _ = try { std.sys.Net.send(ws_fd, upgrade)? } catch { _ => return ("", "", "", "") }
+
+    let rx = std.bytes.Bytes.new()
+    let hs_end: u64 = 0u64
+    loop {
+        if find_header_end(rx.view_of()) is .Some(end) { hs_end = end; break }
+        let n = try { std.sys.Net.recv_upto(ws_fd, mut rx, 4096u64)? } catch { _ => break }
+        if n == 0u64 { break }
+    }
+    let hs_text = try { std.text.from_utf8_slice(rx.view_range(0u64, hs_end))? } catch { _ => "" }
+
+    let rem = rx.view_range(hs_end, rx.len())
+    let ws_rx = std.bytes.Bytes.with_capacity(rem.len)
+    ws_rx.push_bytes(rem)
+
+    let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let f1 = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, r#"{"type":"response.create","model":"m","input":"hello ws 1"}"#, .Some(mask))
+    let _ = try { std.sys.Net.send(ws_fd, f1.view_of())? } catch { _ => () }
+
+    let turn1_text = std.bytes.Bytes.new()
+    let resp1_id: str = ""
+    loop {
+        match http.ws_decode_frame(ws_rx.view_of(), 1_048_576u64) {
+            .Incomplete => {
+                let n = try { std.sys.Net.recv_upto(ws_fd, mut ws_rx, 16_384u64)? } catch { _ => break }
+                if n == 0u64 { break }
+            },
+            .Frame { frame, consumed } => {
+                let rest = ws_rx.view_range(consumed, ws_rx.len())
+                let nb = std.bytes.Bytes.with_capacity(rest.len)
+                nb.push_bytes(rest)
+                ws_rx = nb
+                let s = try { std.text.from_utf8(frame.payload)? } catch { _ => "" }
+                turn1_text.push_str(s)
+                if s.contains("\"type\":\"response.completed\"") {
+                    resp1_id = extract_response_id_from_sse(s)
+                    break
+                }
+            },
+            _ => break,
+        }
+    }
+
+    let f2 = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "{\"type\":\"response.create\",\"model\":\"m\",\"previous_response_id\":\"${resp1_id}\",\"input\":\"hello ws 2\"}", .Some(mask))
+    let _ = try { std.sys.Net.send(ws_fd, f2.view_of())? } catch { _ => () }
+
+    let turn2_text = std.bytes.Bytes.new()
+    loop {
+        match http.ws_decode_frame(ws_rx.view_of(), 1_048_576u64) {
+            .Incomplete => {
+                let n = try { std.sys.Net.recv_upto(ws_fd, mut ws_rx, 16_384u64)? } catch { _ => break }
+                if n == 0u64 { break }
+            },
+            .Frame { frame, consumed } => {
+                let rest = ws_rx.view_range(consumed, ws_rx.len())
+                let nb = std.bytes.Bytes.with_capacity(rest.len)
+                nb.push_bytes(rest)
+                ws_rx = nb
+                let s = try { std.text.from_utf8(frame.payload)? } catch { _ => "" }
+                turn2_text.push_str(s)
+                if s.contains("\"type\":\"response.completed\"") { break }
+            },
+            _ => break,
+        }
+    }
+    let close_f = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, b"", .Some(mask))
+    let _ = try { std.sys.Net.send(ws_fd, close_f.view_of())? } catch { _ => () }
+    let t1_all = try { turn1_text.to_str()? } catch { _ => "" }
+    let t2_all = try { turn2_text.to_str()? } catch { _ => "" }
+    (hs_text, resp1_id, t1_all, t2_all)
+}
+
+test "e2e websocket responses channel incremental previous_response_id continuation" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-ws-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_ws_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let (hs_text, resp1_id, t1_all, t2_all) = run_ws_client_session(proxy_port)
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert hs_text.contains("101 Switching Protocols")
+            assert hs_text.contains("OpenAI-Beta: responses_websockets=2026-02-06")
+            assert t1_all.contains("WS reply 0")
+            assert resp1_id.starts_with("resp_")
+            assert t2_all.contains("WS reply 1")
+        }
+        }
+    }
+}

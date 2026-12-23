@@ -1,0 +1,119 @@
+namespace bloodgate
+
+/// SHA-256 content hashes are 32 non-text bytes; short ASCII JSON can also be 32 bytes.
+/// Never echo binary 32-byte hashes as content-as-id.
+pub fn is_blob_id_hash(blob_id: [u8]) -> bool {
+    if blob_id.len != 32u64 { return false }
+    for i in 0..blob_id.len {
+        let b: u8 = blob_id[i]
+        if b < 0x09u8 || (b > 0x0du8 && b < 0x20u8) || b > 0x7eu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Durable in-memory KV blob store keyed by `conversation_id` -> `hex(blob_id)` -> `Vec<u8>`.
+pub struct BlobStore {
+    priv buckets: Map<str, Map<str, Vec<u8>>>,
+}
+
+pub fn BlobStore.new() -> BlobStore {
+    BlobStore { buckets: Map.new() }
+}
+
+pub fn BlobStore.set(mut store: BlobStore, conversation_id: str, blob_id: [u8], blob_data: [u8]) {
+    let key = std.enc.hex_str(blob_id)
+    let copy: Vec<u8> = Vec.with_capacity(blob_data.len)
+    for i in 0..blob_data.len { copy.push(blob_data[i]) }
+    let bucket: Map<str, Vec<u8>> = store.buckets.remove(conversation_id) ?? Map.new()
+    bucket.insert(move key, move copy)
+    store.buckets.insert(conversation_id.clone(), move bucket)
+}
+
+pub fn BlobStore.get(store: BlobStore, conversation_id: str, blob_id: [u8]) -> Option<Vec<u8>> {
+    let key = std.enc.hex_str(blob_id)
+    let .Some(bucket) = store.buckets.get_view(conversation_id) else { return .None }
+    bucket.lookup(key)
+}
+
+pub fn BlobStore.clear_conversation(mut store: BlobStore, conversation_id: str) {
+    let _ = store.buckets.remove(conversation_id)
+}
+
+priv fn BlobStore.count(store: BlobStore, conversation_id: str) -> u64 {
+    let .Some(bucket) = store.buckets.get_view(conversation_id) else { return 0u64 }
+    bucket.len()
+}
+
+/// Handle a `KvRequest` against per-run ephemeral blobs + shared conversation `BlobStore`.
+/// When `read_only` is true (`store: false`), `SetBlob` writes only to `run_blobs` so it
+/// never pollutes the sticky conversation store.
+pub fn handle_kv_request(
+    req: KvRequest,
+    conversation_id: str,
+    read_only: bool,
+    mut run_blobs: Map<str, Vec<u8>>,
+    mut shared: BlobStore,
+) -> Vec<u8> {
+    match req {
+        .SetBlob { id, blob_id, blob_data } => {
+            let key = std.enc.hex_str(blob_id.view_of())
+            run_blobs.insert(move key, blob_data.clone())
+            if !read_only && !conversation_id.is_empty() {
+                shared.set(conversation_id, blob_id.view_of(), blob_data.view_of())
+            }
+            encode_kv_set_result(id)
+        },
+        .GetBlob { id, blob_id } => {
+            let key = std.enc.hex_str(blob_id.view_of())
+            let found: Option<Vec<u8>> = match run_blobs.lookup(key) {
+                .Some(b) => .Some(b),
+                .None => if !conversation_id.is_empty() {
+                    shared.get(conversation_id, blob_id.view_of())
+                } else { .None },
+            }
+            match found {
+                .Some(data) => encode_kv_get_result(id, data.view_of()),
+                .None => {
+                    if !is_blob_id_hash(blob_id.view_of()) {
+                        encode_kv_get_result(id, blob_id.view_of())
+                    } else {
+                        encode_kv_get_result(id, b"")
+                    }
+                },
+            }
+        },
+    }
+}
+
+test "blob store set get and read-only isolation" {
+    let shared = BlobStore.new()
+    let run_blobs: Map<str, Vec<u8>> = Map.new()
+    let hash: Vec<u8> = []
+    for i in 0..32 { hash.push((i + 128).to_u8()) }
+    assert is_blob_id_hash(hash.view_of())
+
+    let _ = handle_kv_request(
+        .SetBlob { id: 1u32, blob_id: hash.clone(), blob_data: std.bytes.of_str("saved") },
+        "conv-1",
+        false,
+        mut run_blobs,
+        mut shared,
+    )
+    assert shared.count("conv-1") == 1u64
+
+    // Read-only run writes only to run_blobs, not shared.
+    let ro_blobs: Map<str, Vec<u8>> = Map.new()
+    let hash2: Vec<u8> = []
+    for i in 0..32 { hash2.push((i + 160).to_u8()) }
+    let _ = handle_kv_request(
+        .SetBlob { id: 2u32, blob_id: hash2.clone(), blob_data: std.bytes.of_str("ephemeral") },
+        "conv-1",
+        true,
+        mut ro_blobs,
+        mut shared,
+    )
+    assert shared.count("conv-1") == 1u64
+    assert ro_blobs.len() == 1u64
+}

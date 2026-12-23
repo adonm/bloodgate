@@ -1,0 +1,277 @@
+namespace bloodgate
+
+/// HTTP-ready error classification mapped from Cursor Connect-RPC / auth / transport failures,
+/// matching `cursor-opencode-provider`'s `x-should-retry` and OpenCode 2.6 error semantics.
+@derive(Eq, Show)
+pub struct HttpErrorResponse {
+    pub status: u16,
+    pub should_retry: bool,
+    pub error_type: str,
+    pub error_code: str,
+    pub message: str,
+    pub retry_after_ms: Option<u64> = .None,
+}
+
+/// Connect error code -> HTTP status per https://connectrpc.com/docs/protocol/#error-codes.
+pub fn connect_code_to_http_status(code: str) -> u16 {
+    match code {
+        "canceled" => 499u16,
+        "invalid_argument" => 400u16,
+        "deadline_exceeded" => 504u16,
+        "not_found" => 404u16,
+        "already_exists" => 409u16,
+        "permission_denied" => 403u16,
+        "resource_exhausted" => 429u16,
+        "failed_precondition" => 400u16,
+        "aborted" => 409u16,
+        "out_of_range" => 400u16,
+        "unimplemented" => 501u16,
+        "internal" => 500u16,
+        "unavailable" => 503u16,
+        "data_loss" => 500u16,
+        "unauthenticated" => 401u16,
+        _ => 500u16,
+    }
+}
+
+/// Detect Cursor's content refusal text (sent as `unauthenticated` or `invalid_argument`).
+pub fn is_content_refusal_message(msg: str) -> bool {
+    let lower = std.text.ascii_lower_str(msg)
+    lower.contains("refused to serve this request based on the content")
+        || lower.contains("refused to serve this request based on its content")
+}
+
+/// Cursor limit `ErrorDetails.Error` enum ids that remain HTTP 429.
+pub fn is_cursor_limit_error(code_num: u64) -> bool {
+    match code_num {
+        7u64 => true,
+        8u64 => true,
+        9u64 => true,
+        10u64 => true,
+        14u64 => true,
+        22u64 => true,
+        23u64 => true,
+        28u64 => true,
+        34u64 => true,
+        44u64 => true,
+        45u64 => true,
+        50u64 => true,
+        51u64 => true,
+        67u64 => true,
+        _ => false,
+    }
+}
+
+/// Classify a Connect-RPC end-of-stream or unary error into an OpenAI-shaped HTTP error with `x-should-retry`.
+pub fn classify_connect_error(code: str, message: str, cursor_error: Option<u64>) -> HttpErrorResponse {
+    if is_content_refusal_message(message) {
+        return HttpErrorResponse {
+            status: 400u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "content_filter",
+            message: if message.is_empty() { "Cursor refused the request based on its content" } else { message.clone() },
+        }
+    }
+    if code == "unauthenticated" {
+        return HttpErrorResponse {
+            status: 401u16,
+            should_retry: false,
+            error_type: "authentication_error",
+            error_code: "invalid_api_key",
+            message: if message.is_empty() { "Cursor authentication failed" } else { message.clone() },
+        }
+    }
+    if code == "permission_denied" {
+        return HttpErrorResponse {
+            status: 403u16,
+            should_retry: false,
+            error_type: "permission_error",
+            error_code: "permission_denied",
+            message: if message.is_empty() { "Cursor permission denied" } else { message.clone() },
+        }
+    }
+    if code == "invalid_argument" || code == "failed_precondition" || code == "out_of_range" || code == "not_found" {
+        let st = connect_code_to_http_status(code)
+        return HttpErrorResponse {
+            status: st,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: code.clone(),
+            message: if message.is_empty() { "Cursor rejected the request ($code)" } else { message.clone() },
+        }
+    }
+    if code == "resource_exhausted" {
+        let is_non_limit_server = match cursor_error {
+            .Some(n) => !is_cursor_limit_error(n) && n != 29u64 && n != 52u64,
+            .None => false,
+        }
+        if is_non_limit_server {
+            return HttpErrorResponse {
+                status: 400u16,
+                should_retry: false,
+                error_type: "server_error",
+                error_code: "resource_exhausted",
+                message: if message.is_empty() { "Cursor server rejected request" } else { message.clone() },
+            }
+        }
+        return HttpErrorResponse {
+            status: 429u16,
+            should_retry: true,
+            error_type: "rate_limit_error",
+            error_code: "rate_limit_exceeded",
+            message: if message.is_empty() { "Cursor rate or plan limit reached" } else { message.clone() },
+        }
+    }
+    if code == "unavailable" || code == "deadline_exceeded" || code == "aborted" {
+        let st = connect_code_to_http_status(code)
+        return HttpErrorResponse {
+            status: st,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: code.clone(),
+            message: if message.is_empty() { "Cursor upstream temporarily unavailable ($code)" } else { message.clone() },
+        }
+    }
+    // Non-retryable internal/unknown server errors capped below 500 if explicitly non-retryable,
+    // or 502 with retry=true for transient upstream faults.
+    HttpErrorResponse {
+        status: 502u16,
+        should_retry: true,
+        error_type: "server_error",
+        error_code: if code.is_empty() { "upstream_error" } else { code.clone() },
+        message: if message.is_empty() { "Cursor upstream error" } else { message.clone() },
+    }
+}
+
+pub fn classify_auth_error(err: AuthError) -> HttpErrorResponse {
+    match err {
+        .NotFound { detail } => HttpErrorResponse {
+            status: 401u16,
+            should_retry: false,
+            error_type: "authentication_error",
+            error_code: "missing_credentials",
+            message: detail.clone(),
+        },
+        .PolicyBlocked { detail } => HttpErrorResponse {
+            status: 403u16,
+            should_retry: false,
+            error_type: "permission_error",
+            error_code: "sign_in_policy_violation",
+            message: detail.clone(),
+        },
+        .LoggedOut { detail } => HttpErrorResponse {
+            status: 401u16,
+            should_retry: false,
+            error_type: "authentication_error",
+            error_code: "session_logged_out",
+            message: detail.clone(),
+        },
+        .Rejected { status, detail } => HttpErrorResponse {
+            status: if status == 403u16 { 403u16 } else { 401u16 },
+            should_retry: false,
+            error_type: "authentication_error",
+            error_code: "auth_rejected",
+            message: detail.clone(),
+        },
+        .Transient { detail } => HttpErrorResponse {
+            status: 503u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "auth_transient",
+            message: detail.clone(),
+        },
+    }
+}
+
+pub fn classify_transport_error(err: TransportError) -> HttpErrorResponse {
+    match err {
+        .Rpc { code, detail, .. } => classify_connect_error(code, detail, .None),
+        .BadUrl { detail } => HttpErrorResponse {
+            status: 400u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "invalid_url",
+            message: detail.clone(),
+        },
+        .Tls { detail } => HttpErrorResponse {
+            status: 502u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "tls_error",
+            message: detail.clone(),
+        },
+        .Connect { detail } => HttpErrorResponse {
+            status: 503u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "upstream_connect_error",
+            message: detail.clone(),
+        },
+        .H2 { detail } => HttpErrorResponse {
+            status: 502u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "http2_error",
+            message: detail.clone(),
+        },
+        .Framing { detail } => HttpErrorResponse {
+            status: 502u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "framing_error",
+            message: detail.clone(),
+        },
+        .Closed => HttpErrorResponse {
+            status: 502u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "stream_closed",
+            message: "Cursor upstream stream closed unexpectedly",
+        },
+    }
+}
+
+pub fn bad_request_error(code: str, message: str) -> HttpErrorResponse {
+    HttpErrorResponse {
+        status: 400u16,
+        should_retry: false,
+        error_type: "invalid_request_error",
+        error_code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+pub fn encode_openai_error_json(err: HttpErrorResponse) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"error":{"message":"#)
+    std.json.push_str(mut out, err.message)
+    out.push_str(r#","type":"#)
+    std.json.push_str(mut out, err.error_type)
+    out.push_str(r#","code":"#)
+    std.json.push_str(mut out, err.error_code)
+    out.push_str(r#"}}"#)
+    try { out.to_str()? } catch { _ => r#"{"error":{"message":"internal error","type":"server_error","code":"internal"}}"# }
+}
+
+test "error classification and x-should-retry mapping" {
+    let refusal = classify_connect_error("unauthenticated", "Provider refused to serve this request based on its content.", .None)
+    assert refusal.status == 400u16
+    assert !refusal.should_retry
+    assert refusal.error_code == "content_filter"
+
+    let auth = classify_connect_error("unauthenticated", "bad token", .None)
+    assert auth.status == 401u16
+    assert !auth.should_retry
+
+    let rl = classify_connect_error("resource_exhausted", "slow down", .Some(9u64))
+    assert rl.status == 429u16
+    assert rl.should_retry
+
+    let non_limit = classify_connect_error("resource_exhausted", "backend bug", .Some(999u64))
+    assert non_limit.status == 400u16
+    assert !non_limit.should_retry
+
+    let body = encode_openai_error_json(refusal)
+    assert body.contains("content_filter")
+}

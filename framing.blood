@@ -1,0 +1,154 @@
+namespace bloodgate
+
+pub const FLAG_NONE: u8 = 0x00u8
+pub const FLAG_GZIP: u8 = 0x01u8
+pub const FLAG_END_STREAM: u8 = 0x02u8
+pub const RUN_COMPRESS_MIN_BYTES: u64 = 1024u64
+pub const MAX_CONNECT_FRAME_BYTES: u64 = 64 * 1024 * 1024u64
+
+@derive(Eq, Show)
+pub enum FramingError {
+    FrameTooLarge { len: u64 },
+    DecompressFailed { detail: str },
+}
+
+@derive(Eq, Show)
+pub struct ConnectFrame {
+    pub flags: u8,
+    pub payload: Vec<u8>,
+}
+
+pub fn ConnectFrame.is_gzip(f: ConnectFrame) -> bool { (f.flags & FLAG_GZIP) != 0u8 }
+pub fn ConnectFrame.is_end_stream(f: ConnectFrame) -> bool { (f.flags & FLAG_END_STREAM) != 0u8 }
+
+/// Encode a 5-byte Connect-RPC envelope `[flags: u8][len: u32 BE][data]`.
+pub fn encode_connect_frame(flags: u8, payload: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = if (flags & FLAG_GZIP) != 0u8 {
+        std.compress.gzip.compress(payload)
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(payload.len)
+        for i in 0..payload.len { v.push(payload[i]) }
+        v
+    }
+    let b = std.bytes.Bytes.with_capacity(5u64 + data.len())
+    b.push_byte(flags)
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode a Run request frame, compressing with gzip when `compress && payload.len >= 1024`.
+pub fn encode_run_frame(payload: [u8], compress: bool) -> Vec<u8> {
+    if compress && payload.len >= RUN_COMPRESS_MIN_BYTES {
+        encode_connect_frame(FLAG_GZIP, payload)
+    } else {
+        encode_connect_frame(FLAG_NONE, payload)
+    }
+}
+
+/// Inflate a Connect frame payload if FLAG_GZIP is set.
+pub fn decode_connect_payload(frame: ConnectFrame) -> Vec<u8> fails { FramingError } {
+    if !frame.is_gzip() { return frame.payload.clone() }
+    try {
+        std.compress.gzip.decompress(frame.payload.view_of(), MAX_CONNECT_FRAME_BYTES)?
+    } catch {
+        e => fail .DecompressFailed { detail: std.text.show(e) },
+    }
+}
+
+/// Incremental Connect-RPC stream frame parser over raw HTTP/2 DATA chunks.
+pub struct FrameBuffer {
+    priv buf: std.bytes.Bytes,
+    priv pos: u64 = 0u64,
+}
+
+pub fn FrameBuffer.new() -> FrameBuffer {
+    FrameBuffer { buf: std.bytes.Bytes.new(), pos: 0u64 }
+}
+
+pub fn FrameBuffer.push(mut fb: FrameBuffer, chunk: [u8]) {
+    if chunk.len == 0 { return }
+    fb.buf.push_bytes(chunk)
+}
+
+pub fn FrameBuffer.buffered_len(fb: FrameBuffer) -> u64 {
+    fb.buf.len() - fb.pos
+}
+
+/// Pop the next complete 5-byte-framed Connect message, if available.
+pub fn FrameBuffer.next_frame(mut fb: FrameBuffer) -> Option<ConnectFrame> fails { FramingError } {
+    let avail: u64 = fb.buf.len() - fb.pos
+    if avail < 5u64 { return .None }
+    let flags: u8 = fb.buf.byte(fb.pos)
+    let len: u64 = (fb.buf.byte(fb.pos + 1u64).to_u64() << 24)
+        | (fb.buf.byte(fb.pos + 2u64).to_u64() << 16)
+        | (fb.buf.byte(fb.pos + 3u64).to_u64() << 8)
+        | fb.buf.byte(fb.pos + 4u64).to_u64()
+    if len > MAX_CONNECT_FRAME_BYTES {
+        fail .FrameTooLarge { len }
+    }
+    if avail < 5u64 + len { return .None }
+    let start: u64 = fb.pos + 5u64
+    let end: u64 = start + len
+    let slice = fb.buf.view_range(start, end)
+    let payload: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..slice.len { payload.push(slice[i]) }
+    fb.pos = end
+    // Compact buffer once completely consumed or once consumed prefix exceeds 64 KiB.
+    if fb.pos == fb.buf.len() {
+        fb.buf.clear()
+        fb.pos = 0u64
+    } else if fb.pos >= 65_536u64 {
+        let rest = fb.buf.view_range(fb.pos, fb.buf.len())
+        let next = std.bytes.Bytes.with_capacity(rest.len)
+        next.push_bytes(rest)
+        fb.buf = next
+        fb.pos = 0u64
+    }
+    .Some(ConnectFrame { flags, payload })
+}
+
+@derive(Eq, Show)
+pub struct EndStreamError {
+    pub code: str = "",
+    pub message: str = "",
+    pub cursor_error: Option<u64> = .None,
+}
+
+/// Parse a Connect EndStream JSON frame (FLAG_END_STREAM) if it carries an `error` object.
+pub fn parse_end_stream_error(frame: ConnectFrame) -> Option<EndStreamError> {
+    if !frame.is_end_stream() { return .None }
+    let raw = try { decode_connect_payload(frame)? } catch { _ => return .None }
+    let text = try { std.text.from_utf8(raw)? } catch { _ => return .None }
+    let cur = std.json.Cursor.new(text)
+    let err_obj = try { cur.opt_field("error")? } catch { _ => .None }
+    let .Some(ec) = err_obj else { return .None }
+    let code = try { ec.opt_str("code")? ?? "unknown" } catch { _ => "unknown" }
+    let message = try { ec.opt_str("message")? ?? "" } catch { _ => "" }
+    .Some(EndStreamError { code, message })
+}
+
+test "connect frame roundtrip raw and gzip" {
+    let raw = encode_connect_frame(FLAG_NONE, b"hello cursor")
+    let fb = FrameBuffer.new()
+    fb.push(raw.view_of()[0..3])
+    assert fb.next_frame()? is .None
+    fb.push(raw.view_of()[3..raw.len()])
+    let .Some(f) = fb.next_frame()? else { assert false; return }
+    assert !f.is_gzip()
+    assert std.text.from_utf8(decode_connect_payload(f)?)? == "hello cursor"
+
+    let gz = encode_connect_frame(FLAG_GZIP, b"compressed payload 1234567890")
+    fb.push(gz.view_of())
+    let .Some(f2) = fb.next_frame()? else { assert false; return }
+    assert f2.is_gzip()
+    assert std.text.from_utf8(decode_connect_payload(f2)?)? == "compressed payload 1234567890"
+}
+
+test "parse end stream connect error" {
+    let json = r#"{"error":{"code":"resource_exhausted","message":"rate limit reached"}}"#
+    let f = ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(json) }
+    let .Some(err) = parse_end_stream_error(f) else { assert false; return }
+    assert err.code == "resource_exhausted"
+    assert err.message == "rate limit reached"
+}

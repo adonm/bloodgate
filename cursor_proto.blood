@@ -1,0 +1,1390 @@
+namespace bloodgate
+
+pub fn cursor_proto_opts() -> proto.Options {
+    proto.Options {
+        max_message_bytes: 67_108_864u64,
+        max_unknown_bytes: 67_108_864u64,
+        discard_unknown: true,
+    }
+}
+
+// ── google.protobuf.Value / Struct JSON <-> Protobuf ──
+
+/// Encode a JSON cursor value as a `google.protobuf.Value` protobuf message.
+pub fn encode_json_cursor_as_pb_value(cur: std.json.Cursor, depth: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if depth > 48u64 {
+        w.present_enum_i32(1u32, 0i32)
+        return w.finish()
+    }
+    let kind = try { cur.kind()? } catch { _ => { w.present_enum_i32(1u32, 0i32); return w.finish() } }
+    match kind {
+        .Null => w.present_enum_i32(1u32, 0i32),
+        .Number => {
+            let v: f64 = try { cur.as_f64()? } catch { _ => 0.0 }
+            w.present_double(2u32, v)
+        },
+        .Str => {
+            let s: str = try { cur.as_str()? } catch { _ => "" }
+            w.present_string(3u32, s)
+        },
+        .Bool => {
+            let b: bool = try { cur.as_bool()? } catch { _ => false }
+            w.present_bool(4u32, b)
+        },
+        .Object => {
+            let sw = proto.Writer.new()
+            let it = cur
+            while try { it.next_field()? } catch { _ => .None } is .Some(f) {
+                let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => continue }
+                let val_bytes = encode_json_cursor_as_pb_value(f.value, depth + 1u64)
+                let ew = proto.Writer.new()
+                ew.present_string(1u32, key)
+                ew.message(2u32, val_bytes.view_of())
+                let entry = ew.finish()
+                sw.message(1u32, entry.view_of())
+            }
+            let st = sw.finish()
+            w.message(5u32, st.view_of())
+        },
+        .Array => {
+            let lw = proto.Writer.new()
+            let it = cur
+            while try { it.next_elem()? } catch { _ => .None } is .Some(elem) {
+                let val_bytes = encode_json_cursor_as_pb_value(elem, depth + 1u64)
+                lw.message(1u32, val_bytes.view_of())
+            }
+            let lv = lw.finish()
+            w.message(6u32, lv.view_of())
+        },
+    }
+    w.finish()
+}
+
+pub fn encode_json_str_as_pb_value(json_text: str) -> Vec<u8> {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        return encode_json_cursor_as_pb_value(std.json.Cursor.new("{}"), 0u64)
+    }
+    encode_json_cursor_as_pb_value(std.json.Cursor.new(trimmed), 0u64)
+}
+
+priv fn push_f64_json(mut out: std.bytes.Bytes, v: f64) {
+    let i: i64 = v.to_i64()
+    if i.to_f64() == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+        out.push_i64(i)
+    } else {
+        out.push_str(std.text.show(v))
+    }
+}
+
+priv fn decode_pb_struct_into_json(mut r: proto.Reader, data: [u8], mut out: std.bytes.Bytes, depth: u64)
+    fails { proto.Error } {
+    out.push_byte('{')
+    let first: bool = true
+    while r.next(data)? is .Some(f) {
+        if f.number() != 1u32 { continue }
+        let er = r.child(data, f)?
+        let key: str = ""
+        let val_slice: [u8] = b""
+        let has_val: bool = false
+        while er.next(data)? is .Some(ef) {
+            match ef.number() {
+                1u32 => key = er.string(data, ef)?,
+                2u32 => { val_slice = er.bytes_view(data, ef)?; has_val = true },
+                _ => (),
+            }
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if has_val {
+            decode_pb_value_bytes_into_json(val_slice, mut out, depth + 1u64)?
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn decode_pb_list_into_json(mut r: proto.Reader, data: [u8], mut out: std.bytes.Bytes, depth: u64)
+    fails { proto.Error } {
+    out.push_byte('[')
+    let first: bool = true
+    while r.next(data)? is .Some(f) {
+        if f.number() != 1u32 { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        let vbytes = r.bytes_view(data, f)?
+        decode_pb_value_bytes_into_json(vbytes, mut out, depth + 1u64)?
+    }
+    out.push_byte(']')
+}
+
+pub fn decode_pb_value_bytes_into_json(bytes: [u8], mut out: std.bytes.Bytes, depth: u64)
+    fails { proto.Error } {
+    if depth > 48u64 || bytes.len == 0 {
+        out.push_str("null")
+        return
+    }
+    let r = proto.Reader.new(bytes, cursor_proto_opts())?
+    let wrote: bool = false
+    while r.next(bytes)? is .Some(f) {
+        match f.number() {
+            1u32 => { let _ = r.enum_i32(bytes, f)?; out.push_str("null"); wrote = true; break },
+            2u32 => { push_f64_json(mut out, r.double(bytes, f)?); wrote = true; break },
+            3u32 => { std.json.push_str(mut out, r.string(bytes, f)?); wrote = true; break },
+            4u32 => { out.push_str(if r.bool(bytes, f)? { "true" } else { "false" }); wrote = true; break },
+            5u32 => {
+                let sr = r.child(bytes, f)?
+                decode_pb_struct_into_json(mut sr, bytes, mut out, depth + 1u64)?
+                wrote = true
+                break
+            },
+            6u32 => {
+                let lr = r.child(bytes, f)?
+                decode_pb_list_into_json(mut lr, bytes, mut out, depth + 1u64)?
+                wrote = true
+                break
+            },
+            _ => (),
+        }
+    }
+    if !wrote { out.push_str("null") }
+}
+
+/// Decode repeated map<string, google.protobuf.Value> entries into a JSON object string.
+pub fn decode_pb_map_entries_to_json(entries: Vec<Vec<u8>>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first: bool = true
+    for i in 0..entries.len() {
+        let entry = entries[i].view_of()
+        let r = try { proto.Reader.new(entry, cursor_proto_opts())? } catch { _ => continue }
+        let key: str = ""
+        let val_slice: [u8] = b""
+        let has_val: bool = false
+        while try { r.next(entry)? } catch { _ => .None } is .Some(ef) {
+            match ef.number() {
+                1u32 => key = try { r.string(entry, ef)? } catch { _ => "" },
+                2u32 => {
+                    val_slice = try { r.bytes_view(entry, ef)? } catch { _ => b"" }
+                    has_val = true
+                },
+                _ => (),
+            }
+        }
+        if key.is_empty() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        if has_val {
+            try { decode_pb_value_bytes_into_json(val_slice, mut out, 0u64)? } catch { _ => out.push_str("null") }
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_byte('}')
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+// ── Client request builders ──
+
+@derive(Eq, Show)
+pub struct ModelParam {
+    pub id: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str = "",
+    pub parameters_json: str = "{}",
+    pub server: str = "proxy",
+    pub is_custom: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct ImageAttachment {
+    pub data: Vec<u8>,
+    pub mime_type: str,
+    pub filename: str = "image.png",
+    pub uuid: str = "",
+}
+
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(Eq, Show)
+pub struct RunRequestSpec {
+    pub conversation_id: str,
+    pub conversation_group_id: str = "",
+    pub run_id: str,
+    pub model_id: str,
+    pub max_mode: bool = false,
+    pub parameters: Vec<ModelParam> = [],
+    pub text: str = "",
+    pub instructions: str = "",
+    pub history: Vec<HistoryEntry> = [],
+    pub images: Vec<ImageAttachment> = [],
+    pub tools: Vec<ToolSpec> = [],
+    pub conversation_state: Vec<u8> = [],
+    pub workspace_dir: str = "/tmp",
+    pub resume: bool = false,
+}
+
+/// Encode `RequestContext` / `RequestContextPayload` (shared wire layout).
+pub fn encode_request_context(instructions: str, tools: Vec<ToolSpec>, workspace_dir: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    // Field 2: rules (repeated CursorRule) — send instructions as global rule.
+    if !instructions.trim().is_empty() {
+        let rule_type_w = proto.Writer.new()
+        rule_type_w.message(1u32, b"") // global = CursorRuleTypeGlobal {}
+        let rule_type = rule_type_w.finish()
+        let rule_w = proto.Writer.new()
+        rule_w.string(1u32, "system-instructions")
+        rule_w.string(2u32, instructions)
+        rule_w.message(3u32, rule_type.view_of())
+        let rule = rule_w.finish()
+        w.message(2u32, rule.view_of())
+    }
+    // Field 4: env (RequestContextEnv)
+    let env_w = proto.Writer.new()
+    env_w.string(1u32, "linux")
+    env_w.string(2u32, workspace_dir)
+    env_w.string(3u32, "/bin/bash")
+    env_w.string(10u32, "UTC")
+    env_w.string(21u32, workspace_dir)
+    let env_bytes = env_w.finish()
+    w.message(4u32, env_bytes.view_of())
+
+    // Field 34: mcp_meta_tool_options (names-only tool advertisement; full defs answered on exec #36)
+    // Also populate field 7: tools (McpToolDefinition) so models without GetDynamicTools see schemas directly.
+    if !tools.is_empty() {
+        let by_server: Map<str, Vec<ToolSpec>> = Map.new()
+        for i in 0..tools.len() {
+            let t = tools[i].clone()
+            let srv = if t.server.is_empty() { "proxy" } else { t.server.clone() }
+            let list = by_server.lookup(srv) ?? []
+            list.push(move t)
+            by_server.insert(srv, move list)
+        }
+        let meta_w = proto.Writer.new()
+        meta_w.bool(1u32, true)
+        let keys = by_server.keys_view()
+        for ki in 0..keys.len {
+            let srv = keys[ki]
+            let list = by_server.lookup(srv) ?? []
+            let desc_w = proto.Writer.new()
+            desc_w.string(1u32, srv)
+            desc_w.string(2u32, srv)
+            for ti in 0..list.len() {
+                let t = list[ti].clone()
+                let fs_w = proto.Writer.new()
+                fs_w.string(1u32, t.name)
+                if !t.description.is_empty() { fs_w.string(3u32, t.description) }
+                let schema_pb = encode_json_str_as_pb_value(t.parameters_json)
+                fs_w.bytes(4u32, schema_pb.view_of())
+                let fs_bytes = fs_w.finish()
+                desc_w.message(5u32, fs_bytes.view_of())
+
+                // Also emit McpToolDefinition in field 7
+                let def_w = proto.Writer.new()
+                def_w.string(1u32, "${srv}-${t.name}")
+                def_w.string(2u32, t.description)
+                def_w.bytes(3u32, schema_pb.view_of())
+                def_w.string(4u32, srv)
+                def_w.string(5u32, t.name)
+                let def_bytes = def_w.finish()
+                w.message(7u32, def_bytes.view_of())
+            }
+            let desc_bytes = desc_w.finish()
+            meta_w.message(2u32, desc_bytes.view_of())
+        }
+        let meta_bytes = meta_w.finish()
+        w.message(34u32, meta_bytes.view_of())
+    }
+
+    // Completeness flags matching Cursor CLI
+    w.bool(33u32, true) // git_repo_info_complete
+    w.bool(36u32, true) // mcp_info_complete
+    w.bool(39u32, true) // rules_info_complete
+    w.bool(40u32, true) // env_info_complete
+    w.bool(41u32, true) // repository_info_complete
+    w.bool(42u32, true) // custom_subagents_info_complete
+    w.bool(43u32, true) // agent_skills_info_complete
+    w.bool(44u32, true) // mcp_file_system_info_complete
+    w.bool(45u32, true) // git_status_info_complete
+    w.finish()
+}
+
+priv fn escape_history_tags(s: str) -> str {
+    s.replace("</conversation_history>", "<\\/conversation_history>")
+        .replace("</user>", "<\\/user>")
+        .replace("</assistant>", "<\\/assistant>")
+}
+
+priv fn build_seed_history_parts(history: Vec<HistoryEntry>) -> Vec<str> {
+    let entries: Vec<str> = []
+    for i in 0..history.len() {
+        let h = history[i].clone()
+        if h.content.is_empty() { continue }
+        let safe = escape_history_tags(h.content)
+        entries.push("<${h.role}>\n${safe}\n</${h.role}>")
+    }
+    if entries.is_empty() { return [] }
+    let max_parts: u64 = 5u64
+    let count: u64 = std.num.min<u64>(max_parts, entries.len())
+    let total: u64 = 0u64
+    for i in 0..entries.len() { total += entries[i].len() }
+    let groups: Vec<Vec<str>> = []
+    let current: Vec<str> = []
+    let size: u64 = 0u64
+    for i in 0..entries.len() {
+        let parts_after: u64 = count - groups.len() - 1u64
+        let remaining: u64 = entries.len() - i
+        if !current.is_empty() && parts_after > 0u64
+            && (size >= (total * (groups.len() + 1u64)) / count || remaining <= parts_after) {
+            groups.push(move current)
+            current = []
+        }
+        let item = entries[i].clone()
+        size += item.len()
+        current.push(move item)
+    }
+    groups.push(move current)
+    let out: Vec<str> = []
+    let total_groups = groups.len()
+    for i in 0..total_groups {
+        let joined = std.text.join(groups[i].clone(), "\n\n")
+        out.push("[Earlier conversation, part ${i + 1u64} of ${total_groups}]\n<conversation_history>\n${joined}\n</conversation_history>")
+    }
+    out
+}
+
+/// Encode `AgentClientMessage { run_request: AgentRunRequest { ... } }`.
+pub fn encode_run_request(spec: RunRequestSpec) -> Vec<u8> {
+    let req_ctx = encode_request_context(spec.instructions, spec.tools, spec.workspace_dir)
+    let seeded: bool = spec.conversation_state.is_empty()
+
+    // ConversationAction
+    let action_w = proto.Writer.new()
+    if spec.resume {
+        let res_w = proto.Writer.new()
+        res_w.message(2u32, req_ctx.view_of())
+        let res_bytes = res_w.finish()
+        action_w.message(2u32, res_bytes.view_of())
+    } else {
+        let um_w = proto.Writer.new()
+        um_w.string(1u32, spec.text)
+        um_w.string(2u32, spec.run_id)
+        if !spec.images.is_empty() {
+            let sc_w = proto.Writer.new()
+            for i in 0..spec.images.len() {
+                let img = spec.images[i].clone()
+                let si_w = proto.Writer.new()
+                si_w.bytes(8u32, img.data.view_of())
+                if !img.uuid.is_empty() { si_w.string(2u32, img.uuid) }
+                if !img.filename.is_empty() { si_w.string(3u32, img.filename) }
+                if !img.mime_type.is_empty() { si_w.string(7u32, img.mime_type) }
+                let si_bytes = si_w.finish()
+                sc_w.message(1u32, si_bytes.view_of())
+            }
+            let sc_bytes = sc_w.finish()
+            um_w.message(3u32, sc_bytes.view_of())
+        }
+        um_w.enum_i32(4u32, 1i32) // AGENT_MODE_AGENT
+        let um_bytes = um_w.finish()
+
+        let uma_w = proto.Writer.new()
+        uma_w.message(1u32, um_bytes.view_of())
+        uma_w.message(2u32, req_ctx.view_of())
+        if seeded && !spec.history.is_empty() {
+            let parts = build_seed_history_parts(spec.history)
+            for i in 0..parts.len() {
+                let pm_w = proto.Writer.new()
+                pm_w.string(1u32, parts[i])
+                pm_w.string(2u32, "${spec.run_id}-hist-${i}")
+                let pm_bytes = pm_w.finish()
+                uma_w.message(4u32, pm_bytes.view_of())
+            }
+        }
+        let uma_bytes = uma_w.finish()
+        action_w.message(1u32, uma_bytes.view_of())
+    }
+    let action_bytes = action_w.finish()
+
+    // RequestedModel (#9)
+    let rm_w = proto.Writer.new()
+    rm_w.string(1u32, spec.model_id)
+    rm_w.bool(2u32, spec.max_mode)
+    for i in 0..spec.parameters.len() {
+        let pw = proto.Writer.new()
+        pw.string(1u32, spec.parameters[i].id)
+        pw.string(2u32, spec.parameters[i].value)
+        let pb = pw.finish()
+        rm_w.message(3u32, pb.view_of())
+    }
+    let rm_bytes = rm_w.finish()
+
+    // AgentRunRequest
+    let arr_w = proto.Writer.new()
+    arr_w.present_bytes(1u32, spec.conversation_state.view_of())
+    arr_w.message(2u32, action_bytes.view_of())
+    arr_w.message(4u32, b"") // mcp_tools: { mcp_tools: [] }
+    arr_w.string(5u32, spec.conversation_id)
+    arr_w.message(9u32, rm_bytes.view_of())
+    let group_id = if spec.conversation_group_id.is_empty() { spec.conversation_id } else { spec.conversation_group_id }
+    arr_w.string(16u32, group_id)
+    arr_w.string(25u32, spec.run_id)
+    let arr_bytes = arr_w.finish()
+
+    // AgentClientMessage (#1 = run_request)
+    let acm_w = proto.Writer.new()
+    acm_w.message(1u32, arr_bytes.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_client_heartbeat() -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.message(7u32, b"")
+    w.finish()
+}
+
+pub fn encode_exec_heartbeat(exec_id: u32) -> Vec<u8> {
+    let hb_w = proto.Writer.new()
+    if exec_id != 0u32 { hb_w.uint32(1u32, exec_id) }
+    let hb = hb_w.finish()
+    let ctrl_w = proto.Writer.new()
+    ctrl_w.message(3u32, hb.view_of())
+    let ctrl = ctrl_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(5u32, ctrl.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_exec_stream_close(exec_id: u32) -> Vec<u8> {
+    let sc_w = proto.Writer.new()
+    if exec_id != 0u32 { sc_w.uint32(1u32, exec_id) }
+    let sc = sc_w.finish()
+    let ctrl_w = proto.Writer.new()
+    ctrl_w.message(1u32, sc.view_of())
+    let ctrl = ctrl_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(5u32, ctrl.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_cancel_action(reason: str) -> Vec<u8> {
+    let ca_w = proto.Writer.new()
+    ca_w.string(1u32, reason)
+    let ca = ca_w.finish()
+    let act_w = proto.Writer.new()
+    act_w.message(3u32, ca.view_of())
+    let act = act_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(4u32, act.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_kv_set_result(id: u32) -> Vec<u8> {
+    let kv_w = proto.Writer.new()
+    kv_w.uint32(1u32, id)
+    kv_w.message(3u32, b"") // set_blob_result: {}
+    let kv = kv_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(3u32, kv.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_kv_get_result(id: u32, blob_data: [u8]) -> Vec<u8> {
+    let gr_w = proto.Writer.new()
+    gr_w.bytes(1u32, blob_data)
+    let gr = gr_w.finish()
+    let kv_w = proto.Writer.new()
+    kv_w.uint32(1u32, id)
+    kv_w.message(2u32, gr.view_of())
+    let kv = kv_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(3u32, kv.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_request_context_result(exec_id: u32, req_ctx: [u8]) -> Vec<u8> {
+    let succ_w = proto.Writer.new()
+    succ_w.message(1u32, req_ctx)
+    let succ = succ_w.finish()
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, succ.view_of())
+    let res = res_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(10u32, res.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_mcp_state_result(exec_id: u32, requested_servers: Vec<str>, tools: Vec<ToolSpec>) -> Vec<u8> {
+    let by_server: Map<str, Vec<ToolSpec>> = Map.new()
+    for i in 0..tools.len() {
+        let t = tools[i].clone()
+        let srv = if t.server.is_empty() { "proxy" } else { t.server.clone() }
+        if !requested_servers.is_empty() && !requested_servers.contains(srv) { continue }
+        let list = by_server.lookup(srv) ?? []
+        list.push(move t)
+        by_server.insert(srv, move list)
+    }
+    let succ_w = proto.Writer.new()
+    let keys = by_server.keys_view()
+    for ki in 0..keys.len {
+        let srv = keys[ki]
+        let list = by_server.lookup(srv) ?? []
+        let sw = proto.Writer.new()
+        sw.string(1u32, srv)
+        sw.string(2u32, srv)
+        for ti in 0..list.len() {
+            let t = list[ti].clone()
+            let dw = proto.Writer.new()
+            dw.string(1u32, "${srv}-${t.name}")
+            dw.string(2u32, t.description)
+            let schema_pb = encode_json_str_as_pb_value(t.parameters_json)
+            dw.bytes(3u32, schema_pb.view_of())
+            dw.string(4u32, srv)
+            dw.string(5u32, t.name)
+            let db = dw.finish()
+            sw.message(5u32, db.view_of())
+        }
+        let sb = sw.finish()
+        succ_w.message(1u32, sb.view_of())
+    }
+    let succ = succ_w.finish()
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, succ.view_of())
+    let res = res_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(36u32, res.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_mcp_exec_result(exec_id: u32, exec_id_str: str, output: str, is_error: bool) -> Vec<u8> {
+    let tc_w = proto.Writer.new()
+    tc_w.string(1u32, output)
+    let tc = tc_w.finish()
+    let item_w = proto.Writer.new()
+    item_w.message(1u32, tc.view_of())
+    let item = item_w.finish()
+    let succ_w = proto.Writer.new()
+    succ_w.message(1u32, item.view_of())
+    succ_w.bool(2u32, is_error)
+    let succ = succ_w.finish()
+    let mr_w = proto.Writer.new()
+    mr_w.message(1u32, succ.view_of())
+    let mr = mr_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(11u32, mr.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_shell_exec_result(exec_id: u32, exec_id_str: str, command: str, cwd: str, output: str, is_error: bool) -> Vec<u8> {
+    let sr_w = proto.Writer.new()
+    if is_error {
+        let fw = proto.Writer.new()
+        fw.string(1u32, command)
+        fw.string(2u32, cwd)
+        fw.present_int32(3u32, 1i32)
+        fw.string(6u32, output)
+        let fb = fw.finish()
+        sr_w.message(2u32, fb.view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, command)
+        sw.string(2u32, cwd)
+        sw.present_int32(3u32, 0i32)
+        sw.string(5u32, output)
+        let sb = sw.finish()
+        sr_w.message(1u32, sb.view_of())
+    }
+    let sr = sr_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(2u32, sr.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+/// Encode ShellStream events (start, stdout/stderr, exit) for exec #14 `shell_stream_args`.
+pub fn encode_shell_stream_results(exec_id: u32, exec_id_str: str, cwd: str, output: str, is_error: bool) -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+    // 1. start
+    let s1 = proto.Writer.new()
+    s1.message(4u32, b"")
+    let e1 = proto.Writer.new()
+    e1.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { e1.string(15u32, exec_id_str) }
+    e1.message(14u32, s1.finish().view_of())
+    let a1 = proto.Writer.new()
+    a1.message(2u32, e1.finish().view_of())
+    frames.push(a1.finish())
+
+    // 2. stdout or stderr
+    if !output.is_empty() {
+        let dw = proto.Writer.new()
+        dw.string(1u32, output)
+        let s2 = proto.Writer.new()
+        s2.message(if is_error { 2u32 } else { 1u32 }, dw.finish().view_of())
+        let e2 = proto.Writer.new()
+        e2.uint32(1u32, exec_id)
+        if !exec_id_str.is_empty() { e2.string(15u32, exec_id_str) }
+        e2.message(14u32, s2.finish().view_of())
+        let a2 = proto.Writer.new()
+        a2.message(2u32, e2.finish().view_of())
+        frames.push(a2.finish())
+    }
+
+    // 3. exit
+    let xw = proto.Writer.new()
+    xw.present_uint32(1u32, if is_error { 1u32 } else { 0u32 })
+    xw.string(2u32, cwd)
+    let s3 = proto.Writer.new()
+    s3.message(3u32, xw.finish().view_of())
+    let e3 = proto.Writer.new()
+    e3.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { e3.string(15u32, exec_id_str) }
+    e3.message(14u32, s3.finish().view_of())
+    let a3 = proto.Writer.new()
+    a3.message(2u32, e3.finish().view_of())
+    frames.push(a3.finish())
+
+    // 4. stream_close
+    frames.push(encode_exec_stream_close(exec_id))
+    frames
+}
+
+pub fn encode_read_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let rr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        rr_w.message(2u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, path)
+        sw.string(2u32, output)
+        sw.int64(4u32, output.len().to_i64())
+        rr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(7u32, rr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_write_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let wr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        wr_w.message(5u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, path)
+        sw.string(4u32, output)
+        wr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(3u32, wr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_delete_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let dr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        dr_w.message(7u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, path)
+        sw.string(2u32, path)
+        dr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(4u32, dr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_grep_exec_result(exec_id: u32, exec_id_str: str, pattern: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let gr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, output)
+        gr_w.message(2u32, ew.finish().view_of())
+    } else {
+        // Put raw grep output lines as a single synthetic GrepFileMatch so Cursor receives the text cleanly.
+        let cm_w = proto.Writer.new()
+        cm_w.int32(1u32, 1i32)
+        cm_w.string(2u32, output)
+        let fm_w = proto.Writer.new()
+        fm_w.string(1u32, if path.is_empty() { "." } else { path })
+        fm_w.message(2u32, cm_w.finish().view_of())
+        let cr_w = proto.Writer.new()
+        cr_w.message(1u32, fm_w.finish().view_of())
+        cr_w.int32(2u32, 1i32)
+        cr_w.int32(3u32, 1i32)
+        let ur_w = proto.Writer.new()
+        ur_w.message(3u32, cr_w.finish().view_of())
+        let me_w = proto.Writer.new()
+        me_w.string(1u32, if path.is_empty() { "." } else { path })
+        me_w.message(2u32, ur_w.finish().view_of())
+        let sw = proto.Writer.new()
+        sw.string(1u32, pattern)
+        sw.string(2u32, path)
+        sw.string(3u32, "content")
+        sw.message(4u32, me_w.finish().view_of())
+        gr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(5u32, gr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_ls_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let lr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        lr_w.message(2u32, ew.finish().view_of())
+    } else {
+        let node_w = proto.Writer.new()
+        node_w.string(1u32, path)
+        let lines = output.lines()
+        let count: i32 = 0i32
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() { continue }
+            let fw = proto.Writer.new()
+            fw.string(1u32, line)
+            node_w.message(3u32, fw.finish().view_of())
+            count += 1i32
+        }
+        node_w.int32(6u32, count)
+        let sw = proto.Writer.new()
+        sw.message(1u32, node_w.finish().view_of())
+        lr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(8u32, lr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_subagent_exec_result(exec_id: u32, exec_id_str: str, output: str, is_error: bool) -> Vec<u8> {
+    let sr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(2u32, output)
+        sr_w.message(2u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(2u32, output)
+        sr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(28u32, sr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_list_mcp_resources_fallback(exec_id: u32) -> Vec<u8> {
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, b"") // success: { resources: [] }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(17u32, res_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_read_mcp_resource_fallback(exec_id: u32, server: str, uri: str) -> Vec<u8> {
+    let ew = proto.Writer.new()
+    ew.string(1u32, uri)
+    ew.string(2u32, "Server \"$server\" not found")
+    let res_w = proto.Writer.new()
+    res_w.message(2u32, ew.finish().view_of())
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(18u32, res_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+/// Conservative rejection reply for an unsolicited InteractionQuery (ASM #7).
+pub fn encode_interaction_query_reject(query_id: u32, variant_field: u32, reason: str) -> Vec<u8> {
+    let rej_w = proto.Writer.new()
+    rej_w.string(1u32, reason)
+    let rej = rej_w.finish()
+    let resp_w = proto.Writer.new()
+    // AskQuestion (#3), CreatePlan (#7), PrManagement (#10) wrap in `result` or `rejected` at field 3.
+    let target_field: u32 = match variant_field {
+        2u32 => 2u32,  // web_search_request_response.rejected
+        3u32 => 3u32,  // ask_question_interaction_response -> result.rejected(3)
+        4u32 => 2u32,  // switch_mode_request_response.rejected
+        7u32 => 2u32,  // create_plan -> result.error(2)
+        9u32 => 2u32,  // web_fetch_request_response.rejected
+        10u32 => 3u32, // pr_management_result.rejected(3)
+        11u32 => 2u32, // mcp_auth_request_response.rejected
+        12u32 => 2u32, // generate_image_request_response.rejected
+        14u32 => 2u32, // connect_scm_request_response.rejected
+        _ => 2u32,
+    }
+    if variant_field == 3u32 || variant_field == 7u32 {
+        let inner_w = proto.Writer.new()
+        inner_w.message(target_field, rej.view_of())
+        resp_w.message(1u32, inner_w.finish().view_of())
+    } else if variant_field == 8u32 || variant_field == 13u32 {
+        resp_w.message(1u32, b"") // setup_vm / replace_env success {}
+    } else {
+        resp_w.message(target_field, rej.view_of())
+    }
+    let ir_w = proto.Writer.new()
+    ir_w.uint32(1u32, query_id)
+    if variant_field >= 2u32 && variant_field <= 14u32 {
+        ir_w.message(variant_field, resp_w.finish().view_of())
+    }
+    let acm_w = proto.Writer.new()
+    acm_w.message(6u32, ir_w.finish().view_of())
+    acm_w.finish()
+}
+
+// ── Server message decoders ──
+
+@derive(Eq, Show, Copy)
+pub struct TurnUsage {
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cache_read: u64 = 0u64,
+    pub cache_write: u64 = 0u64,
+    pub reasoning_tokens: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub enum ExecKind {
+    RequestContext,
+    McpState { server_identifiers: Vec<str> },
+    McpCall { tool_name: str, provider_id: str, args_json: str, tool_call_id: str },
+    Shell { command: str, cwd: str, timeout: u32, tool_call_id: str, streaming: bool },
+    Read { path: str, offset: i32, limit: u32, tool_call_id: str },
+    Write { path: str, content: str, tool_call_id: str },
+    Delete { path: str, tool_call_id: str },
+    Grep { pattern: str, path: str, glob: str, case_insensitive: bool, tool_call_id: str },
+    Ls { path: str, tool_call_id: str },
+    Subagent { subagent_type: str, prompt: str, tool_call_id: str },
+    ListMcpResources { server: str },
+    ReadMcpResource { server: str, uri: str },
+    Unknown { field_num: u32 },
+}
+
+@derive(Eq, Show)
+pub struct ExecRequest {
+    pub id: u32 = 0u32,
+    pub exec_id: str = "",
+    pub kind: ExecKind,
+}
+
+@derive(Eq, Show)
+pub enum KvRequest {
+    GetBlob { id: u32, blob_id: Vec<u8> },
+    SetBlob { id: u32, blob_id: Vec<u8>, blob_data: Vec<u8> },
+}
+
+@derive(Eq, Show)
+pub enum ServerMessage {
+    TextDelta { text: str },
+    ThinkingDelta { text: str },
+    ThinkingCompleted { duration_ms: i32 },
+    TurnEnded { usage: TurnUsage },
+    Heartbeat,
+    StepStarted { step_id: u64 },
+    StepCompleted { step_id: u64 },
+    ToolRequestsListed { call_count: u32 },
+    ToolCallStarted { call_id: str, model_call_id: str },
+    ToolCallCompleted { call_id: str },
+    Exec(ExecRequest),
+    Checkpoint { bytes: Vec<u8> },
+    Kv(KvRequest),
+    ExecAbort { id: u32 },
+    InteractionQuery { id: u32, variant_field: u32 },
+    Ignored,
+}
+
+priv fn decode_interaction_update(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let cr = r.child(data, f)?
+                let text: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { text = cr.string(data, cf)? }
+                }
+                return .TextDelta { text }
+            },
+            4u32 => {
+                let cr = r.child(data, f)?
+                let text: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { text = cr.string(data, cf)? }
+                }
+                return .ThinkingDelta { text }
+            },
+            5u32 => {
+                let cr = r.child(data, f)?
+                let ms: i32 = 0i32
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { ms = cr.int32(data, cf)? }
+                }
+                return .ThinkingCompleted { duration_ms: ms }
+            },
+            13u32 => return .Heartbeat,
+            14u32 => {
+                let cr = r.child(data, f)?
+                let u = TurnUsage {}
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => u.input_tokens = cr.uint32(data, cf)?.to_u64(),
+                        2u32 => u.output_tokens = cr.uint32(data, cf)?.to_u64(),
+                        3u32 => u.cache_read = cr.uint32(data, cf)?.to_u64(),
+                        4u32 => u.cache_write = cr.uint32(data, cf)?.to_u64(),
+                        5u32 => u.reasoning_tokens = cr.uint32(data, cf)?.to_u64(),
+                        _ => (),
+                    }
+                }
+                return .TurnEnded { usage: u }
+            },
+            16u32 => {
+                let cr = r.child(data, f)?
+                let sid: u64 = 0u64
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { sid = cr.uint64(data, cf)? }
+                }
+                return .StepStarted { step_id: sid }
+            },
+            17u32 => {
+                let cr = r.child(data, f)?
+                let sid: u64 = 0u64
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { sid = cr.uint64(data, cf)? }
+                }
+                return .StepCompleted { step_id: sid }
+            },
+            27u32 => {
+                let cr = r.child(data, f)?
+                let cnt: u32 = 0u32
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { cnt = cr.uint32(data, cf)? }
+                }
+                return .ToolRequestsListed { call_count: cnt }
+            },
+            2u32 => {
+                let cr = r.child(data, f)?
+                let cid: str = ""
+                let mcid: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => cid = cr.string(data, cf)?,
+                        3u32 => mcid = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                return .ToolCallStarted { call_id: cid, model_call_id: mcid }
+            },
+            3u32 => {
+                let cr = r.child(data, f)?
+                let cid: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { cid = cr.string(data, cf)? }
+                }
+                return .ToolCallCompleted { call_id: cid }
+            },
+            _ => (),
+        }
+    }
+    .Ignored
+}
+
+priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
+    let id: u32 = 0u32
+    let exec_id: str = ""
+    let kind: ExecKind = .Unknown { field_num: 0u32 }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => id = r.uint32(data, f)?,
+            15u32 => exec_id = r.string(data, f)?,
+            19u32 => { let _ = r.string(data, f)? },
+            55u32 => { let _ = r.bool(data, f)? },
+            10u32 => kind = .RequestContext,
+            36u32 => {
+                let cr = r.child(data, f)?
+                let srvs: Vec<str> = []
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { srvs.push(cr.string(data, cf)?) }
+                }
+                kind = .McpState { server_identifiers: srvs }
+            },
+            11u32 => {
+                let cr = r.child(data, f)?
+                let name: str = ""
+                let entries: Vec<Vec<u8>> = []
+                let tcid: str = ""
+                let prov: str = ""
+                let tname: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => name = cr.string(data, cf)?,
+                        2u32 => entries.push(cr.bytes(data, cf)?),
+                        3u32 => tcid = cr.string(data, cf)?,
+                        4u32 => prov = cr.string(data, cf)?,
+                        5u32 => tname = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                let resolved_name = if !tname.is_empty() { tname } else { name }
+                kind = .McpCall {
+                    tool_name: resolved_name,
+                    provider_id: prov,
+                    args_json: decode_pb_map_entries_to_json(entries),
+                    tool_call_id: tcid,
+                }
+            },
+            2u32 => {
+                let cr = r.child(data, f)?
+                let cmd: str = ""
+                let cwd: str = ""
+                let to: u32 = 0u32
+                let tcid: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => cmd = cr.string(data, cf)?,
+                        2u32 => cwd = cr.string(data, cf)?,
+                        3u32 => to = cr.uint32(data, cf)?,
+                        4u32 => tcid = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .Shell { command: cmd, cwd, timeout: to, tool_call_id: tcid, streaming: false }
+            },
+            14u32 => {
+                let cr = r.child(data, f)?
+                let cmd: str = ""
+                let cwd: str = ""
+                let to: u32 = 0u32
+                let tcid: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => cmd = cr.string(data, cf)?,
+                        2u32 => cwd = cr.string(data, cf)?,
+                        3u32 => to = cr.uint32(data, cf)?,
+                        4u32 => tcid = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .Shell { command: cmd, cwd, timeout: to, tool_call_id: tcid, streaming: true }
+            },
+            7u32 => {
+                let cr = r.child(data, f)?
+                let p: str = ""
+                let tcid: str = ""
+                let off: i32 = 0i32
+                let lim: u32 = 0u32
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => p = cr.string(data, cf)?,
+                        2u32 => tcid = cr.string(data, cf)?,
+                        4u32 => off = cr.int32(data, cf)?,
+                        5u32 => lim = cr.uint32(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .Read { path: p, offset: off, limit: lim, tool_call_id: tcid }
+            },
+            3u32 => {
+                let cr = r.child(data, f)?
+                let p: str = ""
+                let txt: str = ""
+                let tcid: str = ""
+                let raw_bytes: Vec<u8> = []
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => p = cr.string(data, cf)?,
+                        2u32 => txt = cr.string(data, cf)?,
+                        3u32 => tcid = cr.string(data, cf)?,
+                        5u32 => raw_bytes = cr.bytes(data, cf)?,
+                        _ => (),
+                    }
+                }
+                let content = if !raw_bytes.is_empty() {
+                    try { std.text.from_utf8(raw_bytes)? } catch { _ => txt }
+                } else { txt }
+                kind = .Write { path: p, content, tool_call_id: tcid }
+            },
+            4u32 => {
+                let cr = r.child(data, f)?
+                let p: str = ""
+                let tcid: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => p = cr.string(data, cf)?,
+                        2u32 => tcid = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .Delete { path: p, tool_call_id: tcid }
+            },
+            5u32 => {
+                let cr = r.child(data, f)?
+                let pat: str = ""
+                let p: str = ""
+                let gl: str = ""
+                let ci: bool = false
+                let tcid: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => pat = cr.string(data, cf)?,
+                        2u32 => p = cr.string(data, cf)?,
+                        3u32 => gl = cr.string(data, cf)?,
+                        8u32 => ci = cr.bool(data, cf)?,
+                        14u32 => tcid = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .Grep { pattern: pat, path: p, glob: gl, case_insensitive: ci, tool_call_id: tcid }
+            },
+            8u32 => {
+                let cr = r.child(data, f)?
+                let p: str = ""
+                let tcid: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => p = cr.string(data, cf)?,
+                        3u32 => tcid = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .Ls { path: p, tool_call_id: tcid }
+            },
+            28u32 => {
+                let cr = r.child(data, f)?
+                let tcid: str = ""
+                let stype: str = ""
+                let pr: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => tcid = cr.string(data, cf)?,
+                        2u32 => stype = cr.string(data, cf)?,
+                        4u32 => pr = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .Subagent { subagent_type: stype, prompt: pr, tool_call_id: tcid }
+            },
+            17u32 => {
+                let cr = r.child(data, f)?
+                let srv: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { srv = cr.string(data, cf)? }
+                }
+                kind = .ListMcpResources { server: srv }
+            },
+            18u32 => {
+                let cr = r.child(data, f)?
+                let srv: str = ""
+                let uri: str = ""
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => srv = cr.string(data, cf)?,
+                        2u32 => uri = cr.string(data, cf)?,
+                        _ => (),
+                    }
+                }
+                kind = .ReadMcpResource { server: srv, uri }
+            },
+            other => {
+                if kind is .Unknown { .. } { kind = .Unknown { field_num: other } }
+            },
+        }
+    }
+    .Exec(ExecRequest { id, exec_id, kind })
+}
+
+priv fn decode_kv_server_message(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
+    let id: u32 = 0u32
+    let get_id: Option<Vec<u8>> = .None
+    let set_id: Option<Vec<u8>> = .None
+    let set_data: Vec<u8> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => id = r.uint32(data, f)?,
+            2u32 => {
+                let cr = r.child(data, f)?
+                let bid: Vec<u8> = []
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { bid = cr.bytes(data, cf)? }
+                }
+                get_id = .Some(move bid)
+            },
+            3u32 => {
+                let cr = r.child(data, f)?
+                let bid: Vec<u8> = []
+                let bdata: Vec<u8> = []
+                while cr.next(data)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => bid = cr.bytes(data, cf)?,
+                        2u32 => bdata = cr.bytes(data, cf)?,
+                        _ => (),
+                    }
+                }
+                set_id = .Some(move bid)
+                set_data = move bdata
+            },
+            _ => (),
+        }
+    }
+    if set_id is .Some(bid) {
+        return .Kv(.SetBlob { id, blob_id: bid, blob_data: set_data })
+    }
+    if get_id is .Some(bid) {
+        return .Kv(.GetBlob { id, blob_id: bid })
+    }
+    .Ignored
+}
+
+/// Decode an `AgentServerMessage` protobuf payload.
+pub fn decode_server_message(data: [u8]) -> ServerMessage fails { proto.Error } {
+    let r = proto.Reader.new(data, cursor_proto_opts())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let cr = r.child(data, f)?
+                return decode_interaction_update(mut cr, data)?
+            },
+            2u32 => {
+                let cr = r.child(data, f)?
+                return decode_exec_server_message(mut cr, data)?
+            },
+            3u32 => {
+                let cp = r.bytes(data, f)?
+                return .Checkpoint { bytes: cp }
+            },
+            4u32 => {
+                let cr = r.child(data, f)?
+                return decode_kv_server_message(mut cr, data)?
+            },
+            5u32 => {
+                let cr = r.child(data, f)?
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 {
+                        let ar = cr.child(data, cf)?
+                        let aid: u32 = 0u32
+                        while ar.next(data)? is .Some(af) {
+                            if af.number() == 1u32 { aid = ar.uint32(data, af)? }
+                        }
+                        return .ExecAbort { id: aid }
+                    }
+                }
+                return .Ignored
+            },
+            7u32 => {
+                let cr = r.child(data, f)?
+                let qid: u32 = 0u32
+                let vfield: u32 = 0u32
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { qid = cr.uint32(data, cf)? }
+                    else if cf.number() >= 2u32 { vfield = cf.number() }
+                }
+                return .InteractionQuery { id: qid, variant_field: vfield }
+            },
+            _ => (),
+        }
+    }
+    .Ignored
+}
+
+test "pb value json roundtrip" {
+    let input = r#"{"type":"object","required":["path"],"count":3,"flag":true}"#
+    let pb = encode_json_str_as_pb_value(input)
+    let out = std.bytes.Bytes.new()
+    decode_pb_value_bytes_into_json(pb.view_of(), mut out, 0u64)?
+    let decoded = out.to_str()?
+    let c = std.json.Cursor.new(decoded)
+    assert c.opt_str("type")? == .Some("object")
+    assert c.opt_bool("flag")? == .Some(true)
+    assert c.opt_u64("count")? == .Some(3u64)
+}
+
+test "decode text delta and turn ended" {
+    let td_w = proto.Writer.new()
+    td_w.string(1u32, "hello world")
+    let iu_w = proto.Writer.new()
+    iu_w.message(1u32, td_w.finish().view_of())
+    let asm_w = proto.Writer.new()
+    asm_w.message(1u32, iu_w.finish().view_of())
+    assert decode_server_message(asm_w.finish().view_of())? == .TextDelta { text: "hello world" }
+
+    let te_w = proto.Writer.new()
+    te_w.uint32(1u32, 120u32)
+    te_w.uint32(2u32, 45u32)
+    te_w.uint32(3u32, 80u32)
+    te_w.uint32(5u32, 12u32)
+    let iu2 = proto.Writer.new()
+    iu2.message(14u32, te_w.finish().view_of())
+    let asm2 = proto.Writer.new()
+    asm2.message(1u32, iu2.finish().view_of())
+    let msg = decode_server_message(asm2.finish().view_of())?
+    assert msg == .TurnEnded { usage: TurnUsage { input_tokens: 120u64, output_tokens: 45u64, cache_read: 80u64, cache_write: 0u64, reasoning_tokens: 12u64 } }
+}

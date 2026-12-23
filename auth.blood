@@ -1,0 +1,352 @@
+namespace bloodgate
+
+pub const TOKEN_EXPIRY_THRESHOLD_MS: u64 = 300_000u64
+priv const SIGN_IN_POLICY_VIOLATION: str = "sign_in_policy_violation"
+
+@derive(Eq, Show)
+pub enum AuthError {
+    NotFound { detail: str },
+    PolicyBlocked { detail: str },
+    LoggedOut { detail: str },
+    Rejected { status: u16, detail: str },
+    Transient { detail: str },
+}
+
+@derive(Eq, Show)
+pub enum StoredCredential {
+    OAuth { access: str, refresh: str, expires_ms: u64 },
+    ApiKey { key: str },
+    AccessToken { access: str },
+}
+
+pub fn is_exchangeable_api_key(value: str) -> bool {
+    value.starts_with("crsr_") || value.starts_with("grok_")
+}
+
+/// Decode the middle payload segment of a JWT as raw UTF-8 JSON text.
+pub fn decode_jwt_payload_json(jwt: str) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() < 2 { return .None }
+    let seg = parts[1]
+    if seg.is_empty() { return .None }
+    let decoded = try {
+        std.enc.base64_decode_vec_with(seg, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Lenient)?
+    } catch { _ => return .None }
+    try { .Some(std.text.from_utf8(decoded)?) } catch { _ => .None }
+}
+
+/// Return JWT `exp` claim in epoch milliseconds, or None if missing/malformed.
+pub fn decode_jwt_expiry_ms(jwt: str) -> Option<u64> {
+    let raw = decode_jwt_payload_json(jwt) ?? return .None
+    let cur = std.json.Cursor.new(raw)
+    let exp_s: u64 = try { cur.opt_u64("exp")? ?? return .None } catch { _ => return .None }
+    .Some(exp_s * 1_000u64)
+}
+
+/// Return JWT `sub` claim if present.
+pub fn decode_jwt_sub(jwt: str) -> Option<str> {
+    let raw = decode_jwt_payload_json(jwt) ?? return .None
+    let cur = std.json.Cursor.new(raw)
+    try { cur.opt_str("sub")? } catch { _ => .None }
+}
+
+/// Check if a JWT is missing `exp` or expires within `threshold_ms` of `now_ms`.
+pub fn is_token_expiring_soon(jwt: str, now_ms: u64, threshold_ms: u64) -> bool {
+    let .Some(exp_ms) = decode_jwt_expiry_ms(jwt) else { return true }
+    if exp_ms <= now_ms { return true }
+    (exp_ms - now_ms) < threshold_ms
+}
+
+priv fn parse_cursor_auth_entry(cur: std.json.Cursor) -> Option<StoredCredential> {
+    let kind = try { cur.opt_str("type")? ?? "" } catch { _ => "" }
+    if kind == "oauth" {
+        let access = try { cur.opt_str("access")? ?? "" } catch { _ => "" }
+        let refresh = try { cur.opt_str("refresh")? ?? "" } catch { _ => "" }
+        let expires = try { cur.opt_u64("expires")? ?? 0u64 } catch { _ => 0u64 }
+        if !access.is_empty() || !refresh.is_empty() {
+            return .Some(.OAuth { access, refresh, expires_ms: expires })
+        }
+    }
+    if kind == "api" {
+        let key = try { cur.opt_str("key")? ?? "" } catch { _ => "" }
+        if !key.is_empty() {
+            if is_exchangeable_api_key(key) { return .Some(.ApiKey { key }) }
+            return .Some(.AccessToken { access: key })
+        }
+    }
+    // Cursor CLI ~/.config/cursor/auth.json shape: { accessToken, refreshToken }
+    let access_tok = try { cur.opt_str("accessToken")? ?? "" } catch { _ => "" }
+    let refresh_tok = try { cur.opt_str("refreshToken")? ?? "" } catch { _ => "" }
+    if !access_tok.is_empty() || !refresh_tok.is_empty() {
+        let exp = decode_jwt_expiry_ms(access_tok) ?? 0u64
+        return .Some(.OAuth { access: access_tok, refresh: refresh_tok, expires_ms: exp })
+    }
+    .None
+}
+
+pub fn parse_opencode_auth_json(raw: str) -> Option<StoredCredential> {
+    let cur = std.json.Cursor.new(raw)
+    let entry = try { cur.opt_field("cursor")? } catch { _ => .None }
+    match entry {
+        .Some(c) => parse_cursor_auth_entry(c),
+        .None => parse_cursor_auth_entry(cur),
+    }
+}
+
+priv fn opencode_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return std.path.join(xdg, "opencode") }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "opencode")
+}
+
+priv fn load_from_opencode_db(db_path: str) -> Option<StoredCredential> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(db_path) ?? false) { return .None }
+    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query("SELECT value FROM credential WHERE integration_id = 'cursor' AND active = 1 ORDER BY time_updated DESC LIMIT 1")?
+    } catch { _ => return .None }
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell {
+        .Text(bytes) => {
+            let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => return .None }
+            parse_cursor_auth_entry(std.json.Cursor.new(text))
+        },
+        _ => .None,
+    }
+}
+
+priv fn load_from_env() -> Option<StoredCredential> needs { std.sys.Env } {
+    if std.sys.Env.var("CURSOR_ACCESS_TOKEN") is .Some(tok) {
+        let t = tok.trim()
+        if !t.is_empty() {
+            if is_exchangeable_api_key(t) { return .Some(.ApiKey { key: t }) }
+            return .Some(.AccessToken { access: t })
+        }
+    }
+    if std.sys.Env.var("CURSOR_API_KEY") is .Some(key) {
+        let k = key.trim()
+        if !k.is_empty() {
+            if is_exchangeable_api_key(k) { return .Some(.ApiKey { key: k }) }
+            return .Some(.AccessToken { access: k })
+        }
+    }
+    if std.sys.Env.var("OPENCODE_AUTH_CONTENT") is .Some(raw) {
+        if parse_opencode_auth_json(raw) is .Some(cred) { return .Some(cred) }
+    }
+    .None
+}
+
+priv fn load_from_auth_files() -> Option<StoredCredential> needs { std.sys.Env, std.sys.Fs } {
+    let data_dir = opencode_data_dir()
+    let auth_json = std.path.join(data_dir, "auth.json")
+    if std.sys.Fs.exists(auth_json) ?? false {
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(auth_json)?) } catch { _ => .None }
+        if raw_opt is .Some(raw) {
+            if parse_opencode_auth_json(raw) is .Some(cred) { return .Some(cred) }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let cursor_auth = std.path.join(std.path.join(std.path.join(home, ".config"), "cursor"), "auth.json")
+    if std.sys.Fs.exists(cursor_auth) ?? false {
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cursor_auth)?) } catch { _ => .None }
+        if raw_opt is .Some(raw) {
+            if parse_opencode_auth_json(raw) is .Some(cred) { return .Some(cred) }
+        }
+    }
+    .None
+}
+
+/// Load Cursor credentials from env vars, explicit auth file, OpenCode `opencode.db`,
+/// OpenCode `auth.json`, or Cursor CLI `auth.json`.
+pub fn load_stored_credential(auth_file_override: Option<str>) -> StoredCredential
+    needs { std.sys.Env, std.sys.Fs }
+    fails { AuthError } {
+    if load_from_env() is .Some(cred) { return cred }
+    if auth_file_override is .Some(path) {
+        let raw = try { std.sys.Fs.read_text(path)? } catch {
+            _ => fail .NotFound { detail: "could not read auth file $path" },
+        }
+        return parse_opencode_auth_json(raw)
+            ?? fail .NotFound { detail: "no cursor credential found in $path" }
+    }
+    // Prefer active OpenCode 2.6+ SQLite credential store before legacy/CLI files.
+    let db_path = std.path.join(opencode_data_dir(), "opencode.db")
+    if load_from_opencode_db(db_path) is .Some(cred) { return cred }
+    if load_from_auth_files() is .Some(cred) { return cred }
+    fail .NotFound { detail: "no Cursor credential found in env, opencode.db, ~/.local/share/opencode/auth.json, or ~/.config/cursor/auth.json" }
+}
+
+/// Exchange a raw `crsr_` or `grok_` API key for a short-lived JWT pair.
+pub fn exchange_api_key(api_key: str, api_base: str) -> (str, str)
+    needs { http.Client }
+    fails { AuthError } {
+    let url = "${api_base}/auth/exchange_user_api_key"
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("content-type", "application/json")?
+            .with_header("authorization", "Bearer $api_key")?
+            .with_text_body("{}")
+            .with_timeout(http.ClientTimeout { total_ms: 10_000 })
+    } catch { _ => fail .Transient { detail: "invalid API key exchange request" } }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail .Transient { detail: "API key exchange network error: ${std.text.show(e)}" },
+    }
+    let body_text = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+    if resp.status < 200 || resp.status >= 300 {
+        let cur = std.json.Cursor.new(body_text)
+        let err_code = try { cur.opt_str("error")? ?? "" } catch { _ => "" }
+        if resp.status == 403 && err_code == SIGN_IN_POLICY_VIOLATION {
+            fail .PolicyBlocked { detail: "API key exchange blocked ($SIGN_IN_POLICY_VIOLATION)" }
+        }
+        if resp.status == 401 || resp.status == 403 {
+            fail .Rejected { status: resp.status, detail: "API key exchange rejected (${resp.status})" }
+        }
+        fail .Transient { detail: "API key exchange failed with HTTP ${resp.status}" }
+    }
+    let cur = std.json.Cursor.new(body_text)
+    let access = try { cur.opt_str("accessToken")? ?? "" } catch { _ => "" }
+    let refresh = try { cur.opt_str("refreshToken")? ?? "" } catch { _ => "" }
+    if access.is_empty() || refresh.is_empty() {
+        fail .Transient { detail: "API key exchange response missing tokens" }
+    }
+    (access, refresh)
+}
+
+/// Renew a browser-login session token via `POST /oauth/token`.
+/// Checks `shouldLogout` even on HTTP 200 as Cursor IDE does.
+pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
+    needs { http.Client }
+    fails { AuthError } {
+    let url = "${api_base}/oauth/token"
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(r#"{"grant_type":"refresh_token","client_id":"#)
+    std.json.push_str(mut payload, CURSOR_OAUTH_CLIENT_ID)
+    payload.push_str(r#","refresh_token":"#)
+    std.json.push_str(mut payload, refresh_token)
+    payload.push_byte('}')
+    let body = try { payload.to_str()? } catch { _ => "{}" }
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("content-type", "application/json")?
+            .with_header("x-cursor-client-type", "cli")?
+            .with_text_body(body)
+            .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+    } catch { _ => fail .Transient { detail: "invalid session refresh request" } }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail .Transient { detail: "session refresh network error: ${std.text.show(e)}" },
+    }
+    let body_text = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Transient { detail: "session refresh failed with HTTP ${resp.status}" }
+    }
+    let cur = std.json.Cursor.new(body_text)
+    let should_logout = try { cur.bool_or("shouldLogout", false)? } catch { _ => false }
+    if should_logout {
+        let err_code = try { cur.opt_str("error")? ?? "" } catch { _ => "" }
+        if err_code == SIGN_IN_POLICY_VIOLATION {
+            fail .PolicyBlocked { detail: "session blocked by Cursor policy ($SIGN_IN_POLICY_VIOLATION)" }
+        }
+        fail .LoggedOut { detail: "Cursor ended the session (shouldLogout=true)" }
+    }
+    let access = try { cur.opt_str("access_token")? ?? "" } catch { _ => "" }
+    if access.is_empty() {
+        fail .Transient { detail: "session refresh returned empty access_token" }
+    }
+    access
+}
+
+/// Mutable in-memory credential state for on-demand token resolution & renewal.
+pub struct AuthState {
+    pub api_base: str,
+    pub auth_file: Option<str> = .None,
+    pub credential: Option<StoredCredential> = .None,
+    pub cached_access: Option<str> = .None,
+}
+
+pub fn AuthState.new(api_base: str, auth_file: Option<str>) -> AuthState {
+    AuthState { api_base: api_base.clone(), auth_file: auth_file.clone() }
+}
+
+/// Resolve a valid Bearer JWT, refreshing or exchanging on demand if expiring soon or forced.
+pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
+    fails { AuthError } {
+    if state.credential is .None {
+        state.credential = .Some(load_stored_credential(state.auth_file)?)
+    }
+    let now_ms = wall_epoch_ms()
+    if !force_refresh {
+        if state.cached_access is .Some(tok) {
+            if !is_token_expiring_soon(tok, now_ms, TOKEN_EXPIRY_THRESHOLD_MS) {
+                return tok.clone()
+            }
+        }
+    }
+    let cred = state.credential.clone() ?? fail .NotFound { detail: "missing credential" }
+    match cred {
+        .AccessToken { access } => {
+            state.cached_access = .Some(access.clone())
+            access
+        },
+        .ApiKey { key } => {
+            let (access, _refresh) = exchange_api_key(key, state.api_base)?
+            state.cached_access = .Some(access.clone())
+            access
+        },
+        .OAuth { access, refresh, .. } => {
+            if !force_refresh && !access.is_empty() && !is_token_expiring_soon(access, now_ms, TOKEN_EXPIRY_THRESHOLD_MS) {
+                state.cached_access = .Some(access.clone())
+                return access
+            }
+            if refresh.is_empty() {
+                if !access.is_empty() {
+                    state.cached_access = .Some(access.clone())
+                    return access
+                }
+                fail .LoggedOut { detail: "OAuth token expired and no refresh token is available" }
+            }
+            let renewed = try {
+                refresh_cursor_session(refresh, state.api_base)?
+            } catch {
+                e => {
+                    // If the existing token is not yet expired and refresh had a transient error, keep using it.
+                    if !force_refresh && !access.is_empty() && !is_token_expiring_soon(access, now_ms, 0u64) {
+                        if e is .Transient { .. } {
+                            state.cached_access = .Some(access.clone())
+                            return access
+                        }
+                    }
+                    fail e
+                },
+            }
+            // Cursor IDE stores the renewed access token as both access and refresh.
+            let exp = decode_jwt_expiry_ms(renewed) ?? 0u64
+            state.credential = .Some(.OAuth { access: renewed.clone(), refresh: renewed.clone(), expires_ms: exp })
+            state.cached_access = .Some(renewed.clone())
+            renewed
+        },
+    }
+}
+
+test "parse opencode auth.json oauth and api variants" {
+    let raw = r#"{"cursor":{"type":"oauth","access":"a.b.c","refresh":"r1","expires":9999999999999}}"#
+    let parsed = parse_opencode_auth_json(raw)
+    assert parsed == .Some(.OAuth { access: "a.b.c", refresh: "r1", expires_ms: 9999999999999u64 })
+
+    let raw_api = r#"{"cursor":{"type":"api","key":"crsr_test123"}}"#
+    assert parse_opencode_auth_json(raw_api) == .Some(.ApiKey { key: "crsr_test123" })
+}
+
+test "decode jwt payload exp and sub" {
+    // {"sub":"auth0|user_123","exp":2000000000}
+    let payload_b64 = std.enc.base64_str(r#"{"sub":"auth0|user_123","exp":2000000000}"#, std.enc.Base64.UrlNoPad)
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.${payload_b64}.sig"
+    assert decode_jwt_sub(jwt) == .Some("auth0|user_123")
+    assert decode_jwt_expiry_ms(jwt) == .Some(2_000_000_000_000u64)
+    assert !is_token_expiring_soon(jwt, 1_999_000_000_000u64, 300_000u64)
+    assert is_token_expiring_soon(jwt, 1_999_999_900_000u64, 300_000u64)
+}

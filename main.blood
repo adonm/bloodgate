@@ -1,0 +1,232 @@
+namespace bloodgate
+
+/// Day-1 live spike: verify credential loading, unary Connect-RPC (`AvailableModels`,
+/// `GetServerConfig`), and full-duplex bidirectional HTTP/2 (`H2Socket` + TLS 1.3 ALPN `h2`)
+/// against live `api2.cursor.sh` and `agentn.*.cursor.sh`.
+pub fn run_live_spike(config: ProxyConfig) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
+    let ids = derive_device_ids()
+    let auth = AuthState.new(config.api_base.clone(), config.auth_file_override.clone())
+    let preload: Option<StoredCredential> = try { .Some(load_stored_credential(config.auth_file_override)?) } catch { _ => .None }
+    if preload is .Some(cred) { auth.credential = .Some(cred) }
+    let token = try { auth.resolve_token(false)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("spike: auth failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("spike: auth ok (jwt len=${token.len()})")
+
+    let models = try { fetch_cursor_models(config.api_base, token, ids.clone())? } catch {
+        e => {
+            std.sys.Stdio.eprintln("spike: AvailableModels failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("spike: AvailableModels ok (models=${models.len()})")
+
+    let agent_origin = match config.agent_origin_override {
+        .Some(o) => o,
+        .None => try { fetch_agent_url(config.api_base, token, ids.clone())? } catch {
+            e => {
+                std.sys.Stdio.eprintln("spike: GetServerConfig failed: ${std.text.show(e)}")
+                return 1u8
+            },
+        },
+    }
+    std.sys.Stdio.eprintln("spike: GetServerConfig ok -> $agent_origin")
+
+    let client = try { BidiRunClient.open(agent_origin, token, ids.clone(), config.compress_runs, config.allow_insecure_local, 15_000u64)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("spike: BidiRunClient.open failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("spike: H2 TLS 1.3 ALPN h2 stream opened!")
+
+    let conv_id = new_uuid_v4()
+    let run_id = new_uuid_v4()
+    let req_spec = RunRequestSpec {
+        conversation_id: conv_id.clone(),
+        run_id,
+        model_id: "claude-4.5-haiku",
+        text: "Reply with the single word: PONG",
+        instructions: "Be concise.",
+        workspace_dir: "/tmp",
+    }
+    let req_bytes = encode_run_request(req_spec.clone())
+    let send_ok = try { client.send_message(req_bytes.view_of(), 10_000u64)?; true } catch {
+        e => {
+            std.sys.Stdio.eprintln("spike: send run_request failed: ${std.text.show(e)}")
+            false
+        },
+    }
+    if !send_ok {
+        BidiRunClient.close(move client)
+        return 1u8
+    }
+
+    let req_ctx = encode_request_context(req_spec.instructions, [], req_spec.workspace_dir)
+    let run_blobs: Map<str, Vec<u8>> = Map.new()
+    let shared_blobs = BlobStore.new()
+    let text_out = std.bytes.Bytes.new()
+    let got_turn_end: bool = false
+    let ticks: u64 = 0u64
+
+    while ticks < 60u64 && !got_turn_end {
+        ticks += 1u64
+        let ev = try { client.poll_event(1000u64)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("spike: poll_event error: ${std.text.show(e)}")
+                break
+            },
+        }
+        match ev {
+            .Timeout => continue,
+            .Headers { status } => std.sys.Stdio.eprintln("spike: H2 response headers status=$status"),
+            .EndOfStream => break,
+            .Reset { code } => {
+                std.sys.Stdio.eprintln("spike: stream RST code=$code")
+                break
+            },
+            .Frame(frame) => {
+                if frame.is_end_stream() {
+                    if parse_end_stream_error(frame) is .Some(err) {
+                        std.sys.Stdio.eprintln("spike: end_stream error: ${err.code}: ${err.message}")
+                    }
+                    break
+                }
+                let payload = try { decode_connect_payload(frame)? } catch { _ => break }
+                let msg = try { decode_server_message(payload.view_of())? } catch { _ => continue }
+                match msg {
+                    .TextDelta { text } => text_out.push_str(text),
+                    .TurnEnded { usage } => {
+                        std.sys.Stdio.eprintln("spike: TurnEnded usage in=${usage.input_tokens} out=${usage.output_tokens} cache_read=${usage.cache_read} reasoning=${usage.reasoning_tokens}")
+                        got_turn_end = true
+                    },
+                    .Kv(kv_req) => {
+                        let reply = handle_kv_request(kv_req, conv_id, false, mut run_blobs, mut shared_blobs)
+                        let _ = try { client.send_message(reply.view_of(), 5000u64)? } catch { _ => () }
+                    },
+                    .Exec(exec_req) => {
+                        if exec_req.kind is .RequestContext {
+                            let reply = encode_request_context_result(exec_req.id, req_ctx.view_of())
+                            let _ = try { client.send_message(reply.view_of(), 5000u64)? } catch { _ => () }
+                            let sc = encode_exec_stream_close(exec_req.id)
+                            let _ = try { client.send_message(sc.view_of(), 5000u64)? } catch { _ => () }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+
+    BidiRunClient.close(move client)
+    let reply_str = try { text_out.to_str()? } catch { _ => "" }
+    std.sys.Stdio.eprintln("spike: assistant text = [${reply_str.trim()}]")
+    if got_turn_end { 0u8 } else { 1u8 }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("""
+bloodgate — Local multi-backend OpenAI Responses API gateway written in Blood
+
+Active backends: cursor (Connect-RPC / HTTP/2)
+
+Usage:
+  bloodgate [OPTIONS]
+
+Options:
+  --host <ADDR>        Bind host (default: 127.0.0.1, or BLOODGATE_HOST)
+  --port <PORT>        Bind port (default: 8787, or BLOODGATE_PORT)
+  --api-base <URL>     Cursor API base URL (default: https://api2.cursor.sh)
+  --agent-url <URL>    Override Cursor agent Run URL (default: via GetServerConfig)
+  --auth-file <PATH>   Override auth.json path
+  --no-gzip            Disable gzip compression on Run frames
+  --spike              Run the live Connect-RPC / HTTP/2 smoke test and exit
+  -h, --help           Show this help
+
+Endpoints:
+  GET  /health         Health check + active backends list
+  GET  /v1/models      OpenAI + OpenRouter-compatible model catalog + effort variants
+  POST /v1/responses   OpenAI Responses API (SSE streaming + JSON)
+  GET  /v1/responses   WebSocket channel (OpenAI-Beta: responses_websockets=2026-02-06)
+  GET  /usage          Cursor allowance and 7-day spend snapshot
+
+Note: Blood pkg/tls is pre-alpha and unaudited. Bind on 127.0.0.1 only.
+""")
+}
+
+pub fn parse_cli_config(args: Vec<str>) -> (ProxyConfig, bool, bool) needs { std.sys.Env } {
+    let cfg = ProxyConfig {}
+    let env_host = std.sys.Env.var("BLOODGATE_HOST") ?? (std.sys.Env.var("CURSOR_PROXY_HOST") ?? "")
+    if !env_host.trim().is_empty() { cfg.host = env_host.trim() }
+    let env_port = std.sys.Env.var("BLOODGATE_PORT") ?? (std.sys.Env.var("CURSOR_PROXY_PORT") ?? "")
+    if !env_port.trim().is_empty() {
+        let parsed = try { std.num.parse_u64(env_port.trim())? } catch { _ => 0u64 }
+        if parsed > 0u64 && parsed <= 65_535u64 { cfg.port = parsed.to_u16() }
+    }
+    if std.sys.Env.var("CURSOR_API_BASE") is .Some(b) {
+        if !b.trim().is_empty() { cfg.api_base = b.trim() }
+    }
+    let spike: bool = false
+    let show_help: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            show_help = true
+        } else if a == "--spike" {
+            spike = true
+        } else if a == "--no-gzip" {
+            cfg.compress_runs = false
+        } else if a == "--allow-insecure-local" {
+            cfg.allow_insecure_local = true
+        } else if a == "--host" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.host = args[i].clone()
+        } else if a == "--port" && (i + 1u64) < args.len() {
+            i += 1u64
+            let p = try { std.num.parse_u64(args[i])? } catch { _ => cfg.port.to_u64() }
+            if p <= 65_535u64 { cfg.port = p.to_u16() }
+        } else if a == "--api-base" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.api_base = args[i].clone()
+        } else if a == "--agent-url" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.agent_origin_override = .Some(args[i].clone())
+        } else if a == "--auth-file" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.auth_file_override = .Some(args[i].clone())
+        }
+        i += 1u64
+    }
+    (cfg, spike, show_help)
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let args = std.os.args()
+        let (cfg, spike, show_help) = parse_cli_config(args)
+        if show_help {
+            print_usage()
+            return 0u8
+        }
+        if spike {
+            return run_live_spike(cfg)
+        }
+        let listener = try { bind_proxy_listener(cfg.host, cfg.port)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodgate: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
+        std.sys.Stdio.eprintln("bloodgate listening on http://${cfg.host}:${actual_port} (ws://${cfg.host}:${actual_port}/v1/responses)")
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        run_proxy_server_on_listener(move listener, cfg, stop)
+        std.sync.Shared.release_atomic(move stop)
+        0u8
+    }
+}

@@ -1,0 +1,157 @@
+namespace bloodgate
+
+pub const CURSOR_API_HOST: str = "api2.cursor.sh"
+pub const CURSOR_API_BASE: str = "https://api2.cursor.sh"
+pub const CURSOR_WEBSITE_BASE: str = "https://cursor.com"
+pub const CURSOR_OAUTH_CLIENT_ID: str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
+pub const CURSOR_CLIENT_VERSION: str = "cli-2026.07.09-a3815c0"
+pub const CONNECT_PROTOCOL_VERSION: str = "1"
+pub const RUN_PATH: str = "/agent.v1.AgentService/Run"
+pub const AVAILABLE_MODELS_PROC: str = "aiserver.v1.AiService/AvailableModels"
+pub const SERVER_CONFIG_PROC: str = "aiserver.v1.ServerConfigService/GetServerConfig"
+
+@derive(Eq, Show)
+pub struct DeviceIds {
+    pub machine_id: str,
+    pub mac_machine_id: Option<str> = .None,
+}
+
+priv fn sha256_hex(text: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(text)
+    std.enc.hex_32(digest)
+}
+
+priv fn read_first_line_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let trimmed = content.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn first_non_zero_mac() -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/class/net")? } catch { _ => return .None }
+    for entry in entries {
+        if entry.name == "lo" { continue }
+        let addr_path = "/sys/class/net/${entry.name}/address"
+        if read_first_line_trimmed(addr_path) is .Some(mac) {
+            if mac != "00:00:00:00:00:00" && mac.len() >= 17 {
+                return .Some(mac)
+            }
+        }
+    }
+    .None
+}
+
+/// Derive stable device fingerprints matching Cursor CLI so restarts present one device.
+pub fn derive_device_ids() -> DeviceIds needs { std.sys.Fs, std.sys.Env } {
+    let mac = first_non_zero_mac()
+    let linux_id: Option<str> = match read_first_line_trimmed("/etc/machine-id") {
+        .Some(v) => .Some(v),
+        .None => read_first_line_trimmed("/var/lib/dbus/machine-id"),
+    }
+    let machine_id: str = match linux_id {
+        .Some(id) => sha256_hex(id),
+        .None => match mac {
+            .Some(m) => sha256_hex(m),
+            .None => sha256_hex(std.sys.Env.var("HOSTNAME") ?? "bloodgate"),
+        },
+    }
+    let mac_machine_id: Option<str> = match mac {
+        .Some(m) => .Some(sha256_hex(m)),
+        .None => .None,
+    }
+    DeviceIds { machine_id, mac_machine_id }
+}
+
+/// Obfuscate a 6-byte timestamp slice using Cursor's rolling XOR+index transform.
+@overflow(wrap)
+pub fn obfuscate_checksum_bytes(input: [u8; 6]) -> [u8; 6] {
+    let out: [u8; 6] = input
+    let acc: u8 = 165u8
+    for i in 0u64..6u64 {
+        let v: u8 = (out[i] ^ acc) + i.to_u8()
+        out[i] = v
+        acc = v
+    }
+    out
+}
+
+/// Build the `x-cursor-checksum` header value from epoch milliseconds and device IDs.
+pub fn create_cursor_checksum_header(epoch_ms: u64, ids: DeviceIds) -> str {
+    let n: u64 = epoch_ms / 1_000_000u64
+    let ts: [u8; 6] = [
+        ((n >> 40) & 0xff).to_u8(),
+        ((n >> 32) & 0xff).to_u8(),
+        ((n >> 24) & 0xff).to_u8(),
+        ((n >> 16) & 0xff).to_u8(),
+        ((n >> 8) & 0xff).to_u8(),
+        (n & 0xff).to_u8(),
+    ]
+    let obf = obfuscate_checksum_bytes(ts)
+    let prefix = std.enc.base64_str(obf, std.enc.Base64.StandardNoPad)
+    match ids.mac_machine_id {
+        .Some(mac_id) => "${prefix}${ids.machine_id}/${mac_id}",
+        .None => "${prefix}${ids.machine_id}",
+    }
+}
+
+pub fn wall_epoch_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+pub fn new_uuid_v4() -> str needs { std.sys.Random } {
+    try { std.Uuid.v4()?.text() } catch { _ => "00000000-0000-4000-8000-000000000000" }
+}
+
+pub fn build_unary_headers(token: str, ids: DeviceIds) -> http.ClientHeaders
+    needs { std.sys.Clock, std.sys.Random }
+    fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("authorization", "Bearer $token")?
+    h.set("connect-protocol-version", CONNECT_PROTOCOL_VERSION)?
+    h.set("x-cursor-client-type", "cli")?
+    h.set("x-cursor-client-version", CURSOR_CLIENT_VERSION)?
+    h.set("x-cursor-checksum", create_cursor_checksum_header(wall_epoch_ms(), ids))?
+    h.set("x-ghost-mode", "true")?
+    h.set("x-request-id", new_uuid_v4())?
+    h
+}
+
+pub fn build_run_h2_headers(
+    scheme: str,
+    authority: str,
+    token: str,
+    ids: DeviceIds,
+    compress: bool,
+) -> Vec<http.H2Field> needs { std.sys.Clock, std.sys.Random } {
+    let out: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", scheme),
+        http.H2Field.new(":authority", authority),
+        http.H2Field.new(":path", RUN_PATH),
+        http.H2Field.new("content-type", "application/connect+proto"),
+        http.H2Field.new("connect-protocol-version", CONNECT_PROTOCOL_VERSION),
+        http.H2Field.new("connect-accept-encoding", "gzip"),
+        http.H2Field.new("authorization", "Bearer $token"),
+        http.H2Field.new("x-cursor-client-type", "cli"),
+        http.H2Field.new("x-cursor-client-version", CURSOR_CLIENT_VERSION),
+        http.H2Field.new("x-cursor-checksum", create_cursor_checksum_header(wall_epoch_ms(), ids)),
+        http.H2Field.new("x-ghost-mode", "true"),
+        http.H2Field.new("x-cursor-streaming", "true"),
+        http.H2Field.new("x-request-id", new_uuid_v4()),
+        http.H2Field.new("user-agent", "connect-es/1.6.1"),
+    ]
+    if compress {
+        out.push(http.H2Field.new("connect-content-encoding", "gzip"))
+    }
+    out
+}
+
+test "checksum header format and obfuscation" {
+    let obf = obfuscate_checksum_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    assert obf[0] == 165u8
+    let ids = DeviceIds { machine_id: "abc", mac_machine_id: .Some("def") }
+    let hdr = create_cursor_checksum_header(1_700_000_000_000u64, ids)
+    assert hdr.ends_with("abc/def")
+    assert !hdr.contains("=")
+}
