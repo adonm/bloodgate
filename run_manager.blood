@@ -22,7 +22,7 @@ pub struct ProxyConfig {
     pub compress_runs: bool = true,
     pub held_run_ttl_ms: u64 = HELD_RUN_TTL_MS,
     pub run_workers: u64 = 12u64,
-    pub conn_workers: u64 = 16u64,
+    pub conn_workers: u64 = 64u64,
     pub cursor_enabled: bool = true,
     pub antigravity_enabled: bool = true,
     pub cursor_acp_enabled: bool = true,
@@ -31,8 +31,9 @@ pub struct ProxyConfig {
     pub agy_profile_override: Option<str> = .None,
     pub cursor_acp_bin_override: Option<str> = .None,
     pub grok_bin_override: Option<str> = .None,
-    pub acp_workers: u64 = 6u64,
+    pub acp_workers: u64 = 16u64,
     pub acp_idle_ttl_ms: u64 = ACP_DEFAULT_IDLE_TTL_MS,
+    pub acp_prompt_timeout_ms: u64 = ACP_PROMPT_IDLE_TIMEOUT_MS,
 }
 
 @derive(Eq, Show)
@@ -442,6 +443,28 @@ pub fn HeldRunPool.abort_conversation(mut pool: HeldRunPool, conversation_id: st
     let aborted: u64 = 0u64
     Vec.drain_with(move old) { move e =>
         if e.conversation_id == conversation_id {
+            HeldRunEntry.abort_and_release(move e, reason.clone())
+            aborted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    aborted
+}
+
+/// Abort and remove any held Run matching `prompt_cache_key` (e.g. when a new turn supersedes an abandoned tool pause).
+pub fn HeldRunPool.abort_cache_key(mut pool: HeldRunPool, cache_key: str, reason: str) -> u64 {
+    if cache_key.is_empty() || pool.entries.is_empty() { return 0u64 }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let aborted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        let matches = match e.prompt_cache_key {
+            .Some(k) => k == cache_key,
+            .None => false,
+        }
+        if matches {
             HeldRunEntry.abort_and_release(move e, reason.clone())
             aborted += 1u64
         } else {
@@ -1915,6 +1938,7 @@ priv fn spawn_fresh_run_entry(
 }
 
 priv const MAX_STORED_RESPONSE_JSON_BYTES: u64 = 2 * 1024 * 1024u64
+priv const SSE_KEEPALIVE_INTERVAL_NS: u64 = 15_000_000_000u64
 
 @derive(Copy, Eq, Show)
 pub struct StreamDriverOptions {
@@ -1945,8 +1969,18 @@ pub fn drive_responses_stream(
     let retried_transport: bool = false
 
     loop {
-        let step_ev = try { active_entry.ev_rx.recv()? } catch {
-            std.sync.ChannelClosed => {
+        let step_ev: RunStepEvent = match active_entry.ev_rx.recv_timeout(SSE_KEEPALIVE_INTERVAL_NS) {
+            .Ok(ev) => ev.clone(),
+            .Err(.Timeout) => {
+                if emitted_start {
+                    if !on_event(ResponsesEvent { event_type: "keepalive", json: "" }) {
+                        HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
+                        return .Ok(builder.build_response_object_json("incomplete", .None))
+                    }
+                }
+                continue
+            },
+            .Err(.Closed) => {
                 let err = HttpErrorResponse {
                     status: 502u16,
                     should_retry: true,
@@ -1989,11 +2023,11 @@ pub fn drive_responses_stream(
                 }
                 HeldRunEntry.release_finished(move active_entry)
                 if !emitted_start {
-                    return .Err(err)
+                    return .Err(err.clone())
                 }
                 let fevs = builder.finish_failed(err)
                 for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
-                return .Ok(builder.build_response_object_json("failed", .Some(err)))
+                return .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
             },
             .ThinkingDelta { text } => {
                 if !emitted_start {
@@ -2080,7 +2114,7 @@ pub fn drive_responses_stream(
                             response_id: response_id.clone(),
                             conversation_id: conv_id.clone(),
                             prompt_cache_key: req.prompt_cache_key.clone(),
-                            checkpoint,
+                            checkpoint: checkpoint.clone(),
                             pending_call_ids: call_ids,
                             held_run_id: .Some(held_id),
                             response_json: stored_json,
@@ -2128,7 +2162,7 @@ pub fn drive_responses_stream(
                             response_id: response_id.clone(),
                             conversation_id: conv_id.clone(),
                             prompt_cache_key: req.prompt_cache_key.clone(),
-                            checkpoint,
+                            checkpoint: checkpoint.clone(),
                             pending_call_ids: [],
                             held_run_id: .None,
                             response_json: stored_json,

@@ -4,6 +4,8 @@ namespace bloodgate
 // and lazy per-backend model catalog discovery.
 
 priv const ACP_STDERR_TAIL_MAX: u64 = 4_096u64
+priv const ACP_MAX_SAVED_SESSIONS: u64 = 256u64
+priv const ACP_ISOLATED_AGY_SETTINGS_JSON: str = r#"{"allowNonWorkspaceAccess":false,"artifactReviewPolicy":"always-proceed","toolPermission":"ask","trustedWorkspaces":[]}"#
 
 @derive(Eq, Show)
 pub enum AcpReadLine {
@@ -50,21 +52,73 @@ priv fn build_env_with_cursor_token(tok_opt: Option<str>) -> Option<Vec<str>> ne
     .Some(out)
 }
 
+priv fn prepare_isolated_agy_gemini_dir() -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? return .None
+    if home.is_empty() { return .None }
+    let rel_dir: str = match std.sys.Env.var("BLOODGATE_AGY_GEMINI_DIR") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { ".cache/bloodgate/agy-gemini" } else { t.clone() }
+        },
+        .None => ".cache/bloodgate/agy-gemini",
+    }
+    let full_gemini = if rel_dir.starts_with("/") { rel_dir.clone() } else { std.path.join(home, rel_dir) }
+    let app_dir = std.path.join(full_gemini, "antigravity-cli")
+    if !fs_exists_quiet(app_dir) {
+        let _ = try { std.sys.Fs.make_dir_all(app_dir)? } catch { _ => return .None }
+    }
+
+    // Write locked-down settings.json so native agy tools must ask session/request_permission
+    // (which bloodgate denies) instead of silently bypassing OpenCode with `always-proceed`.
+    let settings_path = std.path.join(app_dir, "settings.json")
+    let cur_settings = try { std.sys.Fs.read_text(settings_path)? } catch { _ => "" }
+    if cur_settings.trim() != ACP_ISOLATED_AGY_SETTINGS_JSON {
+        let _ = try {
+            std.sys.Fs.write_atomic(settings_path, std.bytes.of_str(ACP_ISOLATED_AGY_SETTINGS_JSON).view_of())?
+        } catch { _ => () }
+    }
+
+    // Symlink the user's OAuth token into the isolated dir so `bloodgate login --backend antigravity`
+    // and token refreshes stay synchronized without inheriting plugins or toolPermission settings.
+    let src_tok = "${home}/.gemini/antigravity-cli/antigravity-oauth-token"
+    let dst_tok = std.path.join(app_dir, "antigravity-oauth-token")
+    if fs_exists_quiet(src_tok) && !fs_exists_quiet(dst_tok) {
+        let ln_cmd = std.sys.command("ln")
+        ln_cmd.args = ["-sfn", src_tok, dst_tok]
+        let _ = try {
+            let _ = std.sys.Process.run(ln_cmd)?
+            ()
+        } catch { _ => () }
+    }
+
+    .Some(rel_dir)
+}
+
 priv fn make_acp_spawn_command(
     backend: BackendKind,
     bin: str,
     cfg: ProxyConfig,
     cwd: str,
     cursor_token_opt: Option<str>,
-) -> std.sys.Command needs { std.sys.Env } {
+) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args: Vec<str> = match backend {
         .Antigravity => {
             let a: Vec<str> = ["acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false"]
-            if cfg.agy_profile_override is .Some(prof) {
-                if !prof.trim().is_empty() {
-                    a.push("--app-data-dir")
-                    a.push(prof.trim().clone())
-                }
+            match cfg.agy_profile_override {
+                .Some(prof) => {
+                    let trimmed = prof.trim()
+                    if !trimmed.is_empty() && trimmed != "user" && trimmed != "default" {
+                        a.push("--app-data-dir")
+                        a.push(trimmed.clone())
+                    }
+                },
+                .None => {
+                    if prepare_isolated_agy_gemini_dir() is .Some(rel_dir) {
+                        a.push("--gemini-dir")
+                        a.push(rel_dir)
+                    }
+                },
             }
             a
         },
@@ -235,7 +289,7 @@ pub fn AcpChild.spawn_and_init(
     cfg: ProxyConfig,
     cwd: str,
     cursor_token_opt: Option<str>,
-) -> Result<AcpChild, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> Result<AcpChild, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cmd = make_acp_spawn_command(backend, bin, cfg, cwd, cursor_token_opt)
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
@@ -262,7 +316,7 @@ pub fn AcpChild.spawn_and_init(
         fast_mode: false,
         last_used_ms: acp_monotonic_ms(),
     }
-    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.0"}}}"#
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.1"}}}"#
     if !acp.send_line(init_req) {
         let msg = acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI")
         AcpChild.abort(move acp)
@@ -456,17 +510,143 @@ pub fn AcpBackendCatalog.is_fresh(cat: AcpBackendCatalog, now_ms: u64) -> bool {
     !cat.models.is_empty() && now_ms >= cat.fetched_at_ms && (now_ms - cat.fetched_at_ms) < MODEL_CATALOG_TTL_MS
 }
 
+pub struct AcpSavedSession {
+    pub session_id: str,
+    pub cwd: str,
+    pub updated_ms: u64 = 0u64,
+}
+
 pub struct AcpMetaState {
     pub catalogs: Map<str, AcpBackendCatalog>,
+    pub saved_sessions: Map<str, AcpSavedSession>,
     pub actual_port: u16 = 8787u16,
+    pub mcp_port: u16 = 8787u16,
     pub bind_host: str = "127.0.0.1",
 }
 
-pub fn AcpMetaState.new(bind_host: str, actual_port: u16) -> AcpMetaState {
+pub fn AcpMetaState.new(bind_host: str, actual_port: u16, mcp_port: u16 = 0u16) -> AcpMetaState {
+    let eff_mcp = if mcp_port == 0u16 { actual_port } else { mcp_port }
     AcpMetaState {
         catalogs: Map.new(),
+        saved_sessions: Map.new(),
         actual_port,
+        mcp_port: eff_mcp,
         bind_host: bind_host.clone(),
+    }
+}
+
+priv fn acp_saved_session_map_key(backend: BackendKind, cache_key: str) -> str {
+    "${backend.slug()}:${cache_key}"
+}
+
+priv fn acp_saved_session_disk_path(dir: str, map_key: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(map_key)
+    let hex = std.enc.hex_32(digest)
+    std.path.join(dir, "acp-${hex}.json")
+}
+
+pub fn load_acp_saved_session(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    backend: BackendKind,
+    cache_key: str,
+    cache_dir_override: Option<str>,
+    now_ms: u64,
+) -> Option<AcpSavedSession> needs { std.sys.Env, std.sys.Fs } {
+    if cache_key.is_empty() { return .None }
+    let mkey = acp_saved_session_map_key(backend, cache_key)
+    let mem_opt: Option<AcpSavedSession> = std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        st.saved_sessions.lookup(mkey)
+    }
+    if mem_opt is .Some(s) {
+        if !s.session_id.is_empty() {
+            if now_ms == 0u64 || s.updated_ms == 0u64 || (now_ms >= s.updated_ms && (now_ms - s.updated_ms) <= CONVERSATION_TTL_MS) {
+                return .Some(s)
+            }
+        }
+    }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return .None }
+    let path = acp_saved_session_disk_path(dir, mkey)
+    if !fs_exists_quiet(path) { return .None }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    if raw.trim().is_empty() { return .None }
+    let cur = std.json.Cursor.new(raw)
+    let sid = json_str(cur, "session_id", "")
+    if sid.is_empty() { return .None }
+    let cwd = json_str(cur, "cwd", "")
+    let updated_ms = json_opt_u64(cur, "updated_ms") ?? 0u64
+    if now_ms > 0u64 && updated_ms > 0u64 && now_ms >= updated_ms && (now_ms - updated_ms) > CONVERSATION_TTL_MS {
+        return .None
+    }
+    let saved = AcpSavedSession { session_id: sid, cwd, updated_ms }
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        st.saved_sessions.insert(mkey, saved.clone())
+    }
+    .Some(saved)
+}
+
+pub fn save_acp_saved_session(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    backend: BackendKind,
+    cache_key: str,
+    session_id: str,
+    cwd: str,
+    cache_dir_override: Option<str>,
+    now_ms: u64,
+) needs { std.sys.Env, std.sys.Fs } {
+    if cache_key.is_empty() || session_id.is_empty() { return }
+    let mkey = acp_saved_session_map_key(backend, cache_key)
+    let saved = AcpSavedSession { session_id: session_id.clone(), cwd: cwd.clone(), updated_ms: now_ms }
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        st.saved_sessions.insert(mkey.clone(), saved.clone())
+        while st.saved_sessions.len() > ACP_MAX_SAVED_SESSIONS {
+            let keys = st.saved_sessions.keys_view()
+            let victim: Option<str> = .None
+            let victim_ts: u64 = std.u64.MAX
+            for i in 0..keys.len {
+                let k = keys[i]
+                if k == mkey { continue }
+                if st.saved_sessions.get_view(k) is .Some(v) {
+                    if victim is .None || v.updated_ms < victim_ts {
+                        victim = .Some(k.clone())
+                        victim_ts = v.updated_ms
+                    }
+                }
+            }
+            let .Some(drop_k) = victim else { break }
+            let _ = st.saved_sessions.remove(drop_k)
+        }
+    }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
+    if !fs_exists_quiet(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"session_id":"#)
+    std.json.push_str(mut out, session_id)
+    out.push_str(r#","cwd":"#)
+    std.json.push_str(mut out, cwd)
+    out.push_str(r#","updated_ms":"#)
+    out.push_u64(now_ms)
+    out.push_byte('}')
+    let path = acp_saved_session_disk_path(dir, mkey)
+    let _ = try { std.sys.Fs.write_atomic(path, out.view_of())? } catch { _ => () }
+}
+
+pub fn forget_acp_saved_session(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    backend: BackendKind,
+    cache_key: str,
+    cache_dir_override: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } {
+    if cache_key.is_empty() { return }
+    let mkey = acp_saved_session_map_key(backend, cache_key)
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        let _ = st.saved_sessions.remove(mkey.clone())
+    }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
+    let path = acp_saved_session_disk_path(dir, mkey)
+    if fs_exists_quiet(path) {
+        let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("{}").view_of())? } catch { _ => () }
     }
 }
 

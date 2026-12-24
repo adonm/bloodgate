@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.2.0
+#   curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.2.1
 #
 # Environment variables:
 #   BLOODGATE_VERSION      Release tag to install (default: latest)
@@ -26,7 +26,7 @@ die() { err "$*"; exit 1; }
 usage() {
   cat <<'EOF'
 usage: install.sh [options]
-  --version TAG     Release tag to install (e.g. v0.2.0 or latest; default: latest)
+  --version TAG     Release tag to install (e.g. v0.2.1 or latest; default: latest)
   --dir DIR         Install directory (default: $BLOODGATE_INSTALL_DIR or $HOME/.local/bin)
   --skill-dir DIR   Agent skills directory (default: ${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills)
   --no-skill        Skip installing the bloodgate agent skill (SKILL.md)

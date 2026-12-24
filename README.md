@@ -39,10 +39,10 @@
 | Area | What `bloodgate` does |
 |---|---|
 | **Zero-plugin autodiscovery** | Each `/<backend>/v1` serves standard OpenRouter (`/models`) and LiteLLM (`/model/info`) metadata with clean unprefixed model IDs — context/output windows, modalities, tool support, pricing, and exact `reasoning.supported_efforts`. |
-| **Pure Blood HTTP/2 + Official ACP** | Native Cursor H2 built on official Blood packages (`pkg/http`, `pkg/tls`, `pkg/proto`, `pkg/bsqlite`, `pkg/pdf`), plus a shared warm ACP pool (`agy`, `cursor-agent`, `grok`) with zero spoofed OAuth and automatic idle reaping. |
-| **Held-Run tool continuation** | Suspends live Cursor HTTP/2 Runs (3 s exec heartbeats, KV blobs) and ACP CLI sessions (loopback HTTP MCP bridge, denying native mutating tools) across multi-step tool calls. |
+| **Pure Blood HTTP/2 + Official ACP** | Native Cursor H2 built on official Blood packages (`pkg/http`, `pkg/tls`, `pkg/proto`, `pkg/bsqlite`, `pkg/pdf`), plus a warm ACP pool (`agy`, `cursor-agent`, `grok`) with isolated `agy --gemini-dir` sandboxing, dedicated loopback MCP listener/workers, zero spoofed OAuth, and idle reaping. |
+| **Held-Run tool continuation** | Suspends live Cursor HTTP/2 Runs (3 s exec heartbeats, KV blobs) and ACP CLI sessions (dedicated loopback HTTP MCP pool, denying native mutating tools) across multi-step tool calls, emitting 15 s SSE `: keepalive` heartbeats and forwarding synthetic user context alongside tool outputs. |
 | **Accurate token accounting** | Decodes Cursor `Checkpoint` field `#5` (`ConversationTokenDetails`) and tracks per-step ACP deltas (`AcpUsageTracker` diffing cumulative `_meta.antigravity.turnUsage` / `result.usage` against per-step `usage_update.used`, deduping un-coalesced parallel pauses) so `cached_tokens` never clamps `input_tokens` to `0` or double-counts output/reasoning tokens. |
-| **Restart-resilient cache** | Atomically persists gzip-compressed protobuf session snapshots and KV blobs under `~/.cache/bloodgate/sessions/` (24 h TTL, lazy hydration) alongside bounded LRU+TTL in-memory eviction. |
+| **Restart-resilient cache** | Atomically persists gzip-compressed protobuf session snapshots, KV blobs, and ACP session IDs under `~/.cache/bloodgate/sessions/` (24 h TTL, lazy hydration, Antigravity `session/resume` after idle eviction without history replay) alongside bounded LRU+TTL in-memory eviction. |
 | **One-command OpenCode setup** | `bloodgate setup opencode` safely merges per-backend providers (`bloodgate-cursor`, `bloodgate-antigravity`, `bloodgate-cursor-acp`, `bloodgate-grok`) into `opencode.jsonc` while preserving comments and other providers. |
 
 ## Architecture
@@ -59,8 +59,8 @@ Multi-step agent loops require keeping upstream state alive across local tool ex
   <img src="docs/assets/held-run-flow.svg" alt="bloodgate Held-Run Tool Continuation and Token Accounting Flow" width="100%" />
 </p>
 
-- **Pre-output resilience:** Automatically retries `401` with a serialized token refresh (`AuthState` mutex) and transparently reopens stale pooled `h2` sockets before any output bytes are flushed.
-- **ACP loopback MCP & per-step usage deltas:** Denies native mutating CLI tools (`run_command`, `write_file`, etc.), routes client tool calls through an in-process loopback HTTP MCP server with 60 ms parallel coalescing, and diffs cumulative ACP `turnUsage` per step (`AcpUsageTracker`) so multi-step tool loops report exact per-step `input_tokens`, `cached_tokens`, `output_tokens`, and `reasoning_tokens`.
+- **Pre-output resilience & SSE keepalives:** Automatically retries `401` with a serialized token refresh (`AuthState` mutex), transparently reopens stale pooled `h2` sockets before any output bytes are flushed, and emits `: keepalive` SSE comments every 15 s during long model or tool waits.
+- **Isolated loopback MCP, `agy --gemini-dir`, & `session/resume`:** Runs internal `/_internal/mcp/<id>` callbacks on a dedicated loopback listener and worker pool (`max(16, acp_workers * 4)`) so blocking `tools/call` callbacks can never starve public `conn_workers`; launches `agy` with an isolated `--gemini-dir` (`toolPermission: "ask"` + symlinked OAuth token) so native CLI tools never bypass OpenCode; preserves held ACP runs when OpenCode appends synthetic user messages alongside `function_call_output`; resumes Antigravity sessions via `session/resume` after idle reaping; and diffs cumulative ACP `turnUsage` per step (`AcpUsageTracker`) for exact per-step token accounting.
 - **Minimal wire overhead:** Advertises Cursor tools names-only in `RequestContext` field `#34` (`McpMetaToolOptions`), reuses one pre-encoded context buffer per Run, and uses an O(N) incremental HTTP/1.1 `ChunkedDecoder` with keep-alive connections.
 - **Multimodal & freeform tools:** Handles `function_call` / `custom_tool_call` matched by `call_id` (including empty-pattern Cursor `Grep` → `glob`, `ls` → `read`, `delete` → `shell`), `input_image` data URIs, and `input_file` PDFs via `pkg/pdf`.
 
@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | s
 Pin a release tag or custom install directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.2.0 --dir ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.2.1 --dir ~/.local/bin
 ```
 
 ### Via `mise`
@@ -295,14 +295,15 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `--auth-file <PATH>` | `BLOODGATE_AUTH_FILE` | `~/.config/bloodgate/auth.json` | Cursor credential store override |
 | `--cache-dir <PATH>` | `BLOODGATE_CACHE_DIR` | `~/.cache/bloodgate/sessions` | Atomic `.pb.gz` session cache directory |
 | — | `BLOODGATE_RUN_WORKERS` | `12` | Live Cursor Run worker pool size (`4..256`) |
-| — | `BLOODGATE_CONN_WORKERS` | `16` | Inbound HTTP/SSE/WS worker pool size (`4..512`) |
-| `--acp-workers <N>` | `BLOODGATE_ACP_WORKERS` | `6` | Shared ACP worker pool size (`1..64`) |
+| — | `BLOODGATE_CONN_WORKERS` | `64` | Inbound HTTP/SSE/WS worker pool size (`4..512`; internal MCP callbacks use a separate dedicated pool) |
+| `--acp-workers <N>` | `BLOODGATE_ACP_WORKERS` | `16` | Shared ACP worker pool size (`1..64`) |
 | `--acp-idle-secs <SECS>` | `BLOODGATE_ACP_IDLE_SECS` | `300` | Idle timeout before reaping warm ACP child processes |
+| `--acp-timeout-secs <SECS>` | `BLOODGATE_ACP_TIMEOUT_SECS` | `300` | Idle timeout per ACP prompt stream (`15..3600`) |
 | `--api-base <URL>` | `CURSOR_API_BASE` | `https://api2.cursor.sh` | Cursor API base URL |
 | `--agent-url <URL>` | — | *(via `GetServerConfig`)* | Override Cursor agent Run origin |
 | `--no-gzip` | — | *(gzip on)* | Disable gzip compression on Cursor Run frames |
 | `--agy-bin <PATH>` | `BLOODGATE_AGY_BIN` | *(auto-detected `agy`)* | Override Antigravity CLI path |
-| `--agy-profile <PATH>` | `BLOODGATE_AGY_PROFILE` | *(default `agy` profile)* | Isolate Antigravity CLI `--app-data-dir` profile |
+| `--agy-profile <PATH>` | `BLOODGATE_AGY_PROFILE` | *(isolated `--gemini-dir`)* | Override Antigravity `--app-data-dir` (default isolates under `~/.cache/bloodgate/agy-gemini` via `BLOODGATE_AGY_GEMINI_DIR`; pass `user` to inherit `~/.gemini`) |
 | `--cursor-acp-bin <PATH>` | `BLOODGATE_CURSOR_ACP_BIN` | *(auto-detected `cursor-agent`)* | Override Cursor Agent CLI path |
 | `--grok-bin <PATH>` | `BLOODGATE_GROK_BIN` | *(auto-detected `grok`)* | Override Grok Build CLI path |
 | `--no-cursor` / `--no-antigravity` / `--no-cursor-acp` / `--no-grok` | `BLOODGATE_NO_<BACKEND>` | `false` | Disable individual backends |
