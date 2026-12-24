@@ -1,0 +1,134 @@
+namespace bloodgate
+
+pub const BLOODGATE_SKILL_MD: str = r#"---
+name: bloodgate
+description: Authenticate Cursor accounts, switch active sessions, check live plan usage and 7-day spend, and manage the local bloodgate OpenAI Responses API gateway via the bloodgate CLI. Use when asked to log in to bloodgate, switch bloodgate accounts, check Cursor usage/allowance via bloodgate, or troubleshoot the bloodgate daemon.
+---
+
+# bloodgate
+
+`bloodgate` is a standalone local OpenAI Responses API gateway (`http://127.0.0.1:8787/v1`) with its own multi-account credential store (`~/.config/bloodgate/auth.json`, respecting `$XDG_CONFIG_HOME` / `$BLOODGATE_AUTH_FILE`). It works independently of OpenCode.
+
+## Common CLI workflows
+
+### Check auth status & saved accounts
+
+```sh
+bloodgate auth status
+bloodgate auth status --json
+```
+
+Shows the active account, credential source, and all saved accounts (type, `sub`, expiry) without exposing tokens.
+
+### Sign in (browser OAuth or API key)
+
+Browser OAuth PKCE login (prints a Cursor login URL and polls until approved):
+
+```sh
+bloodgate login
+bloodgate login --account work
+bloodgate login --account florian --no-open
+```
+
+When running headless or from an agent shell, pass `--no-open`, surface the `https://cursor.com/loginDeepControl?...` URL to the user so they can approve sign-in in their browser, and wait for the command to finish saving the session.
+
+API key login (read from stdin with `--api-key -` to keep the key out of shell history):
+
+```sh
+printf '%s' "$CURSOR_API_KEY" | bloodgate login --account work --api-key -
+```
+
+### Switch or remove accounts
+
+```sh
+bloodgate auth use florian
+bloodgate auth logout work
+```
+
+A running `bloodgate` daemon watches `~/.config/bloodgate/auth.json` and hot-reloads the active account on the next request—no restart needed.
+
+### Check live Cursor allowance & 7-day spend
+
+Works directly against Cursor's dashboard RPCs even when the gateway daemon is stopped:
+
+```sh
+bloodgate usage
+bloodgate usage --json
+bloodgate usage --account florian
+```
+
+### Run or check the local gateway
+
+```sh
+bloodgate --host 127.0.0.1 --port 8787
+curl -sf http://127.0.0.1:8787/health
+```
+
+If running via `systemd --user` on Linux:
+
+```sh
+systemctl --user status bloodgate.service --no-pager
+systemctl --user restart bloodgate.service
+```
+"#
+
+/// Default skill install directory (`$XDG_CONFIG_HOME/opencode/skills/bloodgate` or `~/.config/opencode/skills/bloodgate`).
+pub fn default_skill_dir() -> str needs { std.sys.Env } {
+    let base: str = if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { xdg } else { "" }
+    } else { "" }
+    let cfg: str = if !base.is_empty() {
+        base
+    } else if std.sys.config_dir() is .Some(c) {
+        c
+    } else {
+        std.path.join(std.sys.Env.var("HOME") ?? ".", ".config")
+    }
+    std.path.join(std.path.join(std.path.join(cfg, "opencode"), "skills"), "bloodgate")
+}
+
+/// Resolve the destination `SKILL.md` path from an optional `--dir` override.
+pub fn resolve_skill_dest_path(dir_override: Option<str>) -> str needs { std.sys.Env } {
+    let dir: str = match dir_override {
+        .Some(d) => {
+            let trimmed = d.trim()
+            if trimmed.ends_with("/SKILL.md") || trimmed == "SKILL.md" {
+                return trimmed
+            }
+            if trimmed.ends_with("/bloodgate") || trimmed == "bloodgate" {
+                trimmed
+            } else {
+                std.path.join(trimmed, "bloodgate")
+            }
+        },
+        .None => default_skill_dir(),
+    }
+    std.path.join(dir, "SKILL.md")
+}
+
+/// Install `SKILL.md` to the target directory and return the written path.
+pub fn install_bloodgate_skill(dir_override: Option<str>) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let dest = resolve_skill_dest_path(dir_override)
+    let parent = try { std.path.parent(dest)? } catch { _ => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write_atomic(dest, std.bytes.of_str(BLOODGATE_SKILL_MD).view_of())?
+    dest
+}
+
+test "install bloodgate skill into custom dir" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodgate-skill-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let written = install_bloodgate_skill(.Some(tmp.path()))?
+    assert written == std.path.join(std.path.join(tmp.path(), "bloodgate"), "SKILL.md")
+    let body = std.sys.Fs.read_text(written)?
+    assert body.contains("name: bloodgate")
+    assert body.contains("bloodgate login")
+    assert body.contains("bloodgate usage")
+    }
+}

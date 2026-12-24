@@ -49,7 +49,31 @@ install -m 0755 bloodgate ~/.local/bin/bloodgate
 
 ## Quick Start
 
-### 1. Run `bloodgate`
+### 1. Sign in (standalone — no OpenCode required)
+
+```sh
+bloodgate login
+```
+
+This opens Cursor's browser login (or prints a URL to open manually — pass `--no-open` on headless machines) and saves your session with `0600` permissions in `~/.config/bloodgate/auth.json`.
+
+You can also save multiple named accounts or sign in with an API key:
+
+```sh
+bloodgate login --account work
+printf '%s' "$CURSOR_API_KEY" | bloodgate login --account ci --api-key -
+```
+
+### 2. Check your usage & active account
+
+```sh
+bloodgate auth status        # show active account & saved accounts
+bloodgate auth use work      # switch active account (hot-reloads running daemon)
+bloodgate usage              # check live plan allowance & 7-day spend
+bloodgate usage --json       # machine-readable JSON output
+```
+
+### 3. Run `bloodgate`
 
 ```sh
 bloodgate --host 127.0.0.1 --port 8787
@@ -89,7 +113,17 @@ systemctl --user daemon-reload
 systemctl --user enable --now bloodgate.service
 ```
 
-### 2. Configure OpenCode V2 (Standard Protocol)
+### 4. Agent Skill (optional)
+
+`install.sh` installs the `bloodgate` agent skill automatically to `~/.config/opencode/skills/bloodgate/SKILL.md` (pass `--no-skill` to skip or `--skill-dir DIR` to customize). If you installed via `mise` or built from source, install it anytime with:
+
+```sh
+bloodgate skill install
+# or install into another skills directory (e.g. ~/.agents/skills):
+bloodgate skill install --dir ~/.agents/skills
+```
+
+### 5. Configure OpenCode V2 (or any OpenAI Responses client)
 
 No custom plugin is needed — OpenCode V2 natively discovers models, context/output windows (`200k`/`256k`/`272k`/`300k`/`500k`/`1m`), fast tiers, modalities, tool support, and exact reasoning effort variants (`low`/`medium`/`high`/`xhigh`/`max`) via standard OpenRouter (or LiteLLM) gateway discovery.
 
@@ -122,16 +156,28 @@ Select any discovered `bloodgate/*` model in `/models` or run directly from the 
 opencode run --model bloodgate/gemini-4-neon-1m#high "Summarize this repo"
 ```
 
-## Credentials (Cursor Backend)
+## Credentials & Account Management
 
-Credentials are loaded automatically in priority order:
-1. `CURSOR_ACCESS_TOKEN` or `CURSOR_API_KEY` (exchanges `crsr_`/`grok_` keys automatically)
-2. `OPENCODE_AUTH_CONTENT` or `--auth-file <path>`
-3. `~/.local/share/opencode/opencode.db` (`credential` table, `integration_id = 'cursor' AND active = 1`, via `bsqlite`)
-4. `~/.local/share/opencode/auth.json` (respecting `XDG_DATA_HOME`)
-5. `~/.config/cursor/auth.json`
+`bloodgate` manages its own standalone multi-account store at `~/.config/bloodgate/auth.json` (respecting `$XDG_CONFIG_HOME` and `$BLOODGATE_AUTH_FILE`).
 
-Browser-session OAuth tokens are renewed on demand via `POST /oauth/token`.
+| Command | What it does |
+|---|---|
+| `bloodgate login [--account NAME] [--no-open]` | Browser OAuth PKCE sign-in to Cursor |
+| `bloodgate login [--account NAME] --api-key <KEY\|->` | Save a Cursor API key (`-` reads from stdin) |
+| `bloodgate auth status [--json]` | Show active credential source and saved accounts |
+| `bloodgate auth use <NAME>` | Switch active account (running daemon hot-reloads automatically) |
+| `bloodgate auth logout [<NAME>]` | Remove a saved account (defaults to active) |
+| `bloodgate usage [--json] [--account NAME]` | Fetch live Cursor plan allowance & 7-day spend |
+| `bloodgate skill install [--dir PATH]` | Install the `bloodgate` `SKILL.md` for coding agents |
+
+Credential resolution order:
+1. `--auth-file <path>` (explicit file override)
+2. `--account <name>` / `BLOODGATE_ACCOUNT` from `~/.config/bloodgate/auth.json`
+3. `CURSOR_ACCESS_TOKEN`, `CURSOR_API_KEY`, or `OPENCODE_AUTH_CONTENT` (exchanges `crsr_`/`grok_` keys automatically)
+4. Active account in `~/.config/bloodgate/auth.json` (standalone store)
+5. Optional fallbacks when bloodgate has no saved account: `~/.local/share/opencode/opencode.db`, `~/.local/share/opencode/auth.json`, `~/.config/cursor/auth.json`
+
+Browser-session OAuth tokens are renewed on demand via `POST /oauth/token` and persisted back to `~/.config/bloodgate/auth.json`.
 
 ## Highlights
 
@@ -154,7 +200,7 @@ Browser-session OAuth tokens are renewed on demand via `POST /oauth/token`.
 
 ## Environment Variables & CLI Options
 
-Environment variables: `BLOODGATE_HOST`, `BLOODGATE_PORT`, `CURSOR_API_BASE`.
+Environment variables: `BLOODGATE_HOST`, `BLOODGATE_PORT`, `BLOODGATE_ACCOUNT`, `BLOODGATE_AUTH_FILE`, `CURSOR_API_BASE`.
 
 Run the live Connect-RPC + bidirectional HTTP/2 smoke test:
 

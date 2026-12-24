@@ -19,6 +19,39 @@ pub enum StoredCredential {
     AccessToken { access: str },
 }
 
+pub struct BloodgateAuthStore {
+    pub active: Option<str> = .None,
+    pub accounts: Map<str, StoredCredential>,
+}
+
+pub fn BloodgateAuthStore.new() -> BloodgateAuthStore {
+    BloodgateAuthStore { active: .None, accounts: Map.new() }
+}
+
+@derive(Eq, Show)
+pub struct LoadedCredential {
+    pub cred: StoredCredential,
+    pub source: str,
+    pub account: Option<str> = .None,
+    pub store_path: Option<str> = .None,
+    pub stat_sig: Option<(i64, u64)> = .None,
+}
+
+@derive(Eq, Show)
+pub struct PkceLogin {
+    pub verifier: str,
+    pub challenge: str,
+    pub uuid: str,
+    pub login_url: str,
+}
+
+@derive(Eq, Show)
+pub enum LoginPollStep {
+    Pending,
+    Tokens { access: str, refresh: str },
+    Error { status: u16, detail: str },
+}
+
 pub fn is_exchangeable_api_key(value: str) -> bool {
     value.starts_with("crsr_") || value.starts_with("grok_")
 }
@@ -93,6 +126,250 @@ pub fn parse_opencode_auth_json(raw: str) -> Option<StoredCredential> {
     }
 }
 
+pub fn is_valid_account_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '@'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Default bloodgate config directory (`$XDG_CONFIG_HOME/bloodgate` or `~/.config/bloodgate`).
+pub fn bloodgate_config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return std.path.join(xdg, "bloodgate") }
+    }
+    if std.sys.config_dir() is .Some(cfg) {
+        if !cfg.is_empty() { return std.path.join(cfg, "bloodgate") }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(home, ".config"), "bloodgate")
+}
+
+/// Standalone bloodgate credential store path (`$BLOODGATE_AUTH_FILE` or `~/.config/bloodgate/auth.json`).
+pub fn bloodgate_auth_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODGATE_AUTH_FILE") is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return t }
+    }
+    std.path.join(bloodgate_config_dir(), "auth.json")
+}
+
+/// Parse bloodgate's multi-account store JSON (or legacy single-credential JSON).
+pub fn parse_bloodgate_auth_store(raw: str) -> BloodgateAuthStore {
+    let store = BloodgateAuthStore.new()
+    let cur = std.json.Cursor.new(raw)
+    let active_opt = try { cur.opt_str("active")? } catch { _ => .None }
+    if active_opt is .Some(a) {
+        let t = a.trim()
+        if !t.is_empty() { store.active = .Some(t) }
+    }
+    let accts_opt = try { cur.opt_field("accounts")? } catch { _ => .None }
+    if accts_opt is .Some(accts) {
+        let it = accts
+        while try { it.next_field()? } catch { _ => .None } is .Some(f) {
+            let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => continue }
+            if key.is_empty() { continue }
+            if parse_cursor_auth_entry(f.value) is .Some(cred) {
+                store.accounts.insert(move key, move cred)
+            }
+        }
+        return store
+    }
+    if parse_opencode_auth_json(raw) is .Some(cred) {
+        store.active = .Some("default")
+        store.accounts.insert("default", move cred)
+    }
+    store
+}
+
+priv fn push_stored_credential_json(mut out: std.bytes.Bytes, cred: StoredCredential) {
+    match cred {
+        .OAuth { access, refresh, expires_ms } => {
+            out.push_str(r#"{"type":"oauth","access":"#)
+            std.json.push_str(mut out, access)
+            out.push_str(r#","refresh":"#)
+            std.json.push_str(mut out, refresh)
+            out.push_str(r#","expires":"#)
+            out.push_u64(expires_ms)
+            if decode_jwt_sub(access) is .Some(sub) {
+                out.push_str(r#","sub":"#)
+                std.json.push_str(mut out, sub)
+            }
+            out.push_byte('}')
+        },
+        .ApiKey { key } => {
+            out.push_str(r#"{"type":"api","key":"#)
+            std.json.push_str(mut out, key)
+            out.push_byte('}')
+        },
+        .AccessToken { access } => {
+            out.push_str(r#"{"type":"api","key":"#)
+            std.json.push_str(mut out, access)
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Serialize `BloodgateAuthStore` as formatted JSON.
+pub fn encode_bloodgate_auth_store(store: BloodgateAuthStore) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    if store.active is .Some(act) {
+        out.push_str(r#""active":"#)
+        std.json.push_str(mut out, act)
+        out.push_byte(',')
+    }
+    out.push_str(r#""accounts":{"#)
+    let keys = store.accounts.keys_view()
+    for i in 0..keys.len {
+        let name = keys[i]
+        let .Some(cred) = store.accounts.lookup(name) else { continue }
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, name)
+        out.push_byte(':')
+        push_stored_credential_json(mut out, cred)
+    }
+    out.push_str("}}")
+    let compact = try { out.to_str()? } catch { _ => r#"{"accounts":{}}"# }
+    let pretty = try { std.json.format_pretty(compact)? } catch { _ => compact }
+    "${pretty}\n"
+}
+
+pub fn load_bloodgate_auth_store(path: str) -> BloodgateAuthStore needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return BloodgateAuthStore.new() }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return BloodgateAuthStore.new() }
+    parse_bloodgate_auth_store(raw)
+}
+
+priv fn ensure_private_parent_dir(path: str) needs { std.sys.Fs } fails { AuthError } {
+    let parent = try { std.path.parent(path)? } catch { _ => return () }
+    if parent.is_empty() || (std.sys.Fs.exists(parent) ?? false) { return () }
+    let grand = try { std.path.parent(parent)? } catch { _ => "" }
+    if !grand.is_empty() && !(std.sys.Fs.exists(grand) ?? false) {
+        try { std.sys.Fs.make_dir_all(grand)? } catch {
+            e => fail .Transient { detail: "could not create config directory $grand: ${std.text.show(e)}" },
+        }
+    }
+    try { std.sys.Fs.create_dir_mode(parent, 448u32)? } catch {
+        _ => {
+            if !(std.sys.Fs.exists(parent) ?? false) {
+                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                    e => fail .Transient { detail: "could not create config directory $parent: ${std.text.show(e)}" },
+                }
+            }
+        },
+    }
+}
+
+/// Atomically persist `BloodgateAuthStore` with private permissions (`0600` on new files).
+pub fn save_bloodgate_auth_store(path: str, store: BloodgateAuthStore)
+    needs { std.sys.Fs }
+    fails { AuthError } {
+    ensure_private_parent_dir(path)?
+    let encoded = encode_bloodgate_auth_store(store)
+    try { std.sys.Fs.write(path, std.bytes.of_str(encoded))? } catch {
+        e => fail .Transient { detail: "could not write auth store $path: ${std.text.show(e)}" },
+    }
+}
+
+/// Insert or update a named account in bloodgate's credential store.
+pub fn save_account_credential(
+    path: str,
+    name: str,
+    cred: StoredCredential,
+    make_active: bool,
+) -> BloodgateAuthStore
+    needs { std.sys.Fs }
+    fails { AuthError } {
+    if !is_valid_account_name(name) {
+        fail .NotFound { detail: "invalid account name '$name' (use letters, digits, '.', '_', '-', '@')" }
+    }
+    let store = load_bloodgate_auth_store(path)
+    store.accounts.insert(name.clone(), cred.clone())
+    if make_active || store.active is .None {
+        store.active = .Some(name.clone())
+    }
+    save_bloodgate_auth_store(path, store.clone())?
+    store
+}
+
+/// Switch the active account in bloodgate's credential store.
+pub fn switch_active_account(path: str, name: str) -> BloodgateAuthStore
+    needs { std.sys.Fs }
+    fails { AuthError } {
+    let store = load_bloodgate_auth_store(path)
+    if !store.accounts.contains(name) {
+        fail .NotFound { detail: "account '$name' not found in $path (run 'bloodgate auth status' to list saved accounts)" }
+    }
+    store.active = .Some(name.clone())
+    save_bloodgate_auth_store(path, store.clone())?
+    store
+}
+
+/// Remove a named (or currently active) account from bloodgate's credential store.
+pub fn remove_account_credential(path: str, name: Option<str>) -> (str, BloodgateAuthStore)
+    needs { std.sys.Fs }
+    fails { AuthError } {
+    let store = load_bloodgate_auth_store(path)
+    let target = match name {
+        .Some(n) => n.clone(),
+        .None => match store.active {
+            .Some(a) => a.clone(),
+            .None => fail .NotFound { detail: "no active account in $path" },
+        },
+    }
+    let removed = store.accounts.shift_remove(target)
+    if removed is .None {
+        fail .NotFound { detail: "account '$target' not found in $path" }
+    }
+    let was_active = match store.active {
+        .Some(a) => a == target,
+        .None => false,
+    }
+    if was_active {
+        let keys = store.accounts.keys_view()
+        store.active = if keys.len > 0u64 { .Some(keys[0].clone()) } else { .None }
+    }
+    save_bloodgate_auth_store(path, store.clone())?
+    (target, store)
+}
+
+priv fn pick_store_account(
+    store: BloodgateAuthStore,
+    account_override: Option<str>,
+) -> Option<(str, StoredCredential)> {
+    if account_override is .Some(want) {
+        if store.accounts.lookup(want) is .Some(cred) {
+            return .Some((want.clone(), cred))
+        }
+        return .None
+    }
+    if store.active is .Some(act) {
+        if store.accounts.lookup(act) is .Some(cred) {
+            return .Some((act.clone(), cred))
+        }
+    }
+    let keys = store.accounts.keys_view()
+    if keys.len > 0u64 {
+        let first = keys[0]
+        if store.accounts.lookup(first) is .Some(cred) {
+            return .Some((first.clone(), cred))
+        }
+    }
+    .None
+}
+
+pub fn file_stat_sig(path: str) -> Option<(i64, u64)> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+    .Some((st.modified.ns, st.len))
+}
+
 priv fn opencode_data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
         if !xdg.is_empty() { return std.path.join(xdg, "opencode") }
@@ -101,52 +378,62 @@ priv fn opencode_data_dir() -> str needs { std.sys.Env } {
     std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "opencode")
 }
 
-priv fn load_from_opencode_db(db_path: str) -> Option<StoredCredential> needs { std.sys.Fs } {
+priv fn load_from_opencode_db(db_path: str) -> Option<(Option<str>, StoredCredential)> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return .None }
     let db = try { bsqlite.Database.open(db_path)? } catch { _ => return .None }
     defer bsqlite.Database.close(move db)
     let rows = try {
-        db.query("SELECT value FROM credential WHERE integration_id = 'cursor' AND active = 1 ORDER BY time_updated DESC LIMIT 1")?
+        db.query("SELECT label, value FROM credential WHERE integration_id = 'cursor' AND active = 1 ORDER BY time_updated DESC LIMIT 1")?
     } catch { _ => return .None }
     if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    let label_opt: Option<str> = match rows.cell(0, 0) {
+        .Some(.Text(bytes)) => try {
+            let s = std.text.from_utf8_slice(bytes.view_of())?
+            if s.trim().is_empty() { .None } else { .Some(s) }
+        } catch { _ => .None },
+        _ => .None,
+    }
+    let .Some(cell) = rows.cell(0, 1) else { return .None }
     match cell {
         .Text(bytes) => {
             let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => return .None }
-            parse_cursor_auth_entry(std.json.Cursor.new(text))
+            if parse_cursor_auth_entry(std.json.Cursor.new(text)) is .Some(cred) {
+                return .Some((label_opt, cred))
+            }
+            .None
         },
         _ => .None,
     }
 }
 
-priv fn load_from_env() -> Option<StoredCredential> needs { std.sys.Env } {
+priv fn load_from_env() -> Option<(str, StoredCredential)> needs { std.sys.Env } {
     if std.sys.Env.var("CURSOR_ACCESS_TOKEN") is .Some(tok) {
         let t = tok.trim()
         if !t.is_empty() {
-            if is_exchangeable_api_key(t) { return .Some(.ApiKey { key: t }) }
-            return .Some(.AccessToken { access: t })
+            if is_exchangeable_api_key(t) { return .Some(("env:CURSOR_ACCESS_TOKEN", .ApiKey { key: t })) }
+            return .Some(("env:CURSOR_ACCESS_TOKEN", .AccessToken { access: t }))
         }
     }
     if std.sys.Env.var("CURSOR_API_KEY") is .Some(key) {
         let k = key.trim()
         if !k.is_empty() {
-            if is_exchangeable_api_key(k) { return .Some(.ApiKey { key: k }) }
-            return .Some(.AccessToken { access: k })
+            if is_exchangeable_api_key(k) { return .Some(("env:CURSOR_API_KEY", .ApiKey { key: k })) }
+            return .Some(("env:CURSOR_API_KEY", .AccessToken { access: k }))
         }
     }
     if std.sys.Env.var("OPENCODE_AUTH_CONTENT") is .Some(raw) {
-        if parse_opencode_auth_json(raw) is .Some(cred) { return .Some(cred) }
+        if parse_opencode_auth_json(raw) is .Some(cred) { return .Some(("env:OPENCODE_AUTH_CONTENT", cred)) }
     }
     .None
 }
 
-priv fn load_from_auth_files() -> Option<StoredCredential> needs { std.sys.Env, std.sys.Fs } {
+priv fn load_from_fallback_files() -> Option<(str, StoredCredential)> needs { std.sys.Env, std.sys.Fs } {
     let data_dir = opencode_data_dir()
     let auth_json = std.path.join(data_dir, "auth.json")
     if std.sys.Fs.exists(auth_json) ?? false {
         let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(auth_json)?) } catch { _ => .None }
         if raw_opt is .Some(raw) {
-            if parse_opencode_auth_json(raw) is .Some(cred) { return .Some(cred) }
+            if parse_opencode_auth_json(raw) is .Some(cred) { return .Some((auth_json, cred)) }
         }
     }
     let home = std.sys.Env.var("HOME") ?? "."
@@ -154,30 +441,194 @@ priv fn load_from_auth_files() -> Option<StoredCredential> needs { std.sys.Env, 
     if std.sys.Fs.exists(cursor_auth) ?? false {
         let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cursor_auth)?) } catch { _ => .None }
         if raw_opt is .Some(raw) {
-            if parse_opencode_auth_json(raw) is .Some(cred) { return .Some(cred) }
+            if parse_opencode_auth_json(raw) is .Some(cred) { return .Some((cursor_auth, cred)) }
         }
     }
     .None
 }
 
-/// Load Cursor credentials from env vars, explicit auth file, OpenCode `opencode.db`,
-/// OpenCode `auth.json`, or Cursor CLI `auth.json`.
-pub fn load_stored_credential(auth_file_override: Option<str>) -> StoredCredential
+priv fn resolved_account_override(account_override: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if account_override is .Some(a) {
+        let t = a.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if std.sys.Env.var("BLOODGATE_ACCOUNT") is .Some(a) {
+        let t = a.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    .None
+}
+
+/// Load Cursor credentials along with source & account metadata.
+/// Priority:
+/// 1. Explicit `--auth-file`
+/// 2. Explicit `--account` / `BLOODGATE_ACCOUNT` from bloodgate's own store (`~/.config/bloodgate/auth.json`)
+/// 3. Env vars (`CURSOR_ACCESS_TOKEN`, `CURSOR_API_KEY`, `OPENCODE_AUTH_CONTENT`)
+/// 4. Bloodgate's own store (`~/.config/bloodgate/auth.json`) active account
+/// 5. Fallbacks: OpenCode `opencode.db`, OpenCode `auth.json`, Cursor CLI `auth.json`
+pub fn load_stored_credential_info(
+    auth_file_override: Option<str>,
+    account_override: Option<str>,
+) -> LoadedCredential
     needs { std.sys.Env, std.sys.Fs }
     fails { AuthError } {
-    if load_from_env() is .Some(cred) { return cred }
+    let acct = resolved_account_override(account_override)
+    let bg_path = bloodgate_auth_file_path()
+    let bg_sig = file_stat_sig(bg_path)
+
     if auth_file_override is .Some(path) {
         let raw = try { std.sys.Fs.read_text(path)? } catch {
             _ => fail .NotFound { detail: "could not read auth file $path" },
         }
-        return parse_opencode_auth_json(raw)
-            ?? fail .NotFound { detail: "no cursor credential found in $path" }
+        let store = parse_bloodgate_auth_store(raw)
+        if pick_store_account(store, acct.clone()) is .Some((name, cred)) {
+            return LoadedCredential {
+                cred,
+                source: path.clone(),
+                account: .Some(name),
+                store_path: .Some(path.clone()),
+                stat_sig: file_stat_sig(path),
+            }
+        }
+        match acct {
+            .Some(want) => fail .NotFound { detail: "account '$want' not found in $path" },
+            .None => fail .NotFound { detail: "no cursor credential found in $path" },
+        }
     }
-    // Prefer active OpenCode 2.6+ SQLite credential store before legacy/CLI files.
+
+    if acct is .None {
+        if load_from_env() is .Some((src, cred)) {
+            return LoadedCredential { cred, source: src, stat_sig: bg_sig }
+        }
+    }
+
+    if std.sys.Fs.exists(bg_path) ?? false {
+        let store = load_bloodgate_auth_store(bg_path)
+        if pick_store_account(store, acct.clone()) is .Some((name, cred)) {
+            return LoadedCredential {
+                cred,
+                source: bg_path.clone(),
+                account: .Some(name),
+                store_path: .Some(bg_path.clone()),
+                stat_sig: bg_sig,
+            }
+        }
+        if acct is .Some(want) {
+            fail .NotFound { detail: "account '$want' not found in $bg_path (run 'bloodgate login --account $want')" }
+        }
+    } else if acct is .Some(want) {
+        fail .NotFound { detail: "account '$want' not found in $bg_path (run 'bloodgate login --account $want')" }
+    }
+
+    // Fallback to OpenCode SQLite / legacy auth files when bloodgate has no saved account yet.
     let db_path = std.path.join(opencode_data_dir(), "opencode.db")
-    if load_from_opencode_db(db_path) is .Some(cred) { return cred }
-    if load_from_auth_files() is .Some(cred) { return cred }
-    fail .NotFound { detail: "no Cursor credential found in env, opencode.db, ~/.local/share/opencode/auth.json, or ~/.config/cursor/auth.json" }
+    if load_from_opencode_db(db_path) is .Some((label_opt, cred)) {
+        return LoadedCredential { cred, source: db_path, account: label_opt, stat_sig: bg_sig }
+    }
+    if load_from_fallback_files() is .Some((src, cred)) {
+        return LoadedCredential { cred, source: src, stat_sig: bg_sig }
+    }
+    fail .NotFound { detail: "no Cursor credential found — run 'bloodgate login' to sign in" }
+}
+
+/// Generate PKCE verifier, SHA-256 challenge, UUID, and Cursor browser login URL.
+pub fn create_pkce_login(website_base: str) -> PkceLogin
+    needs { std.sys.Random }
+    fails { AuthError } {
+    let verifier_bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        e => fail .Transient { detail: "failed to generate random PKCE verifier: ${std.text.show(e)}" },
+    }
+    let verifier = std.enc.base64_str(verifier_bytes.view_of(), std.enc.Base64.UrlNoPad)
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    let challenge = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+    let uuid = new_uuid_v4()
+    let base = if website_base.ends_with("/") {
+        website_base[0..(website_base.len() - 1u64)].clone()
+    } else {
+        website_base.clone()
+    }
+    let login_url = "${base}/loginDeepControl?challenge=${challenge}&uuid=${uuid}&mode=login&redirectTarget=cli"
+    PkceLogin { verifier, challenge, uuid, login_url }
+}
+
+/// Perform one poll against Cursor's `/auth/poll` endpoint.
+pub fn poll_cursor_login_once(api_base: str, uuid: str, verifier: str) -> LoginPollStep
+    needs { http.Client } {
+    let url = "${api_base}/auth/poll?uuid=${uuid}&verifier=${verifier}"
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_header("accept", "application/json")?
+            .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+    } catch { _ => return .Error { status: 0u16, detail: "invalid auth poll request" } }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => return .Error { status: 0u16, detail: "poll network error: ${std.text.show(e)}" },
+    }
+    if resp.status == 404u16 {
+        return .Pending
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Error { status: resp.status, detail: "poll HTTP ${resp.status}" }
+    }
+    let body_text = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+    let cur = std.json.Cursor.new(body_text)
+    let access = try { cur.opt_str("accessToken")? ?? "" } catch { _ => "" }
+    let refresh = try { cur.opt_str("refreshToken")? ?? "" } catch { _ => "" }
+    if !access.is_empty() && !refresh.is_empty() {
+        return .Tokens { access, refresh }
+    }
+    .Error { status: resp.status, detail: "poll returned HTTP 200 without accessToken/refreshToken" }
+}
+
+/// Poll Cursor's `/auth/poll` endpoint with exponential backoff (1s..10s, up to `max_attempts`).
+pub fn poll_cursor_login(
+    api_base: str,
+    uuid: str,
+    verifier: str,
+    max_attempts: u64,
+) -> (str, str)
+    needs { http.Client, std.sys.Clock }
+    fails { AuthError } {
+    let failures: u64 = 0u64
+    let delay_ms: u64 = 1_000u64
+    let attempts = if max_attempts == 0u64 { 150u64 } else { max_attempts }
+    for _ in 0u64..attempts {
+        std.time.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+        let next_delay = (delay_ms * 6u64) / 5u64
+        delay_ms = if next_delay > 10_000u64 { 10_000u64 } else { next_delay }
+        match poll_cursor_login_once(api_base, uuid, verifier) {
+            .Pending => {
+                failures = 0u64
+            },
+            .Tokens { access, refresh } => {
+                return (access, refresh)
+            },
+            .Error { detail, .. } => {
+                failures += 1u64
+                if failures >= 3u64 {
+                    fail .Transient { detail: "login poll failed after ${failures} consecutive errors ($detail)" }
+                }
+            },
+        }
+    }
+    fail .Transient { detail: "login timed out waiting for browser authorization" }
+}
+
+/// Best-effort attempt to open a URL in the user's default browser (`xdg-open` / `open`).
+pub fn try_open_browser(url: str) -> bool needs { std.sys.Process } {
+    let candidates: Vec<str> = ["xdg-open", "open"]
+    for prog in candidates {
+        let cmd = std.sys.command(prog)
+        cmd.args = [url.clone()]
+        cmd.stdout = std.sys.Stream.Null
+        cmd.stderr = std.sys.Stream.Null
+        cmd.timeout_ns = 3_000_000_000u64
+        let ok = try {
+            let _ = std.sys.Process.run(cmd)?
+            true
+        } catch { _ => false }
+        if ok { return true }
+    }
+    false
 }
 
 /// Exchange a raw `crsr_` or `grok_` API key for a short-lived JWT pair.
@@ -259,24 +710,56 @@ pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
     access
 }
 
-/// Mutable in-memory credential state for on-demand token resolution & renewal.
+/// Mutable in-memory credential state for on-demand token resolution, hot-reload & renewal.
 pub struct AuthState {
     pub api_base: str,
     pub auth_file: Option<str> = .None,
+    pub account: Option<str> = .None,
     pub credential: Option<StoredCredential> = .None,
     pub cached_access: Option<str> = .None,
+    pub loaded_source: str = "",
+    pub loaded_account: Option<str> = .None,
+    pub loaded_store_path: Option<str> = .None,
+    pub loaded_stat: Option<(i64, u64)> = .None,
 }
 
-pub fn AuthState.new(api_base: str, auth_file: Option<str>) -> AuthState {
-    AuthState { api_base: api_base.clone(), auth_file: auth_file.clone() }
+pub fn AuthState.new(api_base: str, auth_file: Option<str>, account: Option<str>) -> AuthState {
+    AuthState {
+        api_base: api_base.clone(),
+        auth_file: auth_file.clone(),
+        account: account.clone(),
+    }
 }
 
-/// Resolve a valid Bearer JWT, refreshing or exchanging on demand if expiring soon or forced.
+pub fn AuthState.apply_loaded(mut state: AuthState, move loaded: LoadedCredential) {
+    state.credential = .Some(loaded.cred)
+    state.cached_access = .None
+    state.loaded_source = loaded.source
+    state.loaded_account = loaded.account
+    state.loaded_store_path = loaded.store_path
+    state.loaded_stat = loaded.stat_sig
+}
+
+/// Resolve a valid Bearer JWT, hot-reloading if bloodgate's auth store changed on disk
+/// and refreshing/exchanging on demand if expiring soon or forced.
 pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
     fails { AuthError } {
+    let watch_path = match state.auth_file {
+        .Some(p) => p.clone(),
+        .None => bloodgate_auth_file_path(),
+    }
+    let cur_sig = file_stat_sig(watch_path)
+    if state.credential is .Some(_) && cur_sig != state.loaded_stat {
+        state.credential = .None
+        state.cached_access = .None
+        state.loaded_store_path = .None
+        state.loaded_account = .None
+        state.loaded_source = ""
+    }
     if state.credential is .None {
-        state.credential = .Some(load_stored_credential(state.auth_file)?)
+        let loaded = load_stored_credential_info(state.auth_file, state.account)?
+        state.apply_loaded(move loaded)
     }
     let now_ms = wall_epoch_ms()
     if !force_refresh {
@@ -325,8 +808,21 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
             }
             // Cursor IDE stores the renewed access token as both access and refresh.
             let exp = decode_jwt_expiry_ms(renewed) ?? 0u64
-            state.credential = .Some(.OAuth { access: renewed.clone(), refresh: renewed.clone(), expires_ms: exp })
+            let renewed_cred = StoredCredential.OAuth {
+                access: renewed.clone(),
+                refresh: renewed.clone(),
+                expires_ms: exp,
+            }
+            state.credential = .Some(renewed_cred.clone())
             state.cached_access = .Some(renewed.clone())
+            if state.loaded_store_path is .Some(sp) {
+                if state.loaded_account is .Some(acct_name) {
+                    let _ = try {
+                        let _ = save_account_credential(sp, acct_name, renewed_cred, false)?
+                        state.loaded_stat = file_stat_sig(sp)
+                    } catch { _ => () }
+                }
+            }
             renewed
         },
     }
@@ -349,4 +845,70 @@ test "decode jwt payload exp and sub" {
     assert decode_jwt_expiry_ms(jwt) == .Some(2_000_000_000_000u64)
     assert !is_token_expiring_soon(jwt, 1_999_000_000_000u64, 300_000u64)
     assert is_token_expiring_soon(jwt, 1_999_999_900_000u64, 300_000u64)
+}
+
+test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodgate-auth-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let store_path = std.path.join(std.path.join(tmp.path(), "bloodgate"), "auth.json")
+    let p1 = std.enc.base64_str(r#"{"sub":"auth0|user_one","exp":4000000000}"#, std.enc.Base64.UrlNoPad)
+    let jwt1 = "eyJhbGciOiJIUzI1NiJ9.${p1}.sig1"
+    let p2 = std.enc.base64_str(r#"{"sub":"auth0|user_two","exp":4000000000}"#, std.enc.Base64.UrlNoPad)
+    let jwt2 = "eyJhbGciOiJIUzI1NiJ9.${p2}.sig2"
+
+    let _ = save_account_credential(
+        store_path,
+        "work",
+        .OAuth { access: jwt1.clone(), refresh: jwt1.clone(), expires_ms: 4_000_000_000_000u64 },
+        true,
+    )?
+    let _ = save_account_credential(
+        store_path,
+        "personal",
+        .OAuth { access: jwt2.clone(), refresh: jwt2.clone(), expires_ms: 4_000_000_000_000u64 },
+        false,
+    )?
+
+    let loaded1 = load_stored_credential_info(.Some(store_path.clone()), .None)?
+    assert loaded1.account == .Some("work")
+    assert loaded1.cred == .OAuth { access: jwt1.clone(), refresh: jwt1.clone(), expires_ms: 4_000_000_000_000u64 }
+
+    let loaded_named = load_stored_credential_info(.Some(store_path.clone()), .Some("personal"))?
+    assert loaded_named.account == .Some("personal")
+
+    let _ = switch_active_account(store_path, "personal")?
+    let loaded2 = load_stored_credential_info(.Some(store_path.clone()), .None)?
+    assert loaded2.account == .Some("personal")
+
+    // Verify AuthState picks up store changes automatically when file stat changes.
+    let auth = AuthState.new(CURSOR_API_BASE, .Some(store_path.clone()), .None)
+    let tok1 = auth.resolve_token(false)?
+    assert tok1 == jwt2
+    let _ = switch_active_account(store_path, "work")?
+    // Force a size change by adding a third account so stat_sig is guaranteed distinct even within 1ns.
+    let _ = save_account_credential(store_path, "extra", .ApiKey { key: "crsr_extra" }, false)?
+    let tok2 = auth.resolve_token(false)?
+    assert tok2 == jwt1
+
+    let (removed, after) = remove_account_credential(store_path, .Some("work"))?
+    assert removed == "work"
+    assert !after.accounts.contains("work")
+    assert after.active == .Some("personal")
+    }
+    }
+}
+
+test "pkce login url and challenge generation" {
+    provide { std.sys.Host } {
+    let pkce = create_pkce_login("https://cursor.com")?
+    assert pkce.verifier.len() >= 40u64
+    assert pkce.challenge.len() >= 40u64
+    assert pkce.login_url.starts_with("https://cursor.com/loginDeepControl?challenge=")
+    assert pkce.login_url.contains("&uuid=${pkce.uuid}&mode=login&redirectTarget=cli")
+    let expected = std.enc.base64_str(std.crypto.sha256(pkce.verifier), std.enc.Base64.UrlNoPad)
+    assert pkce.challenge == expected
+    }
 }

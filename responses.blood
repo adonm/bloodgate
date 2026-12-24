@@ -253,7 +253,14 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
             let it = inp
             while try { it.next_elem()? } catch { _ => .None } is .Some(item) {
                 let item_type = try { item.opt_str("type")? ?? "" } catch { _ => "" }
+                if item_type == "reasoning" || item_type == "item_reference" {
+                    continue
+                }
                 if item_type == "function_call_output" {
+                    if !latest_user_text.is_empty() {
+                        history.push(HistoryEntry { role: "user", content: latest_user_text })
+                        latest_user_text = ""
+                    }
                     let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
                     let out_text: str = match try { item.opt_field("output")? } catch { _ => .None } {
                         .Some(oc) => parse_output_field(oc),
@@ -264,6 +271,10 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
                         history.push(HistoryEntry { role: "user", content: "[Tool result for ${cid}]\n${out_text}" })
                     }
                 } else if item_type == "custom_tool_call_output" {
+                    if !latest_user_text.is_empty() {
+                        history.push(HistoryEntry { role: "user", content: latest_user_text })
+                        latest_user_text = ""
+                    }
                     let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
                     let out_text: str = match try { item.opt_field("output")? } catch { _ => .None } {
                         .Some(oc) => parse_output_field(oc),
@@ -274,16 +285,24 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
                         history.push(HistoryEntry { role: "user", content: "[Tool result for ${cid}]\n${out_text}" })
                     }
                 } else if item_type == "function_call" {
+                    if !latest_user_text.is_empty() {
+                        history.push(HistoryEntry { role: "user", content: latest_user_text })
+                        latest_user_text = ""
+                    }
                     let name = try { item.opt_str("name")? ?? "" } catch { _ => "" }
                     let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
                     let args = try { item.opt_str("arguments")? ?? "{}" } catch { _ => "{}" }
                     history.push(HistoryEntry { role: "assistant", content: "[Tool call ${name} (${cid})]: ${args}" })
                 } else if item_type == "custom_tool_call" {
+                    if !latest_user_text.is_empty() {
+                        history.push(HistoryEntry { role: "user", content: latest_user_text })
+                        latest_user_text = ""
+                    }
                     let name = try { item.opt_str("name")? ?? "" } catch { _ => "" }
                     let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
                     let inp_s = try { item.opt_str("input")? ?? "" } catch { _ => "" }
                     history.push(HistoryEntry { role: "assistant", content: "[Custom tool call ${name} (${cid})]: ${inp_s}" })
-                } else {
+                } else if item_type.is_empty() || item_type == "message" {
                     // Message item (or shorthand `{ role, content }`)
                     let role = try { item.opt_str("role")? ?? "user" } catch { _ => "user" }
                     let tbuf = std.bytes.Bytes.new()
@@ -299,6 +318,10 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
                             instr_buf.push_str(content_str)
                         }
                     } else if role == "assistant" {
+                        if !latest_user_text.is_empty() {
+                            history.push(HistoryEntry { role: "user", content: latest_user_text })
+                            latest_user_text = ""
+                        }
                         if !content_str.is_empty() {
                             history.push(HistoryEntry { role: "assistant", content: content_str })
                         }
@@ -919,6 +942,31 @@ test "parse responses request with tools, images, function_call_output, reasonin
     assert req.latest_user_text == "Check this image"
     assert req.images.len() == 1u64
     assert req.images[0].mime_type == "image/png"
+}
+
+test "parse stateless full-history tool continuation flushes user prompt chronologically and ignores reasoning" {
+    let raw = r#"{
+      "model": "gemini-4-neon-1m",
+      "stream": true,
+      "store": false,
+      "input": [
+        { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Fix naming in models.blood" }] },
+        { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "thinking..." }] },
+        { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"models.blood\"}" },
+        { "type": "function_call_output", "call_id": "call_1", "output": "fn main() {}" },
+        { "type": "function_call", "call_id": "call_2", "name": "grep", "arguments": "{\"pattern\":\"foo\"}" },
+        { "type": "function_call_output", "call_id": "call_2", "output": "models.blood:10:foo" }
+      ]
+    }"#
+    let req = parse_responses_request(raw)?
+    assert req.latest_user_text == ""
+    assert req.tool_outputs.len() == 2u64
+    assert req.tool_outputs[0].call_id == "call_1"
+    assert req.tool_outputs[1].call_id == "call_2"
+    assert req.history.len() == 5u64
+    assert req.history[0].role == "user"
+    assert req.history[0].content == "Fix naming in models.blood"
+    assert req.history[4].content.contains("call_2")
 }
 
 test "stream builder produces ordered responses SSE events with usage" {

@@ -557,6 +557,121 @@ pub fn encode_usage_snapshot_json(s: CursorUsageSnapshot) -> str {
     try { out.to_str()? } catch { _ => "{}" }
 }
 
+priv fn format_fixed_1(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { 0.0 - v } else { v }
+    let tenths: u64 = (abs_v * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    let sign = if neg { "-" } else { "" }
+    "${sign}${whole}.${frac}"
+}
+
+priv fn format_fixed_2(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { 0.0 - v } else { v }
+    let cents: u64 = (abs_v * 100.0 + 0.5).to_u64()
+    let whole = cents / 100u64
+    let frac = cents % 100u64
+    let sign = if neg { "-" } else { "" }
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+priv fn format_compact_tokens(n: u64) -> str {
+    if n >= 1_000_000_000u64 {
+        let v = n.to_f64() / 1_000_000_000.0
+        return "${format_fixed_2(v)}B"
+    }
+    if n >= 1_000_000u64 {
+        let v = n.to_f64() / 1_000_000.0
+        return "${format_fixed_1(v)}M"
+    }
+    if n >= 1_000u64 {
+        let v = n.to_f64() / 1_000.0
+        return "${format_fixed_1(v)}K"
+    }
+    "${n}"
+}
+
+/// Format `CursorUsageSnapshot` as a concise human-readable CLI report.
+pub fn format_usage_snapshot_text(
+    s: CursorUsageSnapshot,
+    account: Option<str>,
+    source: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    match account {
+        .Some(a) => out.push_str("Account: $a ($source)\n"),
+        .None => if !source.is_empty() { out.push_str("Source:  $source\n") },
+    }
+    if s.plan is .Some(pl) {
+        out.push_str("Plan:    ${pl.name}")
+        if pl.price is .Some(pr) {
+            out.push_str(" ($pr)")
+        }
+        out.push_str(" [${s.period}]\n")
+    } else {
+        out.push_str("Period:  ${s.period}\n")
+    }
+    if s.lanes.is_empty() {
+        out.push_str("Usage:   (no allowance lanes reported)\n")
+    } else {
+        out.push_str("Usage:\n")
+        for i in 0..s.lanes.len() {
+            let l = s.lanes[i].clone()
+            out.push_str("  ${l.label}: ${format_fixed_1(l.used_percent)}%")
+            match (l.spent_usd, l.limit_usd) {
+                (.Some(sp), .Some(lim)) => {
+                    out.push_str(" ($")
+                    out.push_str(format_fixed_2(sp))
+                    out.push_str(" / $")
+                    out.push_str(format_fixed_2(lim))
+                    out.push_byte(')')
+                },
+                (.Some(sp), .None) => {
+                    out.push_str(" ($")
+                    out.push_str(format_fixed_2(sp))
+                    out.push_byte(')')
+                },
+                _ => (),
+            }
+            out.push_byte('\n')
+        }
+    }
+    if s.extra is .Some(ex) {
+        let kind = if ex.pooled { "Team extra" } else { "Extra" }
+        out.push_str("${kind}:   $")
+        out.push_str(format_fixed_2(ex.used_usd))
+        if ex.limit_usd is .Some(lim) {
+            out.push_str(" / $")
+            out.push_str(format_fixed_2(lim))
+        }
+        out.push_byte('\n')
+    }
+    if s.spend is .Some(sp) {
+        out.push_str("Spend (${sp.days}d):")
+        let has_usd: bool = false
+        if sp.cost_usd is .Some(cu) {
+            out.push_str(" $")
+            out.push_str(format_fixed_2(cu))
+            out.push_str(" cost")
+            has_usd = true
+        }
+        if sp.metered_usd is .Some(mu) {
+            if has_usd { out.push_str(",") }
+            out.push_str(" $")
+            out.push_str(format_fixed_2(mu))
+            out.push_str(" metered")
+        }
+        out.push_str(" (${sp.requests} requests, ${format_compact_tokens(sp.tokens)} tokens)\n")
+    }
+    if s.message is .Some(msg) {
+        out.push_str("Note:    $msg\n")
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
 test "normalize cursor usage snapshot and encode json" {
     let usage_raw = r#"{
         "enabled": true,
@@ -582,7 +697,12 @@ test "normalize cursor usage snapshot and encode json" {
     assert snap.lanes[0].id == "total"
     assert snap.plan is .Some(_)
     assert snap.extra is .Some(_)
-    let json = encode_usage_snapshot_json(snap)
+    let json = encode_usage_snapshot_json(snap.clone())
     assert json.contains("Pro usage active")
     assert json.contains("thirdParty")
+    let text = format_usage_snapshot_text(snap, .Some("default"), "~/.config/bloodgate/auth.json")
+    assert text.contains("Account: default")
+    assert text.contains("Plan:    Pro ($20/mo) [monthly]")
+    assert text.contains("Total: 25.0% ($12.50 / $50.00)")
+    assert text.contains("Extra:   $3.00 / $100.00")
 }

@@ -12,6 +12,7 @@ pub struct ProxyConfig {
     pub website_base: str = CURSOR_WEBSITE_BASE,
     pub agent_origin_override: Option<str> = .None,
     pub auth_file_override: Option<str> = .None,
+    pub account_override: Option<str> = .None,
     pub allow_insecure_local: bool = false,
     pub compress_runs: bool = true,
     pub held_run_ttl_ms: u64 = HELD_RUN_TTL_MS,
@@ -64,6 +65,16 @@ pub struct ConversationRecord {
     pub last_response_id: str = "",
     pub model_id: str = "",
     pub updated_ms: u64 = 0u64,
+    pub explicitly_stored: bool = false,
+    pub last_history_len: u64 = 0u64,
+    pub delivered_call_ids: Set<str>,
+}
+
+pub fn ConversationRecord.new(conversation_id: str) -> ConversationRecord {
+    ConversationRecord {
+        conversation_id: conversation_id.clone(),
+        delivered_call_ids: Set.new(),
+    }
 }
 
 pub struct ResponseRecord {
@@ -93,11 +104,12 @@ pub struct ProxyState {
 pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds) -> ProxyState {
     let api_base = config.api_base.clone()
     let auth_file = config.auth_file_override.clone()
+    let account = config.account_override.clone()
     let agent_origin = config.agent_origin_override.clone()
     ProxyState {
         config: config.clone(),
         device_ids: device_ids.clone(),
-        auth: AuthState.new(api_base, auth_file),
+        auth: AuthState.new(api_base, auth_file, account),
         agent_origin,
         catalog: ModelCatalog.new(),
         blobs: BlobStore.new(),
@@ -215,6 +227,30 @@ pub fn HeldRunPool.checkout_by_call_id(
     let found: Option<HeldRunEntry> = .None
     Vec.drain_with(move old) { move e =>
         if found is .None && e.pending_call_ids.contains(call_id) {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
+}
+
+/// Check out a held Run matching any submitted tool output (scans full-history outputs from newest to oldest).
+pub fn HeldRunPool.checkout_matching_outputs(
+    mut pool: HeldRunPool,
+    outputs: Vec<SubmittedToolOutput>,
+) -> Option<HeldRunEntry> {
+    if outputs.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && outputs_match_pending(e.pending_call_ids, outputs) {
             let prev = std.mem.replace(mut found, .Some(move e))
             match move prev {
                 .Some(p) => Vec.push_linear(mut kept, move p),
@@ -754,8 +790,10 @@ priv fn send_exec_result_frames(
 }
 
 priv fn find_output_for_call(outputs: Vec<SubmittedToolOutput>, call_id: str) -> str {
-    for i in 0..outputs.len() {
-        if outputs[i].call_id == call_id { return outputs[i].output.clone() }
+    let n = outputs.len()
+    for i in 0..n {
+        let idx = n - 1u64 - i
+        if outputs[idx].call_id == call_id { return outputs[idx].output.clone() }
     }
     ""
 }
@@ -920,7 +958,7 @@ pub fn run_live_cursor_worker(
             }
         }
 
-        let poll_ms: u64 = if is_holding { 100u64 } else if !pending_calls.is_empty() { 40u64 } else { 250u64 }
+        let poll_ms: u64 = if is_holding { 20u64 } else if !pending_calls.is_empty() { 40u64 } else { 250u64 }
         let ev = try { client.poll_event(poll_ms)? } catch {
             e => {
                 if !is_holding {
@@ -1008,7 +1046,7 @@ pub fn run_live_cursor_worker(
                         latest_checkpoint = bytes.clone()
                         if !read_only && !conv_id.is_empty() {
                             std.sync.Shared.with_mutex(state_shared) { mut st =>
-                                let rec = st.conversations.remove(conv_id) ?? ConversationRecord { conversation_id: conv_id.clone() }
+                                let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
                                 rec.checkpoint = bytes
                                 rec.updated_ms = wall_epoch_ms()
                                 st.conversations.insert(conv_id.clone(), move rec)
@@ -1096,13 +1134,28 @@ pub fn run_worker_loop(
     }
 }
 
-/// Check if every submitted tool output matches a call_id pending on `held_entry`.
+/// Check if any submitted tool output matches a call_id pending on `held_entry`
+/// (scanning from the end since full-history clients append newest outputs last).
 priv fn outputs_match_pending(pending_ids: Vec<str>, outputs: Vec<SubmittedToolOutput>) -> bool {
     if outputs.is_empty() || pending_ids.is_empty() { return false }
-    for i in 0..outputs.len() {
-        if pending_ids.contains(outputs[i].call_id) { return true }
+    let n = outputs.len()
+    for i in 0..n {
+        let idx = n - 1u64 - i
+        if pending_ids.contains(outputs[idx].call_id) { return true }
     }
     false
+}
+
+/// Check whether every submitted tool output in a full-history request was already
+/// delivered inside `crec`, so resuming `crec.checkpoint` won't drop unseen tool results.
+priv fn all_outputs_already_delivered(
+    delivered: Set<str>,
+    outputs: Vec<SubmittedToolOutput>,
+) -> bool {
+    for i in 0..outputs.len() {
+        if !delivered.contains(outputs[i].call_id) { return false }
+    }
+    true
 }
 
 /// Execute one OpenAI Responses API turn (either continuing a held live Cursor Run or opening a fresh
@@ -1117,13 +1170,30 @@ pub fn execute_responses_turn(
     let created_s: u64 = now_ms / 1_000u64
     let response_id = "resp_${new_uuid_v4()}"
 
-    // Reap expired held Runs opportunistically.
-    let ttl_ms = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.held_run_ttl_ms }
+    // Reap expired held Runs opportunistically and detect read-only side-queries (`/btw`)
+    // against an existing `store: true` sticky conversation. Stateless clients such as OpenCode's
+    // `openai-compatible/responses` send `store: false` on every request, so they must still
+    // hold live Cursor Runs and maintain checkpoints & KV blobs.
+    let (ttl_ms, existing_explicitly_stored) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let exp_stored: bool = false
+        if req.prompt_cache_key is .Some(pck) {
+            if !pck.is_empty() {
+                if st.cache_key_to_conv.lookup(pck) is .Some(ecid) {
+                    if st.conversations.lookup(ecid) is .Some(crec) {
+                        exp_stored = crec.explicitly_stored
+                    }
+                }
+            }
+        }
+        (st.config.held_run_ttl_ms, exp_stored)
+    }
     let _ = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.reap_expired(now_ms, ttl_ms) }
 
-    // 1. Check if this request continues a live Held Run (matching previous_response_id or call_id).
-    let read_only = !req.store
-    let continued_entry: Option<HeldRunEntry> = if !read_only && !req.tool_outputs.is_empty() {
+    let read_only = !req.store && existing_explicitly_stored && req.tools.is_empty() && req.tool_outputs.is_empty()
+
+    // 1. Check if this request continues a live Held Run (matching previous_response_id or any submitted call_id).
+    // Only continue a held Run when the client did not append a fresh user message after tool outputs.
+    let continued_entry: Option<HeldRunEntry> = if !read_only && req.latest_user_text.is_empty() && !req.tool_outputs.is_empty() {
         if req.previous_response_id is .Some(prev_id) {
             let candidate = std.sync.Shared.with_mutex(handles.held) { mut pool =>
                 pool.checkout_by_response(prev_id)
@@ -1141,9 +1211,8 @@ pub fn execute_responses_turn(
                 .None => .None,
             }
         } else {
-            let first_cid = req.tool_outputs[0].call_id.clone()
             std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                pool.checkout_by_call_id(first_cid)
+                pool.checkout_matching_outputs(req.tool_outputs)
             }
         }
     } else {
@@ -1153,6 +1222,8 @@ pub fn execute_responses_turn(
     // 2. If continuing a live Held Run, send `.Continue` over its Channel and stream!
     let active_entry: HeldRunEntry = match continued_entry {
         .Some(entry) => {
+            let delivered_ids = entry.pending_call_ids.clone()
+            let cont_conv_id = entry.conversation_id.clone()
             let send_res = entry.cmd_tx.try_send(.Continue {
                 response_id: response_id.clone(),
                 outputs: req.tool_outputs.clone(),
@@ -1167,6 +1238,14 @@ pub fn execute_responses_turn(
                     message: "Held Cursor Run closed before tool output arrived; retry to re-seed",
                 })
             }
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                let rec = st.conversations.remove(cont_conv_id) ?? ConversationRecord.new(cont_conv_id.clone())
+                for i in 0..delivered_ids.len() {
+                    let _ = rec.delivered_call_ids.insert(delivered_ids[i].clone())
+                }
+                rec.updated_ms = now_ms
+                st.conversations.insert(cont_conv_id, move rec)
+            }
             move entry
         },
         .None => {
@@ -1177,16 +1256,17 @@ pub fn execute_responses_turn(
             let sel = resolve_model_selection(models, req.model, req.reasoning_effort)
 
             // Resolve sticky conversation_id and optional checkpoint snapshot.
-            let (conv_id, checkpoint, should_abort_conv, ids, compress, allow_local) =
+            let (conv_id, checkpoint, abort_conv_id, ids, compress, allow_local) =
                 std.sync.Shared.with_mutex(handles.state) { mut st =>
                     let cid: str = ""
                     let cp: Vec<u8> = []
-                    let abort_old: bool = false
+                    let abort_cid: Option<str> = .None
 
                     // Case A: previous_response_id points to a known response snapshot -> resume its checkpoint (or branch cleanly).
                     if req.previous_response_id is .Some(prev_id) {
                         if st.responses.lookup(prev_id) is .Some(prev_rec) {
-                            cid = prev_rec.conversation_id.clone()
+                            let prev_cid = prev_rec.conversation_id.clone()
+                            cid = prev_cid.clone()
                             // Only reuse checkpoint if we are continuing sequentially without unapplied tool outputs that require history rebuild.
                             if req.tool_outputs.is_empty() && !prev_rec.checkpoint.is_empty() {
                                 cp = prev_rec.checkpoint.clone()
@@ -1195,7 +1275,7 @@ pub fn execute_responses_turn(
                                 cid = new_uuid_v4()
                                 cp = []
                             }
-                            if !read_only { abort_old = true }
+                            if !read_only { abort_cid = .Some(prev_cid) }
                         }
                     }
 
@@ -1204,13 +1284,27 @@ pub fn execute_responses_turn(
                         if req.prompt_cache_key is .Some(pck) {
                             if !pck.is_empty() {
                                 if st.cache_key_to_conv.lookup(pck) is .Some(existing_cid) {
-                                    cid = existing_cid
-                                    if st.conversations.lookup(cid) is .Some(crec) {
-                                        if req.tool_outputs.is_empty() {
+                                    let can_resume: bool = false
+                                    if st.conversations.lookup(existing_cid) is .Some(crec) {
+                                        if !crec.checkpoint.is_empty()
+                                            && !req.latest_user_text.is_empty()
+                                            && req.history.len() >= crec.last_history_len
+                                            && all_outputs_already_delivered(crec.delivered_call_ids, req.tool_outputs) {
+                                            cid = existing_cid.clone()
                                             cp = crec.checkpoint.clone()
+                                            can_resume = true
                                         }
                                     }
-                                    if !read_only { abort_old = true }
+                                    if !can_resume {
+                                        // Re-seeding from full history (e.g. compaction, daemon restart, or expired held Run):
+                                        // mint a fresh conversation_id so Cursor doesn't collide with prior state.
+                                        cid = new_uuid_v4()
+                                        cp = []
+                                        if !read_only {
+                                            st.cache_key_to_conv.insert(pck.clone(), cid.clone())
+                                        }
+                                    }
+                                    if !read_only { abort_cid = .Some(existing_cid) }
                                 } else {
                                     cid = new_uuid_v4()
                                     if !read_only {
@@ -1224,26 +1318,26 @@ pub fn execute_responses_turn(
                     if cid.is_empty() {
                         cid = new_uuid_v4()
                     }
-                    if !read_only && !st.conversations.contains(cid) {
-                        st.conversations.insert(cid.clone(), ConversationRecord {
-                            conversation_id: cid.clone(),
-                            model_id: sel.wire_model_id.clone(),
-                            updated_ms: now_ms,
-                        })
+                    if !read_only {
+                        let rec = st.conversations.remove(cid) ?? ConversationRecord.new(cid.clone())
+                        rec.model_id = sel.wire_model_id.clone()
+                        rec.updated_ms = now_ms
+                        if req.store { rec.explicitly_stored = true }
+                        st.conversations.insert(cid.clone(), move rec)
                     }
                     (
                         cid,
                         cp,
-                        abort_old,
+                        abort_cid,
                         st.device_ids.clone(),
                         st.config.compress_runs,
                         st.config.allow_insecure_local,
                     )
                 }
 
-            if should_abort_conv {
+            if abort_conv_id is .Some(old_cid) {
                 let _ = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                    pool.abort_conversation(conv_id, "superseded by new turn")
+                    pool.abort_conversation(old_cid, "superseded by new turn")
                 }
             }
 
@@ -1471,9 +1565,14 @@ pub fn execute_responses_turn(
                 if !read_only {
                     let finish_ms = wall_epoch_ms()
                     std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        let rec = st.conversations.remove(conv_id) ?? ConversationRecord { conversation_id: conv_id.clone() }
+                        let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
                         if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
                         rec.last_response_id = response_id.clone()
+                        rec.last_history_len = req.history.len()
+                        if req.store { rec.explicitly_stored = true }
+                        for i in 0..req.tool_outputs.len() {
+                            let _ = rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone())
+                        }
                         rec.updated_ms = finish_ms
                         st.conversations.insert(conv_id.clone(), move rec)
                         st.responses.insert(response_id.clone(), ResponseRecord {

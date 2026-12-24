@@ -1,14 +1,31 @@
 namespace bloodgate
 
+@derive(Eq, Show)
+pub enum CliAction {
+    Serve,
+    Spike,
+    Help,
+    Version,
+    Login { account: str, api_key: Option<str>, open_browser: bool },
+    Logout { account: Option<str> },
+    AuthStatus { json: bool },
+    AuthUse { account: str },
+    Usage { json: bool },
+    SkillInstall { dir: Option<str> },
+    CliError { message: str },
+}
+
 /// Day-1 live spike: verify credential loading, unary Connect-RPC (`AvailableModels`,
 /// `GetServerConfig`), and full-duplex bidirectional HTTP/2 (`H2Socket` + TLS 1.3 ALPN `h2`)
 /// against live `api2.cursor.sh` and `agentn.*.cursor.sh`.
 pub fn run_live_spike(config: ProxyConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
     let ids = derive_device_ids()
-    let auth = AuthState.new(config.api_base.clone(), config.auth_file_override.clone())
-    let preload: Option<StoredCredential> = try { .Some(load_stored_credential(config.auth_file_override)?) } catch { _ => .None }
-    if preload is .Some(cred) { auth.credential = .Some(cred) }
+    let auth = AuthState.new(config.api_base.clone(), config.auth_file_override.clone(), config.account_override.clone())
+    let preload: Option<LoadedCredential> = try {
+        .Some(load_stored_credential_info(config.auth_file_override, config.account_override)?)
+    } catch { _ => .None }
+    if preload is .Some(loaded) { auth.apply_loaded(move loaded) }
     let token = try { auth.resolve_token(false)? } catch {
         e => {
             std.sys.Stdio.eprintln("spike: auth failed: ${std.text.show(e)}")
@@ -128,30 +145,370 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
     if got_turn_end { 0u8 } else { 1u8 }
 }
 
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of())? } catch { _ => () }
+}
+
+priv fn write_stdout_raw(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())? } catch { _ => () }
+}
+
+priv fn target_store_path(cfg: ProxyConfig) -> str needs { std.sys.Env } {
+    match cfg.auth_file_override {
+        .Some(p) => p.clone(),
+        .None => bloodgate_auth_file_path(),
+    }
+}
+
+priv fn read_stdin_trimmed() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+    }
+    let text = try { buf.to_str()? } catch { _ => "" }
+    text.trim()
+}
+
+priv fn run_cli_login(
+    cfg: ProxyConfig,
+    account: str,
+    api_key_opt: Option<str>,
+    open_browser: bool,
+) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    if !is_valid_account_name(account) {
+        std.sys.Stdio.eprintln("bloodgate: invalid account name '$account' (use letters, digits, '.', '_', '-', '@')")
+        return 1u8
+    }
+    let store_path = target_store_path(cfg)
+
+    if api_key_opt is .Some(raw_key) {
+        let key = if raw_key == "-" { read_stdin_trimmed() } else { raw_key.trim() }
+        if key.is_empty() {
+            std.sys.Stdio.eprintln("bloodgate: empty API key")
+            return 1u8
+        }
+        let cred: StoredCredential = if is_exchangeable_api_key(key) {
+            std.sys.Stdio.eprintln("Verifying Cursor API key...")
+            let (access, _refresh) = try { exchange_api_key(key, cfg.api_base)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bloodgate: API key login failed: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
+            if decode_jwt_sub(access) is .Some(sub) {
+                std.sys.Stdio.eprintln("Verified account subject: $sub")
+            }
+            StoredCredential.ApiKey { key }
+        } else {
+            StoredCredential.AccessToken { access: key }
+        }
+        let _ = try { save_account_credential(store_path, account, cred, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodgate: failed to save credentials: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        write_stdout_line("Saved account '$account' (active) to $store_path")
+        write_stdout_line("Next: run 'bloodgate usage' to verify allowance, or 'bloodgate' to start the gateway.")
+        return 0u8
+    }
+
+    let pkce = try { create_pkce_login(cfg.website_base)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to start login: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("Open this URL in your browser to sign in to Cursor (account: $account):")
+    std.sys.Stdio.eprintln("  ${pkce.login_url}")
+    if open_browser {
+        let opened = try_open_browser(pkce.login_url)
+        if opened {
+            std.sys.Stdio.eprintln("Opened browser automatically. Waiting for authorization...")
+        } else {
+            std.sys.Stdio.eprintln("Waiting for browser authorization...")
+        }
+    } else {
+        std.sys.Stdio.eprintln("Waiting for browser authorization...")
+    }
+
+    let (access, refresh) = try { poll_cursor_login(cfg.api_base, pkce.uuid, pkce.verifier, 150u64)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: login failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let exp = decode_jwt_expiry_ms(access) ?? 0u64
+    let sub_opt = decode_jwt_sub(access)
+    let cred = StoredCredential.OAuth { access, refresh, expires_ms: exp }
+    let _ = try { save_account_credential(store_path, account, cred, true)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to save credentials: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    match sub_opt {
+        .Some(sub) => write_stdout_line("Logged in as $sub -> saved account '$account' (active) in $store_path"),
+        .None => write_stdout_line("Logged in -> saved account '$account' (active) in $store_path"),
+    }
+    write_stdout_line("Next: run 'bloodgate usage' to verify allowance, or 'bloodgate' to start the gateway.")
+    0u8
+}
+
+priv fn cred_kind_label(cred: StoredCredential) -> str {
+    match cred {
+        .OAuth { .. } => "oauth",
+        .ApiKey { .. } => "api_key",
+        .AccessToken { .. } => "access_token",
+    }
+}
+
+priv fn cred_sub_opt(cred: StoredCredential) -> Option<str> {
+    match cred {
+        .OAuth { access, .. } => decode_jwt_sub(access),
+        .AccessToken { access } => decode_jwt_sub(access),
+        .ApiKey { .. } => .None,
+    }
+}
+
+priv fn cred_status_label(cred: StoredCredential, now_ms: u64) -> str {
+    match cred {
+        .OAuth { access, refresh, .. } => {
+            if !access.is_empty() && !is_token_expiring_soon(access, now_ms, 0u64) {
+                "valid"
+            } else if !refresh.is_empty() {
+                "renewable"
+            } else {
+                "expired"
+            }
+        },
+        .ApiKey { .. } => "api_key",
+        .AccessToken { access } => {
+            if is_token_expiring_soon(access, now_ms, 0u64) { "expired" } else { "valid" }
+        },
+    }
+}
+
+priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let store_path = target_store_path(cfg)
+    let store = load_bloodgate_auth_store(store_path)
+    let now_ms = wall_epoch_ms()
+    let resolved: Option<LoadedCredential> = try {
+        .Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?)
+    } catch { _ => .None }
+
+    if json_out {
+        let out = std.bytes.Bytes.new()
+        out.push_str(r#"{"storePath":"#)
+        std.json.push_str(mut out, store_path)
+        if store.active is .Some(a) {
+            out.push_str(r#","activeAccount":"#)
+            std.json.push_str(mut out, a)
+        } else {
+            out.push_str(r#","activeAccount":null"#)
+        }
+        match resolved {
+            .Some(r) => {
+                out.push_str(r#","resolved":{"source":"#)
+                std.json.push_str(mut out, r.source)
+                if r.account is .Some(ra) {
+                    out.push_str(r#","account":"#)
+                    std.json.push_str(mut out, ra)
+                }
+                out.push_str(r#","type":"#)
+                std.json.push_str(mut out, cred_kind_label(r.cred.clone()))
+                if cred_sub_opt(r.cred.clone()) is .Some(sub) {
+                    out.push_str(r#","sub":"#)
+                    std.json.push_str(mut out, sub)
+                }
+                out.push_str(r#","status":"#)
+                std.json.push_str(mut out, cred_status_label(r.cred, now_ms))
+                out.push_str(r#"}"#)
+            },
+            .None => out.push_str(r#","resolved":null"#),
+        }
+        out.push_str(r#","accounts":["#)
+        let keys = store.accounts.keys_view()
+        for i in 0..keys.len {
+            let name = keys[i]
+            let .Some(cred) = store.accounts.lookup(name) else { continue }
+            if i > 0u64 { out.push_byte(',') }
+            let is_act = match store.active { .Some(a) => a == name, .None => false }
+            out.push_str(r#"{"name":"#)
+            std.json.push_str(mut out, name)
+            out.push_str(r#","active":"#)
+            out.push_str(if is_act { "true" } else { "false" })
+            out.push_str(r#","type":"#)
+            std.json.push_str(mut out, cred_kind_label(cred.clone()))
+            if cred_sub_opt(cred.clone()) is .Some(sub) {
+                out.push_str(r#","sub":"#)
+                std.json.push_str(mut out, sub)
+            }
+            out.push_str(r#","status":"#)
+            std.json.push_str(mut out, cred_status_label(cred, now_ms))
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        let compact = try { out.to_str()? } catch { _ => "{}" }
+        let pretty = try { std.json.format_pretty(compact)? } catch { _ => compact }
+        write_stdout_line(pretty)
+        return 0u8
+    }
+
+    write_stdout_line("Store:  $store_path")
+    match resolved {
+        .Some(r) => {
+            let acct_desc = match r.account {
+                .Some(a) => "$a ",
+                .None => "",
+            }
+            let sub_desc = match cred_sub_opt(r.cred.clone()) {
+                .Some(s) => " [$s]",
+                .None => "",
+            }
+            write_stdout_line("Active: ${acct_desc}(${cred_kind_label(r.cred.clone())}, ${cred_status_label(r.cred, now_ms)})${sub_desc}")
+            write_stdout_line("Source: ${r.source}")
+        },
+        .None => {
+            write_stdout_line("Active: none (run 'bloodgate login' to sign in)")
+        },
+    }
+    let keys = store.accounts.keys_view()
+    if keys.len == 0u64 {
+        write_stdout_line("Saved accounts: none")
+    } else {
+        write_stdout_line("Saved accounts:")
+        for i in 0..keys.len {
+            let name = keys[i]
+            let .Some(cred) = store.accounts.lookup(name) else { continue }
+            let mark = match store.active {
+                .Some(a) => if a == name { "*" } else { " " },
+                .None => " ",
+            }
+            let sub_desc = match cred_sub_opt(cred.clone()) {
+                .Some(s) => "  $s",
+                .None => "",
+            }
+            write_stdout_line("  $mark $name  (${cred_kind_label(cred.clone())}, ${cred_status_label(cred, now_ms)})${sub_desc}")
+        }
+    }
+    0u8
+}
+
+priv fn run_cli_auth_use(cfg: ProxyConfig, account: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let store_path = target_store_path(cfg)
+    let _ = try { switch_active_account(store_path, account)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    write_stdout_line("Active account switched to '$account' in $store_path")
+    write_stdout_line("(Any running bloodgate daemon will pick this up automatically on the next request.)")
+    0u8
+}
+
+priv fn run_cli_logout(cfg: ProxyConfig, account: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let store_path = target_store_path(cfg)
+    let (removed, after) = try { remove_account_credential(store_path, account)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    write_stdout_line("Removed account '$removed' from $store_path")
+    match after.active {
+        .Some(next_act) => write_stdout_line("Active account is now '$next_act'."),
+        .None => write_stdout_line("No saved accounts remaining in $store_path."),
+    }
+    0u8
+}
+
+priv fn run_cli_usage(cfg: ProxyConfig, json_out: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, http.Client } {
+    let ids = derive_device_ids()
+    let auth = AuthState.new(cfg.api_base.clone(), cfg.auth_file_override.clone(), cfg.account_override.clone())
+    let token = try { auth.resolve_token(false)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: auth failed: ${std.text.show(e)}")
+            std.sys.Stdio.eprintln("Hint: run 'bloodgate login' to sign in.")
+            return 1u8
+        },
+    }
+    let snap = try { fetch_cursor_usage(cfg.api_base, cfg.website_base, token, ids)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to fetch usage: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    if json_out {
+        let raw = encode_usage_snapshot_json(snap)
+        let pretty = try { std.json.format_pretty(raw)? } catch { _ => raw }
+        write_stdout_line(pretty)
+    } else {
+        write_stdout_raw(format_usage_snapshot_text(snap, auth.loaded_account, auth.loaded_source))
+    }
+    0u8
+}
+
+priv fn run_cli_skill_install(dir_override: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let written = try { install_bloodgate_skill(dir_override)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to install skill: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    write_stdout_line("Installed bloodgate agent skill to $written")
+    0u8
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("""
-bloodgate — Local multi-backend OpenAI Responses API gateway written in Blood
+bloodgate — Standalone local multi-backend OpenAI Responses API gateway
 
 Active backends: cursor (Connect-RPC / HTTP/2)
 
-Usage:
-  bloodgate [OPTIONS]
+Quick start:
+  bloodgate login                      Sign in to Cursor (saves to ~/.config/bloodgate/auth.json)
+  bloodgate usage                      Check plan allowance and 7-day spend
+  bloodgate                            Start gateway on http://127.0.0.1:8787
+
+Commands:
+  bloodgate [serve] [OPTIONS]          Start the local gateway server
+  bloodgate login [OPTIONS]            Browser OAuth login (or --api-key <KEY|->)
+  bloodgate logout [<NAME>]            Remove a saved account (default: active)
+  bloodgate auth status [--json]       Show active credential & saved accounts
+  bloodgate auth use <NAME>            Switch active saved account (hot-reloads daemon)
+  bloodgate auth login [OPTIONS]       Alias for 'bloodgate login'
+  bloodgate auth logout [<NAME>]       Alias for 'bloodgate logout'
+  bloodgate usage [--json]             Fetch live Cursor allowance & 7-day spend
+  bloodgate skill install [--dir DIR]  Install the bloodgate agent skill (SKILL.md)
 
 Options:
   --host <ADDR>        Bind host (default: 127.0.0.1, or BLOODGATE_HOST)
   --port <PORT>        Bind port (default: 8787, or BLOODGATE_PORT)
+  --account <NAME>     Named account in ~/.config/bloodgate/auth.json (or BLOODGATE_ACCOUNT)
+  --auth-file <PATH>   Override credential store path (or BLOODGATE_AUTH_FILE)
+  --api-key <KEY|->    API key for 'login' ('-' reads from stdin)
+  --no-open            Print login URL without opening a browser
+  --json               JSON output for 'usage' and 'auth status'
   --api-base <URL>     Cursor API base URL (default: https://api2.cursor.sh)
   --agent-url <URL>    Override Cursor agent Run URL (default: via GetServerConfig)
-  --auth-file <PATH>   Override auth.json path
   --no-gzip            Disable gzip compression on Run frames
   --spike              Run the live Connect-RPC / HTTP/2 smoke test and exit
   -V, --version        Show version and exit
   -h, --help           Show this help
 
-Endpoints:
+Endpoints (when serving):
   GET  /health         Health check + active backends list
-  GET  /v1/models      Standard OpenAI / OpenRouter model catalog (with context/fast tiers & reasoning.supported_efforts)
-  GET  /v1/model/info  Standard LiteLLM model metadata catalog
+  GET  /v1/models      OpenAI / OpenRouter model catalog
+  GET  /v1/model/info  LiteLLM model metadata catalog
   POST /v1/responses   OpenAI Responses API (SSE streaming + JSON)
   GET  /v1/responses   Responses WebSocket channel (OpenAI-Beta: responses_websockets=2026-02-06)
   GET  /usage          Cursor allowance and 7-day spend snapshot
@@ -160,7 +517,7 @@ Note: Blood pkg/tls is pre-alpha and unaudited. Bind on 127.0.0.1 only.
 """)
 }
 
-pub fn parse_cli_config(args: Vec<str>) -> (ProxyConfig, bool, bool, bool) needs { std.sys.Env } {
+pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env } {
     let cfg = ProxyConfig {}
     let env_host = std.sys.Env.var("BLOODGATE_HOST") ?? (std.sys.Env.var("CURSOR_PROXY_HOST") ?? "")
     if !env_host.trim().is_empty() { cfg.host = env_host.trim() }
@@ -172,9 +529,20 @@ pub fn parse_cli_config(args: Vec<str>) -> (ProxyConfig, bool, bool, bool) needs
     if std.sys.Env.var("CURSOR_API_BASE") is .Some(b) {
         if !b.trim().is_empty() { cfg.api_base = b.trim() }
     }
+    if std.sys.Env.var("BLOODGATE_ACCOUNT") is .Some(a) {
+        if !a.trim().is_empty() { cfg.account_override = .Some(a.trim()) }
+    }
+
+    let pos: Vec<str> = []
     let spike: bool = false
     let show_help: bool = false
     let show_version: bool = false
+    let json_out: bool = false
+    let open_browser: bool = true
+    let api_key_opt: Option<str> = .None
+    let skill_dir_opt: Option<str> = .None
+    let account_flag: Option<str> = .None
+
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -184,6 +552,10 @@ pub fn parse_cli_config(args: Vec<str>) -> (ProxyConfig, bool, bool, bool) needs
             show_version = true
         } else if a == "--spike" {
             spike = true
+        } else if a == "--json" {
+            json_out = true
+        } else if a == "--no-open" {
+            open_browser = false
         } else if a == "--no-gzip" {
             cfg.compress_runs = false
         } else if a == "--allow-insecure-local" {
@@ -204,38 +576,162 @@ pub fn parse_cli_config(args: Vec<str>) -> (ProxyConfig, bool, bool, bool) needs
         } else if a == "--auth-file" && (i + 1u64) < args.len() {
             i += 1u64
             cfg.auth_file_override = .Some(args[i].clone())
+        } else if (a == "--account" || a == "-a") && (i + 1u64) < args.len() {
+            i += 1u64
+            account_flag = .Some(args[i].clone())
+            cfg.account_override = .Some(args[i].clone())
+        } else if a == "--api-key" && (i + 1u64) < args.len() {
+            i += 1u64
+            api_key_opt = .Some(args[i].clone())
+        } else if a == "--dir" && (i + 1u64) < args.len() {
+            i += 1u64
+            skill_dir_opt = .Some(args[i].clone())
+        } else if a.starts_with("-") {
+            return (cfg, .CliError { message: "unknown option '$a' (run 'bloodgate --help')" })
+        } else {
+            pos.push(a.clone())
         }
         i += 1u64
     }
-    (cfg, spike, show_help, show_version)
+
+    if show_version { return (cfg, .Version) }
+    if show_help { return (cfg, .Help) }
+    if spike { return (cfg, .Spike) }
+    if pos.is_empty() { return (cfg, .Serve) }
+
+    let cmd = pos[0]
+    if cmd == "serve" {
+        return (cfg, .Serve)
+    }
+    if cmd == "help" {
+        return (cfg, .Help)
+    }
+    if cmd == "usage" {
+        return (cfg, .Usage { json: json_out })
+    }
+    if cmd == "login" {
+        let acct = match account_flag {
+            .Some(n) => n,
+            .None => if pos.len() >= 2u64 { pos[1].clone() } else { "default" },
+        }
+        return (cfg, .Login { account: acct, api_key: api_key_opt, open_browser })
+    }
+    if cmd == "logout" {
+        let acct: Option<str> = match account_flag {
+            .Some(n) => .Some(n),
+            .None => if pos.len() >= 2u64 { .Some(pos[1].clone()) } else { .None },
+        }
+        return (cfg, .Logout { account: acct })
+    }
+    if cmd == "auth" {
+        if pos.len() < 2u64 {
+            return (cfg, .AuthStatus { json: json_out })
+        }
+        let sub = pos[1]
+        if sub == "status" || sub == "list" || sub == "ls" {
+            return (cfg, .AuthStatus { json: json_out })
+        }
+        if sub == "login" {
+            let acct = match account_flag {
+                .Some(n) => n,
+                .None => if pos.len() >= 3u64 { pos[2].clone() } else { "default" },
+            }
+            return (cfg, .Login { account: acct, api_key: api_key_opt, open_browser })
+        }
+        if sub == "logout" || sub == "rm" || sub == "remove" {
+            let acct: Option<str> = match account_flag {
+                .Some(n) => .Some(n),
+                .None => if pos.len() >= 3u64 { .Some(pos[2].clone()) } else { .None },
+            }
+            return (cfg, .Logout { account: acct })
+        }
+        if sub == "use" || sub == "switch" {
+            let acct = match account_flag {
+                .Some(n) => n,
+                .None => if pos.len() >= 3u64 { pos[2].clone() } else { "" },
+            }
+            if acct.is_empty() {
+                return (cfg, .CliError { message: "usage: bloodgate auth use <account-name>" })
+            }
+            return (cfg, .AuthUse { account: acct })
+        }
+        return (cfg, .CliError { message: "unknown auth subcommand '$sub' (expected: login, status, use, logout)" })
+    }
+    if cmd == "skill" {
+        if pos.len() >= 2u64 && pos[1] == "install" {
+            return (cfg, .SkillInstall { dir: skill_dir_opt })
+        }
+        return (cfg, .CliError { message: "usage: bloodgate skill install [--dir <path>]" })
+    }
+
+    (cfg, .CliError { message: "unknown command '$cmd' (run 'bloodgate --help')" })
 }
 
 pub fn main() -> u8 {
     provide { http.Client.Host } {
         let args = std.os.args()
-        let (cfg, spike, show_help, show_version) = parse_cli_config(args)
-        if show_version {
-            let _ = try { std.sys.Stdio.write_out("bloodgate 0.1.0\n")? } catch { _ => () }
-            return 0u8
-        }
-        if show_help {
-            print_usage()
-            return 0u8
-        }
-        if spike {
-            return run_live_spike(cfg)
-        }
-        let listener = try { bind_proxy_listener(cfg.host, cfg.port)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("bloodgate: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
-                return 1u8
+        let (cfg, action) = parse_cli(args)
+        match action {
+            .Version => {
+                write_stdout_line("bloodgate 0.1.0")
+                0u8
+            },
+            .Help => {
+                print_usage()
+                0u8
+            },
+            .CliError { message } => {
+                std.sys.Stdio.eprintln("bloodgate: $message")
+                2u8
+            },
+            .Spike => run_live_spike(cfg),
+            .Login { account, api_key, open_browser } => run_cli_login(cfg, account, api_key, open_browser),
+            .Logout { account } => run_cli_logout(cfg, account),
+            .AuthStatus { json } => run_cli_auth_status(cfg, json),
+            .AuthUse { account } => run_cli_auth_use(cfg, account),
+            .Usage { json } => run_cli_usage(cfg, json),
+            .SkillInstall { dir } => run_cli_skill_install(dir),
+            .Serve => {
+                let listener = try { bind_proxy_listener(cfg.host, cfg.port)? } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bloodgate: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
+                std.sys.Stdio.eprintln("bloodgate listening on http://${cfg.host}:${actual_port} (ws://${cfg.host}:${actual_port}/v1/responses)")
+                let stop = std.sync.Shared.new_atomic<bool>(false)
+                run_proxy_server_on_listener(move listener, cfg, stop)
+                std.sync.Shared.release_atomic(move stop)
+                0u8
             },
         }
-        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
-        std.sys.Stdio.eprintln("bloodgate listening on http://${cfg.host}:${actual_port} (ws://${cfg.host}:${actual_port}/v1/responses)")
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        run_proxy_server_on_listener(move listener, cfg, stop)
-        std.sync.Shared.release_atomic(move stop)
-        0u8
+    }
+}
+
+test "parse cli subcommands for auth, usage, skill, and serve" {
+    provide { std.sys.Host } {
+    let (_, a1) = parse_cli([])
+    assert a1 == .Serve
+
+    let (c2, a2) = parse_cli(["login", "--account", "florian", "--no-open"])
+    assert a2 == .Login { account: "florian", api_key: .None, open_browser: false }
+    assert c2.account_override == .Some("florian")
+
+    let (_, a3) = parse_cli(["auth", "use", "work"])
+    assert a3 == .AuthUse { account: "work" }
+
+    let (_, a4) = parse_cli(["auth", "status", "--json"])
+    assert a4 == .AuthStatus { json: true }
+
+    let (c5, a5) = parse_cli(["usage", "--json", "--account", "florian"])
+    assert a5 == .Usage { json: true }
+    assert c5.account_override == .Some("florian")
+
+    let (_, a6) = parse_cli(["skill", "install", "--dir", "/tmp/skills"])
+    assert a6 == .SkillInstall { dir: .Some("/tmp/skills") }
+
+    let (_, a7) = parse_cli(["logout", "work"])
+    assert a7 == .Logout { account: .Some("work") }
     }
 }

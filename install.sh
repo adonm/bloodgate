@@ -8,12 +8,16 @@
 # Environment variables:
 #   BLOODGATE_VERSION      Release tag to install (default: latest)
 #   BLOODGATE_INSTALL_DIR  Destination bin directory (default: $HOME/.local/bin)
+#   BLOODGATE_SKILL_DIR    Destination skills directory (default: ${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills)
+#   BLOODGATE_NO_SKILL     Set to 1 to skip installing the agent skill
 #   BLOODGATE_REPO         GitHub repository (default: adonm/bloodgate)
 set -eu
 
 REPO="${BLOODGATE_REPO:-adonm/bloodgate}"
 VERSION="${BLOODGATE_VERSION:-latest}"
 INSTALL_DIR="${BLOODGATE_INSTALL_DIR:-${HOME}/.local/bin}"
+SKILL_DIR="${BLOODGATE_SKILL_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/opencode/skills}"
+NO_SKILL="${BLOODGATE_NO_SKILL:-0}"
 
 say() { printf '%s\n' "$*"; }
 err() { printf 'bloodgate-install: %s\n' "$*" >&2; }
@@ -24,6 +28,8 @@ usage() {
 usage: install.sh [options]
   --version TAG     Release tag to install (e.g. v0.1.0 or latest; default: latest)
   --dir DIR         Install directory (default: $BLOODGATE_INSTALL_DIR or $HOME/.local/bin)
+  --skill-dir DIR   Agent skills directory (default: ${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills)
+  --no-skill        Skip installing the bloodgate agent skill (SKILL.md)
   --repo OWNER/REPO GitHub repository (default: adonm/bloodgate)
   -h, --help        Show this help
 EOF
@@ -31,10 +37,12 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --version) [ $# -ge 2 ] || die "--version requires a value"; VERSION=$2; shift 2 ;;
-    --dir)     [ $# -ge 2 ] || die "--dir requires a value"; INSTALL_DIR=$2; shift 2 ;;
-    --repo)    [ $# -ge 2 ] || die "--repo requires a value"; REPO=$2; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
+    --version)   [ $# -ge 2 ] || die "--version requires a value"; VERSION=$2; shift 2 ;;
+    --dir)       [ $# -ge 2 ] || die "--dir requires a value"; INSTALL_DIR=$2; shift 2 ;;
+    --skill-dir) [ $# -ge 2 ] || die "--skill-dir requires a value"; SKILL_DIR=$2; shift 2 ;;
+    --no-skill)  NO_SKILL=1; shift 1 ;;
+    --repo)      [ $# -ge 2 ] || die "--repo requires a value"; REPO=$2; shift 2 ;;
+    -h|--help)   usage; exit 0 ;;
     *) die "unknown option: $1 (run with --help)" ;;
   esac
 done
@@ -110,6 +118,16 @@ install -m 0755 "${TMP_DIR}/bloodgate" "${INSTALL_DIR}/bloodgate"
 
 INSTALLED_VER=$("${INSTALL_DIR}/bloodgate" --version 2>/dev/null || true)
 say "Installed ${INSTALLED_VER:-bloodgate} (${TARGET}) to ${INSTALL_DIR}/bloodgate"
+
+if [ "$NO_SKILL" != "1" ]; then
+  if [ -f "${TMP_DIR}/skills/bloodgate/SKILL.md" ]; then
+    mkdir -p "${SKILL_DIR}/bloodgate"
+    install -m 0644 "${TMP_DIR}/skills/bloodgate/SKILL.md" "${SKILL_DIR}/bloodgate/SKILL.md"
+    say "Installed bloodgate agent skill to ${SKILL_DIR}/bloodgate/SKILL.md"
+  else
+    "${INSTALL_DIR}/bloodgate" skill install --dir "${SKILL_DIR}" 2>/dev/null || true
+  fi
+fi
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
