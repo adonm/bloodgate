@@ -16,8 +16,8 @@ Local multi-backend **OpenAI Responses API** gateway written in pure [Blood](htt
 - **Full OpenAI Responses API (`POST /v1/responses`):**
   - SSE streaming (`stream: true`) and buffered JSON (`stream: false`)
   - Reasoning deltas (`response.reasoning_summary_text.delta`) + text deltas (`response.output_text.delta`)
-  - `reasoning.effort` resolution against live `AvailableModels` variants (plus `<model>:<effort>`, `<model>-1m`, and optional `cursor/<model>` prefixes)
-  - `function_call` / `function_call_output` and freeform `custom_tool_call` / `custom_tool_call_output` matched by `call_id`
+  - `reasoning.effort` resolution against live `AvailableModels` variants (auto-detecting base `200k`/`256k`/`272k`/`300k`, `-500k`, `-1m`, and `-fast` tiers)
+  - `function_call` / `function_call_output` and freeform `custom_tool_call` / `custom_tool_call_output` matched by `call_id` (remapping empty-pattern Cursor Grep to `glob`, `ls` to `read`, `delete` to `shell`, and matching declared tool parameter names)
   - Image inputs (`input_image` data URIs) and PDF inputs (`input_file` via `pkg/pdf`)
   - Token usage reporting including `input_tokens_details.cached_tokens` and `output_tokens_details.reasoning_tokens`
   - `x-should-retry` HTTP error mapping (including `content_filter` 400 detection and auth/rate-limit classification)
@@ -27,9 +27,10 @@ Local multi-backend **OpenAI Responses API** gateway written in pure [Blood](htt
   - Respects `store: false` read-only/warm isolation (reads sticky checkpoint and blobs without mutating them)
   - Cleanly aborts/re-seeds on expiry, branch, or compaction
 - **WebSocket Responses Channel (`GET /v1/responses`):**
-  - Upgrades RFC 6455 connections (`OpenAI-Beta: responses_websockets=2026-02-06`) and accepts incremental `response.create` / `response.cancel` frames with `previous_response_id` continuation
-- **OpenAI + OpenRouter-compatible Discovery & Usage:**
-  - `GET /v1/models` — OpenAI model list enriched with OpenRouter metadata (`context_length`, `architecture`, `top_provider`, `supported_parameters`) plus `<model>:<effort>` variants
+  - Upgrades RFC 6455 connections (`OpenAI-Beta: responses_websockets=2026-02-06`) and accepts incremental `response.create` / `response.interrupt` frames with `previous_response_id` continuation
+- **Standard OpenCode V2 Discovery & Usage (zero custom plugin):**
+  - `GET /v1/models` — Standard OpenAI / OpenRouter model list (`context_length`, `max_input_tokens`, `max_output_tokens`, `top_provider`, `architecture`, `supported_parameters`, `reasoning.supported_efforts`, `pricing`) with auto-detected context (`-500k`, `-1m`) and speed (`-fast`) tiers
+  - `GET /v1/model/info` — Standard LiteLLM model info endpoint (`max_input_tokens`, `max_output_tokens`, `reasoning_effort_levels`, `default_reasoning_effort`)
   - `GET /usage` — Cursor plan allowance, lanes, and 7-day spend snapshot (DashboardService RPCs + `/api/usage-summary` Enterprise fallback)
   - `GET /health` — Health check + active backend list (`{"status":"ok","service":"bloodgate","version":"0.1.0","backends":["cursor"]}`)
 
@@ -62,11 +63,9 @@ Run the live Connect-RPC + bidirectional HTTP/2 smoke test directly:
 ./bloodgate --spike
 ```
 
-## OpenCode V2 Autodiscovery
+## OpenCode V2 Configuration (Standard Protocol)
 
-`bloodgate` supports two autodiscovery options for OpenCode V2 (see [`examples/opencode.jsonc`](examples/opencode.jsonc)):
-
-### Option A — Zero-plugin Gateway Discovery (`opencode.jsonc`)
+No custom plugin is needed — OpenCode V2 natively discovers models, context/output windows (`300k`/`500k`/`1m`), fast tiers, modalities, tool support, and exact reasoning effort variants via standard OpenRouter (or LiteLLM) gateway discovery (see [`examples/opencode.jsonc`](examples/opencode.jsonc)):
 
 ```jsonc
 {
@@ -82,25 +81,5 @@ Run the live Connect-RPC + bidirectional HTTP/2 smoke test directly:
       "discovery": { "format": "openrouter" }
     }
   }
-}
-```
-
-### Option B — Live Up/Down Autodiscovery Plugin (`opencode-plugin/`)
-
-Point OpenCode at the bundled OpenCode V2 server plugin so `bloodgate` models appear automatically when the daemon starts and disappear cleanly when it stops (just like Ollama/LM Studio discovery):
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    {
-      "package": "/path/to/bloodgate/opencode-plugin",
-      "options": {
-        "url": "http://127.0.0.1:8787",
-        "providerID": "bloodgate",
-        "pollMs": 10000
-      }
-    }
-  ]
 }
 ```

@@ -341,15 +341,24 @@ priv fn handle_ws_responses(
                                 if !send_ws_error(fd, err) { break }
                             },
                         }
-                    } else if ev_type == "response.cancel" {
+                    } else if ev_type == "response.interrupt" || ev_type == "response.cancel" {
                         if try { cur.opt_str("response_id")? } catch { _ => .None } is .Some(rid) {
                             let found = std.sync.Shared.with_mutex(handles.held) { mut pool =>
                                 pool.checkout_by_response(rid)
                             }
                             match move found {
-                                .Some(e) => HeldRunEntry.abort_and_release(move e, "cancelled via websocket"),
+                                .Some(e) => HeldRunEntry.abort_and_release(move e, "interrupted via websocket"),
                                 .None => (),
                             }
+                            if ev_type == "response.interrupt" {
+                                let ack = std.bytes.Bytes.new()
+                                ack.push_str(r#"{"type":"response.interrupt.accepted","response_id":"#)
+                                std.json.push_str(mut ack, rid)
+                                ack.push_byte('}')
+                                let _ = send_ws_text(fd, try { ack.to_str()? } catch { _ => r#"{"type":"response.interrupt.accepted"}"# })
+                            }
+                        } else if ev_type == "response.interrupt" {
+                            let _ = send_ws_text(fd, r#"{"type":"response.interrupt.accepted","response_id":null}"#)
                         }
                     } else {
                         if !send_ws_error(fd, bad_request_error("unsupported_event", "Unsupported WebSocket event type: $ev_type")) {
@@ -400,6 +409,17 @@ priv fn handle_client_connection(
             send_json_response(fd, 200u16, json, [])
             return
         }
+        if req.path == "/v1/model/info" || req.path == "/model/info" {
+            let tok = try { resolve_proxy_token(handles.state, false)? } catch {
+                e => { send_error_response(fd, e); return },
+            }
+            let models = try { resolve_proxy_models(handles.state, tok)? } catch {
+                e => { send_error_response(fd, e); return },
+            }
+            let json = format_litellm_model_info_json(models)
+            send_json_response(fd, 200u16, json, [])
+            return
+        }
         if req.path == "/usage" || req.path == "/v1/usage" {
             let tok = try { resolve_proxy_token(handles.state, false)? } catch {
                 e => { send_error_response(fd, e); return },
@@ -436,9 +456,11 @@ priv fn handle_client_connection(
                 return
             },
         }
-        // Fallback prompt_cache_key from `x-opencode-session-id` header if body omitted it.
+        // Fallback prompt_cache_key from `x-opencode-session` or `x-opencode-session-id` header if body omitted it.
         if parsed.prompt_cache_key is .None {
-            if header_value(req.headers, "x-opencode-session-id") is .Some(sid) {
+            if header_value(req.headers, "x-opencode-session") is .Some(sid) {
+                if !sid.is_empty() { parsed.prompt_cache_key = .Some(sid) }
+            } else if header_value(req.headers, "x-opencode-session-id") is .Some(sid) {
                 if !sid.is_empty() { parsed.prompt_cache_key = .Some(sid) }
             }
         }

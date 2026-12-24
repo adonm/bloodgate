@@ -747,12 +747,43 @@ pub fn encode_delete_exec_result(exec_id: u32, exec_id_str: str, path: str, outp
     acm_w.finish()
 }
 
-pub fn encode_grep_exec_result(exec_id: u32, exec_id_str: str, pattern: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+pub fn encode_grep_exec_result(
+    exec_id: u32,
+    exec_id_str: str,
+    pattern: str,
+    path: str,
+    output: str,
+    files_mode: bool,
+    is_error: bool,
+) -> Vec<u8> {
     let gr_w = proto.Writer.new()
     if is_error {
         let ew = proto.Writer.new()
         ew.string(1u32, output)
         gr_w.message(2u32, ew.finish().view_of())
+    } else if files_mode {
+        // Encode file-listing / files_with_matches output as GrepFilesResult (GrepUnionResult field #2).
+        let fr_w = proto.Writer.new()
+        let lines = output.lines()
+        let count: i32 = 0i32
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() { continue }
+            fr_w.string(1u32, line)
+            count += 1i32
+        }
+        fr_w.int32(2u32, count)
+        let ur_w = proto.Writer.new()
+        ur_w.message(2u32, fr_w.finish().view_of())
+        let me_w = proto.Writer.new()
+        me_w.string(1u32, if path.is_empty() { "." } else { path })
+        me_w.message(2u32, ur_w.finish().view_of())
+        let sw = proto.Writer.new()
+        sw.string(1u32, pattern)
+        sw.string(2u32, path)
+        sw.string(3u32, "files_with_matches")
+        sw.message(4u32, me_w.finish().view_of())
+        gr_w.message(1u32, sw.finish().view_of())
     } else {
         // Put raw grep output lines as a single synthetic GrepFileMatch so Cursor receives the text cleanly.
         let cm_w = proto.Writer.new()
@@ -923,7 +954,7 @@ pub enum ExecKind {
     Read { path: str, offset: i32, limit: u32, tool_call_id: str },
     Write { path: str, content: str, tool_call_id: str },
     Delete { path: str, tool_call_id: str },
-    Grep { pattern: str, path: str, glob: str, case_insensitive: bool, tool_call_id: str },
+    Grep { pattern: str, path: str, glob: str, output_mode: str, case_insensitive: bool, tool_call_id: str },
     Ls { path: str, tool_call_id: str },
     Subagent { subagent_type: str, prompt: str, tool_call_id: str },
     ListMcpResources { server: str },
@@ -1191,6 +1222,7 @@ priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMes
                 let pat: str = ""
                 let p: str = ""
                 let gl: str = ""
+                let om: str = ""
                 let ci: bool = false
                 let tcid: str = ""
                 while cr.next(data)? is .Some(cf) {
@@ -1198,12 +1230,13 @@ priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMes
                         1u32 => pat = cr.string(data, cf)?,
                         2u32 => p = cr.string(data, cf)?,
                         3u32 => gl = cr.string(data, cf)?,
+                        4u32 => om = cr.string(data, cf)?,
                         8u32 => ci = cr.bool(data, cf)?,
                         14u32 => tcid = cr.string(data, cf)?,
                         _ => (),
                     }
                 }
-                kind = .Grep { pattern: pat, path: p, glob: gl, case_insensitive: ci, tool_call_id: tcid }
+                kind = .Grep { pattern: pat, path: p, glob: gl, output_mode: om, case_insensitive: ci, tool_call_id: tcid }
             },
             8u32 => {
                 let cr = r.child(data, f)?
