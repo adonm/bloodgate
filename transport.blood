@@ -115,6 +115,7 @@ pub struct BidiRunClient {
     priv socket: http.H2Socket,
     priv stream_id: u32,
     priv frames: FrameBuffer,
+    priv pending_events: Vec<BidiEvent> = [],
     priv unreleased_bytes: u64 = 0u64,
     pub compress: bool = true,
     pub response_status: u16 = 0u16,
@@ -202,7 +203,58 @@ pub fn BidiRunClient.open(
     }
 }
 
-/// Write a protobuf payload as a 5-byte Connect-RPC frame onto the open stream and flush.
+priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) -> Option<BidiEvent>
+    fails { TransportError } {
+    match ev {
+        .Headers { stream, headers, end_stream } => {
+            if stream != c.stream_id { return .None }
+            c.response_status = parse_h2_status(headers)
+            if end_stream { c.remote_closed = true }
+            .Some(.Headers { status: c.response_status })
+        },
+        .Data { stream, bytes, end_stream } => {
+            if stream != c.stream_id { return .None }
+            let n = bytes.len()
+            if n > 0u64 {
+                c.frames.push(bytes.view_of())
+                if !end_stream {
+                    c.unreleased_bytes += n
+                    if c.unreleased_bytes >= 32_768u64 {
+                        let rel = c.unreleased_bytes
+                        c.unreleased_bytes = 0u64
+                        let _ = try { c.socket.release_stream_capacity(stream, rel)? } catch { _ => () }
+                    }
+                }
+            }
+            if end_stream { c.remote_closed = true }
+            let maybe = try { c.frames.next_frame()? } catch {
+                e => fail .Framing { detail: std.text.show(e) },
+            }
+            if maybe is .Some(frame) { return .Some(.Frame(frame)) }
+            if end_stream { return .Some(.EndOfStream) }
+            .None
+        },
+        .Trailers { stream, .. } => {
+            if stream != c.stream_id { return .None }
+            c.remote_closed = true
+            .Some(.EndOfStream)
+        },
+        .Reset { stream, code } => {
+            if stream != c.stream_id { return .None }
+            c.remote_closed = true
+            .Some(.Reset { code })
+        },
+        .GoAway { .. } => {
+            if c.remote_closed { return .Some(.EndOfStream) }
+            .None
+        },
+        .Informational { .. } => .None,
+    }
+}
+
+/// Write a protobuf payload as a 5-byte Connect-RPC frame onto the open stream and fully drain it,
+/// pumping peer SETTINGS / WINDOW_UPDATE frames under `timeout_ms` when the frame exceeds the
+/// initial 64 KiB HTTP/2 flow-control window (critical for 300k/1M context payloads).
 pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { TransportError } {
@@ -214,6 +266,36 @@ pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_m
     }
     try { c.socket.flush(deadline)? } catch {
         e => fail .Connect { detail: "flush failed: ${std.text.show(e)}" },
+    }
+    // While bytes remain flow-control queued, read peer SETTINGS/WINDOW_UPDATE and flush under the
+    // full upload deadline (never under poll_event's short 40-250ms read timeout!).
+    while c.socket.queued_out(c.stream_id) > 0u64 && !c.remote_closed {
+        let step = try { c.socket.poll_stream(deadline)? } catch {
+            http.FetchError.Timeout {} => fail .Connect { detail: "upload timed out waiting for HTTP/2 flow-control window" },
+            http.H2Error { stream, code } => fail .H2 { detail: "upload H2 error stream=$stream code=${std.text.show(code)}" },
+            e => fail .Connect { detail: "upload transport error: ${std.text.show(e)}" },
+        }
+        match step {
+            .Timeout => fail .Connect { detail: "upload timed out waiting for HTTP/2 flow-control window" },
+            .Eof => {
+                c.remote_closed = true
+                c.pending_events.push(.EndOfStream)
+                break
+            },
+            .Progress => continue,
+            .Event(ev) => {
+                if handle_h2_stream_event(mut c, ev)? is .Some(be) {
+                    c.pending_events.push(be)
+                }
+            },
+        }
+    }
+    // Final flush under the full upload deadline so all DATA frames released by WINDOW_UPDATE
+    // finish writing over TLS before returning to short poll_event timeouts.
+    if !c.remote_closed {
+        try { c.socket.flush(deadline)? } catch {
+            e => fail .Connect { detail: "post-window flush failed: ${std.text.show(e)}" },
+        }
     }
 }
 
@@ -229,12 +311,29 @@ pub fn BidiRunClient.finish_send(mut c: BidiRunClient, timeout_ms: u64)
 pub fn BidiRunClient.poll_event(mut c: BidiRunClient, wait_ms: u64) -> BidiEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { TransportError } {
-    // First drain any already-buffered complete frame.
+    // First drain any events buffered while draining a large upload, or already-buffered frames.
+    if !c.pending_events.is_empty() {
+        let first = c.pending_events[0].clone()
+        let rest: Vec<BidiEvent> = []
+        for i in 1u64..c.pending_events.len() {
+            rest.push(c.pending_events[i].clone())
+        }
+        c.pending_events = rest
+        return first
+    }
     let buffered = try { c.frames.next_frame()? } catch {
         e => fail .Framing { detail: std.text.show(e) },
     }
     if buffered is .Some(frame) { return .Frame(frame) }
     if c.remote_closed { return .EndOfStream }
+
+    // Always flush any pending control frames (SETTINGS ACK, WINDOW_UPDATE) with a generous write
+    // deadline before entering a short-timeout read poll so a brief poll_event(40..250) can never
+    // abort the H2 socket mid-write.
+    let flush_deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    try { c.socket.flush(flush_deadline)? } catch {
+        e => fail .Connect { detail: "pre-poll flush failed: ${std.text.show(e)}" },
+    }
 
     let deadline = http.read_deadline(std.sys.Clock.now(), wait_ms)
     loop {
@@ -251,51 +350,10 @@ pub fn BidiRunClient.poll_event(mut c: BidiRunClient, wait_ms: u64) -> BidiEvent
             },
             .Progress => continue,
             .Event(ev) => {
-                match ev {
-                    .Headers { stream, headers, end_stream } => {
-                        if stream != c.stream_id { continue }
-                        c.response_status = parse_h2_status(headers)
-                        if end_stream { c.remote_closed = true }
-                        return .Headers { status: c.response_status }
-                    },
-                    .Data { stream, bytes, end_stream } => {
-                        if stream != c.stream_id { continue }
-                        let n = bytes.len()
-                        if n > 0u64 {
-                            c.frames.push(bytes.view_of())
-                            if !end_stream {
-                                c.unreleased_bytes += n
-                                if c.unreleased_bytes >= 32_768u64 {
-                                    let rel = c.unreleased_bytes
-                                    c.unreleased_bytes = 0u64
-                                    let _ = try { c.socket.release_stream_capacity(stream, rel)? } catch { _ => () }
-                                }
-                            }
-                        }
-                        if end_stream { c.remote_closed = true }
-                        let maybe = try { c.frames.next_frame()? } catch {
-                            e => fail .Framing { detail: std.text.show(e) },
-                        }
-                        if maybe is .Some(frame) { return .Frame(frame) }
-                        if end_stream { return .EndOfStream }
-                        continue
-                    },
-                    .Trailers { stream, .. } => {
-                        if stream != c.stream_id { continue }
-                        c.remote_closed = true
-                        return .EndOfStream
-                    },
-                    .Reset { stream, code } => {
-                        if stream != c.stream_id { continue }
-                        c.remote_closed = true
-                        return .Reset { code }
-                    },
-                    .GoAway { .. } => {
-                        if c.remote_closed { return .EndOfStream }
-                        continue
-                    },
-                    .Informational { .. } => continue,
+                if handle_h2_stream_event(mut c, ev)? is .Some(be) {
+                    return be
                 }
+                continue
             },
         }
     }

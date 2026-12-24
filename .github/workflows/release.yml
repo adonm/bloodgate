@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.0); defaults to current ref name"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.21"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-latest
+            target: macos-arm64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz"
+          BASE="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          DEST="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$DEST"
+          curl -fsSL -o /tmp/SHA256SUMS.txt "${BASE}/SHA256SUMS.txt"
+          curl -fsSL -o "/tmp/${ARCHIVE}" "${BASE}/${ARCHIVE}"
+          EXPECTED=$(awk -v name="$ARCHIVE" '$2 == name || $2 == "*"name {print tolower($1); exit}' /tmp/SHA256SUMS.txt)
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL=$(sha256sum "/tmp/${ARCHIVE}" | awk '{print tolower($1)}')
+          else
+            ACTUAL=$(shasum -a 256 "/tmp/${ARCHIVE}" | awk '{print tolower($1)}')
+          fi
+          test "$ACTUAL" = "$EXPECTED"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$DEST"
+          echo "$DEST" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood test
+          blood build bloodgate.main -o bloodgate
+          chmod +x bloodgate
+          ./bloodgate --version
+          ./bloodgate --help
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TARBALL="dist/bloodgate-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          tar -czf "$TARBALL" bloodgate
+          ls -lh "$TARBALL"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodgate-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum bloodgate-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/bloodgate-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/bloodgate-*.tar.gz dist/SHA256SUMS.txt \
+              --title "bloodgate ${TAG}" \
+              --generate-notes
+          fi
