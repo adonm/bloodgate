@@ -264,15 +264,16 @@ pub fn encode_request_context(instructions: str, tools: Vec<ToolSpec>, workspace
     let env_bytes = env_w.finish()
     w.message(4u32, env_bytes.view_of())
 
-    // Field 34: mcp_meta_tool_options (names-only tool advertisement; full defs answered on exec #36)
-    // Also populate field 7: tools (McpToolDefinition) so models without GetDynamicTools see schemas directly.
+    // Field 34: mcp_meta_tool_options (names-only tool advertisement; full defs answered on exec #36).
+    // Omit RequestContext.tools (#7) and per-tool schemas here to match Cursor CLI and avoid
+    // duplicating every tool JSON schema on every Run open.
     if !tools.is_empty() {
-        let by_server: Map<str, Vec<ToolSpec>> = Map.new()
+        let by_server: Map<str, Vec<str>> = Map.new()
         for i in 0..tools.len() {
-            let t = tools[i].clone()
+            let t = tools[i]
             let srv = if t.server.is_empty() { "proxy" } else { t.server.clone() }
-            let list = by_server.lookup(srv) ?? []
-            list.push(move t)
+            let list = by_server.remove(srv) ?? []
+            list.push(t.name.clone())
             by_server.insert(srv, move list)
         }
         let meta_w = proto.Writer.new()
@@ -285,24 +286,10 @@ pub fn encode_request_context(instructions: str, tools: Vec<ToolSpec>, workspace
             desc_w.string(1u32, srv)
             desc_w.string(2u32, srv)
             for ti in 0..list.len() {
-                let t = list[ti].clone()
                 let fs_w = proto.Writer.new()
-                fs_w.string(1u32, t.name)
-                if !t.description.is_empty() { fs_w.string(3u32, t.description) }
-                let schema_pb = encode_json_str_as_pb_value(t.parameters_json)
-                fs_w.bytes(4u32, schema_pb.view_of())
+                fs_w.string(1u32, list[ti])
                 let fs_bytes = fs_w.finish()
                 desc_w.message(5u32, fs_bytes.view_of())
-
-                // Also emit McpToolDefinition in field 7
-                let def_w = proto.Writer.new()
-                def_w.string(1u32, "${srv}-${t.name}")
-                def_w.string(2u32, t.description)
-                def_w.bytes(3u32, schema_pb.view_of())
-                def_w.string(4u32, srv)
-                def_w.string(5u32, t.name)
-                let def_bytes = def_w.finish()
-                w.message(7u32, def_bytes.view_of())
             }
             let desc_bytes = desc_w.finish()
             meta_w.message(2u32, desc_bytes.view_of())
@@ -368,16 +355,15 @@ priv fn build_seed_history_parts(history: Vec<HistoryEntry>) -> Vec<str> {
     out
 }
 
-/// Encode `AgentClientMessage { run_request: AgentRunRequest { ... } }`.
-pub fn encode_run_request(spec: RunRequestSpec) -> Vec<u8> {
-    let req_ctx = encode_request_context(spec.instructions, spec.tools, spec.workspace_dir)
+/// Encode `AgentClientMessage { run_request: AgentRunRequest { ... } }` reusing pre-encoded `req_ctx`.
+pub fn encode_run_request_with_context(spec: RunRequestSpec, req_ctx: [u8]) -> Vec<u8> {
     let seeded: bool = spec.conversation_state.is_empty()
 
     // ConversationAction
     let action_w = proto.Writer.new()
     if spec.resume {
         let res_w = proto.Writer.new()
-        res_w.message(2u32, req_ctx.view_of())
+        res_w.message(2u32, req_ctx)
         let res_bytes = res_w.finish()
         action_w.message(2u32, res_bytes.view_of())
     } else {
@@ -404,7 +390,7 @@ pub fn encode_run_request(spec: RunRequestSpec) -> Vec<u8> {
 
         let uma_w = proto.Writer.new()
         uma_w.message(1u32, um_bytes.view_of())
-        uma_w.message(2u32, req_ctx.view_of())
+        uma_w.message(2u32, req_ctx)
         if seeded && !spec.history.is_empty() {
             let parts = build_seed_history_parts(spec.history)
             for i in 0..parts.len() {
@@ -449,6 +435,12 @@ pub fn encode_run_request(spec: RunRequestSpec) -> Vec<u8> {
     let acm_w = proto.Writer.new()
     acm_w.message(1u32, arr_bytes.view_of())
     acm_w.finish()
+}
+
+/// Encode `AgentClientMessage { run_request: AgentRunRequest { ... } }`.
+pub fn encode_run_request(spec: RunRequestSpec) -> Vec<u8> {
+    let req_ctx = encode_request_context(spec.instructions, spec.tools, spec.workspace_dir)
+    encode_run_request_with_context(spec, req_ctx.view_of())
 }
 
 pub fn encode_client_heartbeat() -> Vec<u8> {
@@ -945,6 +937,114 @@ pub struct TurnUsage {
     pub reasoning_tokens: u64 = 0u64,
 }
 
+@derive(Eq, Show, Copy)
+pub struct ConversationTokenDetails {
+    pub used_tokens: u64 = 0u64,
+    pub max_tokens: u64 = 0u64,
+}
+
+/// Read field #5 (`ConversationTokenDetails`) from Cursor's opaque `ConversationStateStructure`
+/// checkpoint without touching any other fields.
+pub fn decode_checkpoint_token_details(checkpoint: [u8]) -> Option<ConversationTokenDetails> {
+    if checkpoint.len == 0u64 { return .None }
+    let r = try { proto.Reader.new(checkpoint, cursor_proto_opts())? } catch { _ => return .None }
+    let details: Option<ConversationTokenDetails> = .None
+    while try { r.next(checkpoint)? } catch { _ => return .None } is .Some(f) {
+        if f.number() == 5u32 {
+            let cr = try { r.child(checkpoint, f)? } catch { _ => return .None }
+            let used: u64 = 0u64
+            let max_t: u64 = 0u64
+            let saw_any: bool = false
+            while try { cr.next(checkpoint)? } catch { _ => return .None } is .Some(cf) {
+                match cf.number() {
+                    1u32 => {
+                        used = try { cr.uint64(checkpoint, cf)? } catch { _ => return .None }
+                        saw_any = true
+                    },
+                    2u32 => {
+                        max_t = try { cr.uint64(checkpoint, cf)? } catch { _ => return .None }
+                        saw_any = true
+                    },
+                    _ => (),
+                }
+            }
+            if saw_any {
+                details = .Some(ConversationTokenDetails { used_tokens: used, max_tokens: max_t })
+            }
+        }
+    }
+    details
+}
+
+/// Normalize Cursor's aggregate `TurnEnded` counters into actual per-step context occupancy
+/// using `ConversationTokenDetails.used_tokens` from the latest Checkpoint.
+///
+/// Cursor's `TurnEnded.input_tokens` already includes `cache_read` and `cache_write`, and sums
+/// across every internal tool-call step in the Run. Normalizing into checkpoint occupancy keeps
+/// OpenCode's context meter accurate and prevents false auto-compactions on multi-tool turns.
+pub fn normalize_turn_usage(
+    raw: TurnUsage,
+    checkpoint_tokens: Option<ConversationTokenDetails>,
+    prior_used_tokens: u64,
+    is_step_pause: bool,
+) -> TurnUsage {
+    let raw_in = raw.input_tokens
+    let raw_out = raw.output_tokens
+    let raw_cr = std.num.min<u64>(raw.cache_read, raw_in)
+    let raw_cw = std.num.min<u64>(raw.cache_write, raw_in - raw_cr)
+    let raw_reas = std.num.min<u64>(raw.reasoning_tokens, raw_out)
+
+    match checkpoint_tokens {
+        .Some(td) => {
+            if td.used_tokens == 0u64 && raw_in > 0u64 {
+                return TurnUsage {
+                    input_tokens: raw_in,
+                    output_tokens: raw_out,
+                    cache_read: raw_cr,
+                    cache_write: raw_cw,
+                    reasoning_tokens: raw_reas,
+                }
+            }
+            let total = td.used_tokens
+            let output: u64 = if is_step_pause {
+                if total > 0u64 { 1u64 } else { 0u64 }
+            } else {
+                std.num.min<u64>(raw_out, total)
+            }
+            let input: u64 = total - output
+            let cache_read: u64 = if raw_in > 0u64 {
+                let prop = std.num.min<u64>(input, (input * raw_cr + (raw_in / 2u64)) / raw_in)
+                let prefix = if prior_used_tokens > 0u64 && raw_cr >= prior_used_tokens {
+                    std.num.min<u64>(input, prior_used_tokens)
+                } else { 0u64 }
+                std.num.min<u64>(input, std.num.max<u64>(prop, prefix))
+            } else {
+                std.num.min<u64>(input, prior_used_tokens)
+            }
+            let cache_write: u64 = if raw_in > 0u64 {
+                std.num.min<u64>(input - cache_read, (input * raw_cw + (raw_in / 2u64)) / raw_in)
+            } else { 0u64 }
+            let reasoning: u64 = if raw_out > 0u64 && !is_step_pause {
+                std.num.min<u64>(output, (output * raw_reas + (raw_out / 2u64)) / raw_out)
+            } else { 0u64 }
+            TurnUsage {
+                input_tokens: input,
+                output_tokens: output,
+                cache_read,
+                cache_write,
+                reasoning_tokens: reasoning,
+            }
+        },
+        .None => TurnUsage {
+            input_tokens: raw_in,
+            output_tokens: raw_out,
+            cache_read: raw_cr,
+            cache_write: raw_cw,
+            reasoning_tokens: raw_reas,
+        },
+    }
+}
+
 @derive(Eq, Show)
 pub enum ExecKind {
     RequestContext,
@@ -1420,4 +1520,38 @@ test "decode text delta and turn ended" {
     asm2.message(1u32, iu2.finish().view_of())
     let msg = decode_server_message(asm2.finish().view_of())?
     assert msg == .TurnEnded { usage: TurnUsage { input_tokens: 120u64, output_tokens: 45u64, cache_read: 80u64, cache_write: 0u64, reasoning_tokens: 12u64 } }
+}
+
+test "decode checkpoint ConversationTokenDetails and normalize multi-step TurnEnded occupancy" {
+    let td_w = proto.Writer.new()
+    td_w.uint32(1u32, 110_000u32)
+    td_w.uint32(2u32, 1_000_000u32)
+    let cp_w = proto.Writer.new()
+    cp_w.string(1u32, "opaque-turn-state")
+    cp_w.message(5u32, td_w.finish().view_of())
+    let cp = cp_w.finish()
+
+    let .Some(td) = decode_checkpoint_token_details(cp.view_of()) else { assert false; return }
+    assert td.used_tokens == 110_000u64
+    assert td.max_tokens == 1_000_000u64
+
+    let raw = TurnUsage {
+        input_tokens: 1_411_976u64,
+        output_tokens: 3_156u64,
+        cache_read: 1_289_451u64,
+        cache_write: 0u64,
+        reasoning_tokens: 2_000u64,
+    }
+    let norm = normalize_turn_usage(raw, .Some(td), 95_000u64, false)
+    assert norm.input_tokens + norm.output_tokens == 110_000u64
+    assert norm.output_tokens == 3_156u64
+    assert norm.input_tokens == 106_844u64
+    assert norm.cache_read >= 95_000u64
+    assert norm.cache_read <= norm.input_tokens
+    assert norm.reasoning_tokens == 2_000u64
+
+    let paused = normalize_turn_usage(TurnUsage {}, .Some(td), 80_000u64, true)
+    assert paused.input_tokens + paused.output_tokens == 110_000u64
+    assert paused.output_tokens == 1u64
+    assert paused.cache_read == 80_000u64
 }

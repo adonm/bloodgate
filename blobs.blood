@@ -13,37 +13,190 @@ pub fn is_blob_id_hash(blob_id: [u8]) -> bool {
     false
 }
 
-/// Durable in-memory KV blob store keyed by `conversation_id` -> `hex(blob_id)` -> `Vec<u8>`.
+/// Default memory & retention limits for the shared KV blob store.
+pub const MAX_BLOB_STORE_BYTES: u64 = 128 * 1024 * 1024u64
+pub const MAX_BLOB_CONVERSATIONS: u64 = 64u64
+pub const CONVERSATION_TTL_MS: u64 = 24 * 60 * 60 * 1000u64
+
+priv fn copy_slice_to_vec(data: [u8]) -> Vec<u8> {
+    if data.len == 0u64 { return [] }
+    let b = std.bytes.Bytes.with_capacity(data.len)
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv struct BlobBucket {
+    pub blobs: Map<str, Vec<u8>>,
+    pub bytes: u64 = 0u64,
+    pub last_used_ms: u64 = 0u64,
+}
+
+priv fn BlobBucket.new(now_ms: u64) -> BlobBucket {
+    BlobBucket {
+        blobs: Map.new(),
+        bytes: 0u64,
+        last_used_ms: now_ms,
+    }
+}
+
+/// Bounded in-memory KV blob store keyed by `conversation_id` -> `hex(blob_id)` -> `Vec<u8>`.
 pub struct BlobStore {
-    priv buckets: Map<str, Map<str, Vec<u8>>>,
+    priv buckets: Map<str, BlobBucket>,
+    priv total_bytes_stored: u64 = 0u64,
 }
 
 pub fn BlobStore.new() -> BlobStore {
-    BlobStore { buckets: Map.new() }
+    BlobStore { buckets: Map.new(), total_bytes_stored: 0u64 }
+}
+
+pub fn BlobStore.total_bytes(store: BlobStore) -> u64 {
+    store.total_bytes_stored
+}
+
+pub fn BlobStore.conversation_count(store: BlobStore) -> u64 {
+    store.buckets.len()
+}
+
+pub fn BlobStore.set_at(
+    mut store: BlobStore,
+    conversation_id: str,
+    blob_id: [u8],
+    blob_data: [u8],
+    now_ms: u64,
+) {
+    let key = std.enc.hex_str(blob_id)
+    let new_len = blob_data.len
+    let copy = copy_slice_to_vec(blob_data)
+    let bucket = store.buckets.remove(conversation_id) ?? BlobBucket.new(now_ms)
+    let prev_len: u64 = match bucket.blobs.remove(key) {
+        .Some(prev) => prev.len(),
+        .None => 0u64,
+    }
+    if bucket.bytes >= prev_len { bucket.bytes -= prev_len } else { bucket.bytes = 0u64 }
+    if store.total_bytes_stored >= prev_len { store.total_bytes_stored -= prev_len } else { store.total_bytes_stored = 0u64 }
+    bucket.bytes += new_len
+    store.total_bytes_stored += new_len
+    if now_ms > bucket.last_used_ms { bucket.last_used_ms = now_ms }
+    bucket.blobs.insert(move key, move copy)
+    store.buckets.insert(conversation_id.clone(), move bucket)
 }
 
 pub fn BlobStore.set(mut store: BlobStore, conversation_id: str, blob_id: [u8], blob_data: [u8]) {
-    let key = std.enc.hex_str(blob_id)
-    let copy: Vec<u8> = Vec.with_capacity(blob_data.len)
-    for i in 0..blob_data.len { copy.push(blob_data[i]) }
-    let bucket: Map<str, Vec<u8>> = store.buckets.remove(conversation_id) ?? Map.new()
-    bucket.insert(move key, move copy)
-    store.buckets.insert(conversation_id.clone(), move bucket)
+    store.set_at(conversation_id, blob_id, blob_data, 0u64)
+}
+
+pub fn BlobStore.touch(mut store: BlobStore, conversation_id: str, now_ms: u64) {
+    if now_ms == 0u64 { return }
+    if store.buckets.remove(conversation_id) is .Some(bucket) {
+        if now_ms > bucket.last_used_ms { bucket.last_used_ms = now_ms }
+        store.buckets.insert(conversation_id.clone(), move bucket)
+    }
 }
 
 pub fn BlobStore.get(store: BlobStore, conversation_id: str, blob_id: [u8]) -> Option<Vec<u8>> {
     let key = std.enc.hex_str(blob_id)
     let .Some(bucket) = store.buckets.get_view(conversation_id) else { return .None }
-    bucket.lookup(key)
+    bucket.blobs.lookup(key)
 }
 
 pub fn BlobStore.clear_conversation(mut store: BlobStore, conversation_id: str) {
-    let _ = store.buckets.remove(conversation_id)
+    if store.buckets.remove(conversation_id) is .Some(bucket) {
+        if store.total_bytes_stored >= bucket.bytes {
+            store.total_bytes_stored -= bucket.bytes
+        } else {
+            store.total_bytes_stored = 0u64
+        }
+    }
+}
+
+pub fn BlobStore.export_conversation(store: BlobStore, conversation_id: str) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let .Some(bucket) = store.buckets.get_view(conversation_id) else { return out }
+    let keys = bucket.blobs.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        if bucket.blobs.lookup(k) is .Some(v) {
+            out.push((k.clone(), move v))
+        }
+    }
+    out
+}
+
+pub fn BlobStore.import_conversation(
+    mut store: BlobStore,
+    conversation_id: str,
+    entries: Vec<(str, Vec<u8>)>,
+    now_ms: u64,
+) {
+    store.clear_conversation(conversation_id)
+    if entries.is_empty() { return }
+    let bucket = BlobBucket.new(now_ms)
+    for i in 0..entries.len() {
+        let k = entries[i].0.clone()
+        let v = entries[i].1.clone()
+        bucket.bytes += v.len()
+        store.total_bytes_stored += v.len()
+        bucket.blobs.insert(move k, move v)
+    }
+    store.buckets.insert(conversation_id.clone(), move bucket)
+}
+
+/// Evict expired and least-recently-used conversation buckets to stay within `max_bytes` and `max_convs`.
+/// Never evicts `protected_conv_id` while it is actively serving a turn.
+pub fn BlobStore.evict(
+    mut store: BlobStore,
+    now_ms: u64,
+    ttl_ms: u64,
+    max_bytes: u64,
+    max_convs: u64,
+    protected_conv_id: str,
+) -> Vec<str> {
+    let evicted: Vec<str> = []
+    // 1. Drop expired buckets first.
+    if now_ms > 0u64 && ttl_ms > 0u64 {
+        let keys = store.buckets.keys_view()
+        let expired_ids: Vec<str> = []
+        for i in 0..keys.len {
+            let cid = keys[i]
+            if cid == protected_conv_id { continue }
+            if store.buckets.get_view(cid) is .Some(b) {
+                if b.last_used_ms > 0u64 && now_ms >= b.last_used_ms && (now_ms - b.last_used_ms) > ttl_ms {
+                    expired_ids.push(cid.clone())
+                }
+            }
+        }
+        for i in 0..expired_ids.len() {
+            let cid = expired_ids[i].clone()
+            store.clear_conversation(cid)
+            evicted.push(move cid)
+        }
+    }
+
+    // 2. Evict oldest buckets while over byte or conversation-count budget.
+    while store.total_bytes_stored > max_bytes || store.buckets.len() > max_convs {
+        let keys = store.buckets.keys_view()
+        let victim: Option<str> = .None
+        let victim_ts: u64 = std.u64.MAX
+        for i in 0..keys.len {
+            let cid = keys[i]
+            if cid == protected_conv_id { continue }
+            if store.buckets.get_view(cid) is .Some(b) {
+                if victim is .None || b.last_used_ms < victim_ts {
+                    victim = .Some(cid.clone())
+                    victim_ts = b.last_used_ms
+                }
+            }
+        }
+        let .Some(drop_id) = victim else { break }
+        store.clear_conversation(drop_id)
+        evicted.push(move drop_id)
+    }
+    evicted
 }
 
 priv fn BlobStore.count(store: BlobStore, conversation_id: str) -> u64 {
     let .Some(bucket) = store.buckets.get_view(conversation_id) else { return 0u64 }
-    bucket.len()
+    bucket.blobs.len()
 }
 
 /// Handle a `KvRequest` against per-run ephemeral blobs + shared conversation `BlobStore`.
@@ -55,13 +208,14 @@ pub fn handle_kv_request(
     read_only: bool,
     mut run_blobs: Map<str, Vec<u8>>,
     mut shared: BlobStore,
+    now_ms: u64 = 0u64,
 ) -> Vec<u8> {
     match req {
         .SetBlob { id, blob_id, blob_data } => {
             let key = std.enc.hex_str(blob_id.view_of())
             run_blobs.insert(move key, blob_data.clone())
             if !read_only && !conversation_id.is_empty() {
-                shared.set(conversation_id, blob_id.view_of(), blob_data.view_of())
+                shared.set_at(conversation_id, blob_id.view_of(), blob_data.view_of(), now_ms)
             }
             encode_kv_set_result(id)
         },
@@ -100,8 +254,10 @@ test "blob store set get and read-only isolation" {
         false,
         mut run_blobs,
         mut shared,
+        1_000u64,
     )
     assert shared.count("conv-1") == 1u64
+    assert shared.total_bytes() == 5u64
 
     // Read-only run writes only to run_blobs, not shared.
     let ro_blobs: Map<str, Vec<u8>> = Map.new()
@@ -113,7 +269,30 @@ test "blob store set get and read-only isolation" {
         true,
         mut ro_blobs,
         mut shared,
+        1_000u64,
     )
     assert shared.count("conv-1") == 1u64
     assert ro_blobs.len() == 1u64
+}
+
+test "blob store LRU and TTL eviction respects protected conversation" {
+    let shared = BlobStore.new()
+    shared.set_at("c-old", b"k1", b"1234567890", 1_000u64)
+    shared.set_at("c-mid", b"k2", b"1234567890", 5_000u64)
+    shared.set_at("c-new", b"k3", b"1234567890", 9_000u64)
+    assert shared.total_bytes() == 30u64
+
+    let evicted = shared.evict(10_000u64, 50_000u64, 20u64, 64u64, "c-old")
+    // c-old is protected so c-mid (oldest unprotected) is evicted to reach 20 bytes.
+    assert evicted.len() == 1u64
+    assert evicted[0] == "c-mid"
+    assert shared.total_bytes() == 20u64
+    assert shared.get("c-old", b"k1") is .Some(_)
+    assert shared.get("c-mid", b"k2") is .None
+
+    // TTL expiration drops c-old when no longer protected.
+    let expired = shared.evict(100_000u64, 10_000u64, 1000u64, 64u64, "c-new")
+    assert expired.len() == 1u64
+    assert expired[0] == "c-old"
+    assert shared.conversation_count() == 1u64
 }

@@ -108,18 +108,126 @@ pub fn fetch_agent_url(api_base: str, token: str, ids: DeviceIds) -> str
         ?? fail .Connect { detail: "GetServerConfig returned invalid agent URL: $raw_url" }
 }
 
+pub const H2_POOL_MAX_IDLE: u64 = 8u64
+pub const H2_POOL_IDLE_TTL_MS: u64 = 55_000u64
+
+priv linear struct IdleH2Conn {
+    pub origin: str,
+    pub socket: http.H2Socket,
+    pub idle_since_ms: u64,
+}
+
+/// Bounded linear pool of idle HTTP/2 sockets keyed by origin so sequential Runs skip cold TCP + TLS 1.3 handshakes.
+pub linear struct H2ConnPool {
+    priv entries: Vec<IdleH2Conn>,
+}
+
+pub fn H2ConnPool.new() -> H2ConnPool {
+    H2ConnPool { entries: Vec.new_linear() }
+}
+
+priv fn replace_idle_conns(mut pool: H2ConnPool, move next: Vec<IdleH2Conn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let prev = std.mem.replace(mut pool.entries, move next)
+    Vec.drain_with(move prev) { move entry =>
+        let IdleH2Conn { socket, .. } = move entry
+        http.H2Socket.close(move socket)
+    }
+}
+
+pub fn H2ConnPool.checkout(mut pool: H2ConnPool, origin: str, now_ms: u64) -> Option<http.H2Socket>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<IdleH2Conn> = Vec.new_linear()
+    let found: Option<http.H2Socket> = .None
+    Vec.drain_with(move old) { move entry =>
+        let expired = now_ms > 0u64 && entry.idle_since_ms > 0u64
+            && now_ms >= entry.idle_since_ms
+            && (now_ms - entry.idle_since_ms) > H2_POOL_IDLE_TTL_MS
+        let unhealthy = expired || entry.socket.draining() || entry.socket.active() > 0u64
+        if unhealthy {
+            let IdleH2Conn { socket, .. } = move entry
+            http.H2Socket.close(move socket)
+        } else if found is .None && entry.origin == origin {
+            let IdleH2Conn { socket, .. } = move entry
+            let prev = std.mem.replace(mut found, .Some(move socket))
+            match move prev {
+                .Some(s) => http.H2Socket.close(move s),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move entry)
+        }
+    }
+    replace_idle_conns(mut pool, move kept)
+    found
+}
+
+pub fn H2ConnPool.checkin(mut pool: H2ConnPool, origin: str, move socket: http.H2Socket, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if socket.draining() || socket.active() > 0u64 {
+        http.H2Socket.close(move socket)
+        return
+    }
+    if !pool.entries.is_empty() {
+        let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+        let kept: Vec<IdleH2Conn> = Vec.new_linear()
+        Vec.drain_with(move old) { move entry =>
+            let expired = now_ms > 0u64 && entry.idle_since_ms > 0u64
+                && now_ms >= entry.idle_since_ms
+                && (now_ms - entry.idle_since_ms) > H2_POOL_IDLE_TTL_MS
+            if expired || entry.socket.draining() || entry.socket.active() > 0u64 {
+                let IdleH2Conn { socket: s, .. } = move entry
+                http.H2Socket.close(move s)
+            } else {
+                Vec.push_linear(mut kept, move entry)
+            }
+        }
+        replace_idle_conns(mut pool, move kept)
+    }
+    while pool.entries.len() >= H2_POOL_MAX_IDLE {
+        let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+        let kept: Vec<IdleH2Conn> = Vec.new_linear()
+        let dropped: bool = false
+        Vec.drain_with(move old) { move entry =>
+            if !dropped {
+                dropped = true
+                let IdleH2Conn { socket: s, .. } = move entry
+                http.H2Socket.close(move s)
+            } else {
+                Vec.push_linear(mut kept, move entry)
+            }
+        }
+        replace_idle_conns(mut pool, move kept)
+    }
+    Vec.push_linear(mut pool.entries, IdleH2Conn { origin: origin.clone(), socket: move socket, idle_since_ms: now_ms })
+}
+
+pub fn H2ConnPool.release_all(move pool: H2ConnPool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H2ConnPool { entries } = move pool
+    Vec.drain_with(move entries) { move entry =>
+        let IdleH2Conn { socket, .. } = move entry
+        http.H2Socket.close(move socket)
+    }
+}
+
 /// Full-duplex bidirectional HTTP/2 Connect-RPC stream over `http.H2Socket` (`H2Config.streaming()`).
 /// Note: Blood `pkg/tls` is pre-alpha and unaudited; ALPN `h2` over TLS 1.3 is used for HTTPS
 /// and h2c prior-knowledge is supported for local loopback mock servers in tests.
 pub struct BidiRunClient {
     priv socket: http.H2Socket,
     priv stream_id: u32,
+    priv origin: str = "",
     priv frames: FrameBuffer,
     priv pending_events: Vec<BidiEvent> = [],
     priv unreleased_bytes: u64 = 0u64,
     pub compress: bool = true,
     pub response_status: u16 = 0u16,
     pub remote_closed: bool = false,
+    pub saw_goaway: bool = false,
+    pub reused_conn: bool = false,
 }
 
 @derive(Eq, Show)
@@ -142,46 +250,19 @@ priv fn parse_h2_status(headers: Vec<http.H2Field>) -> u16 {
     0u16
 }
 
-/// Open a full-duplex HTTP/2 Connect-RPC stream to `<origin>/agent.v1.AgentService/Run`.
-pub fn BidiRunClient.open(
+priv fn open_stream_on_socket(
+    move socket: http.H2Socket,
     origin: str,
+    scheme: str,
+    authority: str,
     token: str,
     ids: DeviceIds,
     compress: bool,
-    allow_insecure_local: bool,
-    connect_timeout_ms: u64,
+    deadline: u64,
+    reused_conn: bool,
 ) -> BidiRunClient
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { TransportError } {
-    let url = try { http.parse_url(origin)? } catch {
-        _ => fail .BadUrl { detail: "invalid agent origin: $origin" },
-    }
-    let is_http = url.scheme is .Http
-    let roots = if is_http {
-        tls.TrustStore.new()
-    } else {
-        try { tls.TrustStore.system()? } catch {
-            e => fail .Tls { detail: "failed to load system TLS roots: ${std.text.show(e)}" },
-        }
-    }
-    let policy = http.H2Policy {
-        allow_http: allow_insecure_local,
-        allow_private_ips: allow_insecure_local,
-    }
-    let cfg = http.H2Config {
-        mode: .Streaming,
-        max_send_body: 32 * 1024 * 1024u64,
-        max_send_buffered: 64 * 1024 * 1024u64,
-        initial_stream_window: http.H2_STREAM_WINDOW,
-        connection_window: http.H2_CONNECTION_WINDOW,
-    }
-    let deadline = http.read_deadline(std.sys.Clock.now(), connect_timeout_ms)
-    let socket = try { http.H2Socket.connect(url, policy, roots, cfg, deadline)? } catch {
-        e => fail .Connect { detail: "H2 connect to $origin failed: ${std.text.show(e)}" },
-    }
-    let scheme: str = if is_http { "http" } else { "https" }
-    let default_port: u16 = if is_http { 80u16 } else { 443u16 }
-    let authority: str = if url.port == default_port { url.host } else { "${url.host}:${url.port}" }
     let headers = build_run_h2_headers(scheme, authority, token, ids, compress)
     let stream_id = try { socket.open_stream(move headers, false)? } catch {
         e => {
@@ -196,11 +277,106 @@ pub fn BidiRunClient.open(
         },
     }
     BidiRunClient {
-        socket,
+        socket: move socket,
         stream_id,
+        origin: origin.clone(),
         frames: FrameBuffer.new(),
         compress,
+        reused_conn,
     }
+}
+
+/// Open a full-duplex HTTP/2 Connect-RPC stream using an optional cached `tls.TrustStore` and
+/// optional idle `H2ConnPool` to avoid reloading system CA roots or repeating TLS handshakes.
+pub fn BidiRunClient.open_with_cache(
+    origin: str,
+    token: str,
+    ids: DeviceIds,
+    compress: bool,
+    allow_insecure_local: bool,
+    connect_timeout_ms: u64,
+    cached_roots: Option<tls.TrustStore>,
+    move pooled_socket: Option<http.H2Socket>,
+) -> BidiRunClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { TransportError } {
+    let url = try { http.parse_url(origin)? } catch {
+        _ => {
+            match move pooled_socket {
+                .Some(s) => http.H2Socket.close(move s),
+                .None => (),
+            }
+            fail .BadUrl { detail: "invalid agent origin: $origin" }
+        },
+    }
+    let is_http = url.scheme is .Http
+    let scheme: str = if is_http { "http" } else { "https" }
+    let default_port: u16 = if is_http { 80u16 } else { 443u16 }
+    let authority: str = if url.port == default_port { url.host } else { "${url.host}:${url.port}" }
+    let deadline = http.read_deadline(std.sys.Clock.now(), connect_timeout_ms)
+
+    match move pooled_socket {
+        .Some(reused_sock) => {
+            let reused_res: Option<BidiRunClient> = try {
+                .Some(open_stream_on_socket(
+                    move reused_sock,
+                    origin.clone(),
+                    scheme.clone(),
+                    authority.clone(),
+                    token.clone(),
+                    ids.clone(),
+                    compress,
+                    deadline,
+                    true,
+                )?)
+            } catch { _ => .None }
+            match move reused_res {
+                .Some(c) => return move c,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    let roots = if is_http {
+        tls.TrustStore.new()
+    } else {
+        match cached_roots {
+            .Some(r) => r,
+            .None => try { tls.TrustStore.system()? } catch {
+                e => fail .Tls { detail: "failed to load system TLS roots: ${std.text.show(e)}" },
+            },
+        }
+    }
+    let policy = http.H2Policy {
+        allow_http: allow_insecure_local,
+        allow_private_ips: allow_insecure_local,
+    }
+    let cfg = http.H2Config {
+        mode: .Streaming,
+        max_send_body: 32 * 1024 * 1024u64,
+        max_send_buffered: 64 * 1024 * 1024u64,
+        initial_stream_window: http.H2_STREAM_WINDOW,
+        connection_window: http.H2_CONNECTION_WINDOW,
+    }
+    let socket = try { http.H2Socket.connect(url, policy, roots, cfg, deadline)? } catch {
+        e => fail .Connect { detail: "H2 connect to $origin failed: ${std.text.show(e)}" },
+    }
+    open_stream_on_socket(move socket, origin, scheme, authority, token, ids, compress, deadline, false)?
+}
+
+/// Open a full-duplex HTTP/2 Connect-RPC stream to `<origin>/agent.v1.AgentService/Run`.
+pub fn BidiRunClient.open(
+    origin: str,
+    token: str,
+    ids: DeviceIds,
+    compress: bool,
+    allow_insecure_local: bool,
+    connect_timeout_ms: u64,
+) -> BidiRunClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { TransportError } {
+    BidiRunClient.open_with_cache(origin, token, ids, compress, allow_insecure_local, connect_timeout_ms, .None, .None)?
 }
 
 priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) -> Option<BidiEvent>
@@ -245,6 +421,7 @@ priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) -> 
             .Some(.Reset { code })
         },
         .GoAway { .. } => {
+            c.saw_goaway = true
             if c.remote_closed { return .Some(.EndOfStream) }
             .None
         },
@@ -372,6 +549,28 @@ pub fn BidiRunClient.close(move c: BidiRunClient)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let BidiRunClient { socket, .. } = move c
     http.H2Socket.close(move socket)
+}
+
+/// Half-close the client stream and return `(origin, socket)` if the underlying H2 connection is
+/// still clean and idle for reuse in `H2ConnPool`; otherwise closes the socket.
+pub fn BidiRunClient.into_reusable_socket(move c: BidiRunClient) -> Option<(str, http.H2Socket)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let BidiRunClient { socket, stream_id, origin, remote_closed, saw_goaway, .. } = move c
+    if !remote_closed || saw_goaway || socket.draining() {
+        http.H2Socket.close(move socket)
+        return .None
+    }
+    let dl = http.read_deadline(std.sys.Clock.now(), 1_000u64)
+    let ok = try {
+        socket.send_data(stream_id, b"", true)?
+        socket.flush(dl)?
+        true
+    } catch { _ => false }
+    if ok && !socket.draining() && socket.active() == 0u64 {
+        return .Some((origin, move socket))
+    }
+    http.H2Socket.close(move socket)
+    .None
 }
 
 test "normalize agent origin validation" {

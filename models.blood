@@ -189,13 +189,33 @@ pub fn variant_is_max(v: ModelVariantInfo) -> bool {
     }
 }
 
-/// Whether `v` belongs to a separate long-context / max-mode context tier (e.g. `1m` or `500k`)
-/// distinct from `entry`'s base context window (e.g. `300k`, `272k`, `256k`, `200k`).
-pub fn variant_is_separate_context(entry: ModelCatalogEntry, v: ModelVariantInfo) -> bool {
-    let ctx = variant_context_tokens(v)
-    if ctx == 0u64 { return false }
-    if ctx >= 1_000_000u64 && entry.context_limit < 1_000_000u64 { return true }
-    variant_is_max(v) && ctx != entry.context_limit
+/// Collect distinct positive variant `context` token limits sorted descending
+/// (largest first, e.g. `[1_000_000, 300_000]` or `[500_000, 256_000]`).
+pub fn collect_variant_context_tiers(variants: Vec<ModelVariantInfo>) -> Vec<u64> {
+    let tiers: Vec<u64> = []
+    for i in 0..variants.len() {
+        let c = variant_context_tokens(variants[i])
+        if c > 0u64 && !tiers.contains(c) {
+            tiers.push(c)
+        }
+    }
+    for i in 1u64..tiers.len() {
+        let key = tiers[i]
+        let j: u64 = i
+        while j > 0u64 && tiers[j - 1u64] < key {
+            tiers[j] = tiers[j - 1u64]
+            j -= 1u64
+        }
+        tiers[j] = key
+    }
+    tiers
+}
+
+/// Primary (unsuffixed) context tier for a model: the largest variant `context` window (e.g. `1m` or `500k`),
+/// or `0` when variants do not declare explicit `context` parameters.
+pub fn primary_context_tier(entry: ModelCatalogEntry) -> u64 {
+    let tiers = collect_variant_context_tiers(entry.variants)
+    if tiers.is_empty() { 0u64 } else { tiers[0] }
 }
 
 priv fn opt_str_any(cur: std.json.Cursor, a: str, b: str) -> Option<str> {
@@ -504,8 +524,9 @@ priv fn split_context_suffix(models: Vec<ModelCatalogEntry>, id: str) -> Option<
     .None
 }
 
-/// Resolve an incoming OpenAI model ID (supporting base IDs, `<id>-1m`, `<id>-500k`, `<id>-300k`,
-/// `<id>-fast`, `<id>-1m-fast`, `<id>-500k-fast`, optional `cursor/` prefix, and optional `:effort` suffix)
+/// Resolve an incoming OpenAI model ID (unsuffixed = largest/max context tier such as `1m`/`500k`,
+/// plus explicit `<id>-300k`/`<id>-272k`/`<id>-256k`/`<id>-200k`, backwards-compatible `<id>-1m`/`<id>-500k`,
+/// `<id>-fast`, `<id>-<tier>-fast`, optional `cursor/` prefix, and optional `:effort` suffix)
 /// plus explicit `reasoning.effort` into a Cursor wire `(model_id, max_mode, parameters)` selection.
 pub fn resolve_model_selection(
     models: Vec<ModelCatalogEntry>,
@@ -554,7 +575,7 @@ pub fn resolve_model_selection(
         }
     }
 
-    // 3. Strip optional `-<N>m` / `-<N>k` context suffix (e.g. `-1m`, `-500k`, `-300k`).
+    // 3. Strip optional `-<N>m` / `-<N>k` context suffix (e.g. `-1m`, `-500k`, `-300k`, `-272k`, `-256k`, `-200k`).
     if find_model(models.clone(), base_id) is .None {
         if split_context_suffix(models.clone(), base_id) is .Some((root_id, ctx_tokens)) {
             base_id = root_id
@@ -578,28 +599,32 @@ pub fn resolve_model_selection(
     }
 
     let must_max = !entry.supports_non_max_mode
-    let target_max = want_max || must_max || (want_context > 0u64 && want_context != entry.context_limit)
+    let primary_ctx = primary_context_tier(entry)
+    let effective_ctx: u64 = if want_context > 0u64 {
+        want_context
+    } else if want_max {
+        0u64
+    } else {
+        primary_ctx
+    }
 
-    // Filter variants to the requested context tier (exact context when requested, else non-separate base tier).
+    // Filter variants to the requested context tier (explicit suffix when requested, else largest/primary tier).
     let tier_candidates: Vec<ModelVariantInfo> = []
-    if want_context > 0u64 {
+    if effective_ctx > 0u64 {
         for i in 0..entry.variants.len() {
-            if variant_context_tokens(entry.variants[i]) == want_context {
+            let vc = variant_context_tokens(entry.variants[i])
+            if vc == effective_ctx || (want_context == 0u64 && vc == 0u64) {
                 tier_candidates.push(entry.variants[i].clone())
             }
         }
-    } else if target_max {
+    } else if want_max || must_max {
         for i in 0..entry.variants.len() {
             if variant_is_max(entry.variants[i]) {
                 tier_candidates.push(entry.variants[i].clone())
             }
         }
     } else {
-        for i in 0..entry.variants.len() {
-            if !variant_is_separate_context(entry, entry.variants[i]) {
-                tier_candidates.push(entry.variants[i].clone())
-            }
-        }
+        tier_candidates = entry.variants.clone()
     }
     let after_tier = if !tier_candidates.is_empty() { tier_candidates } else { entry.variants.clone() }
 
@@ -610,7 +635,26 @@ pub fn resolve_model_selection(
             speed_candidates.push(after_tier[i].clone())
         }
     }
+    // If `-fast` was requested without an explicit context suffix and the primary tier has no fast variants
+    // (e.g. `gpt-5.4-fast` where only `272k` offers fast), pick the highest context tier that offers fast.
+    if want_fast && want_context == 0u64 && speed_candidates.is_empty() {
+        let best_fast_ctx: u64 = 0u64
+        for i in 0..entry.variants.len() {
+            if variant_is_fast(entry.variants[i]) {
+                let c = variant_context_tokens(entry.variants[i])
+                if c > best_fast_ctx { best_fast_ctx = c }
+            }
+        }
+        for i in 0..entry.variants.len() {
+            if variant_is_fast(entry.variants[i]) && variant_context_tokens(entry.variants[i]) == best_fast_ctx {
+                speed_candidates.push(entry.variants[i].clone())
+            }
+        }
+    }
     let scoped = if !speed_candidates.is_empty() { speed_candidates } else { after_tier }
+
+    let resolved_ctx: u64 = if !scoped.is_empty() { variant_context_tokens(scoped[0]) } else { effective_ctx }
+    let target_max = want_max || must_max || (resolved_ctx > 0u64 && resolved_ctx != entry.context_limit)
 
     let tier_default = find_tier_default(entry, scoped.clone(), target_max)
 
@@ -690,7 +734,9 @@ pub fn fetch_cursor_models(api_base: str, token: str, ids: DeviceIds) -> Vec<Mod
 }
 
 /// Build the expanded catalog of selectable models across automatically detected context tiers
-/// (e.g. base `300k`/`272k`/`256k`, `-500k`, `-1m`) and speed tiers (`-fast`).
+/// (unsuffixed = largest context window e.g. `1m`/`500k` so OpenCode V2 displays pretty `models.dev`
+/// names on the primary max-context entries, with smaller base tiers published under
+/// `-300k`/`-272k`/`-256k`/`-200k`) and speed tiers (`-fast`).
 pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedModelEntry> {
     let out: Vec<PublishedModelEntry> = []
     for i in 0..models.len() {
@@ -713,44 +759,22 @@ pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedMo
             continue
         }
 
-        // Collect distinct separate context tiers (sorted ascending: e.g. 500k, 1m).
-        let extra_tiers: Vec<u64> = []
-        for vi in 0..entry.variants.len() {
-            let v = entry.variants[vi]
-            if variant_is_separate_context(entry, v) {
-                let c = variant_context_tokens(v)
-                if c > 0u64 && !extra_tiers.contains(c) {
-                    extra_tiers.push(c)
-                }
-            }
-        }
-        // Sort extra_tiers ascending.
-        for ei in 1u64..extra_tiers.len() {
-            let key = extra_tiers[ei]
-            let j: u64 = ei
-            while j > 0u64 && extra_tiers[j - 1u64] > key {
-                extra_tiers[j] = extra_tiers[j - 1u64]
-                j -= 1u64
-            }
-            extra_tiers[j] = key
-        }
-
-        // Tier list: `0` sentinel represents the base tier, followed by each separate context tier.
-        let tier_tokens_list: Vec<u64> = [0u64]
-        for ei in 0..extra_tiers.len() {
-            tier_tokens_list.push(extra_tiers[ei])
-        }
+        // Distinct explicit `context` tiers sorted descending (largest first: e.g. [1_000_000, 300_000]).
+        // Empty list uses sentinel `0` to publish a single unsuffixed tier with `entry.context_limit`.
+        let distinct_tiers = collect_variant_context_tiers(entry.variants.clone())
+        let tier_tokens_list: Vec<u64> = if distinct_tiers.is_empty() { [0u64] } else { distinct_tiers }
 
         for ti in 0..tier_tokens_list.len() {
             let tier_tok = tier_tokens_list[ti]
-            let is_base = tier_tok == 0u64
+            let is_primary = ti == 0u64
             let tier_variants: Vec<ModelVariantInfo> = []
-            for vi in 0..entry.variants.len() {
-                let v = entry.variants[vi].clone()
-                if is_base {
-                    if !variant_is_separate_context(entry, v) { tier_variants.push(v) }
-                } else {
-                    if variant_is_separate_context(entry, v) && variant_context_tokens(v) == tier_tok {
+            if tier_tok == 0u64 {
+                tier_variants = entry.variants.clone()
+            } else {
+                for vi in 0..entry.variants.len() {
+                    let v = entry.variants[vi].clone()
+                    let vc = variant_context_tokens(v)
+                    if vc == tier_tok || (is_primary && vc == 0u64) {
                         tier_variants.push(v)
                     }
                 }
@@ -767,15 +791,17 @@ pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedMo
                 }
             }
 
-            let tier_ctx: u64 = if is_base { entry.context_limit } else { tier_tok }
-            let tier_suffix: str = if is_base { "" } else { "-${context_tier_suffix(tier_tok)}" }
-            let tier_label: str = if is_base { "" } else { " ${context_tier_label(tier_tok)}" }
+            let tier_ctx: u64 = if tier_tok == 0u64 { entry.context_limit } else { tier_tok }
+            let tier_is_max: bool = !entry.supports_non_max_mode
+                || (tier_tok > 0u64 && tier_tok != entry.context_limit)
+            let tier_suffix: str = if is_primary { "" } else { "-${context_tier_suffix(tier_tok)}" }
+            let tier_label: str = if is_primary { "" } else { " ${context_tier_label(tier_tok)}" }
             let max_out: u64 = if tier_ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
 
             // Emit non-fast group first (if present), then `-fast` group (if present).
             if !slow_vars.is_empty() {
                 let efforts = slice_effort_values(slow_vars.clone())
-                let def_v = find_tier_default(entry, slow_vars.clone(), !is_base)
+                let def_v = find_tier_default(entry, slow_vars.clone(), tier_is_max)
                 let def_eff: Option<str> = match def_v {
                     .Some(dv) => match variant_effort_value(dv) {
                         .Some(e) => .Some(normalize_effort_name(e)),
@@ -797,7 +823,7 @@ pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedMo
             }
             if !fast_vars.is_empty() {
                 let efforts = slice_effort_values(fast_vars.clone())
-                let def_v = find_tier_default(entry, fast_vars.clone(), !is_base)
+                let def_v = find_tier_default(entry, fast_vars.clone(), tier_is_max)
                 let def_eff: Option<str> = match def_v {
                     .Some(dv) => match variant_effort_value(dv) {
                         .Some(e) => .Some(normalize_effort_name(e)),
@@ -998,17 +1024,41 @@ test "parse available models auto-detects 300k/500k/1m/fast tiers and resolves s
                         "parameterValues": [{"id": "context", "value": "272k"}, {"id": "reasoning", "value": "extra-high"}, {"id": "fast", "value": "false"}]
                     },
                     {
+                        "displayName": "GPT-5.4 Medium Fast",
+                        "parameterValues": [{"id": "context", "value": "272k"}, {"id": "reasoning", "value": "medium"}, {"id": "fast", "value": "true"}]
+                    },
+                    {
                         "displayName": "GPT-5.4 1M Medium",
                         "isMaxMode": true,
                         "isDefaultMaxConfig": true,
                         "parameterValues": [{"id": "context", "value": "1m"}, {"id": "reasoning", "value": "medium"}, {"id": "fast", "value": "false"}]
+                    },
+                    {
+                        "displayName": "GPT-5.4 1M Extra High",
+                        "isMaxMode": true,
+                        "parameterValues": [{"id": "context", "value": "1m"}, {"id": "reasoning", "value": "extra-high"}, {"id": "fast", "value": "false"}]
+                    }
+                ]
+            },
+            {
+                "name": "claude-sonnet-4",
+                "clientDisplayName": "Claude Sonnet 4",
+                "supportsThinking": true,
+                "supportsAgent": true,
+                "supportsMaxMode": false,
+                "supportsNonMaxMode": true,
+                "variants": [
+                    {
+                        "displayName": "Claude Sonnet 4",
+                        "isDefaultNonMaxConfig": true,
+                        "parameterValues": [{"id": "context", "value": "200k"}, {"id": "thinking", "value": "true"}]
                     }
                 ]
             }
         ]
     }"#
     let models = parse_available_models_json(sample)
-    assert models.len() == 3u64
+    assert models.len() == 4u64
     // Variant context overrides inflated proto contextTokenLimit!
     assert models[0].context_limit == 300_000u64
     assert models[0].context_limit_max_mode == 1_000_000u64
@@ -1016,70 +1066,120 @@ test "parse available models auto-detects 300k/500k/1m/fast tiers and resolves s
     assert models[1].context_limit_max_mode == 500_000u64
     assert models[2].context_limit == 272_000u64
     assert models[2].context_limit_max_mode == 1_000_000u64
+    assert models[3].context_limit == 200_000u64
 
     let pub_models = build_published_models(models.clone())
-    // gemini-4-neon (300k), gemini-4-neon-1m (1m),
-    // grok-4.7 (256k), grok-4.7-fast (256k), grok-4.7-500k (500k), grok-4.7-500k-fast (500k),
-    // gpt-5.4 (272k), gpt-5.4-1m (1m)
-    assert pub_models.len() == 8u64
+    // gemini-4-neon (1m), gemini-4-neon-300k (300k),
+    // grok-4.7 (500k), grok-4.7-fast (500k), grok-4.7-256k (256k), grok-4.7-256k-fast (256k),
+    // gpt-5.4 (1m), gpt-5.4-272k (272k), gpt-5.4-272k-fast (272k),
+    // claude-sonnet-4 (200k)
+    assert pub_models.len() == 10u64
     assert pub_models[0].id == "gemini-4-neon"
-    assert pub_models[0].context_length == 300_000u64
-    assert pub_models[1].id == "gemini-4-neon-1m"
-    assert pub_models[1].context_length == 1_000_000u64
-    assert pub_models[1].max_output_tokens == 128_000u64
-    assert pub_models[4].id == "grok-4.7-500k"
-    assert pub_models[4].context_length == 500_000u64
-    assert pub_models[5].id == "grok-4.7-500k-fast"
+    assert pub_models[0].name == "Gemini Neon"
+    assert pub_models[0].context_length == 1_000_000u64
+    assert pub_models[0].max_output_tokens == 128_000u64
+    assert pub_models[1].id == "gemini-4-neon-300k"
+    assert pub_models[1].name == "Gemini Neon 300K"
+    assert pub_models[1].context_length == 300_000u64
+    assert pub_models[1].max_output_tokens == 64_000u64
+    assert pub_models[2].id == "grok-4.7"
+    assert pub_models[2].context_length == 500_000u64
+    assert pub_models[3].id == "grok-4.7-fast"
+    assert pub_models[3].context_length == 500_000u64
+    assert pub_models[4].id == "grok-4.7-256k"
+    assert pub_models[4].context_length == 256_000u64
+    assert pub_models[5].id == "grok-4.7-256k-fast"
     assert pub_models[6].id == "gpt-5.4"
-    assert pub_models[6].context_length == 272_000u64
+    assert pub_models[6].context_length == 1_000_000u64
     assert pub_models[6].efforts == ["medium", "xhigh"]
+    assert pub_models[7].id == "gpt-5.4-272k"
+    assert pub_models[7].context_length == 272_000u64
+    assert pub_models[8].id == "gpt-5.4-272k-fast"
+    assert pub_models[8].context_length == 272_000u64
+    assert pub_models[9].id == "claude-sonnet-4"
+    assert pub_models[9].context_length == 200_000u64
 
-    // Resolution checks
-    let base_sel = resolve_model_selection(models.clone(), "gemini-4-neon", .None)
+    // Resolution checks: unsuffixed -> max/1M tier; explicit base suffix -> non-max base tier.
+    let primary_sel = resolve_model_selection(models.clone(), "gemini-4-neon", .None)
+    assert primary_sel.wire_model_id == "gemini-4-neon"
+    assert primary_sel.max_mode
+    assert primary_sel.parameters[0].value == "1m"
+    assert primary_sel.parameters[1].value == "high"
+
+    let base_sel = resolve_model_selection(models.clone(), "gemini-4-neon-300k", .None)
     assert base_sel.wire_model_id == "gemini-4-neon"
     assert !base_sel.max_mode
     assert base_sel.parameters[0].value == "300k"
     assert base_sel.parameters[1].value == "high"
 
-    let one_m_sel = resolve_model_selection(models.clone(), "gemini-4-neon-1m", .Some("low"))
-    assert one_m_sel.wire_model_id == "gemini-4-neon"
-    assert one_m_sel.max_mode
-    assert one_m_sel.parameters[0].value == "1m"
-    assert one_m_sel.parameters[1].value == "low"
+    // Backwards-compatible `-1m` alias still resolves to 1M max mode.
+    let one_m_alias = resolve_model_selection(models.clone(), "gemini-4-neon-1m", .Some("low"))
+    assert one_m_alias.wire_model_id == "gemini-4-neon"
+    assert one_m_alias.max_mode
+    assert one_m_alias.parameters[0].value == "1m"
+    assert one_m_alias.parameters[1].value == "low"
 
-    // Base grok-4.7 must prefer non-fast even though Cursor declares Fast as default!
-    let grok_base = resolve_model_selection(models.clone(), "grok-4.7", .None)
-    assert !grok_base.max_mode
-    assert grok_base.parameters[0].value == "256k"
-    assert grok_base.parameters[2].value == "false"
+    // Unsuffixed grok-4.7 defaults to 500k non-fast (even though Cursor declares Fast as default)!
+    let grok_primary = resolve_model_selection(models.clone(), "grok-4.7", .None)
+    assert grok_primary.wire_model_id == "grok-4.7"
+    assert grok_primary.max_mode
+    assert grok_primary.parameters[0].value == "500k"
+    assert grok_primary.parameters[2].value == "false"
 
-    let grok_500k = resolve_model_selection(models.clone(), "grok-4.7-500k", .None)
-    assert grok_500k.wire_model_id == "grok-4.7"
-    assert grok_500k.max_mode
-    assert grok_500k.parameters[0].value == "500k"
-    assert grok_500k.parameters[2].value == "false"
+    let grok_primary_fast = resolve_model_selection(models.clone(), "grok-4.7-fast", .None)
+    assert grok_primary_fast.wire_model_id == "grok-4.7"
+    assert grok_primary_fast.max_mode
+    assert grok_primary_fast.parameters[0].value == "500k"
+    assert grok_primary_fast.parameters[2].value == "true"
 
-    let grok_500k_fast = resolve_model_selection(models.clone(), "grok-4.7-500k-fast", .None)
-    assert grok_500k_fast.wire_model_id == "grok-4.7"
-    assert grok_500k_fast.max_mode
-    assert grok_500k_fast.parameters[0].value == "500k"
-    assert grok_500k_fast.parameters[2].value == "true"
+    let grok_256k = resolve_model_selection(models.clone(), "grok-4.7-256k", .None)
+    assert !grok_256k.max_mode
+    assert grok_256k.parameters[0].value == "256k"
+    assert grok_256k.parameters[2].value == "false"
 
-    // Normalized `xhigh` resolves to Cursor's wire `"extra-high"` on gpt-5.4!
+    let grok_256k_fast = resolve_model_selection(models.clone(), "grok-4.7-256k-fast", .None)
+    assert !grok_256k_fast.max_mode
+    assert grok_256k_fast.parameters[0].value == "256k"
+    assert grok_256k_fast.parameters[2].value == "true"
+
+    // Backwards-compatible `-500k` aliases still resolve cleanly.
+    let grok_500k_alias = resolve_model_selection(models.clone(), "grok-4.7-500k", .None)
+    assert grok_500k_alias.max_mode
+    assert grok_500k_alias.parameters[0].value == "500k"
+    assert grok_500k_alias.parameters[2].value == "false"
+
+    let grok_500k_fast_alias = resolve_model_selection(models.clone(), "grok-4.7-500k-fast", .None)
+    assert grok_500k_fast_alias.max_mode
+    assert grok_500k_fast_alias.parameters[0].value == "500k"
+    assert grok_500k_fast_alias.parameters[2].value == "true"
+
+    // Normalized `xhigh` resolves to Cursor's wire `"extra-high"` on both 1M and 272k!
     let gpt_xhigh = resolve_model_selection(models.clone(), "gpt-5.4", .Some("xhigh"))
-    assert !gpt_xhigh.max_mode
-    assert gpt_xhigh.parameters[0].value == "272k"
+    assert gpt_xhigh.max_mode
+    assert gpt_xhigh.parameters[0].value == "1m"
     assert gpt_xhigh.parameters[1].value == "extra-high"
 
+    let gpt_272k_xhigh = resolve_model_selection(models.clone(), "gpt-5.4-272k", .Some("xhigh"))
+    assert !gpt_272k_xhigh.max_mode
+    assert gpt_272k_xhigh.parameters[0].value == "272k"
+    assert gpt_272k_xhigh.parameters[1].value == "extra-high"
+
+    // `gpt-5.4-fast` alias falls back to highest context tier offering fast (`272k`).
+    let gpt_fast_fallback = resolve_model_selection(models.clone(), "gpt-5.4-fast", .None)
+    assert !gpt_fast_fallback.max_mode
+    assert gpt_fast_fallback.parameters[0].value == "272k"
+    assert gpt_fast_fallback.parameters[2].value == "true"
+
     let list_json = format_openai_models_json(models.clone(), 1_700_000_000_000u64)
-    assert list_json.contains(r#""id":"gemini-4-neon-1m""#)
+    assert list_json.contains(r#""id":"gemini-4-neon""#)
+    assert list_json.contains(r#""id":"gemini-4-neon-300k""#)
     assert list_json.contains(r#""context_length":300000"#)
     assert list_json.contains(r#""context_length":1000000"#)
     assert list_json.contains(r#""reasoning":{"supported_efforts":["low","high"]}"#)
-    assert list_json.contains(r#""id":"grok-4.7-500k""#)
+    assert list_json.contains(r#""id":"grok-4.7-256k""#)
 
     let litellm_json = format_litellm_model_info_json(models)
-    assert litellm_json.contains(r#""model_name":"gemini-4-neon-1m""#)
+    assert litellm_json.contains(r#""model_name":"gemini-4-neon-300k""#)
     assert litellm_json.contains(r#""reasoning_effort_levels":["low","high"]"#)
     assert litellm_json.contains(r#""default_reasoning_effort":"high""#)
 }

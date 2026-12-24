@@ -1,0 +1,208 @@
+namespace bloodgate
+
+pub const SESSION_SNAPSHOT_VERSION: u32 = 1u32
+priv const MAX_SNAPSHOT_DISK_BYTES: u64 = 64 * 1024 * 1024u64
+priv const MAX_SNAPSHOT_BLOBS_BYTES: u64 = 64 * 1024 * 1024u64
+
+pub struct PersistedSession {
+    pub conversation_id: str,
+    pub model_id: str = "",
+    pub updated_ms: u64 = 0u64,
+    pub explicitly_stored: bool = false,
+    pub last_history_len: u64 = 0u64,
+    pub last_response_id: str = "",
+    pub checkpoint: Vec<u8> = [],
+    pub delivered_call_ids: Vec<str> = [],
+    pub blobs: Vec<(str, Vec<u8>)> = [],
+}
+
+/// Resolve the directory used to persist session checkpoints & KV blobs across restarts.
+/// Returns `.None` when explicitly disabled via `BLOODGATE_CACHE_DIR=off|none` or empty override.
+pub fn resolve_session_cache_dir(cache_dir_override: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if cache_dir_override is .Some(dir) {
+        let t = dir.trim()
+        if t.is_empty() || t == "off" || t == "none" { return .None }
+        return .Some(t)
+    }
+    if std.sys.Env.var("BLOODGATE_CACHE_DIR") is .Some(env_dir) {
+        let t = env_dir.trim()
+        if t.is_empty() || t == "off" || t == "none" { return .None }
+        return .Some(std.path.join(t, "sessions"))
+    }
+    if std.sys.cache_dir() is .Some(base) {
+        if !base.is_empty() {
+            return .Some(std.path.join(std.path.join(base, "bloodgate"), "sessions"))
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? return .None
+    if home.is_empty() { return .None }
+    .Some(std.path.join(std.path.join(std.path.join(home, ".cache"), "bloodgate"), "sessions"))
+}
+
+priv fn session_snapshot_path(dir: str, cache_key: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(cache_key)
+    let hex = std.enc.hex_32(digest)
+    std.path.join(dir, "${hex}.pb.gz")
+}
+
+pub fn encode_persisted_session(snap: PersistedSession) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1u32, SESSION_SNAPSHOT_VERSION)
+    w.string(2u32, snap.conversation_id)
+    if !snap.model_id.is_empty() { w.string(3u32, snap.model_id) }
+    w.uint64(4u32, snap.updated_ms)
+    if snap.explicitly_stored { w.bool(5u32, true) }
+    if snap.last_history_len > 0u64 { w.uint64(6u32, snap.last_history_len) }
+    if !snap.last_response_id.is_empty() { w.string(7u32, snap.last_response_id) }
+    if !snap.checkpoint.is_empty() { w.bytes(8u32, snap.checkpoint.view_of()) }
+    for i in 0..snap.delivered_call_ids.len() {
+        w.string(9u32, snap.delivered_call_ids[i])
+    }
+    let total_blob_bytes: u64 = 0u64
+    for i in 0..snap.blobs.len() {
+        let blen = snap.blobs[i].1.len()
+        if total_blob_bytes + blen > MAX_SNAPSHOT_BLOBS_BYTES { break }
+        total_blob_bytes += blen
+        let bw = proto.Writer.new()
+        bw.string(1u32, snap.blobs[i].0)
+        bw.bytes(2u32, snap.blobs[i].1.view_of())
+        let bb = bw.finish()
+        w.message(10u32, bb.view_of())
+    }
+    let raw = w.finish()
+    std.compress.gzip.compress(raw.view_of())
+}
+
+pub fn decode_persisted_session(gz_bytes: [u8]) -> Option<PersistedSession> {
+    let raw = try { std.compress.gzip.decompress(gz_bytes, MAX_SNAPSHOT_DISK_BYTES)? } catch { _ => return .None }
+    let slice = raw.view_of()
+    let r = try { proto.Reader.new(slice, cursor_proto_opts())? } catch { _ => return .None }
+    let version: u32 = 0u32
+    let conversation_id: str = ""
+    let model_id: str = ""
+    let updated_ms: u64 = 0u64
+    let explicitly_stored: bool = false
+    let last_history_len: u64 = 0u64
+    let last_response_id: str = ""
+    let checkpoint: Vec<u8> = []
+    let delivered_call_ids: Vec<str> = []
+    let blobs: Vec<(str, Vec<u8>)> = []
+
+    while try { r.next(slice)? } catch { _ => return .None } is .Some(f) {
+        match f.number() {
+            1u32 => version = try { r.uint32(slice, f)? } catch { _ => return .None },
+            2u32 => conversation_id = try { r.string(slice, f)? } catch { _ => return .None },
+            3u32 => model_id = try { r.string(slice, f)? } catch { _ => "" },
+            4u32 => updated_ms = try { r.uint64(slice, f)? } catch { _ => 0u64 },
+            5u32 => explicitly_stored = try { r.bool(slice, f)? } catch { _ => false },
+            6u32 => last_history_len = try { r.uint64(slice, f)? } catch { _ => 0u64 },
+            7u32 => last_response_id = try { r.string(slice, f)? } catch { _ => "" },
+            8u32 => checkpoint = try { r.bytes(slice, f)? } catch { _ => [] },
+            9u32 => {
+                let cid_s = try { r.string(slice, f)? } catch { _ => "" }
+                if !cid_s.is_empty() { delivered_call_ids.push(move cid_s) }
+            },
+            10u32 => {
+                let br = try { r.child(slice, f)? } catch { _ => continue }
+                let bkey: str = ""
+                let bdata: Vec<u8> = []
+                while try { br.next(slice)? } catch { _ => .None } is .Some(bf) {
+                    match bf.number() {
+                        1u32 => bkey = try { br.string(slice, bf)? } catch { _ => "" },
+                        2u32 => bdata = try { br.bytes(slice, bf)? } catch { _ => [] },
+                        _ => (),
+                    }
+                }
+                if !bkey.is_empty() {
+                    blobs.push((move bkey, move bdata))
+                }
+            },
+            _ => (),
+        }
+    }
+    if version != SESSION_SNAPSHOT_VERSION || conversation_id.is_empty() { return .None }
+    .Some(PersistedSession {
+        conversation_id,
+        model_id,
+        updated_ms,
+        explicitly_stored,
+        last_history_len,
+        last_response_id,
+        checkpoint,
+        delivered_call_ids,
+        blobs,
+    })
+}
+
+/// Atomically persist a session checkpoint and its KV blobs to disk (best-effort, never fails a turn).
+pub fn save_session_snapshot(
+    cache_dir_override: Option<str>,
+    cache_key: str,
+    snap: PersistedSession,
+) needs { std.sys.Env, std.sys.Fs } {
+    if cache_key.is_empty() || snap.conversation_id.is_empty() || snap.checkpoint.is_empty() { return }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return }
+    }
+    let path = session_snapshot_path(dir, cache_key)
+    let encoded = encode_persisted_session(snap)
+    let _ = try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch { _ => () }
+}
+
+/// Lazily hydrate a persisted session snapshot if present and within `ttl_ms` of `now_ms`.
+pub fn load_session_snapshot(
+    cache_dir_override: Option<str>,
+    cache_key: str,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> Option<PersistedSession> needs { std.sys.Env, std.sys.Fs } {
+    if cache_key.is_empty() { return .None }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return .None }
+    let path = session_snapshot_path(dir, cache_key)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let raw = try { std.sys.Fs.read_regular_bounded(path, MAX_SNAPSHOT_DISK_BYTES)? } catch { _ => return .None }
+    let .Some(snap) = decode_persisted_session(raw.view_of()) else { return .None }
+    if now_ms > 0u64 && ttl_ms > 0u64 && snap.updated_ms > 0u64 {
+        if now_ms >= snap.updated_ms && (now_ms - snap.updated_ms) > ttl_ms {
+            return .None
+        }
+    }
+    .Some(snap)
+}
+
+test "persisted session snapshot atomic save load and ttl expiration" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodgate-cache-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let dir = std.path.join(tmp.path(), "sessions")
+    let snap = PersistedSession {
+        conversation_id: "conv-abc",
+        model_id: "gemini-4-neon",
+        updated_ms: 100_000u64,
+        explicitly_stored: true,
+        last_history_len: 4u64,
+        last_response_id: "resp_99",
+        checkpoint: std.bytes.of_str("checkpoint-bytes"),
+        delivered_call_ids: ["call_1", "call_2"],
+        blobs: [("deadbeef", std.bytes.of_str("blob-payload"))],
+    }
+    save_session_snapshot(.Some(dir.clone()), "ses-key-1", snap)
+
+    let .Some(loaded) = load_session_snapshot(.Some(dir.clone()), "ses-key-1", 150_000u64, 100_000u64) else {
+        assert false
+        return
+    }
+    assert loaded.conversation_id == "conv-abc"
+    assert loaded.model_id == "gemini-4-neon"
+    assert loaded.explicitly_stored
+    assert loaded.last_history_len == 4u64
+    assert loaded.delivered_call_ids.len() == 2u64
+    assert loaded.blobs.len() == 1u64
+    assert std.text.from_utf8(loaded.checkpoint)? == "checkpoint-bytes"
+
+    // Expired snapshot returns None.
+    assert load_session_snapshot(.Some(dir), "ses-key-1", 500_000u64, 100_000u64) is .None
+    }
+}

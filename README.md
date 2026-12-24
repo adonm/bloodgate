@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | s
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.1.0 --dir ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.1.1 --dir ~/.local/bin
 ```
 
 ### Via `mise`
@@ -150,10 +150,10 @@ Add to `~/.config/opencode/opencode.jsonc` (see [`examples/opencode.jsonc`](exam
 
 *(Prefer LiteLLM discovery? Set `"discovery": { "format": "litellm" }` — `bloodgate` also serves standard `GET /v1/model/info`.)*
 
-Select any discovered `bloodgate/*` model in `/models` or run directly from the CLI:
+Select any discovered `bloodgate/*` model in `/models` (unsuffixed models default to the largest/1M context tier so OpenCode displays pretty `models.dev` names; smaller non-Max base tiers remain selectable as `-300k`/`-272k`/`-256k`/`-200k`) or run directly from the CLI:
 
 ```sh
-opencode run --model bloodgate/gemini-4-neon-1m#high "Summarize this repo"
+opencode run --model bloodgate/gemini-4-neon#high "Summarize this repo"
 ```
 
 ## Credentials & Account Management
@@ -186,7 +186,7 @@ Browser-session OAuth tokens are renewed on demand via `POST /oauth/token` and p
 - **Standard OpenAI Responses API (`POST /v1/responses`):**
   - SSE streaming (`stream: true`) and buffered JSON (`stream: false`)
   - Reasoning deltas (`response.reasoning_summary_text.delta`) + text deltas (`response.output_text.delta`)
-  - Auto-detected context & speed tiers (`300k`/`272k`/`256k`, `-500k`, `-1m`, `-fast`, `-1m-fast`) + `reasoning.effort` resolution
+  - Auto-detected context & speed tiers (unsuffixed = largest `1m`/`500k` window, smaller `-300k`/`-272k`/`-256k`/`-200k` base tiers, `-fast`, plus backwards-compatible `-1m`/`-500k` aliases) + `reasoning.effort` resolution
   - `function_call` / `function_call_output` and freeform `custom_tool_call` / `custom_tool_call_output` matched by `call_id` (including empty-pattern Cursor Grep → `glob`, `ls` → `read`, `delete` → `shell`, and schema-aware parameter mapping)
   - Image (`input_image` data URIs) and PDF (`input_file` via `pkg/pdf`) inputs
   - Token usage (`input_tokens_details.cached_tokens`, `output_tokens_details.reasoning_tokens`) and `x-should-retry` error mapping
@@ -200,7 +200,7 @@ Browser-session OAuth tokens are renewed on demand via `POST /oauth/token` and p
 
 ## Environment Variables & CLI Options
 
-Environment variables: `BLOODGATE_HOST`, `BLOODGATE_PORT`, `BLOODGATE_ACCOUNT`, `BLOODGATE_AUTH_FILE`, `CURSOR_API_BASE`.
+Environment variables: `BLOODGATE_HOST`, `BLOODGATE_PORT`, `BLOODGATE_ACCOUNT`, `BLOODGATE_AUTH_FILE`, `BLOODGATE_CACHE_DIR`, `BLOODGATE_RUN_WORKERS`, `BLOODGATE_CONN_WORKERS`, `CURSOR_API_BASE`.
 
 Run the live Connect-RPC + bidirectional HTTP/2 smoke test:
 
