@@ -130,7 +130,7 @@ export default Plugin.define({
             context,
             output,
           },
-          cost: [{ input: 0, output: 0 }],
+          cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
           variants: efforts.map((effort) => ({
             id: effort,
             body: { reasoning: { effort } },
