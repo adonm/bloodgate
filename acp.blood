@@ -320,10 +320,20 @@ pub fn run_live_acp_worker(
     }
 
     let has_tools = !req.tools.is_empty()
+    let leased_session_id: str = ""
+    let concurrent_collision: bool = false
     let can_reuse_session: bool = match acp.session_id {
-        .Some(_) => match (acp.cache_key, req.prompt_cache_key) {
-            (.Some(a), .Some(b)) => !a.is_empty() && a == b && acp.cwd == cwd && (!has_tools || acp.bridge_id.is_some()),
-            _ => false,
+        .Some(sid) => {
+            let key_ok = match (acp.cache_key, req.prompt_cache_key) {
+                (.Some(a), .Some(b)) => !a.is_empty() && a == b && acp.cwd == cwd && (!has_tools || acp.bridge_id.is_some()),
+                _ => false,
+            }
+            if key_ok && try_acquire_acp_session_lease(acp_meta, backend, sid) {
+                leased_session_id = sid.clone()
+                true
+            } else {
+                false
+            }
         },
         .None => false,
     }
@@ -364,6 +374,11 @@ pub fn run_live_acp_worker(
                     let saved_opt = load_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override, wall_epoch_ms())
                     if saved_opt is .Some(saved) {
                         if saved.cwd == cwd && !saved.session_id.is_empty() {
+                            if !try_acquire_acp_session_lease(acp_meta, backend, saved.session_id) {
+                                // Another live worker already owns this Antigravity sessionId;
+                                // never dual-attach two ACP processes to the same conversation DB.
+                                concurrent_collision = true
+                            } else {
                             let res_id = acp.next_id
                             acp.next_id += 1u64
                             let res_json_req = encode_acp_session_resume_json(
@@ -392,6 +407,11 @@ pub fn run_live_acp_worker(
                                         }
                                         let returned_sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
                                         session_id = if returned_sid.is_empty() { saved.session_id.clone() } else { returned_sid }
+                                        if session_id != saved.session_id {
+                                            release_acp_session_lease(acp_meta, backend, saved.session_id)
+                                            let _ = try_acquire_acp_session_lease(acp_meta, backend, session_id)
+                                        }
+                                        leased_session_id = session_id.clone()
                                         is_fresh_session = false
                                         acp.session_id = .Some(session_id.clone())
                                         acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
@@ -409,6 +429,7 @@ pub fn run_live_acp_worker(
                                 false
                             }
                             if !resume_ok {
+                                release_acp_session_lease(acp_meta, backend, saved.session_id)
                                 forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
                                 if !acp.is_alive() {
                                     AcpChild.abort(move acp)
@@ -428,6 +449,7 @@ pub fn run_live_acp_worker(
                                         },
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -482,14 +504,16 @@ pub fn run_live_acp_worker(
                         std.sync.Sink.release(move ev_tx)
                         return
                     }
+                    let _ = try_acquire_acp_session_lease(acp_meta, backend, session_id)
+                    leased_session_id = session_id.clone()
                     acp.session_id = .Some(session_id.clone())
                     acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
-                    acp.cache_key = req.prompt_cache_key.clone()
+                    acp.cache_key = if concurrent_collision { .None } else { req.prompt_cache_key.clone() }
                     acp.cwd = cwd.clone()
                     acp.model = ""
                     acp.thought_level = ""
                     acp.fast_mode = false
-                    if backend is .Antigravity {
+                    if !concurrent_collision && (backend is .Antigravity) {
                         if req.prompt_cache_key is .Some(pck) {
                             if !pck.is_empty() {
                                 save_acp_saved_session(acp_meta, backend, pck, session_id, cwd, cfg.cache_dir_override, wall_epoch_ms())
@@ -523,6 +547,9 @@ pub fn run_live_acp_worker(
     let prompt_json = encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images)
     if !acp.send_line(prompt_json) {
         let err_msg = acp.with_stderr_context("Failed to send ACP session/prompt")
+        if !leased_session_id.is_empty() {
+            release_acp_session_lease(acp_meta, backend, leased_session_id)
+        }
         if has_tools {
             std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
         }
@@ -711,12 +738,15 @@ pub fn run_live_acp_worker(
         }
     }
 
+    if !leased_session_id.is_empty() {
+        release_acp_session_lease(acp_meta, backend, leased_session_id)
+    }
     if has_tools {
         std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
     }
     std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "turn ended") }
 
-    if clean_finish {
+    if clean_finish && !concurrent_collision && acp.cache_key.is_some() {
         std.sync.Shared.with_mutex(acp_idle) { mut pool =>
             pool.checkin(move acp, acp_monotonic_ms())
         }
@@ -826,15 +856,19 @@ pub fn execute_acp_responses_turn(
     let active_entry: HeldRunEntry = match move resumed_entry {
         .Some(entry) => move entry,
         .None => {
-            // Immediately abort any stale held run for this session so it never pins an ACP worker until TTL.
-            if req.prompt_cache_key is .Some(pck) {
+            // Immediately abort any stale held run for this session so it never pins an ACP worker until TTL,
+            // except for read-only (`store: false`, no tools) side calls which must stay isolated.
+            let effective_req = req.clone()
+            if read_only {
+                effective_req.prompt_cache_key = .None
+            } else if effective_req.prompt_cache_key is .Some(pck) {
                 if !pck.is_empty() {
                     let _ = std.sync.Shared.with_mutex(handles.held) { mut pool =>
                         pool.abort_cache_key(pck, "superseded by new turn")
                     }
                 }
             }
-            let cid = match req.prompt_cache_key {
+            let cid = match effective_req.prompt_cache_key {
                 .Some(k) => k.clone(),
                 .None => new_uuid_v4(),
             }
@@ -845,7 +879,7 @@ pub fn execute_acp_responses_turn(
             let e_tx = ev_ch.sink()
             let spawn_req = SpawnAcpRunRequest {
                 backend,
-                req: req.clone(),
+                req: effective_req,
                 response_id: response_id.clone(),
                 conversation_id: cid.clone(),
                 cursor_token: cursor_tok,
@@ -872,7 +906,7 @@ pub fn execute_acp_responses_turn(
                 held_id: new_uuid_v4(),
                 response_id: response_id.clone(),
                 conversation_id: cid,
-                prompt_cache_key: req.prompt_cache_key.clone(),
+                prompt_cache_key: if read_only { .None } else { req.prompt_cache_key.clone() },
                 pending_call_ids: [],
                 created_ms: now_ms,
                 last_active_ms: now_ms,

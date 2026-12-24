@@ -316,7 +316,7 @@ pub fn AcpChild.spawn_and_init(
         fast_mode: false,
         last_used_ms: acp_monotonic_ms(),
     }
-    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.1"}}}"#
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.2"}}}"#
     if !acp.send_line(init_req) {
         let msg = acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI")
         AcpChild.abort(move acp)
@@ -420,11 +420,12 @@ pub fn AcpIdlePool.checkout(
             }
         }
     }
-    // 2. If no exact `(cache_key, cwd)` match, reuse the most recent warm idle child for the same backend.
+    // 2. If no exact `(cache_key, cwd)` match, only reuse an unbound warm idle child (e.g. from model
+    //    discovery) for the same backend; never steal another session's bound child process.
     if matched.is_none() {
         let take_idx: Option<u64> = .None
         for i in 0u64..kept.len() {
-            if kept[i].backend == backend {
+            if kept[i].backend == backend && kept[i].session_id.is_none() && kept[i].cache_key.is_none() {
                 take_idx = .Some(i)
             }
         }
@@ -519,6 +520,7 @@ pub struct AcpSavedSession {
 pub struct AcpMetaState {
     pub catalogs: Map<str, AcpBackendCatalog>,
     pub saved_sessions: Map<str, AcpSavedSession>,
+    pub active_session_ids: Map<str, bool>,
     pub actual_port: u16 = 8787u16,
     pub mcp_port: u16 = 8787u16,
     pub bind_host: str = "127.0.0.1",
@@ -529,9 +531,43 @@ pub fn AcpMetaState.new(bind_host: str, actual_port: u16, mcp_port: u16 = 0u16) 
     AcpMetaState {
         catalogs: Map.new(),
         saved_sessions: Map.new(),
+        active_session_ids: Map.new(),
         actual_port,
         mcp_port: eff_mcp,
         bind_host: bind_host.clone(),
+    }
+}
+
+priv fn acp_active_session_lease_key(backend: BackendKind, session_id: str) -> str {
+    "${backend.slug()}:${session_id}"
+}
+
+pub fn try_acquire_acp_session_lease(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    backend: BackendKind,
+    session_id: str,
+) -> bool {
+    if session_id.is_empty() { return false }
+    let key = acp_active_session_lease_key(backend, session_id)
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        if st.active_session_ids.lookup(key).is_some() {
+            false
+        } else {
+            st.active_session_ids.insert(key, true)
+            true
+        }
+    }
+}
+
+pub fn release_acp_session_lease(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    backend: BackendKind,
+    session_id: str,
+) {
+    if session_id.is_empty() { return }
+    let key = acp_active_session_lease_key(backend, session_id)
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        let _ = st.active_session_ids.remove(key)
     }
 }
 

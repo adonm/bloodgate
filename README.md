@@ -60,7 +60,7 @@ Multi-step agent loops require keeping upstream state alive across local tool ex
 </p>
 
 - **Pre-output resilience & SSE keepalives:** Automatically retries `401` with a serialized token refresh (`AuthState` mutex), transparently reopens stale pooled `h2` sockets before any output bytes are flushed, and emits `: keepalive` SSE comments every 15 s during long model or tool waits.
-- **Isolated loopback MCP, `agy --gemini-dir`, & `session/resume`:** Runs internal `/_internal/mcp/<id>` callbacks on a dedicated loopback listener and worker pool (`max(16, acp_workers * 4)`) so blocking `tools/call` callbacks can never starve public `conn_workers`; launches `agy` with an isolated `--gemini-dir` (`toolPermission: "ask"` + symlinked OAuth token) so native CLI tools never bypass OpenCode; preserves held ACP runs when OpenCode appends synthetic user messages alongside `function_call_output`; resumes Antigravity sessions via `session/resume` after idle reaping; and diffs cumulative ACP `turnUsage` per step (`AcpUsageTracker`) for exact per-step token accounting.
+- **Isolated loopback MCP, `agy --gemini-dir`, & per-subagent session isolation:** Runs internal `/_internal/mcp/<id>` callbacks on a dedicated loopback listener and worker pool (`max(16, acp_workers * 4)`) so blocking `tools/call` callbacks can never starve public `conn_workers`; launches `agy` with an isolated `--gemini-dir` (`toolPermission: "ask"` + symlinked OAuth token) so native CLI tools never bypass OpenCode; prioritizes `x-opencode-session-id` over shared `prompt_cache_key` across HTTP and WebSocket so parallel subagents never collide with their parent or siblings; keeps per-session warm ACP children isolated with an exclusive active-session lease and `store: false` read-only isolation; preserves held ACP runs when OpenCode appends synthetic user messages alongside `function_call_output`; resumes Antigravity sessions via `session/resume` after idle reaping; and diffs cumulative ACP `turnUsage` per step (`AcpUsageTracker`) for exact per-step token accounting.
 - **Minimal wire overhead:** Advertises Cursor tools names-only in `RequestContext` field `#34` (`McpMetaToolOptions`), reuses one pre-encoded context buffer per Run, and uses an O(N) incremental HTTP/1.1 `ChunkedDecoder` with keep-alive connections.
 - **Multimodal & freeform tools:** Handles `function_call` / `custom_tool_call` matched by `call_id` (including empty-pattern Cursor `Grep` → `glob`, `ls` → `read`, `delete` → `shell`), `input_image` data URIs, and `input_file` PDFs via `pkg/pdf`.
 
@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | s
 Pin a release tag or custom install directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.2.1 --dir ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.2.2 --dir ~/.local/bin
 ```
 
 ### Via `mise`

@@ -299,12 +299,12 @@ priv fn acp_test_http_delete(port: u16, path: str) -> str needs { std.sys.Net } 
     bytes_to_str_or(buf, "")
 }
 
-priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net } {
+priv fn acp_test_http_post_headers(port: u16, path: str, extra_headers: str, body: str) -> str needs { std.sys.Net } {
     let fd = try {
         std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
     } catch { _ => return "" }
     defer std.sys.Net.close_quiet(move fd)
-    let req = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let req = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
     let _ = try { std.sys.Net.send(fd, req)? } catch { _ => return "" }
     let buf = std.bytes.Bytes.new()
     loop {
@@ -312,6 +312,10 @@ priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.s
         if n == 0u64 { break }
     }
     try { buf.to_str()? } catch { _ => "" }
+}
+
+priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net } {
+    acp_test_http_post_headers(port, path, "", body)
 }
 
 priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net } {
@@ -855,6 +859,276 @@ for line in sys.stdin:
             assert t3_a.contains("ECHO:AFTER_IDLE_EVICTION:HIST=False")
             let resumed_sid = try { std.sys.Fs.read_text(ag_resume_log)? } catch { _ => "" }
             assert resumed_sid.starts_with("ag-res-")
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        }
+    }
+}
+
+priv fn acp_test_extract_sid(body: str) -> str {
+    let pos = try { body.find("SID=")? } catch { _ => return "" }
+    let rest = body[(pos + 4u64)..body.len()]
+    let end = try { rest.find("|")? } catch { _ => return "" }
+    rest[0u64..end].clone()
+}
+
+test "ACP subagent isolation: x-opencode-session-id overrides shared prompt_cache_key, dedicated idle children, read_only isolation, and active lease guard" {
+    // 1. Unit assertions for resolve_session_cache_key precedence
+    let subagent_hdrs: Vec<(str, str)> = [
+        ("x-opencode-session-id", "ses_child_12b"),
+        ("x-opencode-parent-session-id", "ses_parent"),
+        ("x-session-affinity", "ses_parent"),
+        ("x-opencode-session", "ses_parent"),
+    ]
+    assert resolve_session_cache_key(subagent_hdrs, .Some("ses_parent")) == .Some("ses_child_12b")
+    assert resolve_session_cache_key([], .Some("body_key")) == .Some("body_key")
+    assert resolve_session_cache_key([("x-opencode-session", "gen_1")], .None) == .Some("gen_1")
+    assert resolve_session_cache_key([("x-session-affinity", "aff_1")], .None) == .Some("aff_1")
+
+    // 2. Full E2E: parallel subagents sharing parent `prompt_cache_key` but distinct `x-opencode-session-id`
+    provide { http.Client.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-iso-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        let ag_bin = "${dir}/mock_agy_iso.py"
+        let ag_script = r#"#!/usr/bin/env python3
+import sys, os, json, urllib.request
+mcp_url = None
+sid_counter = 0
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+def mcp_post(payload):
+    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        b = r.read().decode()
+        return r.status, (json.loads(b) if b else None)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgyIso","version":"1.6.4"}}})
+    elif m == "session/new":
+        sid_counter += 1
+        svs = msg.get("params", {}).get("mcpServers", [])
+        if svs:
+            mcp_url = svs[0]["url"]
+            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+            mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId": f"iso-{os.getpid()}-{sid_counter}",
+            "models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},
+            "configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]
+        }})
+    elif m == "session/resume":
+        rsid = msg["params"]["sessionId"]
+        svs = msg.get("params", {}).get("mcpServers", [])
+        if svs:
+            mcp_url = svs[0]["url"]
+            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId": rsid}})
+    elif m == "session/set_config_option":
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        ptxt = msg["params"]["prompt"][0]["text"]
+        if "HOLD_TOOL" in ptxt:
+            _, cres = mcp_post({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/x"}}})
+            txt = cres["result"]["content"][0]["text"]
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|GOT={txt}"}}}})
+        else:
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|TXT={ptxt}"}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", ag_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            run_workers: 1u64,
+                            conn_workers: 8u64,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            acp_workers: 6u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // Simulate OpenCode V2: parent + 12A + 12B all share `prompt_cache_key: "ses_parent"`,
+            // while each sends its own unique `x-opencode-session-id` header!
+            let hdr_a = "x-opencode-session-id: ses_12a\r\nx-session-affinity: ses_parent\r\n"
+            let hdr_b = "x-opencode-session-id: ses_12b\r\nx-session-affinity: ses_parent\r\n"
+
+            // Both 12A and 12B enter held MCP tool pauses simultaneously with `store: false` (OpenCode V2 default).
+            let t1_a = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a, r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "store": false,
+                "prompt_cache_key": "ses_parent",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"HOLD_TOOL 12A"}]
+            }"#))
+            let t1_b = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_b, r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "store": false,
+                "prompt_cache_key": "ses_parent",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"HOLD_TOOL 12B"}]
+            }"#))
+
+            // Side `read_only` (`store: false`, no tools) request carrying 12A's session header must NOT abort 12A's held run!
+            let side_ro = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a, r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "store": false,
+                "prompt_cache_key": "ses_parent",
+                "input": [{"role":"user","content":"SIDE_TITLE"}]
+            }"#))
+            assert side_ro.contains("TXT=SIDE_TITLE")
+
+            let r1_a = json_str(std.json.Cursor.new(t1_a), "id", "")
+            let r1_b = json_str(std.json.Cursor.new(t1_b), "id", "")
+            let cid_a: str = ""
+            if json_opt_field(std.json.Cursor.new(t1_a), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" { cid_a = json_str(el, "call_id", "") }
+                }
+            }
+            let cid_b: str = ""
+            if json_opt_field(std.json.Cursor.new(t1_b), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" { cid_b = json_str(el, "call_id", "") }
+                }
+            }
+            assert cid_a.starts_with("call_acp_")
+            assert cid_b.starts_with("call_acp_")
+
+            // Resume BOTH held runs; 12B must NOT have aborted 12A, and side_ro must NOT have aborted 12A!
+            let t2_a = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a,
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"store\":false,\"prompt_cache_key\":\"ses_parent\",\"previous_response_id\":\"${r1_a}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"OUT_12A\"}]}"
+            ))
+            let t2_b = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_b,
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"store\":false,\"prompt_cache_key\":\"ses_parent\",\"previous_response_id\":\"${r1_b}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_b}\",\"output\":\"OUT_12B\"}]}"
+            ))
+            assert t2_a.contains("GOT=OUT_12A")
+            assert t2_b.contains("GOT=OUT_12B")
+
+            // Extract `SID=iso-<pid>-<n>` from 12A, 12B, and side_ro — all three must have DISTINCT Antigravity sessionIds!
+            let sid_a = acp_test_extract_sid(t2_a)
+            let sid_b = acp_test_extract_sid(t2_b)
+            let sid_ro = acp_test_extract_sid(side_ro)
+            assert sid_a.starts_with("iso-")
+            assert sid_b.starts_with("iso-")
+            assert sid_ro.starts_with("iso-")
+            assert sid_a != sid_b
+            assert sid_a != sid_ro
+            assert sid_b != sid_ro
+
+            // Follow-up turns for 12A and 12B must reuse their OWN dedicated warm ACP child + sessionId (not steal each other's!).
+            let t3_a = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a, r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "store": false,
+                "prompt_cache_key": "ses_parent",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"FOLLOW_12A"}]
+            }"#))
+            let t3_b = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_b, r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "store": false,
+                "prompt_cache_key": "ses_parent",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"FOLLOW_12B"}]
+            }"#))
+            assert acp_test_extract_sid(t3_a) == sid_a
+            assert acp_test_extract_sid(t3_b) == sid_b
+
+            // 3. Active lease guard: verify active session lease blocks concurrent dual-attach on same sessionId
+            let dup1 = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "shared_no_hdr",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"SEED_DUP"}]
+            }"#))
+            let dup_sid1 = acp_test_extract_sid(dup1)
+            assert dup_sid1.starts_with("iso-")
+
+            let dup_hold = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "shared_no_hdr",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"HOLD_TOOL DUP"}]
+            }"#))
+            let dup_hold_id = json_str(std.json.Cursor.new(dup_hold), "id", "")
+            let dup_cid: str = ""
+            if json_opt_field(std.json.Cursor.new(dup_hold), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" { dup_cid = json_str(el, "call_id", "") }
+                }
+            }
+            assert dup_cid.starts_with("call_acp_")
+
+            let dup_done = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"shared_no_hdr\",\"previous_response_id\":\"${dup_hold_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${dup_cid}\",\"output\":\"DUP_OK\"}]}"
+            ))
+            assert acp_test_extract_sid(dup_done) == dup_sid1
+            assert dup_done.contains("GOT=DUP_OK")
+
+            let meta_sh = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16, 8788u16))
+            defer std.sync.Shared.release_mutex(move meta_sh)
+            assert try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            assert !try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            assert try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
+            release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            assert try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)

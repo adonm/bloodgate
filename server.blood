@@ -346,6 +346,40 @@ priv fn execute_turn_for_backend(
     execute_acp_responses_turn(backend, req, handles, on_event)
 }
 
+/// Resolve the authoritative per-session isolation key for HTTP and WebSocket `/responses` requests.
+///
+/// OpenCode V2 intentionally puts the parent/root session ID (`parentID ?? fork.sessionID ?? id`) in
+/// `prompt_cache_key`, `x-session-affinity`, `x-session-id`, and `x-opencode-session` for prefix-cache
+/// sharing across subagents, while sending each session/subagent's own unique ID in `x-opencode-session-id`.
+/// Always preferring `x-opencode-session-id` ensures parallel subagents and their parent never collide on
+/// the same ACP conversation or Cursor sticky checkpoint.
+pub fn resolve_session_cache_key(
+    headers: Vec<(str, str)>,
+    body_prompt_cache_key: Option<str>,
+) -> Option<str> {
+    if header_value(headers, "x-opencode-session-id") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if body_prompt_cache_key is .Some(pck) {
+        let trimmed = pck.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if header_value(headers, "x-opencode-session") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if header_value(headers, "x-session-affinity") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if header_value(headers, "x-session-id") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    .None
+}
+
 priv fn handle_ws_responses(
     fd: std.os.Fd,
     req: HttpInboundRequest,
@@ -430,6 +464,7 @@ priv fn handle_ws_responses(
                                 continue
                             },
                         }
+                        parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
                         parsed.stream = true
                         let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
                             if ev.event_type == "keepalive" && ev.json.is_empty() {
@@ -511,7 +546,7 @@ priv fn dispatch_http_request(
         let (bind_host, bound_port) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
             (m.bind_host.clone(), m.actual_port)
         }
-        let body = build_health_json(cfg, "0.2.1", bind_host, bound_port)
+        let body = build_health_json(cfg, "0.2.2", bind_host, bound_port)
         return send_json_response(fd, 200u16, body, [], ka) && ka
     }
 
@@ -704,18 +739,8 @@ priv fn dispatch_http_request(
         let parsed = try { parse_responses_request(body_str)? } catch {
             e => return send_error_response(fd, bad_request_error("invalid_request", e.message), ka) && ka,
         }
-        // Fallback prompt_cache_key from OpenCode session headers if body omitted it.
-        if parsed.prompt_cache_key is .None {
-            if header_value(req.headers, "x-opencode-session-id") is .Some(sid) {
-                if !sid.is_empty() { parsed.prompt_cache_key = .Some(sid) }
-            } else if header_value(req.headers, "x-opencode-session") is .Some(sid) {
-                if !sid.is_empty() { parsed.prompt_cache_key = .Some(sid) }
-            } else if header_value(req.headers, "x-session-affinity") is .Some(sid) {
-                if !sid.is_empty() { parsed.prompt_cache_key = .Some(sid) }
-            } else if header_value(req.headers, "x-session-id") is .Some(sid) {
-                if !sid.is_empty() { parsed.prompt_cache_key = .Some(sid) }
-            }
-        }
+        // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
+        parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
 
         if parsed.stream {
             let sent_head: bool = false
