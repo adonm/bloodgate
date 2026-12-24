@@ -1,65 +1,74 @@
 ---
 name: bloodgate
-description: Authenticate Cursor accounts, switch active sessions, check live plan usage and 7-day spend, and manage the local bloodgate OpenAI Responses API gateway via the bloodgate CLI. Use when asked to log in to bloodgate, switch bloodgate accounts, check Cursor usage/allowance via bloodgate, or troubleshoot the bloodgate daemon.
+description: Authenticate Cursor, Antigravity, Cursor ACP, and Grok Build accounts, configure OpenCode V2 per-backend providers, check live quota/usage, and manage the local bloodgate OpenAI Responses API gateway via the bloodgate CLI. Use when asked to log in to bloodgate, switch bloodgate accounts, configure OpenCode for bloodgate, check usage/allowance, or troubleshoot the bloodgate daemon.
 ---
 
 # bloodgate
 
-`bloodgate` is a standalone local OpenAI Responses API gateway (`http://127.0.0.1:8787/v1`) with its own multi-account credential store (`~/.config/bloodgate/auth.json`, respecting `$XDG_CONFIG_HOME` / `$BLOODGATE_AUTH_FILE`). It works independently of OpenCode.
+`bloodgate` is a standalone local multi-backend OpenAI Responses API gateway (`http://127.0.0.1:8787/<backend>/v1`). Each backend has its own isolated endpoint and lazy-loads on first request (with automatic idle reaping of warm ACP child processes):
+
+- `cursor` → `http://127.0.0.1:8787/cursor/v1` (native HTTP/2 Connect-RPC)
+- `antigravity` → `http://127.0.0.1:8787/antigravity/v1` (official `agy acp` + MCP bridge)
+- `cursor-acp` → `http://127.0.0.1:8787/cursor-acp/v1` (official `cursor-agent acp` + MCP bridge)
+- `grok` → `http://127.0.0.1:8787/grok/v1` (official `grok agent stdio` + MCP bridge)
 
 ## Common CLI workflows
 
-### Check auth status & saved accounts
+### Configure OpenCode V2 automatically
+
+```sh
+bloodgate setup opencode                           # auto-detect installed backends
+bloodgate setup opencode --backends cursor,antigravity
+bloodgate setup opencode --print                   # preview merged opencode.jsonc
+```
+
+### Check auth status & saved Cursor accounts
 
 ```sh
 bloodgate auth status
 bloodgate auth status --json
 ```
 
-Shows the active account, credential source, and all saved accounts (type, `sub`, expiry) without exposing tokens.
+Shows the active Cursor account, credential source, and all saved accounts (type, `sub`, expiry) without exposing tokens.
 
-### Sign in (browser OAuth or API key)
-
-Browser OAuth PKCE login (prints a Cursor login URL and polls until approved):
+### Sign in (Cursor, Antigravity, Cursor ACP, or Grok Build)
 
 ```sh
-bloodgate login
-bloodgate login --account work
-bloodgate login --account florian --no-open
+bloodgate login                                    # Cursor browser OAuth PKCE
+bloodgate login --account work --no-open           # Headless Cursor login
+printf '%s' "$CURSOR_API_KEY" | bloodgate login --account ci --api-key -
+bloodgate login --backend antigravity              # Official `agy acp --login`
+bloodgate login --backend cursor-acp               # Official `cursor-agent login`
+bloodgate login --backend grok                     # Official `grok login`
 ```
 
-When running headless or from an agent shell, pass `--no-open`, surface the `https://cursor.com/loginDeepControl?...` URL to the user so they can approve sign-in in their browser, and wait for the command to finish saving the session.
+When running Cursor login headless or from an agent shell, pass `--no-open`, surface the `https://cursor.com/loginDeepControl?...` URL to the user so they can approve sign-in in their browser, and wait for the command to finish saving the session.
 
-API key login (read from stdin with `--api-key -` to keep the key out of shell history):
-
-```sh
-printf '%s' "$CURSOR_API_KEY" | bloodgate login --account work --api-key -
-```
-
-### Switch or remove accounts
+### Switch or remove Cursor accounts
 
 ```sh
-bloodgate auth use florian
-bloodgate auth logout work
+bloodgate auth use work
+bloodgate auth logout old-account
 ```
 
 A running `bloodgate` daemon watches `~/.config/bloodgate/auth.json` and hot-reloads the active account on the next request—no restart needed.
 
-### Check live Cursor allowance & 7-day spend
-
-Works directly against Cursor's dashboard RPCs even when the gateway daemon is stopped:
+### Check live quota / allowance
 
 ```sh
 bloodgate usage
 bloodgate usage --json
-bloodgate usage --account florian
+bloodgate usage --backend antigravity
+bloodgate usage --backend grok --json
 ```
 
-### Run or check the local gateway
+### Run, smoke-test, or check the local gateway
 
 ```sh
 bloodgate --host 127.0.0.1 --port 8787
 curl -sf http://127.0.0.1:8787/health
+bloodgate --spike --backend cursor
+bloodgate --spike --backend antigravity
 ```
 
 If running via `systemd --user` on Linux:

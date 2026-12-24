@@ -1,0 +1,1229 @@
+namespace bloodgate
+
+pub const ACP_MAX_IDLE_PER_BACKEND: u64 = 4u64
+pub const ACP_DEFAULT_IDLE_TTL_MS: u64 = 300_000u64 // 5 minutes
+pub const ACP_INIT_TIMEOUT_MS: u64 = 30_000u64
+pub const ACP_PROMPT_IDLE_TIMEOUT_MS: u64 = 180_000u64
+pub const ACP_MCP_SERVER_NAME: str = "bloodgate"
+pub const ACP_MCP_TOOL_PREFIX: str = "mcp_bloodgate_"
+pub const ACP_MAX_HISTORY_BYTES: u64 = 160_000u64
+pub const ACP_MAX_HISTORY_ENTRY_BYTES: u64 = 20_000u64
+
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Cursor,
+    CursorAcp,
+    Grok,
+    Antigravity,
+}
+
+pub fn BackendKind.slug(b: BackendKind) -> str {
+    match b {
+        .Cursor => "cursor",
+        .CursorAcp => "cursor-acp",
+        .Grok => "grok",
+        .Antigravity => "antigravity",
+    }
+}
+
+pub fn BackendKind.display_name(b: BackendKind) -> str {
+    match b {
+        .Cursor => "Cursor",
+        .CursorAcp => "Cursor ACP",
+        .Grok => "Grok Build",
+        .Antigravity => "Antigravity",
+    }
+}
+
+pub fn BackendKind.is_acp(b: BackendKind) -> bool {
+    !(b is .Cursor)
+}
+
+pub fn parse_backend_name(raw: str) -> Option<BackendKind> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "cursor" || lower == "cursor-h2" || lower == "native" {
+        return .Some(.Cursor)
+    }
+    if lower == "cursor-acp" || lower == "cursor_acp" || lower == "cursoracp" || lower == "cursor-agent" {
+        return .Some(.CursorAcp)
+    }
+    if lower == "grok" || lower == "grok-build" || lower == "grok_build" || lower == "grok-acp" {
+        return .Some(.Grok)
+    }
+    if lower == "antigravity" || lower == "agy" {
+        return .Some(.Antigravity)
+    }
+    .None
+}
+
+/// Parse a per-backend route of the form `/<backend>/v1/<endpoint>` or `/<backend>/<endpoint>`.
+/// Returns `(BackendKind, normalized_subpath)` where `normalized_subpath` is one of
+/// `"/models"`, `"/model/info"`, `"/responses"`, `"/responses/<id>"`, or `"/usage"`.
+pub fn parse_backend_route(raw_path: str) -> Option<(BackendKind, str)> {
+    let path: str = match str_find_opt(raw_path, "?") {
+        .Some(q) => raw_path[0u64..q].clone(),
+        .None => raw_path.clone(),
+    }
+    if !path.starts_with("/") || path.len() < 3u64 { return .None }
+    let rest = path[1u64..path.len()]
+    let .Some(slash) = str_find_opt(rest, "/") else {
+        return .None
+    }
+    let prefix = rest[0u64..slash]
+    let .Some(backend) = parse_backend_name(prefix) else { return .None }
+    let tail = rest[slash..rest.len()]
+    let sub: str = if tail == "/v1/models" || tail == "/models" {
+        "/models"
+    } else if tail == "/v1/model/info" || tail == "/model/info" {
+        "/model/info"
+    } else if tail == "/v1/responses" || tail == "/responses" {
+        "/responses"
+    } else if tail.starts_with("/v1/responses/") && tail.len() > 14u64 {
+        "/responses/${tail[14u64..tail.len()]}"
+    } else if tail.starts_with("/responses/") && tail.len() > 11u64 {
+        tail.clone()
+    } else if tail == "/v1/usage" || tail == "/usage" {
+        "/usage"
+    } else {
+        return .None
+    }
+    .Some((backend, sub))
+}
+
+pub fn acp_monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError => false }
+}
+
+// ── Binary Discovery & Lazy Backend Availability ──
+
+priv fn resolve_bin_on_host(override_opt: Option<str>, env_var: str, bin_name: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } {
+    if override_opt is .Some(p) {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() && fs_exists_quiet(trimmed) {
+            return .Some(trimmed.clone())
+        }
+        return .None
+    }
+    if std.sys.Env.var(env_var) is .Some(env_p) {
+        let trimmed = env_p.trim()
+        if !trimmed.is_empty() && fs_exists_quiet(trimmed) {
+            return .Some(trimmed.clone())
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local_bin = "${home}/.local/bin/${bin_name}"
+        if fs_exists_quiet(local_bin) { return .Some(local_bin) }
+    }
+    let usr_local = "/usr/local/bin/${bin_name}"
+    if fs_exists_quiet(usr_local) { return .Some(usr_local) }
+    let usr_bin = "/usr/bin/${bin_name}"
+    if fs_exists_quiet(usr_bin) { return .Some(usr_bin) }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let dirs = path_env.split(":")
+        for i in 0..dirs.len() {
+            let dir = dirs[i].trim()
+            if dir.is_empty() { continue }
+            let cand = "${dir}/${bin_name}"
+            if fs_exists_quiet(cand) { return .Some(cand) }
+        }
+    }
+    .None
+}
+
+pub fn resolve_acp_bin(backend: BackendKind, cfg: ProxyConfig) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } {
+    match backend {
+        .Antigravity => resolve_bin_on_host(cfg.agy_bin_override, "BLOODGATE_AGY_BIN", "agy"),
+        .CursorAcp => resolve_bin_on_host(cfg.cursor_acp_bin_override, "BLOODGATE_CURSOR_ACP_BIN", "cursor-agent"),
+        .Grok => resolve_bin_on_host(cfg.grok_bin_override, "BLOODGATE_GROK_BIN", "grok"),
+        .Cursor => .None,
+    }
+}
+
+/// Cheap, zero-spawn availability check used by `/health` and `bloodgate setup opencode`.
+pub fn backend_is_enabled(backend: BackendKind, cfg: ProxyConfig) -> bool
+    needs { std.sys.Env, std.sys.Fs } {
+    match backend {
+        .Cursor => cfg.cursor_enabled,
+        .Antigravity => cfg.antigravity_enabled && resolve_acp_bin(.Antigravity, cfg).is_some(),
+        .CursorAcp => cfg.cursor_acp_enabled && resolve_acp_bin(.CursorAcp, cfg).is_some(),
+        .Grok => cfg.grok_enabled && resolve_acp_bin(.Grok, cfg).is_some(),
+    }
+}
+
+pub fn available_backends(cfg: ProxyConfig) -> Vec<BackendKind>
+    needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<BackendKind> = []
+    if backend_is_enabled(.Cursor, cfg) { out.push(.Cursor) }
+    if backend_is_enabled(.Antigravity, cfg) { out.push(.Antigravity) }
+    if backend_is_enabled(.CursorAcp, cfg) { out.push(.CursorAcp) }
+    if backend_is_enabled(.Grok, cfg) { out.push(.Grok) }
+    out
+}
+
+pub fn build_health_json(cfg: ProxyConfig, version: str, bind_host: str, bound_port: u16) -> str
+    needs { std.sys.Env, std.sys.Fs } {
+    let backends = available_backends(cfg)
+    let host = if bind_host == "0.0.0.0" || bind_host.is_empty() { "127.0.0.1" } else { bind_host }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"status":"ok","service":"bloodgate","version":"#)
+    std.json.push_str(mut out, version)
+    out.push_str(r#","backends":["#)
+    for i in 0..backends.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, backends[i].slug())
+    }
+    out.push_str(r#"],"endpoints":{"#)
+    for i in 0..backends.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let slug = backends[i].slug()
+        std.json.push_str(mut out, slug)
+        out.push_byte(':')
+        std.json.push_str(mut out, "http://${host}:${bound_port}/${slug}/v1")
+    }
+    out.push_str(r#"}}"#)
+    bytes_to_str_or(out, r#"{"status":"ok","service":"bloodgate"}"#)
+}
+
+// ── Model Normalization, Effort Parsing, and Usage Accounting ──
+
+pub fn split_trailing_effort_suffix(raw_model: str) -> (str, Option<str>) {
+    let trimmed = raw_model.trim()
+    let sl = std.text.ascii_lower_str(trimmed)
+    if sl.ends_with("-xhigh") && trimmed.len() > 6u64 {
+        return (trimmed[0u64..(trimmed.len() - 6u64)].clone(), .Some("xhigh"))
+    }
+    if sl.ends_with("-medium") && trimmed.len() > 7u64 {
+        return (trimmed[0u64..(trimmed.len() - 7u64)].clone(), .Some("medium"))
+    }
+    if sl.ends_with("-high") && trimmed.len() > 5u64 {
+        return (trimmed[0u64..(trimmed.len() - 5u64)].clone(), .Some("high"))
+    }
+    if sl.ends_with("-low") && trimmed.len() > 4u64 {
+        return (trimmed[0u64..(trimmed.len() - 4u64)].clone(), .Some("low"))
+    }
+    (trimmed.clone(), .None)
+}
+
+pub fn normalize_acp_thought_level(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "minimal" || lower == "low" { return "low" }
+    if lower == "medium" || lower == "med" { return "medium" }
+    if lower == "xhigh" || lower == "max" || lower == "extra" { return "xhigh" }
+    "high"
+}
+
+/// Normalize ACP usage into real per-step context occupancy (avoiding cumulative multi-step inflation).
+pub fn normalize_acp_usage(
+    used: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_read: u64,
+    thought_tokens: u64,
+) -> TurnUsage {
+    if used > 0u64 {
+        let inp: u64 = if used > output_tokens { used - output_tokens } else { used }
+        let cr: u64 = if cached_read > inp { inp } else { cached_read }
+        return TurnUsage {
+            input_tokens: inp,
+            output_tokens,
+            cache_read: cr,
+            reasoning_tokens: thought_tokens,
+        }
+    }
+    let total_in = input_tokens + cached_read
+    TurnUsage {
+        input_tokens: total_in,
+        output_tokens,
+        cache_read: cached_read,
+        reasoning_tokens: thought_tokens,
+    }
+}
+
+priv fn agy_model_context_length(base_id: str) -> u64 {
+    let lower = std.text.ascii_lower_str(base_id)
+    if lower.starts_with("gemini") { return 1_000_000u64 }
+    200_000u64
+}
+
+priv fn push_unique_str(mut list: Vec<str>, val: str) {
+    for i in 0..list.len() {
+        if list[i] == val { return }
+    }
+    list.push(val.clone())
+}
+
+priv fn strip_zero_width(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bv = std.bytes.of_str(raw)
+    let b = bv.view_of()
+    let i: u64 = 0u64
+    while i < b.len {
+        // Strip UTF-8 U+200B (0xE2 0x80 0x8B) zero-width space emitted by cursor-agent model names.
+        if i + 2u64 < b.len && b[i] == 0xE2u8 && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x8Bu8 {
+            i += 3u64
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    let cleaned = bytes_to_str_or(out, raw)
+    cleaned.trim().clone()
+}
+
+/// Extract base model id + bracket params from Cursor ACP `modelId` like `gemini-4-neon[context=300k,reasoning_effort=high]`.
+priv fn split_bracket_model_id(raw: str) -> (str, str) {
+    match str_find_opt(raw, "[") {
+        .Some(idx) => {
+            let base = raw[0u64..idx].trim().clone()
+            let rest = raw[idx..raw.len()].trim().clone()
+            (base, rest)
+        },
+        .None => (raw.trim().clone(), ""),
+    }
+}
+
+priv fn parse_context_from_bracket_params(params: str) -> u64 {
+    let lower = std.text.ascii_lower_str(params)
+    if lower.contains("context=1m") { return 1_000_000u64 }
+    if lower.contains("context=500k") { return 500_000u64 }
+    if lower.contains("context=300k") { return 300_000u64 }
+    if lower.contains("context=272k") { return 272_000u64 }
+    if lower.contains("context=256k") { return 256_000u64 }
+    if lower.contains("context=200k") { return 200_000u64 }
+    200_000u64
+}
+
+priv fn bracket_params_support_effort(params: str) -> bool {
+    let lower = std.text.ascii_lower_str(params)
+    lower.contains("reasoning_effort=") || lower.contains("effort=") || lower.contains("reasoning=")
+}
+
+priv fn bracket_params_default_effort(params: str) -> Option<str> {
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return .None
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
+            let v = kv[(eq + 1u64)..kv.len()].trim()
+            if k == "reasoning_effort" || k == "effort" || k == "reasoning" {
+                return .Some(normalize_acp_thought_level(v))
+            }
+        }
+    }
+    .None
+}
+
+/// Rewrite the effort parameter inside a Cursor ACP bracketed model ID (e.g. `...[effort=medium]` -> `...[effort=high]`).
+pub fn rewrite_cursor_acp_effort(wire_id: str, target_effort: str) -> str {
+    let (base, params) = split_bracket_model_id(wire_id)
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return wire_id.clone()
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    let out = std.bytes.Bytes.new()
+    out.push_str(base)
+    out.push_byte('[')
+    let replaced: bool = false
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = kv[0u64..eq].trim()
+            let kl = std.text.ascii_lower_str(k)
+            if kl == "reasoning_effort" || kl == "effort" || kl == "reasoning" {
+                out.push_str(k)
+                out.push_byte('=')
+                out.push_str(target_effort)
+                replaced = true
+                continue
+            }
+        }
+        out.push_str(kv)
+    }
+    out.push_byte(']')
+    if !replaced { return wire_id.clone() }
+    bytes_to_str_or(out, wire_id)
+}
+
+/// Parse Antigravity ACP `session/new` result into clean unprefixed `PublishedModelEntry` items (`owned_by: "antigravity"`).
+pub fn parse_antigravity_acp_models(result_json: str) -> (Vec<PublishedModelEntry>, Map<str, str>) {
+    let cur = std.json.Cursor.new(result_json)
+    let efforts_by_base: Map<str, Vec<str>> = Map.new()
+    let avail_names: Map<str, str> = Map.new()
+    let avail_order: Vec<str> = []
+
+    if json_opt_field(cur, "models") is .Some(mcur) {
+        if json_opt_field(mcur, "availableModels") is .Some(acur) {
+            let iter = acur
+            while json_next_elem(mut iter) is .Some(item) {
+                let mid = json_str(item, "modelId", "")
+                if mid.is_empty() { continue }
+                let dname = json_opt_str(item, "name") ?? mid.clone()
+                let (base_id, eff_opt) = split_trailing_effort_suffix(mid)
+                if !avail_names.contains(base_id) {
+                    avail_names.insert(base_id.clone(), dname)
+                    avail_order.push(base_id.clone())
+                }
+                if eff_opt is .Some(eff) {
+                    let existing = efforts_by_base.lookup(base_id) ?? []
+                    push_unique_str(mut existing, eff)
+                    efforts_by_base.insert(base_id, existing)
+                }
+            }
+        }
+    }
+
+    let base_ids: Vec<str> = []
+    let base_names: Map<str, str> = Map.new()
+    let default_thought: Option<str> = .None
+
+    if json_opt_field(cur, "configOptions") is .Some(ccur) {
+        let iter = ccur
+        while json_next_elem(mut iter) is .Some(opt) {
+            let cat = json_opt_str(opt, "category") ?? json_str(opt, "id", "")
+            if cat == "thought_level" {
+                if json_opt_str(opt, "currentValue") is .Some(cv) {
+                    if !cv.is_empty() { default_thought = .Some(normalize_acp_thought_level(cv)) }
+                }
+            } else if cat == "model" {
+                if json_opt_field(opt, "options") is .Some(ocur) {
+                    let oiter = ocur
+                    while json_next_elem(mut oiter) is .Some(oitem) {
+                        let val = json_str(oitem, "value", "")
+                        if val.is_empty() { continue }
+                        let name = json_opt_str(oitem, "name") ?? val.clone()
+                        base_ids.push(val.clone())
+                        base_names.insert(val, name)
+                    }
+                }
+            }
+        }
+    }
+
+    if base_ids.is_empty() {
+        for i in 0..avail_order.len() {
+            let bid = avail_order[i].clone()
+            base_ids.push(bid.clone())
+            if avail_names.lookup(bid) is .Some(nm) {
+                base_names.insert(bid, nm)
+            }
+        }
+    }
+
+    let ordered_efforts_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
+    let out: Vec<PublishedModelEntry> = []
+    let wire_map: Map<str, str> = Map.new()
+    for i in 0..base_ids.len() {
+        let bid = base_ids[i].clone()
+        let raw_name = base_names.lookup(bid) ?? bid.clone()
+        let raw_effs = efforts_by_base.lookup(bid) ?? []
+        let sorted_effs: Vec<str> = []
+        for oi in 0..ordered_efforts_ref.len() {
+            let cand = ordered_efforts_ref[oi]
+            for ri in 0..raw_effs.len() {
+                if raw_effs[ri] == cand {
+                    sorted_effs.push(cand.clone())
+                    break
+                }
+            }
+        }
+        let ctx = agy_model_context_length(bid)
+        let def_eff: Option<str> = if sorted_effs.is_empty() {
+            .None
+        } else {
+            match default_thought {
+                .Some(dt) => {
+                    let found = for si in 0..sorted_effs.len() {
+                        if sorted_effs[si] == dt { break true }
+                    } else {
+                        false
+                    }
+                    if found { .Some(dt.clone()) } else { .Some(sorted_effs[sorted_effs.len() - 1u64].clone()) }
+                },
+                .None => .Some(sorted_effs[sorted_effs.len() - 1u64].clone()),
+            }
+        }
+        wire_map.insert(bid.clone(), bid.clone())
+        out.push(PublishedModelEntry {
+            id: bid.clone(),
+            base_id: bid,
+            name: raw_name,
+            owned_by: "antigravity",
+            context_length: ctx,
+            max_output_tokens: 64_000u64,
+            supports_reasoning: !sorted_effs.is_empty(),
+            efforts: sorted_effs,
+            default_effort: def_eff,
+        })
+    }
+    (out, wire_map)
+}
+
+/// Parse Cursor ACP (`cursor-agent acp`) `session/new` models into clean unprefixed entries + bracket wire map.
+pub fn parse_cursor_acp_models(result_json: str) -> (Vec<PublishedModelEntry>, Map<str, str>) {
+    let cur = std.json.Cursor.new(result_json)
+    let out: Vec<PublishedModelEntry> = []
+    let wire_map: Map<str, str> = Map.new()
+    let seen: Set<str> = Set.new()
+
+    if json_opt_field(cur, "models") is .Some(mcur) {
+        if json_opt_field(mcur, "availableModels") is .Some(acur) {
+            let iter = acur
+            while json_next_elem(mut iter) is .Some(item) {
+                let wire_id = json_str(item, "modelId", "")
+                if wire_id.is_empty() { continue }
+                let raw_name = strip_zero_width(json_opt_str(item, "name") ?? wire_id)
+                let (base_id, params) = split_bracket_model_id(wire_id)
+                if base_id.is_empty() || seen.contains(base_id) { continue }
+                seen.insert(base_id.clone())
+                wire_map.insert(base_id.clone(), wire_id.clone())
+
+                let ctx = parse_context_from_bracket_params(params)
+                let max_out: u64 = if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+                let has_eff = bracket_params_support_effort(params)
+                let efforts: Vec<str> = if has_eff { ["low", "medium", "high", "xhigh"] } else { [] }
+                let def_eff: Option<str> = if has_eff { bracket_params_default_effort(params) } else { .None }
+                out.push(PublishedModelEntry {
+                    id: base_id.clone(),
+                    base_id,
+                    name: raw_name,
+                    owned_by: "cursor-acp",
+                    context_length: ctx,
+                    max_output_tokens: max_out,
+                    supports_reasoning: has_eff,
+                    efforts,
+                    default_effort: def_eff,
+                })
+            }
+        }
+    }
+    (out, wire_map)
+}
+
+/// Parse Grok Build ACP (`grok agent stdio`) `session/new` models with `_meta.contextWindows`, `reasoningEfforts`, and `fast`.
+pub fn parse_grok_acp_models(result_json: str) -> (Vec<PublishedModelEntry>, Map<str, str>) {
+    let cur = std.json.Cursor.new(result_json)
+    let out: Vec<PublishedModelEntry> = []
+    let wire_map: Map<str, str> = Map.new()
+
+    if json_opt_field(cur, "models") is .Some(mcur) {
+        if json_opt_field(mcur, "availableModels") is .Some(acur) {
+            let iter = acur
+            while json_next_elem(mut iter) is .Some(item) {
+                let mid = json_str(item, "modelId", "")
+                if mid.is_empty() { continue }
+                let name = strip_zero_width(json_opt_str(item, "name") ?? mid)
+
+                let ctx: u64 = 256_000u64
+                let supports_reasoning: bool = false
+                let efforts: Vec<str> = []
+                let def_eff: Option<str> = .None
+                let has_fast: bool = false
+
+                if json_opt_field(item, "_meta") is .Some(meta) {
+                    if json_opt_u64(meta, "totalContextTokens") is .Some(t) {
+                        if t > 0u64 { ctx = t }
+                    }
+                    if json_opt_field(meta, "contextWindows") is .Some(cw) {
+                        let cw_it = cw
+                        while json_next_elem(mut cw_it) is .Some(el) {
+                            let v = json_as_u64(el) ?? 0u64
+                            if v > ctx { ctx = v }
+                        }
+                    }
+                    supports_reasoning = json_opt_bool(meta, "supportsReasoningEffort") ?? false
+                    if json_opt_str(meta, "reasoningEffort") is .Some(re) {
+                        if !re.is_empty() { def_eff = .Some(normalize_acp_thought_level(re)) }
+                    }
+                    if json_opt_field(meta, "reasoningEfforts") is .Some(re_arr) {
+                        let re_it = re_arr
+                        while json_next_elem(mut re_it) is .Some(el) {
+                            let ev = json_opt_str(el, "value") ?? json_str(el, "id", "")
+                            if !ev.is_empty() {
+                                let norm = normalize_acp_thought_level(ev)
+                                push_unique_str(mut efforts, norm)
+                                if json_opt_bool(el, "default") ?? false {
+                                    def_eff = .Some(norm)
+                                }
+                            }
+                        }
+                    }
+                    if json_opt_field(meta, "modelOptions") is .Some(mopts) {
+                        let mo_it = mopts
+                        while json_next_elem(mut mo_it) is .Some(el) {
+                            if json_str(el, "id", "") == "fast" { has_fast = true }
+                        }
+                    }
+                }
+
+                let max_out: u64 = if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+                wire_map.insert(mid.clone(), mid.clone())
+                out.push(PublishedModelEntry {
+                    id: mid.clone(),
+                    base_id: mid.clone(),
+                    name: name.clone(),
+                    owned_by: "grok",
+                    context_length: ctx,
+                    max_output_tokens: max_out,
+                    supports_reasoning: supports_reasoning || !efforts.is_empty(),
+                    efforts: efforts.clone(),
+                    default_effort: def_eff.clone(),
+                })
+                if has_fast {
+                    let fast_id = "${mid}-fast"
+                    wire_map.insert(fast_id.clone(), mid.clone())
+                    out.push(PublishedModelEntry {
+                        id: fast_id,
+                        base_id: mid,
+                        name: "${name} Fast",
+                        owned_by: "grok",
+                        context_length: ctx,
+                        max_output_tokens: max_out,
+                        supports_reasoning: supports_reasoning || !efforts.is_empty(),
+                        efforts,
+                        default_effort: def_eff,
+                    })
+                }
+            }
+        }
+    }
+    (out, wire_map)
+}
+
+pub fn parse_acp_models(backend: BackendKind, result_json: str) -> (Vec<PublishedModelEntry>, Map<str, str>) {
+    match backend {
+        .Antigravity => parse_antigravity_acp_models(result_json),
+        .CursorAcp => parse_cursor_acp_models(result_json),
+        .Grok => parse_grok_acp_models(result_json),
+        .Cursor => ([], Map.new()),
+    }
+}
+
+// ── Budgeted ACP Prompt Builder & JSON-RPC Encoders ──
+
+priv fn utf8_floor_boundary(bytes: [u8], pos: u64) -> u64 {
+    let i = if pos > bytes.len { bytes.len } else { pos }
+    while i > 0u64 && (bytes[i] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn utf8_ceil_boundary(bytes: [u8], pos: u64) -> u64 {
+    let i = if pos > bytes.len { bytes.len } else { pos }
+    while i < bytes.len && (bytes[i] & 0xC0u8) == 0x80u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn escape_acp_history_text(s: str) -> str {
+    s.replace("</conversation_history>", "<\\/conversation_history>")
+        .replace("</system_instructions>", "<\\/system_instructions>")
+}
+
+priv fn truncate_history_entry(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || s.len() <= max_bytes { return s.clone() }
+    let bv = std.bytes.of_str(s)
+    let raw = bv.view_of()
+    let marker_reserve: u64 = 64u64
+    let keep = if max_bytes > marker_reserve { max_bytes - marker_reserve } else { max_bytes / 2u64 }
+    let head_end = utf8_floor_boundary(raw, (keep * 3u64) / 5u64)
+    let tail_want = keep - head_end
+    let tail_start = if raw.len > tail_want { utf8_ceil_boundary(raw, raw.len - tail_want) } else { raw.len }
+    if tail_start <= head_end {
+        return s.clone()
+    }
+    let omitted = tail_start - head_end
+    let out = std.bytes.Bytes.with_capacity(max_bytes + 32u64)
+    out.push_bytes(raw[0u64..head_end])
+    out.push_str("\n[... truncated ${omitted} bytes ...]\n")
+    out.push_bytes(raw[tail_start..raw.len])
+    bytes_to_str_or(out, s)
+}
+
+/// Build an ACP prompt while bounding replayed history newest-first so `latest_user_text` is never truncated.
+pub fn build_acp_prompt_text_with_budget(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    is_fresh_session: bool,
+    max_history_bytes: u64,
+    max_entry_bytes: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    // For ACP backends without native `_meta.antigravity.systemPrompt.append`, inject instructions on fresh sessions.
+    if is_fresh_session && !(backend is .Antigravity) {
+        let has_inst = !req.instructions.trim().is_empty()
+        let has_tools = !req.tools.is_empty()
+        if has_inst || has_tools {
+            out.push_str("<system_instructions>\n")
+            if has_inst {
+                out.push_str(req.instructions.trim())
+                out.push_byte('\n')
+            }
+            if has_tools {
+                out.push_str("IMPORTANT: When tools are needed, call the provided bloodgate MCP tools rather than built-in filesystem or shell tools.\n")
+            }
+            out.push_str("</system_instructions>\n\n")
+        }
+    }
+
+    // Separate prior conversation history from the active final turn.
+    let active_turn: str = if !req.latest_user_text.is_empty() {
+        req.latest_user_text.clone()
+    } else if !req.history.is_empty() {
+        req.history[req.history.len() - 1u64].content.clone()
+    } else {
+        ""
+    }
+    let prior_count: u64 = if !req.latest_user_text.is_empty() {
+        req.history.len()
+    } else if req.history.len() > 1u64 {
+        req.history.len() - 1u64
+    } else {
+        0u64
+    }
+
+    if is_fresh_session && prior_count > 0u64 && max_history_bytes > 0u64 {
+        let rev_selected: Vec<str> = []
+        let used_bytes: u64 = 0u64
+        let omitted_count: u64 = 0u64
+        let idx = prior_count
+        while idx > 0u64 {
+            idx -= 1u64
+            let h = req.history[idx]
+            if h.content.is_empty() { continue }
+            let safe = escape_acp_history_text(truncate_history_entry(h.content, max_entry_bytes))
+            let formatted = "[${h.role}]: ${safe}\n\n"
+            if used_bytes + formatted.len() > max_history_bytes {
+                // If nothing has been kept yet, fit a trimmed version of the most recent prior entry.
+                if rev_selected.is_empty() && max_history_bytes > 96u64 {
+                    let tight = escape_acp_history_text(truncate_history_entry(h.content, max_history_bytes - 48u64))
+                    rev_selected.push("[${h.role}]: ${tight}\n\n")
+                } else {
+                    omitted_count += 1u64
+                }
+                omitted_count += idx
+                break
+            }
+            used_bytes += formatted.len()
+            rev_selected.push(formatted)
+        }
+        if !rev_selected.is_empty() || omitted_count > 0u64 {
+            out.push_str("<conversation_history>\n")
+            if omitted_count > 0u64 {
+                out.push_str("[... ${omitted_count} earlier conversation entries omitted to stay within context budget ...]\n\n")
+            }
+            let r = rev_selected.len()
+            while r > 0u64 {
+                r -= 1u64
+                out.push_str(rev_selected[r])
+            }
+            out.push_str("</conversation_history>\n\n")
+        }
+    }
+
+    if !active_turn.is_empty() {
+        out.push_str(active_turn)
+    }
+    bytes_to_str_or(out, active_turn)
+}
+
+pub fn build_acp_prompt_text(backend: BackendKind, req: ResponsesRequest, is_fresh_session: bool) -> str {
+    build_acp_prompt_text_with_budget(
+        backend,
+        req,
+        is_fresh_session,
+        ACP_MAX_HISTORY_BYTES,
+        ACP_MAX_HISTORY_ENTRY_BYTES,
+    )
+}
+
+pub fn encode_acp_session_new_json(
+    backend: BackendKind,
+    req_id: u64,
+    cwd: str,
+    mcp_url_opt: Option<str>,
+    instructions: str,
+    has_tools: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_u64(req_id)
+    out.push_str(r#","method":"session/new","params":{"cwd":"#)
+    std.json.push_str(mut out, cwd)
+    out.push_str(r#","mcpServers":["#)
+    if mcp_url_opt is .Some(murl) {
+        out.push_str(r#"{"type":"http","name":"#)
+        std.json.push_str(mut out, ACP_MCP_SERVER_NAME)
+        out.push_str(r#","url":"#)
+        std.json.push_str(mut out, murl)
+        out.push_str(r#","headers":[]}"#)
+    }
+    out.push_byte(']')
+    if backend is .Antigravity {
+        out.push_str(r#","_meta":{"antigravity":{"#)
+        let wrote_meta: bool = false
+        if mcp_url_opt.is_some() {
+            out.push_str(r#""eagerMcpServers":["#)
+            std.json.push_str(mut out, ACP_MCP_SERVER_NAME)
+            out.push_str(r#"]"#)
+            wrote_meta = true
+        }
+        let sys_buf = std.bytes.Bytes.new()
+        if !instructions.trim().is_empty() {
+            sys_buf.push_str(instructions.trim())
+        }
+        if has_tools {
+            if !sys_buf.is_empty() { sys_buf.push_str("\n\n") }
+            sys_buf.push_str("IMPORTANT: When tools are needed, always call the provided mcp_bloodgate_* tools rather than built-in filesystem or shell tools.")
+        }
+        let sys_str = bytes_to_str_or(sys_buf, "")
+        if !sys_str.is_empty() {
+            if wrote_meta { out.push_byte(',') }
+            out.push_str(r#""systemPrompt":{"append":"#)
+            std.json.push_str(mut out, sys_str)
+            out.push_byte('}')
+        }
+        out.push_str(r#"}}"#)
+    }
+    out.push_str(r#"}}"#)
+    bytes_to_str_or(out, "{}")
+}
+
+pub fn encode_acp_set_config_json(req_id: u64, session_id: str, config_id: str, value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_u64(req_id)
+    out.push_str(r#","method":"session/set_config_option","params":{"sessionId":"#)
+    std.json.push_str(mut out, session_id)
+    out.push_str(r#","configId":"#)
+    std.json.push_str(mut out, config_id)
+    out.push_str(r#","value":"#)
+    std.json.push_str(mut out, value)
+    out.push_str(r#"}}"#)
+    bytes_to_str_or(out, "{}")
+}
+
+pub fn encode_acp_prompt_json(
+    req_id: u64,
+    session_id: str,
+    text: str,
+    images: Vec<ImageAttachment>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_u64(req_id)
+    out.push_str(r#","method":"session/prompt","params":{"sessionId":"#)
+    std.json.push_str(mut out, session_id)
+    out.push_str(r#","prompt":["#)
+    let first: bool = true
+    for i in 0..images.len() {
+        if !first { out.push_byte(',') }
+        first = false
+        let img = images[i]
+        let b64 = std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard)
+        out.push_str(r#"{"type":"image","data":"#)
+        std.json.push_str(mut out, b64)
+        out.push_str(r#","mimeType":"#)
+        std.json.push_str(mut out, img.mime_type)
+        out.push_byte('}')
+    }
+    if !text.is_empty() || first {
+        if !first { out.push_byte(',') }
+        out.push_str(r#"{"type":"text","text":"#)
+        std.json.push_str(mut out, text)
+        out.push_byte('}')
+    }
+    out.push_str(r#"]}}"#)
+    bytes_to_str_or(out, "{}")
+}
+
+pub fn classify_acp_error(backend: BackendKind, msg: str) -> HttpErrorResponse {
+    let slug = backend.slug()
+    let lower = std.text.ascii_lower_str(msg)
+    if lower.contains("429") || lower.contains("quota") || lower.contains("rate limit") || lower.contains("exhausted") {
+        return HttpErrorResponse {
+            status: 429u16,
+            should_retry: false,
+            error_type: "rate_limit_error",
+            error_code: "${slug}_quota_exceeded",
+            message: msg.clone(),
+        }
+    }
+    if lower.contains("permission denied") || lower.contains("isn't available for this account") {
+        return HttpErrorResponse {
+            status: 403u16,
+            should_retry: false,
+            error_type: "permission_error",
+            error_code: "${slug}_permission_denied",
+            message: msg.clone(),
+        }
+    }
+    if lower.contains("unauthenticated") || lower.contains("not signed in") || lower.contains("authentication required") || lower.contains("401") {
+        return HttpErrorResponse {
+            status: 401u16,
+            should_retry: false,
+            error_type: "authentication_error",
+            error_code: "${slug}_auth_required",
+            message: "$msg (run 'bloodgate login --backend $slug')",
+        }
+    }
+    HttpErrorResponse {
+        status: 502u16,
+        should_retry: true,
+        error_type: "server_error",
+        error_code: "${slug}_acp_error",
+        message: msg.clone(),
+    }
+}
+
+// ── Antigravity & Grok Usage + CLI Login / Spike Helpers ──
+
+@derive(Eq, Show)
+pub struct AntigravityQuotaBucket {
+    pub id: str,
+    pub name: str,
+    pub window: str,
+    pub remaining_pct: u64,
+    pub reset_time: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct AntigravityQuotaGroup {
+    pub name: str,
+    pub description: str = "",
+    pub buckets: Vec<AntigravityQuotaBucket> = [],
+}
+
+@derive(Eq, Show)
+pub struct AntigravityUsageSnapshot {
+    pub status: str = "UNKNOWN",
+    pub groups: Vec<AntigravityQuotaGroup> = [],
+}
+
+pub fn parse_agy_usage_json(raw: str) -> AntigravityUsageSnapshot {
+    let cur = std.json.Cursor.new(raw)
+    let status = json_str(cur, "status", "UNKNOWN")
+    let groups: Vec<AntigravityQuotaGroup> = []
+    if json_opt_field(cur, "command") is .Some(cc) {
+        if json_opt_field(cc, "data") is .Some(dc) {
+            if json_opt_field(dc, "groups") is .Some(gc) {
+                let giter = gc
+                while json_next_elem(mut giter) is .Some(gitem) {
+                    let gname = json_str(gitem, "name", "")
+                    let gdesc = json_str(gitem, "description", "")
+                    let buckets: Vec<AntigravityQuotaBucket> = []
+                    if json_opt_field(gitem, "buckets") is .Some(bc) {
+                        let biter = bc
+                        while json_next_elem(mut biter) is .Some(bitem) {
+                            let bid = json_str(bitem, "id", "")
+                            let bname = json_str(bitem, "name", "")
+                            let bwin = json_str(bitem, "window", "")
+                            let frac = json_opt_f64(bitem, "remaining_fraction") ?? 0.0
+                            let pct_f = (frac * 100.0) + 0.5
+                            let pct: u64 = if pct_f <= 0.0 { 0u64 } else if pct_f >= 100.0 { 100u64 } else { pct_f.to_u64() }
+                            let reset = json_opt_str(bitem, "reset_time")
+                            buckets.push(AntigravityQuotaBucket {
+                                id: bid,
+                                name: bname,
+                                window: bwin,
+                                remaining_pct: pct,
+                                reset_time: reset,
+                            })
+                        }
+                    }
+                    groups.push(AntigravityQuotaGroup { name: gname, description: gdesc, buckets })
+                }
+            }
+        }
+    }
+    AntigravityUsageSnapshot { status, groups }
+}
+
+pub fn fetch_antigravity_usage(bin: str, profile_opt: Option<str>) -> Result<AntigravityUsageSnapshot, str>
+    needs { std.sys.Process } {
+    let args: Vec<str> = ["usage", "--json"]
+    if profile_opt is .Some(prof) {
+        if !prof.trim().is_empty() {
+            args.push("--app-data-dir")
+            args.push(prof.trim().clone())
+        }
+    }
+    let cmd = std.sys.command(bin)
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 15_000_000_000u64
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        _ => return .Err("Failed to run 'agy usage --json'"),
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() {
+        let err_s = out.stderr.trim()
+        if !err_s.is_empty() { return .Err("agy usage --json failed: ${err_s}") }
+        return .Err("agy usage --json returned empty output")
+    }
+    .Ok(parse_agy_usage_json(trimmed))
+}
+
+pub fn fetch_grok_usage_raw(bin: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.args = ["usage", "--json"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 15_000_000_000u64
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        _ => return .Err("Failed to run 'grok usage --json'"),
+    }
+    let trimmed = out.stdout.trim()
+    if !trimmed.is_empty() && trimmed.starts_with("{") {
+        return .Ok(trimmed.clone())
+    }
+    let err_s = out.stderr.trim()
+    if !err_s.is_empty() { return .Err(err_s.clone()) }
+    .Err("grok usage --json returned empty output (is Grok authenticated / leader running?)")
+}
+
+pub fn encode_antigravity_usage_json(snap: AntigravityUsageSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"backend":"antigravity","status":"#)
+    std.json.push_str(mut out, snap.status)
+    out.push_str(r#","groups":["#)
+    for gi in 0..snap.groups.len() {
+        if gi > 0u64 { out.push_byte(',') }
+        let g = snap.groups[gi]
+        out.push_str(r#"{"name":"#)
+        std.json.push_str(mut out, g.name)
+        out.push_str(r#","description":"#)
+        std.json.push_str(mut out, g.description)
+        out.push_str(r#","buckets":["#)
+        for bi in 0..g.buckets.len() {
+            if bi > 0u64 { out.push_byte(',') }
+            let b = g.buckets[bi]
+            out.push_str(r#"{"id":"#)
+            std.json.push_str(mut out, b.id)
+            out.push_str(r#","name":"#)
+            std.json.push_str(mut out, b.name)
+            out.push_str(r#","window":"#)
+            std.json.push_str(mut out, b.window)
+            out.push_str(r#","remainingPct":"#)
+            out.push_u64(b.remaining_pct)
+            if b.reset_time is .Some(rt) {
+                out.push_str(r#","resetTime":"#)
+                std.json.push_str(mut out, rt)
+            }
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    bytes_to_str_or(out, "{}")
+}
+
+pub fn format_antigravity_usage_text(snap: AntigravityUsageSnapshot, bin: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Antigravity Usage (CLI: $bin, status: ${snap.status})\n")
+    for gi in 0..snap.groups.len() {
+        let g = snap.groups[gi]
+        out.push_str("\n${g.name}\n")
+        if !g.description.is_empty() {
+            out.push_str("  ${g.description}\n")
+        }
+        for bi in 0..g.buckets.len() {
+            let b = g.buckets[bi]
+            out.push_str("  ${b.name}: ${b.remaining_pct}% remaining")
+            if b.reset_time is .Some(rt) {
+                if !rt.is_empty() { out.push_str("  (resets $rt)") }
+            }
+            out.push_byte('\n')
+        }
+    }
+    bytes_to_str_or(out, "")
+}
+
+/// Delegate ACP backend sign-in directly to the official CLI (`agy acp --login`, `cursor-agent login`, `grok login`).
+pub fn run_acp_cli_login(backend: BackendKind, cfg: ProxyConfig) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(bin) = resolve_acp_bin(backend, cfg) else {
+        std.sys.Stdio.eprintln("bloodgate: ${backend.display_name()} CLI not found on PATH or ~/.local/bin")
+        return 1u8
+    }
+    let args: Vec<str> = match backend {
+        .Antigravity => {
+            let a: Vec<str> = ["acp", "--login"]
+            if cfg.agy_profile_override is .Some(prof) {
+                if !prof.trim().is_empty() {
+                    a.push("--app-data-dir")
+                    a.push(prof.trim().clone())
+                }
+            }
+            a
+        },
+        .CursorAcp => ["login"],
+        .Grok => ["login"],
+        .Cursor => [],
+    }
+    let cmd = std.sys.command(bin)
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to launch ${backend.display_name()} login: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let exit = try { std.sys.IoChild.wait(move child)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: ${backend.display_name()} login failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    match exit {
+        .Code { code } => code,
+        _ => 1u8,
+    }
+}
+
+/// Live smoke test for any ACP backend (`initialize` -> `authenticate` -> `session/new` -> `session/prompt` -> `PONG`).
+pub fn run_acp_spike(backend: BackendKind, cfg: ProxyConfig) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, http.Client } {
+    let slug = backend.slug()
+    let .Some(bin) = resolve_acp_bin(backend, cfg) else {
+        std.sys.Stdio.eprintln("spike($slug): CLI not found on PATH or ~/.local/bin")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("spike($slug): using $bin")
+
+    let cursor_tok: Option<str> = if backend is .CursorAcp || backend is .Grok {
+        let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
+        if (try { Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?) } catch { _ => .None }) is .Some(loaded) {
+            auth.apply_loaded(move loaded)
+        }
+        try { Option.Some(auth.resolve_token(false)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    let acp = match AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok) {
+        .Ok(c) => move c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("spike($slug): initialize/auth failed: $e")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("spike($slug): ACP initialize ok!")
+
+    let new_id = acp.next_id
+    acp.next_id += 1u64
+    let new_json = encode_acp_session_new_json(backend, new_id, "/tmp", .None, "Be concise.", false)
+    if !acp.send_line(new_json) {
+        AcpChild.abort(move acp)
+        std.sys.Stdio.eprintln("spike($slug): failed to send session/new")
+        return 1u8
+    }
+    let res_json = match acp_wait_for_response(mut acp, new_id, 25_000u64) {
+        .Ok(r) => r,
+        .Err(e) => {
+            AcpChild.abort(move acp)
+            std.sys.Stdio.eprintln("spike($slug): session/new failed: $e")
+            return 1u8
+        },
+    }
+    let (models, _wire_map) = parse_acp_models(backend, res_json)
+    let sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
+    std.sys.Stdio.eprintln("spike($slug): session/new ok (sessionId=$sid, models=${models.len()})")
+
+    if backend is .Antigravity {
+        let set_m = acp.next_id
+        acp.next_id += 1u64
+        let _ = acp.send_line(encode_acp_set_config_json(set_m, sid, "model", "gemini-4-carbon"))
+        let _ = acp_wait_for_response(mut acp, set_m, 10_000u64)
+        let set_t = acp.next_id
+        acp.next_id += 1u64
+        let _ = acp.send_line(encode_acp_set_config_json(set_t, sid, "thought_level", "low"))
+        let _ = acp_wait_for_response(mut acp, set_t, 10_000u64)
+    }
+
+    let pid = acp.next_id
+    acp.next_id += 1u64
+    let _ = acp.send_line(encode_acp_prompt_json(pid, sid, "Reply with the single word: PONG", []))
+    let text_out = std.bytes.Bytes.new()
+    let got_done: bool = false
+    let last_used: u64 = 0u64
+    let last_in: u64 = 0u64
+    let last_out: u64 = 0u64
+    let last_cached: u64 = 0u64
+    let last_thought: u64 = 0u64
+    let deadline = acp_monotonic_ms() + 45_000u64
+    while acp_monotonic_ms() < deadline && !got_done {
+        match acp.read_line(250u64) {
+            .Timeout => continue,
+            .Eof => break,
+            .Error(_) => break,
+            .Line(line) => {
+                if line.is_empty() || !line.starts_with("{") { continue }
+                let cur = std.json.Cursor.new(line)
+                if json_opt_u64(cur, "id") is .Some(rid) {
+                    if rid == pid {
+                        if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
+                            std.sys.Stdio.eprintln("spike($slug): prompt error: $emsg")
+                            break
+                        }
+                        if json_opt_field(cur, "result") is .Some(rc) {
+                            if json_opt_field(rc, "usage") is .Some(uc) {
+                                last_in = json_opt_u64(uc, "inputTokens") ?? last_in
+                                last_out = json_opt_u64(uc, "outputTokens") ?? last_out
+                                last_cached = json_opt_u64(uc, "cachedReadTokens") ?? last_cached
+                                last_thought = json_opt_u64(uc, "thoughtTokens") ?? last_thought
+                            }
+                        }
+                        got_done = true
+                        break
+                    }
+                }
+                if json_str(cur, "method", "") == "session/update" {
+                    if json_opt_field(cur, "params") is .Some(pc) {
+                        if json_opt_field(pc, "update") is .Some(uc) {
+                            let kind = json_str(uc, "sessionUpdate", "")
+                            if kind == "agent_message_chunk" {
+                                if json_opt_field(uc, "content") is .Some(cc) {
+                                    text_out.push_str(json_str(cc, "text", ""))
+                                }
+                            } else if kind == "usage_update" {
+                                if json_opt_u64(uc, "used") is .Some(u) {
+                                    if u > 0u64 { last_used = u }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    AcpChild.abort(move acp)
+    let usage = normalize_acp_usage(last_used, last_in, last_out, last_cached, last_thought)
+    let reply = bytes_to_str_or(text_out, "")
+    std.sys.Stdio.eprintln("spike($slug): usage in=${usage.input_tokens} out=${usage.output_tokens} cache_read=${usage.cache_read} reasoning=${usage.reasoning_tokens}")
+    std.sys.Stdio.eprintln("spike($slug): assistant text = [${reply.trim()}]")
+    if got_done { 0u8 } else { 1u8 }
+}

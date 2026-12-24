@@ -57,20 +57,19 @@ pub struct CursorUsageSnapshot {
 }
 
 priv fn cursor_field_any(cur: std.json.Cursor, camel: str, snake: str) -> Option<std.json.Cursor> {
-    match try { cur.opt_field(camel)? } catch { _ => .None } {
+    match json_opt_field(cur, camel) {
         .Some(c) => .Some(c),
-        .None => try { cur.opt_field(snake)? } catch { _ => .None },
+        .None => json_opt_field(cur, snake),
     }
 }
 
 priv fn json_num_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<f64> {
     let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
-    let kind = try { c.kind()? } catch { _ => return .None }
-    match kind {
-        .Number => try { .Some(c.as_f64()?) } catch { _ => .None },
+    match json_kind(c) {
+        .Number => try { .Some(c.as_f64()?) } catch { std.json.Bad => .None },
         .Str => {
-            let s = try { c.as_str()? } catch { _ => return .None }
-            try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+            let s = json_as_str(c) ?? ""
+            try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed => .None }
         },
         _ => .None,
     }
@@ -78,15 +77,17 @@ priv fn json_num_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<f64
 
 priv fn json_u64_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<u64> {
     let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
-    let kind = try { c.kind()? } catch { _ => return .None }
-    match kind {
-        .Number => try { .Some(c.as_u64()?) } catch { _ => {
-            let f = try { c.as_f64()? } catch { _ => return .None }
-            if f >= 0.0 { .Some(f.to_u64()) } else { .None }
-        } },
+    match json_kind(c) {
+        .Number => match json_as_u64(c) {
+            .Some(u) => .Some(u),
+            .None => {
+                let f = try { c.as_f64()? } catch { std.json.Bad => return .None }
+                if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+            },
+        },
         .Str => {
-            let s = try { c.as_str()? } catch { _ => return .None }
-            try { .Some(std.num.parse_u64(s.trim())?) } catch { _ => .None }
+            let s = json_as_str(c) ?? ""
+            try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed => .None, std.Overflow => .None }
         },
         _ => .None,
     }
@@ -94,9 +95,8 @@ priv fn json_u64_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<u64
 
 priv fn json_str_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<str> {
     let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
-    let s = try { c.as_str()? } catch { _ => return .None }
-    let t = s.trim()
-    if t.is_empty() { .None } else { .Some(s) }
+    let .Some(s) = json_as_str(c) else { return .None }
+    if s.trim().is_empty() { .None } else { .Some(s) }
 }
 
 priv fn clamp_pct(v: f64) -> f64 {
@@ -450,13 +450,13 @@ pub fn fetch_cursor_usage(
     needs { http.Client, std.sys.Clock, std.sys.Random }
     fails { TransportError } {
     let now_ms = wall_epoch_ms()
-    let usage_raw = unary_connect_json(api_base, DASHBOARD_GET_USAGE_PROC, "{}", token, ids.clone(), 10_000u64)?
+    let usage_raw = unary_connect_json(api_base, DASHBOARD_GET_USAGE_PROC, "{}", token, ids, 10_000u64)?
     let plan_raw: Option<str> = try {
-        .Some(unary_connect_json(api_base, DASHBOARD_GET_PLAN_PROC, "{}", token, ids.clone(), 10_000u64)?)
+        .Some(unary_connect_json(api_base, DASHBOARD_GET_PLAN_PROC, "{}", token, ids, 10_000u64)?)
     } catch { _ => .None }
     let snap = normalize_cursor_usage(usage_raw, plan_raw, now_ms)
     if snap.lanes.is_empty() {
-        if fetch_dashboard_summary_fallback(api_base, website_base, token, ids.clone()) is .Some(summary) {
+        if fetch_dashboard_summary_fallback(api_base, website_base, token, ids) is .Some(summary) {
             snap = apply_usage_summary(move snap, summary)
         }
     }

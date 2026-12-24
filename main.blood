@@ -3,14 +3,15 @@ namespace bloodgate
 @derive(Eq, Show)
 pub enum CliAction {
     Serve,
-    Spike,
+    Spike { backend: BackendKind },
     Help,
     Version,
-    Login { account: str, api_key: Option<str>, open_browser: bool },
+    Login { backend: BackendKind, account: str, api_key: Option<str>, open_browser: bool },
     Logout { account: Option<str> },
     AuthStatus { json: bool },
     AuthUse { account: str },
-    Usage { json: bool },
+    Usage { backend: BackendKind, json: bool },
+    SetupOpencode { backends_spec: str, config_path: Option<str>, discovery_format: str, dry_run: bool },
     SkillInstall { dir: Option<str> },
     CliError { message: str },
 }
@@ -456,6 +457,113 @@ priv fn run_cli_usage(cfg: ProxyConfig, json_out: bool) -> u8
     0u8
 }
 
+priv fn run_cli_backend_usage(cfg: ProxyConfig, backend: BackendKind, json_out: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    if backend is .Cursor || backend is .CursorAcp {
+        return run_cli_usage(cfg, json_out)
+    }
+    if backend is .Antigravity {
+        let .Some(bin) = resolve_acp_bin(.Antigravity, cfg) else {
+            std.sys.Stdio.eprintln("bloodgate: Antigravity CLI ('agy') not found on PATH or ~/.local/bin/agy")
+            return 1u8
+        }
+        let snap = match fetch_antigravity_usage(bin.clone(), cfg.agy_profile_override) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodgate: failed to fetch Antigravity usage: $msg")
+                return 1u8
+            },
+        }
+        if json_out {
+            let raw = encode_antigravity_usage_json(snap)
+            let pretty = try { std.json.format_pretty(raw)? } catch { _ => raw }
+            write_stdout_line(pretty)
+        } else {
+            write_stdout_raw(format_antigravity_usage_text(snap, bin))
+        }
+        return 0u8
+    }
+    let .Some(bin) = resolve_acp_bin(.Grok, cfg) else {
+        std.sys.Stdio.eprintln("bloodgate: Grok Build CLI ('grok') not found on PATH or ~/.local/bin/grok")
+        return 1u8
+    }
+    match fetch_grok_usage_raw(bin) {
+        .Ok(raw) => {
+            let pretty = try { std.json.format_pretty(raw)? } catch { _ => raw }
+            write_stdout_line(pretty)
+            0u8
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodgate: failed to fetch Grok usage: $msg")
+            1u8
+        },
+    }
+}
+
+priv fn run_cli_setup_opencode(
+    cfg: ProxyConfig,
+    backends_spec: str,
+    config_path_opt: Option<str>,
+    discovery_format: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let backends = match parse_backends_csv(backends_spec, cfg) {
+        .Ok(bs) => bs,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodgate: $msg")
+            return 1u8
+        },
+    }
+    let dest = match config_path_opt {
+        .Some(p) => p.trim().clone(),
+        .None => default_opencode_config_path(),
+    }
+    let existing: str = if try { std.sys.Fs.exists(dest)? } catch { _ => false } {
+        try { std.sys.Fs.read_text(dest)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodgate: failed to read $dest")
+                return 1u8
+            },
+        }
+    } else {
+        ""
+    }
+    let merged = match merge_bloodgate_into_opencode_jsonc(existing, backends.clone(), cfg.host, cfg.port, discovery_format) {
+        .Ok(m) => m,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodgate: $msg")
+            return 1u8
+        },
+    }
+    if dry_run {
+        write_stdout_raw(merged)
+        return 0u8
+    }
+    let parent = try { std.path.parent(dest)? } catch { _ => "" }
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodgate: failed to create directory $parent: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+    }
+    let _ = try { std.sys.Fs.write_atomic(dest, std.bytes.of_str(merged).view_of())? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to write $dest: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let h = if cfg.host == "0.0.0.0" || cfg.host.is_empty() { "127.0.0.1" } else { cfg.host }
+    write_stdout_line("Updated OpenCode config: $dest")
+    write_stdout_line("Configured bloodgate providers:")
+    for i in 0..backends.len() {
+        let b = backends[i]
+        write_stdout_line("  - ${opencode_provider_key(b)} -> http://${h}:${cfg.port}/${b.slug()}/v1")
+    }
+    0u8
+}
+
 priv fn run_cli_skill_install(dir_override: Option<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let written = try { install_bloodgate_skill(dir_override)? } catch {
@@ -472,47 +580,68 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("""
 bloodgate — Standalone local multi-backend OpenAI Responses API gateway
 
-Active backends: cursor (Connect-RPC / HTTP/2)
+Active backends (lazy-loaded on first request):
+  cursor       Cursor native bidirectional HTTP/2 Connect-RPC (/cursor/v1)
+  antigravity  Official Antigravity CLI (`agy acp`) + MCP bridge (/antigravity/v1)
+  cursor-acp   Official Cursor Agent CLI (`cursor-agent acp`) + MCP bridge (/cursor-acp/v1)
+  grok         Official Grok Build CLI (`grok agent stdio`) + MCP bridge (/grok/v1)
 
 Quick start:
-  bloodgate login                      Sign in to Cursor (saves to ~/.config/bloodgate/auth.json)
-  bloodgate usage                      Check plan allowance and 7-day spend
-  bloodgate                            Start gateway on http://127.0.0.1:8787
+  bloodgate login                         Sign in to Cursor (saves to ~/.config/bloodgate/auth.json)
+  bloodgate login --backend antigravity   Sign in to Antigravity via `agy acp --login`
+  bloodgate setup opencode                Configure per-backend providers in ~/.config/opencode/opencode.jsonc
+  bloodgate                               Start gateway on http://127.0.0.1:8787
 
 Commands:
-  bloodgate [serve] [OPTIONS]          Start the local gateway server
-  bloodgate login [OPTIONS]            Browser OAuth login (or --api-key <KEY|->)
-  bloodgate logout [<NAME>]            Remove a saved account (default: active)
-  bloodgate auth status [--json]       Show active credential & saved accounts
-  bloodgate auth use <NAME>            Switch active saved account (hot-reloads daemon)
-  bloodgate auth login [OPTIONS]       Alias for 'bloodgate login'
-  bloodgate auth logout [<NAME>]       Alias for 'bloodgate logout'
-  bloodgate usage [--json]             Fetch live Cursor allowance & 7-day spend
-  bloodgate skill install [--dir DIR]  Install the bloodgate agent skill (SKILL.md)
+  bloodgate [serve] [OPTIONS]             Start the local gateway server
+  bloodgate setup opencode [OPTIONS]      Add/update per-backend providers in opencode.jsonc (--backends, --config, --format, --print)
+  bloodgate login [OPTIONS]               Sign in (--backend cursor|antigravity|cursor-acp|grok, or --api-key <KEY|->)
+  bloodgate logout [<NAME>]               Remove a saved Cursor account (default: active)
+  bloodgate auth status [--json]          Show active Cursor credential & saved accounts
+  bloodgate auth use <NAME>               Switch active Cursor account (hot-reloads daemon)
+  bloodgate auth login [OPTIONS]          Alias for 'bloodgate login'
+  bloodgate auth logout [<NAME>]          Alias for 'bloodgate logout'
+  bloodgate usage [--json]                Fetch live allowance (--backend cursor|antigravity|cursor-acp|grok)
+  bloodgate skill install [--dir DIR]     Install the bloodgate agent skill (SKILL.md)
 
 Options:
-  --host <ADDR>        Bind host (default: 127.0.0.1, or BLOODGATE_HOST)
-  --port <PORT>        Bind port (default: 8787, or BLOODGATE_PORT)
-  --account <NAME>     Named account in ~/.config/bloodgate/auth.json (or BLOODGATE_ACCOUNT)
-  --auth-file <PATH>   Override credential store path (or BLOODGATE_AUTH_FILE)
-  --cache-dir <PATH>   Override session cache dir (default: ~/.cache/bloodgate/sessions, or BLOODGATE_CACHE_DIR)
-  --api-key <KEY|->    API key for 'login' ('-' reads from stdin)
-  --no-open            Print login URL without opening a browser
-  --json               JSON output for 'usage' and 'auth status'
-  --api-base <URL>     Cursor API base URL (default: https://api2.cursor.sh)
-  --agent-url <URL>    Override Cursor agent Run URL (default: via GetServerConfig)
-  --no-gzip            Disable gzip compression on Run frames
-  --spike              Run the live Connect-RPC / HTTP/2 smoke test and exit
-  -V, --version        Show version and exit
-  -h, --help           Show this help
+  --host <ADDR>           Bind host (default: 127.0.0.1, or BLOODGATE_HOST)
+  --port <PORT>           Bind port (default: 8787, or BLOODGATE_PORT)
+  -b, --backend <NAME>    Target backend for login/usage/--spike (cursor | antigravity | cursor-acp | grok)
+  --backends <LIST>       Backends for 'setup opencode' (auto | all | comma-separated list)
+  --config <PATH>         Target opencode.jsonc path for 'setup opencode'
+  --format <FMT>          Discovery format for 'setup opencode' (openrouter | litellm)
+  --print, --dry-run      Print merged opencode.jsonc without writing
+  --account <NAME>        Named Cursor account in ~/.config/bloodgate/auth.json (or BLOODGATE_ACCOUNT)
+  --auth-file <PATH>      Override Cursor credential store path (or BLOODGATE_AUTH_FILE)
+  --cache-dir <PATH>      Override session cache dir (default: ~/.cache/bloodgate/sessions, or BLOODGATE_CACHE_DIR)
+  --agy-bin <PATH>        Override Antigravity CLI path (or BLOODGATE_AGY_BIN)
+  --agy-profile <PATH>    Override Antigravity profile dir (or BLOODGATE_AGY_PROFILE)
+  --cursor-acp-bin <PATH> Override Cursor Agent CLI path (or BLOODGATE_CURSOR_ACP_BIN)
+  --grok-bin <PATH>       Override Grok Build CLI path (or BLOODGATE_GROK_BIN)
+  --acp-idle-secs <SECS>  Idle timeout before reaping warm ACP children (default: 300, or BLOODGATE_ACP_IDLE_SECS)
+  --acp-workers <N>       ACP worker pool size (default: 6, or BLOODGATE_ACP_WORKERS)
+  --no-cursor             Disable Cursor native HTTP/2 backend (or BLOODGATE_NO_CURSOR=1)
+  --no-antigravity        Disable Antigravity ACP backend (or BLOODGATE_NO_ANTIGRAVITY=1)
+  --no-cursor-acp         Disable Cursor ACP backend (or BLOODGATE_NO_CURSOR_ACP=1)
+  --no-grok               Disable Grok Build ACP backend (or BLOODGATE_NO_GROK=1)
+  --api-key <KEY|->       API key for Cursor 'login' ('-' reads from stdin)
+  --no-open               Print login URL without opening a browser
+  --json                  JSON output for 'usage' and 'auth status'
+  --api-base <URL>        Cursor API base URL (default: https://api2.cursor.sh)
+  --agent-url <URL>       Override Cursor agent Run URL (default: via GetServerConfig)
+  --no-gzip               Disable gzip compression on Cursor Run frames
+  --spike                 Run live backend smoke test (--backend cursor|antigravity|cursor-acp|grok) and exit
+  -V, --version           Show version and exit
+  -h, --help              Show this help
 
-Endpoints (when serving):
-  GET  /health         Health check + active backends list
-  GET  /v1/models      OpenAI / OpenRouter model catalog
-  GET  /v1/model/info  LiteLLM model metadata catalog
-  POST /v1/responses   OpenAI Responses API (SSE streaming + JSON)
-  GET  /v1/responses   Responses WebSocket channel (OpenAI-Beta: responses_websockets=2026-02-06)
-  GET  /usage          Cursor allowance and 7-day spend snapshot
+Endpoints (when serving — per-backend, lazy-loaded on first request):
+  GET  /health                     Health check + active backends & per-backend base URLs
+  GET  /<backend>/v1/models        OpenAI / OpenRouter model catalog for <backend>
+  GET  /<backend>/v1/model/info    LiteLLM model metadata catalog for <backend>
+  POST /<backend>/v1/responses     OpenAI Responses API (SSE streaming + JSON)
+  GET  /<backend>/v1/responses     Responses WebSocket channel (OpenAI-Beta: responses_websockets=2026-02-06)
+  GET  /<backend>/v1/usage         Live quota / usage snapshot for <backend>
 
 Note: Blood pkg/tls is pre-alpha and unaudited. Bind on 127.0.0.1 only.
 """)
@@ -541,6 +670,42 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
         let parsed = try { std.num.parse_u64(w.trim())? } catch { _ => 0u64 }
         if parsed >= 4u64 && parsed <= 512u64 { cfg.conn_workers = parsed }
     }
+    if std.sys.Env.var("BLOODGATE_AGY_BIN") is .Some(p) {
+        if !p.trim().is_empty() { cfg.agy_bin_override = .Some(p.trim()) }
+    }
+    if std.sys.Env.var("BLOODGATE_AGY_PROFILE") is .Some(p) {
+        if !p.trim().is_empty() { cfg.agy_profile_override = .Some(p.trim()) }
+    }
+    if std.sys.Env.var("BLOODGATE_CURSOR_ACP_BIN") is .Some(p) {
+        if !p.trim().is_empty() { cfg.cursor_acp_bin_override = .Some(p.trim()) }
+    }
+    if std.sys.Env.var("BLOODGATE_GROK_BIN") is .Some(p) {
+        if !p.trim().is_empty() { cfg.grok_bin_override = .Some(p.trim()) }
+    }
+    if std.sys.Env.var("BLOODGATE_ACP_WORKERS") is .Some(w) {
+        let parsed = try { std.num.parse_u64(w.trim())? } catch { _ => 0u64 }
+        if parsed >= 1u64 && parsed <= 64u64 { cfg.acp_workers = parsed }
+    }
+    if std.sys.Env.var("BLOODGATE_ACP_IDLE_SECS") is .Some(s) {
+        let parsed = try { std.num.parse_u64(s.trim())? } catch { _ => 0u64 }
+        if parsed >= 5u64 && parsed <= 86_400u64 { cfg.acp_idle_ttl_ms = parsed * 1_000u64 }
+    }
+    if std.sys.Env.var("BLOODGATE_NO_CURSOR") is .Some(v) {
+        let lv = std.text.ascii_lower_str(v.trim())
+        if lv == "1" || lv == "true" || lv == "yes" { cfg.cursor_enabled = false }
+    }
+    if std.sys.Env.var("BLOODGATE_NO_ANTIGRAVITY") is .Some(v) {
+        let lv = std.text.ascii_lower_str(v.trim())
+        if lv == "1" || lv == "true" || lv == "yes" { cfg.antigravity_enabled = false }
+    }
+    if std.sys.Env.var("BLOODGATE_NO_CURSOR_ACP") is .Some(v) {
+        let lv = std.text.ascii_lower_str(v.trim())
+        if lv == "1" || lv == "true" || lv == "yes" { cfg.cursor_acp_enabled = false }
+    }
+    if std.sys.Env.var("BLOODGATE_NO_GROK") is .Some(v) {
+        let lv = std.text.ascii_lower_str(v.trim())
+        if lv == "1" || lv == "true" || lv == "yes" { cfg.grok_enabled = false }
+    }
 
     let pos: Vec<str> = []
     let spike: bool = false
@@ -548,9 +713,14 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     let show_version: bool = false
     let json_out: bool = false
     let open_browser: bool = true
+    let dry_run: bool = false
     let api_key_opt: Option<str> = .None
     let skill_dir_opt: Option<str> = .None
     let account_flag: Option<str> = .None
+    let backend_flag: str = "cursor"
+    let backends_csv: str = "auto"
+    let config_path_opt: Option<str> = .None
+    let format_flag: str = "openrouter"
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -565,8 +735,18 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             json_out = true
         } else if a == "--no-open" {
             open_browser = false
+        } else if a == "--print" || a == "--dry-run" {
+            dry_run = true
         } else if a == "--no-gzip" {
             cfg.compress_runs = false
+        } else if a == "--no-cursor" {
+            cfg.cursor_enabled = false
+        } else if a == "--no-antigravity" {
+            cfg.antigravity_enabled = false
+        } else if a == "--no-cursor-acp" {
+            cfg.cursor_acp_enabled = false
+        } else if a == "--no-grok" {
+            cfg.grok_enabled = false
         } else if a == "--allow-insecure-local" {
             cfg.allow_insecure_local = true
         } else if a == "--host" && (i + 1u64) < args.len() {
@@ -588,6 +768,38 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
         } else if a == "--cache-dir" && (i + 1u64) < args.len() {
             i += 1u64
             cfg.cache_dir_override = .Some(args[i].clone())
+        } else if a == "--agy-bin" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.agy_bin_override = .Some(args[i].clone())
+        } else if a == "--agy-profile" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.agy_profile_override = .Some(args[i].clone())
+        } else if a == "--cursor-acp-bin" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.cursor_acp_bin_override = .Some(args[i].clone())
+        } else if a == "--grok-bin" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.grok_bin_override = .Some(args[i].clone())
+        } else if a == "--acp-workers" && (i + 1u64) < args.len() {
+            i += 1u64
+            let parsed = try { std.num.parse_u64(args[i].trim())? } catch { _ => 0u64 }
+            if parsed >= 1u64 && parsed <= 64u64 { cfg.acp_workers = parsed }
+        } else if a == "--acp-idle-secs" && (i + 1u64) < args.len() {
+            i += 1u64
+            let parsed = try { std.num.parse_u64(args[i].trim())? } catch { _ => 0u64 }
+            if parsed >= 5u64 && parsed <= 86_400u64 { cfg.acp_idle_ttl_ms = parsed * 1_000u64 }
+        } else if (a == "--backend" || a == "-b") && (i + 1u64) < args.len() {
+            i += 1u64
+            backend_flag = std.text.ascii_lower_str(args[i].trim())
+        } else if a == "--backends" && (i + 1u64) < args.len() {
+            i += 1u64
+            backends_csv = args[i].clone()
+        } else if a == "--config" && (i + 1u64) < args.len() {
+            i += 1u64
+            config_path_opt = .Some(args[i].clone())
+        } else if a == "--format" && (i + 1u64) < args.len() {
+            i += 1u64
+            format_flag = std.text.ascii_lower_str(args[i].trim())
         } else if (a == "--account" || a == "-a") && (i + 1u64) < args.len() {
             i += 1u64
             account_flag = .Some(args[i].clone())
@@ -606,9 +818,13 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
         i += 1u64
     }
 
+    let parsed_backend = match parse_backend_name(backend_flag) {
+        .Some(bk) => bk,
+        .None => return (cfg, .CliError { message: "unknown backend '$backend_flag' (expected: cursor, antigravity, cursor-acp, grok)" }),
+    }
     if show_version { return (cfg, .Version) }
     if show_help { return (cfg, .Help) }
-    if spike { return (cfg, .Spike) }
+    if spike { return (cfg, .Spike { backend: parsed_backend }) }
     if pos.is_empty() { return (cfg, .Serve) }
 
     let cmd = pos[0]
@@ -619,14 +835,25 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
         return (cfg, .Help)
     }
     if cmd == "usage" {
-        return (cfg, .Usage { json: json_out })
+        return (cfg, .Usage { backend: parsed_backend, json: json_out })
     }
     if cmd == "login" {
         let acct = match account_flag {
             .Some(n) => n,
             .None => if pos.len() >= 2u64 { pos[1].clone() } else { "default" },
         }
-        return (cfg, .Login { account: acct, api_key: api_key_opt, open_browser })
+        return (cfg, .Login { backend: parsed_backend, account: acct, api_key: api_key_opt, open_browser })
+    }
+    if cmd == "setup" {
+        if pos.len() >= 2u64 && pos[1] == "opencode" {
+            return (cfg, .SetupOpencode {
+                backends_spec: backends_csv,
+                config_path: config_path_opt,
+                discovery_format: format_flag,
+                dry_run,
+            })
+        }
+        return (cfg, .CliError { message: "usage: bloodgate setup opencode [--backends auto|all|cursor,antigravity,...] [--config <path>] [--format openrouter|litellm] [--print]" })
     }
     if cmd == "logout" {
         let acct: Option<str> = match account_flag {
@@ -648,7 +875,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
                 .Some(n) => n,
                 .None => if pos.len() >= 3u64 { pos[2].clone() } else { "default" },
             }
-            return (cfg, .Login { account: acct, api_key: api_key_opt, open_browser })
+            return (cfg, .Login { backend: parsed_backend, account: acct, api_key: api_key_opt, open_browser })
         }
         if sub == "logout" || sub == "rm" || sub == "remove" {
             let acct: Option<str> = match account_flag {
@@ -685,7 +912,7 @@ pub fn main() -> u8 {
         let (cfg, action) = parse_cli(args)
         match action {
             .Version => {
-                write_stdout_line("bloodgate 0.1.2")
+                write_stdout_line("bloodgate 0.2.0")
                 0u8
             },
             .Help => {
@@ -696,12 +923,21 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("bloodgate: $message")
                 2u8
             },
-            .Spike => run_live_spike(cfg),
-            .Login { account, api_key, open_browser } => run_cli_login(cfg, account, api_key, open_browser),
+            .Spike { backend } => if backend is .Cursor { run_live_spike(cfg) } else { run_acp_spike(backend, cfg) },
+            .Login { backend, account, api_key, open_browser } => {
+                if backend is .Cursor {
+                    run_cli_login(cfg, account, api_key, open_browser)
+                } else {
+                    run_acp_cli_login(backend, cfg)
+                }
+            },
             .Logout { account } => run_cli_logout(cfg, account),
             .AuthStatus { json } => run_cli_auth_status(cfg, json),
             .AuthUse { account } => run_cli_auth_use(cfg, account),
-            .Usage { json } => run_cli_usage(cfg, json),
+            .Usage { backend, json } => run_cli_backend_usage(cfg, backend, json),
+            .SetupOpencode { backends_spec, config_path, discovery_format, dry_run } => {
+                run_cli_setup_opencode(cfg, backends_spec, config_path, discovery_format, dry_run)
+            },
             .SkillInstall { dir } => run_cli_skill_install(dir),
             .Serve => {
                 let listener = try { bind_proxy_listener(cfg.host, cfg.port)? } catch {
@@ -711,7 +947,14 @@ pub fn main() -> u8 {
                     },
                 }
                 let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
-                std.sys.Stdio.eprintln("bloodgate listening on http://${cfg.host}:${actual_port} (ws://${cfg.host}:${actual_port}/v1/responses)")
+                let backends = available_backends(cfg)
+                let ep_buf = std.bytes.Bytes.new()
+                for bi in 0..backends.len() {
+                    if bi > 0u64 { ep_buf.push_str(", ") }
+                    ep_buf.push_str("/${backends[bi].slug()}/v1")
+                }
+                let eps = try { ep_buf.to_str()? } catch { _ => "/cursor/v1" }
+                std.sys.Stdio.eprintln("bloodgate 0.2.0 listening on http://${cfg.host}:${actual_port} (lazy backends: ${eps})")
                 let stop = std.sync.Shared.new_atomic<bool>(false)
                 run_proxy_server_on_listener(move listener, cfg, stop)
                 std.sync.Shared.release_atomic(move stop)
@@ -721,13 +964,13 @@ pub fn main() -> u8 {
     }
 }
 
-test "parse cli subcommands for auth, usage, skill, and serve" {
+test "parse cli subcommands for auth, usage, skill, setup, and serve" {
     provide { std.sys.Host } {
     let (_, a1) = parse_cli([])
     assert a1 == .Serve
 
     let (c2, a2) = parse_cli(["login", "--account", "florian", "--no-open"])
-    assert a2 == .Login { account: "florian", api_key: .None, open_browser: false }
+    assert a2 == .Login { backend: .Cursor, account: "florian", api_key: .None, open_browser: false }
     assert c2.account_override == .Some("florian")
 
     let (_, a3) = parse_cli(["auth", "use", "work"])
@@ -737,7 +980,7 @@ test "parse cli subcommands for auth, usage, skill, and serve" {
     assert a4 == .AuthStatus { json: true }
 
     let (c5, a5) = parse_cli(["usage", "--json", "--account", "florian"])
-    assert a5 == .Usage { json: true }
+    assert a5 == .Usage { backend: .Cursor, json: true }
     assert c5.account_override == .Some("florian")
 
     let (_, a6) = parse_cli(["skill", "install", "--dir", "/tmp/skills"])
@@ -745,5 +988,13 @@ test "parse cli subcommands for auth, usage, skill, and serve" {
 
     let (_, a7) = parse_cli(["logout", "work"])
     assert a7 == .Logout { account: .Some("work") }
+
+    let (_, a8) = parse_cli(["setup", "opencode", "--backends", "cursor,antigravity", "--format", "litellm", "--print"])
+    assert a8 == .SetupOpencode {
+        backends_spec: "cursor,antigravity",
+        config_path: .None,
+        discovery_format: "litellm",
+        dry_run: true,
+    }
     }
 }

@@ -80,6 +80,7 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
     .Some(acc)
 }
 
+@derive(Copy)
 priv enum ChunkStep {
     NeedMore,
     Done { consumed: u64 },
@@ -121,28 +122,22 @@ priv fn ChunkedDecoder.advance(mut dec: ChunkedDecoder, rx: [u8]) -> ChunkStep {
     }
 }
 
-priv fn recv_with_timeout(
+priv fn recv_with_poller(
     fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    has_poller: bool,
     mut rx: std.bytes.Bytes,
     max_bytes: u64,
     timeout_ms: u64,
 ) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
-    let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
-    if poller_opt is .Some(poller) {
-        let reg_ok = try {
-            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-            true
-        } catch { _ => false }
-        if reg_ok {
-            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-            let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64))? } catch { _ => 0u64 }
-            let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
-            if ready == 0u64 { return .None }
-        } else {
-            let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
-        }
+    if has_poller {
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let ready = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64))?
+        } catch { std.sys.IoError => 0u64 }
+        if ready == 0u64 { return .None }
     }
-    try { .Some(std.sys.Net.recv_upto(fd, mut rx, max_bytes)?) } catch { _ => .None }
+    try { .Some(std.sys.Net.recv_upto(fd, mut rx, max_bytes)?) } catch { std.sys.IoError => .None }
 }
 
 priv fn wants_keep_alive(headers: Vec<(str, str)>) -> bool {
@@ -154,6 +149,8 @@ priv fn wants_keep_alive(headers: Vec<(str, str)>) -> bool {
 
 priv fn read_http_request(
     fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    has_poller: bool,
     mut rx: std.bytes.Bytes,
     first_byte_timeout_ms: u64,
 ) -> Option<HttpInboundRequest>
@@ -169,16 +166,16 @@ priv fn read_http_request(
         if rx.len() >= MAX_HEADER_BYTES { return .None }
         let wait_ms = if is_first_read { first_byte_timeout_ms } else { HTTP_READ_TIMEOUT_MS }
         is_first_read = false
-        let .Some(n) = recv_with_timeout(fd, mut rx, 16_384u64, wait_ms) else { return .None }
+        let .Some(n) = recv_with_poller(fd, mut poller, has_poller, mut rx, 16_384u64, wait_ms) else { return .None }
         if n == 0u64 { return .None }
     }
 
     let head = try { http.parse_head(rx.view_of(), header_end)? } catch { _ => return .None }
     let target_off: u64 = head.target.off.to_u64()
     let target_slice = rx.view_range(target_off, target_off + head.path_len.to_u64())
-    let path = try { std.text.from_utf8_slice(target_slice)? } catch { _ => return .None }
+    let path = try { std.text.from_utf8_slice(target_slice)? } catch { std.Malformed => return .None }
     let headers = parse_headers_from_span(rx.view_of(), head.headers)
-    let keep_alive = !head.upgrade && wants_keep_alive(headers.clone())
+    let keep_alive = !head.upgrade && wants_keep_alive(headers)
 
     let body: Vec<u8> = []
     let consumed: u64 = header_end
@@ -194,7 +191,7 @@ priv fn read_http_request(
                 .Invalid => return .None,
                 .NeedMore => {
                     if rx.len() >= header_end + MAX_BODY_BYTES { return .None }
-                    let .Some(n) = recv_with_timeout(fd, mut rx, 32_768u64, HTTP_READ_TIMEOUT_MS) else { return .None }
+                    let .Some(n) = recv_with_poller(fd, mut poller, has_poller, mut rx, 32_768u64, HTTP_READ_TIMEOUT_MS) else { return .None }
                     if n == 0u64 { return .None }
                 },
             }
@@ -205,7 +202,7 @@ priv fn read_http_request(
         while rx.len() < need_total {
             let rem = need_total - rx.len()
             let want = if rem > 65_536u64 { 65_536u64 } else { rem }
-            let .Some(n) = recv_with_timeout(fd, mut rx, want, HTTP_READ_TIMEOUT_MS) else { return .None }
+            let .Some(n) = recv_with_poller(fd, mut poller, has_poller, mut rx, want, HTTP_READ_TIMEOUT_MS) else { return .None }
             if n == 0u64 { return .None }
         }
         let body_slice = rx.view_range(header_end, need_total)
@@ -230,6 +227,7 @@ priv fn reason_phrase(status: u16) -> str {
     match status {
         101u16 => "Switching Protocols",
         200u16 => "OK",
+        202u16 => "Accepted",
         204u16 => "No Content",
         400u16 => "Bad Request",
         401u16 => "Unauthorized",
@@ -287,8 +285,8 @@ priv fn send_error_response(fd: std.os.Fd, err: HttpErrorResponse, keep_alive: b
 
 priv fn send_cors_preflight(fd: std.os.Fd, keep_alive: bool) -> bool needs { std.sys.Net } {
     let conn = if keep_alive { "keep-alive" } else { "close" }
-    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id\r\nContent-Length: 0\r\nConnection: ${conn}\r\n\r\n"
-    try { std.sys.Net.send(fd, resp)?; true } catch { _ => false }
+    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id\r\nContent-Length: 0\r\nConnection: ${conn}\r\n\r\n"
+    try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_sse_headers(fd: std.os.Fd) -> bool needs { std.sys.Net } {
@@ -325,9 +323,33 @@ priv fn send_ws_error(fd: std.os.Fd, err: HttpErrorResponse) -> bool needs { std
     send_ws_text(fd, txt)
 }
 
+priv fn execute_turn_for_backend(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    handles: view ProxyHandles,
+    on_event: |ResponsesEvent| -> bool,
+) -> Result<str, HttpErrorResponse>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    if backend is .Cursor {
+        let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+        if !cfg.cursor_enabled {
+            return .Err(HttpErrorResponse {
+                status: 503u16,
+                should_retry: false,
+                error_type: "server_error",
+                error_code: "cursor_disabled",
+                message: "Cursor native backend is disabled",
+            })
+        }
+        return execute_responses_turn(req, handles, on_event)
+    }
+    execute_acp_responses_turn(backend, req, handles, on_event)
+}
+
 priv fn handle_ws_responses(
     fd: std.os.Fd,
     req: HttpInboundRequest,
+    backend: BackendKind,
     handles: view ProxyHandles,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
     let .Some(ws_key) = header_value(req.headers, "sec-websocket-key") else {
@@ -409,7 +431,7 @@ priv fn handle_ws_responses(
                             },
                         }
                         parsed.stream = true
-                        let turn_res = execute_responses_turn(parsed, handles) { ev =>
+                        let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
                             send_ws_text(fd, ev.json)
                         }
                         match turn_res {
@@ -450,47 +472,134 @@ priv fn handle_ws_responses(
 
 // ── Per-Connection Request Dispatcher ──
 
+priv fn send_empty_response(fd: std.os.Fd, status: u16, keep_alive: bool) -> bool needs { std.sys.Net } {
+    let conn = if keep_alive { "keep-alive" } else { "close" }
+    let resp = "HTTP/1.1 ${status} ${reason_phrase(status)}\r\nContent-Length: 0\r\nConnection: ${conn}\r\n\r\n"
+    try { std.sys.Net.send(fd, resp)?; true } catch { _ => false }
+}
+
 priv fn dispatch_http_request(
     fd: std.os.Fd,
     req: HttpInboundRequest,
     handles: view ProxyHandles,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     let ka = req.keep_alive
     if req.method is .Options {
         return send_cors_preflight(fd, ka) && ka
     }
 
-    // WebSocket upgrade on `/v1/responses` or `/responses`
-    if req.upgrade && (req.path == "/v1/responses" || req.path == "/responses") {
-        handle_ws_responses(fd, req, handles)
+    // Internal loopback MCP endpoint for ACP backends (`POST /_internal/mcp/<bridge_id>`)
+    if req.method is .Post && req.path.starts_with("/_internal/mcp/") {
+        let bridge_id = req.path[15u64..req.path.len()]
+        let (status, resp_json) = handle_internal_mcp_request(bridge_id, req.body.view_of(), handles.acp_mcp)
+        if status == 202u16 || resp_json.is_empty() {
+            return send_empty_response(fd, status, ka) && ka
+        }
+        return send_json_response(fd, status, resp_json, [], ka) && ka
+    }
+
+    // Health check + per-backend endpoint directory (zero-spawn, lazy!)
+    if req.method is .Get && (req.path == "/health" || req.path == "/") {
+        let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+        let (bind_host, bound_port) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
+            (m.bind_host.clone(), m.actual_port)
+        }
+        let body = build_health_json(cfg, "0.2.0", bind_host, bound_port)
+        return send_json_response(fd, 200u16, body, [], ka) && ka
+    }
+
+    // Strict per-backend routing: `/<backend>/v1/{models,model/info,responses,usage}`
+    let route_opt = parse_backend_route(req.path)
+    let .Some((backend, sub)) = route_opt else {
+        return send_error_response(fd, HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "not_found",
+            message: "Unknown endpoint '${req.path}'. Use a per-backend base URL such as /cursor/v1, /antigravity/v1, /cursor-acp/v1, or /grok/v1 (run 'bloodgate setup opencode' to configure).",
+        }, ka) && ka
+    }
+
+    // WebSocket upgrade on `/<backend>/v1/responses`
+    if req.upgrade && sub == "/responses" {
+        handle_ws_responses(fd, req, backend, handles)
         return false
     }
 
     if req.method is .Get {
-        if req.path == "/health" || req.path == "/" {
-            return send_json_response(fd, 200u16, r#"{"status":"ok","service":"bloodgate","version":"0.1.2","backends":["cursor"]}"#, [], ka) && ka
+        if sub == "/models" || sub == "/model/info" {
+            let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+            if backend is .Cursor {
+                if !cfg.cursor_enabled {
+                    return send_error_response(fd, HttpErrorResponse {
+                        status: 503u16,
+                        should_retry: false,
+                        error_type: "server_error",
+                        error_code: "cursor_disabled",
+                        message: "Cursor native backend is disabled",
+                    }, ka) && ka
+                }
+                let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
+                    e => return send_error_response(fd, e, ka) && ka,
+                }
+                let models = try { resolve_proxy_models(handles.state, handles.auth, tok)? } catch {
+                    e => return send_error_response(fd, e, ka) && ka,
+                }
+                let json = if sub == "/models" {
+                    format_openai_models_json(models, wall_epoch_ms())
+                } else {
+                    format_litellm_model_info_json(models)
+                }
+                return send_json_response(fd, 200u16, json, [], ka) && ka
+            }
+
+            // Lazy ACP backend catalog discovery (only touches THIS backend's CLI).
+            return match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle) {
+                .Ok(published) => {
+                    let json = if sub == "/models" {
+                        format_published_models_openai_json(published, wall_epoch_ms())
+                    } else {
+                        format_published_models_litellm_json(published)
+                    }
+                    send_json_response(fd, 200u16, json, [], ka) && ka
+                },
+                .Err(err) => send_error_response(fd, err, ka) && ka,
+            }
         }
-        if req.path == "/v1/models" || req.path == "/models" {
-            let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
-                e => return send_error_response(fd, e, ka) && ka,
+
+        if sub == "/usage" {
+            let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+            if backend is .Antigravity {
+                let .Some(bin) = resolve_acp_bin(.Antigravity, cfg) else {
+                    return send_error_response(fd, HttpErrorResponse {
+                        status: 503u16,
+                        should_retry: false,
+                        error_type: "server_error",
+                        error_code: "antigravity_not_installed",
+                        message: "Antigravity CLI ('agy') not found on PATH or ~/.local/bin/agy",
+                    }, ka) && ka
+                }
+                return match fetch_antigravity_usage(bin, cfg.agy_profile_override) {
+                    .Ok(snap) => send_json_response(fd, 200u16, encode_antigravity_usage_json(snap), [], ka) && ka,
+                    .Err(msg) => send_error_response(fd, classify_acp_error(.Antigravity, msg), ka) && ka,
+                }
             }
-            let models = try { resolve_proxy_models(handles.state, handles.auth, tok)? } catch {
-                e => return send_error_response(fd, e, ka) && ka,
+            if backend is .Grok {
+                let .Some(bin) = resolve_acp_bin(.Grok, cfg) else {
+                    return send_error_response(fd, HttpErrorResponse {
+                        status: 503u16,
+                        should_retry: false,
+                        error_type: "server_error",
+                        error_code: "grok_not_installed",
+                        message: "Grok Build CLI ('grok') not found on PATH or ~/.local/bin/grok",
+                    }, ka) && ka
+                }
+                return match fetch_grok_usage_raw(bin) {
+                    .Ok(raw_json) => send_json_response(fd, 200u16, raw_json, [], ka) && ka,
+                    .Err(msg) => send_error_response(fd, classify_acp_error(.Grok, msg), ka) && ka,
+                }
             }
-            let json = format_openai_models_json(models, wall_epoch_ms())
-            return send_json_response(fd, 200u16, json, [], ka) && ka
-        }
-        if req.path == "/v1/model/info" || req.path == "/model/info" {
-            let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
-                e => return send_error_response(fd, e, ka) && ka,
-            }
-            let models = try { resolve_proxy_models(handles.state, handles.auth, tok)? } catch {
-                e => return send_error_response(fd, e, ka) && ka,
-            }
-            let json = format_litellm_model_info_json(models)
-            return send_json_response(fd, 200u16, json, [], ka) && ka
-        }
-        if req.path == "/usage" || req.path == "/v1/usage" {
+            // `.Cursor` and `.CursorAcp` both share Cursor's account usage RPC.
             let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
                 e => return send_error_response(fd, e, ka) && ka,
             }
@@ -519,16 +628,69 @@ priv fn dispatch_http_request(
             }
             return send_json_response(fd, 200u16, encode_usage_snapshot_json(snap), [], ka) && ka
         }
+
+        if sub.starts_with("/responses/") && sub.len() > 11u64 {
+            let rid = sub[11u64..sub.len()]
+            let found_json: Option<str> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                if st.responses.lookup(rid) is .Some(rec) {
+                    if !rec.response_json.is_empty() { .Some(rec.response_json.clone()) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            return match found_json {
+                .Some(body) => send_json_response(fd, 200u16, body, [], ka) && ka,
+                .None => send_error_response(fd, HttpErrorResponse {
+                    status: 404u16,
+                    should_retry: false,
+                    error_type: "invalid_request_error",
+                    error_code: "not_found",
+                    message: "Response '${rid}' not found",
+                }, ka) && ka,
+            }
+        }
+
         return send_error_response(fd, HttpErrorResponse {
-            status: 404u16,
+            status: 405u16,
             should_retry: false,
             error_type: "invalid_request_error",
-            error_code: "not_found",
-            message: "Unknown endpoint: ${req.path}",
+            error_code: "method_not_allowed",
+            message: "Method not allowed for ${req.path}",
         }, ka) && ka
     }
 
-    if req.method is .Post && (req.path == "/v1/responses" || req.path == "/responses") {
+    if req.method is .Delete && sub.starts_with("/responses/") && sub.len() > 11u64 {
+        let rid = sub[11u64..sub.len()]
+        let removed: bool = std.sync.Shared.with_mutex(handles.state) { mut st =>
+            st.responses.remove(rid).is_some()
+        }
+        let held_opt = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+            pool.checkout_by_response(rid)
+        }
+        let had_held: bool = match move held_opt {
+            .Some(entry) => {
+                HeldRunEntry.abort_and_release(move entry, "deleted via DELETE /responses/:id")
+                true
+            },
+            .None => false,
+        }
+        if !removed && !had_held {
+            return send_error_response(fd, HttpErrorResponse {
+                status: 404u16,
+                should_retry: false,
+                error_type: "invalid_request_error",
+                error_code: "not_found",
+                message: "Response '${rid}' not found",
+            }, ka) && ka
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str(r#"{"id":"#)
+        std.json.push_str(mut out, rid)
+        out.push_str(r#","object":"response","deleted":true}"#)
+        return send_json_response(fd, 200u16, bytes_to_str_or(out, r#"{"object":"response","deleted":true}"#), [], ka) && ka
+    }
+
+    if req.method is .Post && sub == "/responses" {
         let body_str = try { std.text.from_utf8(req.body)? } catch {
             _ => return send_error_response(fd, bad_request_error("invalid_utf8", "Request body is not valid UTF-8"), ka) && ka,
         }
@@ -550,7 +712,7 @@ priv fn dispatch_http_request(
 
         if parsed.stream {
             let sent_head: bool = false
-            let turn_res = execute_responses_turn(parsed, handles) { ev =>
+            let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
                 if !sent_head {
                     if !send_sse_headers(fd) { return false }
                     sent_head = true
@@ -570,7 +732,7 @@ priv fn dispatch_http_request(
             return false
         }
 
-        let turn_res = execute_responses_turn(parsed, handles) { _ => true }
+        let turn_res = execute_turn_for_backend(backend, parsed, handles) { _ => true }
         return match turn_res {
             .Ok(resp_json) => send_json_response(fd, 200u16, resp_json, [], ka) && ka,
             .Err(err) => send_error_response(fd, err, ka) && ka,
@@ -589,25 +751,77 @@ priv fn dispatch_http_request(
 priv fn handle_client_connection(
     move fd: std.os.Fd,
     handles: view ProxyHandles,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     defer std.sys.Net.close_quiet(move fd)
 
-    let rx = std.bytes.Bytes.new()
-    let requests_served: u64 = 0u64
-    loop {
-        let timeout_ms = if requests_served == 0u64 { HTTP_READ_TIMEOUT_MS } else { HTTP_KEEPALIVE_IDLE_MS }
-        let .Some(req) = read_http_request(fd, mut rx, timeout_ms) else { return }
-        rx.consume(req.consumed)
-        requests_served += 1u64
-        let keep_open = dispatch_http_request(fd, req, handles)
-        if !keep_open || requests_served >= 256u64 { return }
+    // Open and register ONE poller for the lifetime of this client connection instead of per-read.
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch { e => Result.Err(e) }
+    match poller_res {
+        .Ok(poller) => {
+            let p = poller
+            defer { let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError => () } }
+            let has_poller = try {
+                std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                true
+            } catch { std.sys.IoError => false }
+            let rx = std.bytes.Bytes.new()
+            let requests_served: u64 = 0u64
+            loop {
+                let timeout_ms = if requests_served == 0u64 { HTTP_READ_TIMEOUT_MS } else { HTTP_KEEPALIVE_IDLE_MS }
+                let .Some(req) = read_http_request(fd, mut p, has_poller, mut rx, timeout_ms) else { return }
+                rx.consume(req.consumed)
+                requests_served += 1u64
+                let keep_open = dispatch_http_request(fd, req, handles)
+                if !keep_open || requests_served >= 256u64 { return }
+            }
+        },
+        .Err(_) => {
+            // Fallback without poller if epoll/kqueue FD quota is exhausted.
+            let rx = std.bytes.Bytes.new()
+            let requests_served: u64 = 0u64
+            loop {
+                let header_end: u64 = 0u64
+                loop {
+                    if find_header_end(rx.view_of()) is .Some(end) { header_end = end; break }
+                    if rx.len() >= MAX_HEADER_BYTES { return }
+                    let n = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch { std.sys.IoError => return }
+                    if n == 0u64 { return }
+                }
+                let head = try { http.parse_head(rx.view_of(), header_end)? } catch { _ => return }
+                let target_off: u64 = head.target.off.to_u64()
+                let path = utf8_slice_or(rx.view_range(target_off, target_off + head.path_len.to_u64()), "")
+                if path.is_empty() { return }
+                let headers = parse_headers_from_span(rx.view_of(), head.headers)
+                let keep_alive = !head.upgrade && wants_keep_alive(headers)
+                let body: Vec<u8> = []
+                let consumed: u64 = header_end
+                if head.content_length > 0u64 && head.content_length <= MAX_BODY_BYTES {
+                    let need_total = header_end + head.content_length
+                    while rx.len() < need_total {
+                        let n = try { std.sys.Net.recv_upto(fd, mut rx, need_total - rx.len())? } catch { std.sys.IoError => return }
+                        if n == 0u64 { return }
+                    }
+                    let bb = std.bytes.Bytes.with_capacity(head.content_length)
+                    bb.push_bytes(rx.view_range(header_end, need_total))
+                    body = std.bytes.Bytes.into_vec(move bb)
+                    consumed = need_total
+                }
+                rx.consume(consumed)
+                requests_served += 1u64
+                let req = HttpInboundRequest { method: head.method, path, headers, body, upgrade: head.upgrade, keep_alive, consumed }
+                let keep_open = dispatch_http_request(fd, req, handles)
+                if !keep_open || requests_served >= 256u64 { return }
+            }
+        },
     }
 }
 
 priv fn conn_worker_loop(
     conn_rx: view std.sync.Channel<std.os.Fd>,
     handles: view ProxyHandles,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     loop {
         let fd = try { conn_rx.recv()? } catch { _ => break }
         handle_client_connection(move fd, handles)
@@ -633,38 +847,42 @@ pub fn run_proxy_server_on_listener(
     move listener: std.os.Fd,
     config: ProxyConfig,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let ids = derive_device_ids()
     let run_workers = if config.run_workers == 0u64 { 4u64 } else { config.run_workers }
     let conn_workers = if config.conn_workers == 0u64 { 8u64 } else { config.conn_workers }
+    let acp_workers = if config.acp_workers == 0u64 { 4u64 } else { config.acp_workers }
+    let acp_idle_ttl_ms = if config.acp_idle_ttl_ms == 0u64 { ACP_DEFAULT_IDLE_TTL_MS } else { config.acp_idle_ttl_ms }
+    let held_ttl_ms = if config.held_run_ttl_ms == 0u64 { HELD_RUN_TTL_MS } else { config.held_run_ttl_ms }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { _ => config.port }
+    let bind_host = config.host.clone()
 
-    // Load system TLS roots ONCE at startup instead of re-reading CA bundles on every Cursor Run!
+    // Load system TLS roots ONCE at startup instead of re-reading CA bundles on every Cursor Run.
     let tls_roots: Option<tls.TrustStore> = if config.allow_insecure_local {
         .None
     } else {
         try { .Some(tls.TrustStore.system()?) } catch { _ => .None }
     }
 
-    // Preload credentials (bloodgate standalone store or fallback) on the main thread before forking workers.
+    // Lazy auth state: zero network calls and zero ACP child spawns until a backend is actually connected to!
     let initial_auth = AuthState.new(
-        config.api_base.clone(),
-        config.auth_file_override.clone(),
-        config.account_override.clone(),
+        config.api_base,
+        config.auth_file_override,
+        config.account_override,
     )
-    let preload: Option<LoadedCredential> = try {
-        .Some(load_stored_credential_info(config.auth_file_override, config.account_override)?)
-    } catch { _ => .None }
-    if preload is .Some(loaded) {
-        initial_auth.apply_loaded(move loaded)
-    }
 
     let initial_state = ProxyState.new(config, ids, tls_roots)
     let state_shared = std.sync.Shared.new_mutex(move initial_state)
     let auth_shared = std.sync.Shared.new_mutex(move initial_auth)
     let held_shared = std.sync.Shared.new_mutex(HeldRunPool.new())
     let h2_pool_shared = std.sync.Shared.new_mutex(H2ConnPool.new())
+    let acp_meta_shared = std.sync.Shared.new_mutex(AcpMetaState.new(bind_host, bound_port))
+    let acp_idle_shared = std.sync.Shared.new_mutex(AcpIdlePool.new())
+    let acp_mcp_shared = std.sync.Shared.new_mutex(McpBridgeRegistry.new())
     let spawn_ch = std.sync.Channel.unbounded<SpawnRunRequest>()
     let spawn_tx = spawn_ch.sink()
+    let acp_spawn_ch = std.sync.Channel.unbounded<SpawnAcpRunRequest>()
+    let acp_spawn_tx = acp_spawn_ch.sink()
     let conn_ch = std.sync.Channel.unbounded<std.os.Fd>()
     let conn_tx = conn_ch.sink()
 
@@ -683,6 +901,23 @@ pub fn run_proxy_server_on_listener(
             Vec.push_linear(mut rw_tasks, move t)
         }
 
+        // Pool 1b: Lazy multi-backend ACP Run workers (zero child processes spawned until first request!)
+        let acp_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..acp_workers {
+            let t = fork {
+                let st_ref = std.sync.Shared.share(state_shared)
+                let meta_ref = std.sync.Shared.share(acp_meta_shared)
+                let idle_ref = std.sync.Shared.share(acp_idle_shared)
+                let mcp_ref = std.sync.Shared.share(acp_mcp_shared)
+                acp_worker_loop(acp_spawn_ch, st_ref, meta_ref, idle_ref, mcp_ref)
+                std.sync.Shared.release_mutex_with(move mcp_ref) { move reg => McpBridgeRegistry.release_all(move reg) }
+                std.sync.Shared.release_mutex_with(move idle_ref) { move pool => AcpIdlePool.release_all(move pool) }
+                std.sync.Shared.release_mutex(move meta_ref)
+                std.sync.Shared.release_mutex(move st_ref)
+            }
+            Vec.push_linear(mut acp_tasks, move t)
+        }
+
         // Pool 2: HTTP / SSE / WebSocket connection workers
         let cw_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0u64..conn_workers {
@@ -692,6 +927,10 @@ pub fn run_proxy_server_on_listener(
                     auth: std.sync.Shared.share(auth_shared),
                     held: std.sync.Shared.share(held_shared),
                     spawn_tx: std.sync.Sink.share(spawn_tx),
+                    acp_meta: std.sync.Shared.share(acp_meta_shared),
+                    acp_idle: std.sync.Shared.share(acp_idle_shared),
+                    acp_mcp: std.sync.Shared.share(acp_mcp_shared),
+                    acp_spawn_tx: std.sync.Sink.share(acp_spawn_tx),
                 }
                 conn_worker_loop(conn_ch, h_ref)
                 ProxyHandles.release(move h_ref)
@@ -699,7 +938,10 @@ pub fn run_proxy_server_on_listener(
             Vec.push_linear(mut cw_tasks, move t)
         }
 
-        // Accept loop with 100ms poll timeout so `stop` exits cleanly without blocking forever.
+        // Accept loop with 100ms poll timeout + periodic idle reaping of warm ACP children & abandoned held Runs.
+        let last_reap_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let half_ttl = acp_idle_ttl_ms / 2u64
+        let reap_interval_ms: u64 = if half_ttl < 100u64 { 100u64 } else if half_ttl < 15_000u64 { half_ttl } else { 15_000u64 }
         let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
         match poller_opt {
             .Some(poller) => {
@@ -709,6 +951,16 @@ pub fn run_proxy_server_on_listener(
                 let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
                 while !(stop.with { a => a.load(.Acquire) }) {
                     let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))? } catch { _ => 0u64 }
+                    let mono_now = std.sys.Clock.now() / 1_000_000u64
+                    if mono_now >= last_reap_ms + reap_interval_ms {
+                        last_reap_ms = mono_now
+                        let _ = std.sync.Shared.with_mutex(acp_idle_shared) { mut pool =>
+                            pool.reap_expired(mono_now, acp_idle_ttl_ms)
+                        }
+                        let _ = std.sync.Shared.with_mutex(held_shared) { mut pool =>
+                            pool.reap_expired(wall_epoch_ms(), held_ttl_ms)
+                        }
+                    }
                     if ready == 0u64 { continue }
                     let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
                     match move cfd_opt {
@@ -743,7 +995,7 @@ pub fn run_proxy_server_on_listener(
             },
         }
 
-        // Clean shutdown: close connection queue, abort all held Runs, close Run queue, join all workers!
+        // Clean shutdown: close connection queue, abort all held Runs, close Run queues, join all workers!
         std.sync.Sink.close(conn_tx)
         std.sync.Channel.close(conn_ch)
         std.sync.Shared.with_mutex(held_shared) { mut pool =>
@@ -751,8 +1003,11 @@ pub fn run_proxy_server_on_listener(
         }
         std.sync.Sink.close(spawn_tx)
         std.sync.Channel.close(spawn_ch)
+        std.sync.Sink.close(acp_spawn_tx)
+        std.sync.Channel.close(acp_spawn_ch)
 
         Vec.drain_with(move cw_tasks) { move t => std.tasks.Task.join_ok(move t) }
+        Vec.drain_with(move acp_tasks) { move t => std.tasks.Task.join_ok(move t) }
         Vec.drain_with(move rw_tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
     }
@@ -760,8 +1015,13 @@ pub fn run_proxy_server_on_listener(
     std.sys.Net.close_quiet(move listener)
     std.sync.Sink.release(move conn_tx)
     std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Sink.release(move acp_spawn_tx)
+    std.sync.Channel.close_drain(move acp_spawn_ch) { move r => SpawnAcpRunRequest.drop_unused(move r) }
     std.sync.Sink.release(move spawn_tx)
     std.sync.Channel.close_drain(move spawn_ch) { move r => SpawnRunRequest.drop_unused(move r) }
+    std.sync.Shared.release_mutex_with(move acp_mcp_shared) { move reg => McpBridgeRegistry.release_all(move reg) }
+    std.sync.Shared.release_mutex_with(move acp_idle_shared) { move pool => AcpIdlePool.release_all(move pool) }
+    std.sync.Shared.release_mutex(move acp_meta_shared)
     std.sync.Shared.release_mutex_with(move h2_pool_shared) { move pool => H2ConnPool.release_all(move pool) }
     std.sync.Shared.release_mutex_with(move held_shared) { move pool => HeldRunPool.release_all(move pool) }
     std.sync.Shared.release_mutex(move auth_shared)

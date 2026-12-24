@@ -1,0 +1,564 @@
+namespace bloodgate
+
+// Warm ACP child process wrapper, stderr diagnostic capture, multi-backend idle pool,
+// and lazy per-backend model catalog discovery.
+
+priv const ACP_STDERR_TAIL_MAX: u64 = 4_096u64
+
+@derive(Eq, Show)
+pub enum AcpReadLine {
+    Line(str),
+    Timeout,
+    Eof,
+    Error(str),
+}
+
+pub linear struct AcpChild {
+    pub backend: BackendKind,
+    pub child: std.sys.IoChild,
+    pub rx: std.bytes.Bytes,
+    pub stderr_buf: std.bytes.Bytes,
+    pub next_id: u64,
+    pub session_id: Option<str>,
+    pub bridge_id: Option<str>,
+    pub cache_key: Option<str>,
+    pub cwd: str,
+    pub model: str,
+    pub thought_level: str,
+    pub fast_mode: bool,
+    pub last_used_ms: u64,
+}
+
+priv fn build_env_with_cursor_token(tok_opt: Option<str>) -> Option<Vec<str>> needs { std.sys.Env } {
+    let .Some(tok) = tok_opt else { return .None }
+    if tok.is_empty() { return .None }
+    let existing = std.sys.Env.vars()
+    let out: Vec<str> = []
+    let replaced: bool = false
+    for i in 0..existing.len() {
+        let (k, v) = existing[i]
+        if k == "CURSOR_AUTH_TOKEN" {
+            out.push("CURSOR_AUTH_TOKEN=${tok}")
+            replaced = true
+        } else {
+            out.push("${k}=${v}")
+        }
+    }
+    if !replaced {
+        out.push("CURSOR_AUTH_TOKEN=${tok}")
+    }
+    .Some(out)
+}
+
+priv fn make_acp_spawn_command(
+    backend: BackendKind,
+    bin: str,
+    cfg: ProxyConfig,
+    cwd: str,
+    cursor_token_opt: Option<str>,
+) -> std.sys.Command needs { std.sys.Env } {
+    let args: Vec<str> = match backend {
+        .Antigravity => {
+            let a: Vec<str> = ["acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false"]
+            if cfg.agy_profile_override is .Some(prof) {
+                if !prof.trim().is_empty() {
+                    a.push("--app-data-dir")
+                    a.push(prof.trim().clone())
+                }
+            }
+            a
+        },
+        .CursorAcp => ["acp"],
+        .Grok => ["agent", "stdio"],
+        .Cursor => [],
+    }
+    let cmd = std.sys.command(bin)
+    cmd.args = args
+    cmd.cwd = cwd.clone()
+    cmd.env = match backend {
+        .CursorAcp => build_env_with_cursor_token(cursor_token_opt),
+        .Grok => build_env_with_cursor_token(cursor_token_opt),
+        _ => .None,
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd
+}
+
+pub fn AcpChild.drain_stderr(mut acp: AcpChild, wait_ns: u64) {
+    let _ = try { acp.child.read_stderr_within(mut acp.stderr_buf, wait_ns)? } catch { std.sys.IoError => 0u64 }
+    if acp.stderr_buf.len() > ACP_STDERR_TAIL_MAX {
+        acp.stderr_buf.consume(acp.stderr_buf.len() - ACP_STDERR_TAIL_MAX)
+    }
+}
+
+pub fn AcpChild.stderr_tail(mut acp: AcpChild) -> str {
+    acp.drain_stderr(5_000_000u64)
+    let raw = utf8_slice_or(acp.stderr_buf.view_of(), "")
+    let trimmed = raw.trim()
+    if trimmed.len() <= 400u64 {
+        return trimmed.clone()
+    }
+    let start = trimmed.len() - 400u64
+    trimmed[start..trimmed.len()].trim().clone()
+}
+
+pub fn AcpChild.with_stderr_context(mut acp: AcpChild, base_msg: str) -> str {
+    let tail = acp.stderr_tail()
+    if tail.is_empty() {
+        return base_msg.clone()
+    }
+    "${base_msg} (stderr: ${tail})"
+}
+
+pub fn AcpChild.send_line(mut acp: AcpChild, json_line: str) -> bool {
+    let buf = std.bytes.Bytes.with_capacity(json_line.len() + 1u64)
+    buf.push_str(json_line)
+    buf.push_byte('\n')
+    try {
+        acp.child.write_all(buf.view_of())?
+        true
+    } catch { std.sys.IoError => false }
+}
+
+priv fn find_lf(buf: [u8]) -> Option<u64> {
+    for i in 0u64..buf.len {
+        if buf[i] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine {
+    if find_lf(acp.rx.view_of()) is .Some(pos) {
+        let line = utf8_slice_or(acp.rx.view_range(0u64, pos), "")
+        acp.rx.consume(pos + 1u64)
+        return .Line(line.trim().clone())
+    }
+    let n = try {
+        acp.child.read_stdout_within(mut acp.rx, timeout_ms * 1_000_000u64)?
+    } catch {
+        e => {
+            if e.kind is .TimedOut {
+                acp.drain_stderr(0u64)
+                return .Timeout
+            }
+            return .Error(acp.with_stderr_context(std.text.show(e)))
+        },
+    }
+    if find_lf(acp.rx.view_of()) is .Some(pos) {
+        let line = utf8_slice_or(acp.rx.view_range(0u64, pos), "")
+        acp.rx.consume(pos + 1u64)
+        return .Line(line.trim().clone())
+    }
+    if n == 0u64 {
+        acp.drain_stderr(0u64)
+        let exited = try { acp.child.try_wait()? } catch { std.sys.IoError => .None }
+        if exited.is_some() { return .Eof }
+        return .Timeout
+    }
+    .Timeout
+}
+
+pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } {
+    let AcpChild {
+        backend: _, child, rx: _, stderr_buf: _, next_id: _, session_id: _, bridge_id: _, cache_key: _,
+        cwd: _, model: _, thought_level: _, fast_mode: _, last_used_ms: _,
+    } = move acp
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn AcpChild.is_alive(mut acp: AcpChild) -> bool {
+    let exited = try { acp.child.try_wait()? } catch { std.sys.IoError => return false }
+    exited.is_none()
+}
+
+pub fn extract_jsonrpc_error_msg(cur: std.json.Cursor) -> Option<str> {
+    let .Some(ec) = json_opt_field(cur, "error") else { return .None }
+    let msg = json_str(ec, "message", "ACP JSON-RPC error")
+    if json_opt_field(ec, "data") is .Some(dc) {
+        let dk = json_kind(dc)
+        if dk is .Str {
+            let ds = json_as_str(dc) ?? ""
+            if !ds.is_empty() && ds != msg { return .Some("${msg}: ${ds}") }
+        } else if dk is .Object {
+            let dm = json_str(dc, "message", "")
+            if !dm.is_empty() && dm != msg { return .Some("${msg}: ${dm}") }
+        }
+    }
+    .Some(msg)
+}
+
+pub fn acp_wait_for_response(mut acp: AcpChild, expected_id: u64, timeout_ms: u64) -> Result<str, str>
+    needs { std.sys.Clock } {
+    let start_ms = acp_monotonic_ms()
+    loop {
+        let now_ms = acp_monotonic_ms()
+        if now_ms >= start_ms + timeout_ms {
+            return .Err(acp.with_stderr_context("Timed out waiting for ${acp.backend.display_name()} ACP response (id=${expected_id})"))
+        }
+        let rem = (start_ms + timeout_ms) - now_ms
+        let step = if rem > 250u64 { 250u64 } else { rem }
+        match acp.read_line(step) {
+            .Timeout => continue,
+            .Eof => return .Err(acp.with_stderr_context("${acp.backend.display_name()} ACP process exited unexpectedly")),
+            .Error(e) => return .Err("${acp.backend.display_name()} ACP read error: $e"),
+            .Line(line) => {
+                if line.is_empty() || !line.starts_with("{") { continue }
+                let cur = std.json.Cursor.new(line)
+                if json_opt_u64(cur, "id") is .Some(rid) {
+                    if rid == expected_id {
+                        if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
+                            return .Err(emsg)
+                        }
+                        if json_opt_field(cur, "result") is .Some(rc) {
+                            return .Ok(json_raw_str(rc, "{}"))
+                        }
+                        return .Ok("{}")
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn acp_auth_method_for_backend(backend: BackendKind) -> Option<str> {
+    match backend {
+        .CursorAcp => .Some("cursor_login"),
+        .Grok => .Some("grok.com"),
+        _ => .None,
+    }
+}
+
+pub fn AcpChild.spawn_and_init(
+    backend: BackendKind,
+    bin: str,
+    cfg: ProxyConfig,
+    cwd: str,
+    cursor_token_opt: Option<str>,
+) -> Result<AcpChild, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cmd = make_acp_spawn_command(backend, bin, cfg, cwd, cursor_token_opt)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        e => return .Err("Failed to spawn ${backend.display_name()} CLI ($bin): ${std.text.show(e)}"),
+    }
+    let acp = AcpChild {
+        backend,
+        child,
+        rx: std.bytes.Bytes.new(),
+        stderr_buf: std.bytes.Bytes.new(),
+        next_id: 2u64,
+        session_id: .None,
+        bridge_id: .None,
+        cache_key: .None,
+        cwd: cwd.clone(),
+        model: "",
+        thought_level: "",
+        fast_mode: false,
+        last_used_ms: acp_monotonic_ms(),
+    }
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.0"}}}"#
+    if !acp.send_line(init_req) {
+        let msg = acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI")
+        AcpChild.abort(move acp)
+        return .Err(msg)
+    }
+    match acp_wait_for_response(mut acp, 1u64, ACP_INIT_TIMEOUT_MS) {
+        .Ok(_) => (),
+        .Err(err) => {
+            AcpChild.abort(move acp)
+            return .Err(err)
+        },
+    }
+
+    // Call ACP `authenticate` for backends that require explicit method handshake (Cursor ACP, Grok Build).
+    if acp_auth_method_for_backend(backend) is .Some(method_id) {
+        let aid = acp.next_id
+        acp.next_id += 1u64
+        let auth_req = "{\"jsonrpc\":\"2.0\",\"id\":${aid},\"method\":\"authenticate\",\"params\":{\"methodId\":\"${method_id}\"}}"
+        if !acp.send_line(auth_req) {
+            let msg = acp.with_stderr_context("Failed to send ACP authenticate to ${backend.display_name()} CLI")
+            AcpChild.abort(move acp)
+            return .Err(msg)
+        }
+        match acp_wait_for_response(mut acp, aid, 10_000u64) {
+            .Ok(_) => (),
+            .Err(err) => {
+                AcpChild.abort(move acp)
+                return .Err("${backend.display_name()} authentication failed: $err")
+            },
+        }
+    }
+
+    .Ok(move acp)
+}
+
+/// Bounded multi-backend pool of warm, already-initialized ACP child processes.
+pub linear struct AcpIdlePool {
+    pub items: Vec<AcpChild>,
+}
+
+pub fn AcpIdlePool.new() -> AcpIdlePool {
+    AcpIdlePool { items: Vec.new_linear() }
+}
+
+priv fn replace_acp_idle_items(mut pool: AcpIdlePool, move kept: Vec<AcpChild>) needs { std.sys.Process } {
+    let empty = std.mem.replace(mut pool.items, move kept)
+    Vec.drain_with(move empty) { move c => AcpChild.abort(move c) }
+}
+
+pub fn AcpIdlePool.len(pool: AcpIdlePool) -> u64 {
+    pool.items.len()
+}
+
+/// Terminate and remove any idle ACP children that exceeded `idle_ttl_ms` or exited.
+pub fn AcpIdlePool.reap_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms: u64) -> u64
+    needs { std.sys.Process } {
+    if pool.items.len() == 0u64 { return 0u64 }
+    let old = std.mem.replace(mut pool.items, Vec.new_linear())
+    let kept: Vec<AcpChild> = Vec.new_linear()
+    let reaped: u64 = 0u64
+    Vec.drain_with(move old) { move entry =>
+        let expired = now_ms >= entry.last_used_ms + idle_ttl_ms
+        let alive = !expired && entry.is_alive()
+        if !alive {
+            AcpChild.abort(move entry)
+            reaped += 1u64
+        } else {
+            Vec.push_linear(mut kept, move entry)
+        }
+    }
+    replace_acp_idle_items(mut pool, move kept)
+    reaped
+}
+
+pub fn AcpIdlePool.checkout(
+    mut pool: AcpIdlePool,
+    backend: BackendKind,
+    cache_key: Option<str>,
+    cwd: str,
+    now_ms: u64,
+    idle_ttl_ms: u64,
+) -> Option<AcpChild> needs { std.sys.Process } {
+    let old = std.mem.replace(mut pool.items, Vec.new_linear())
+    let kept: Vec<AcpChild> = Vec.new_linear()
+    let matched: Option<AcpChild> = .None
+    Vec.drain_with(move old) { move entry =>
+        let expired = now_ms >= entry.last_used_ms + idle_ttl_ms
+        let alive = !expired && entry.is_alive()
+        if !alive {
+            AcpChild.abort(move entry)
+        } else {
+            let exact = entry.backend == backend && match (cache_key, entry.cache_key) {
+                (.Some(ck), .Some(eck)) => !ck.is_empty() && ck == eck && entry.cwd == cwd,
+                _ => false,
+            }
+            if matched.is_none() && exact {
+                let prev = std.mem.replace(mut matched, .Some(move entry))
+                if move prev is .Some(c) { AcpChild.abort(move c) }
+            } else {
+                Vec.push_linear(mut kept, move entry)
+            }
+        }
+    }
+    // 2. If no exact `(cache_key, cwd)` match, reuse the most recent warm idle child for the same backend.
+    if matched.is_none() {
+        let take_idx: Option<u64> = .None
+        for i in 0u64..kept.len() {
+            if kept[i].backend == backend {
+                take_idx = .Some(i)
+            }
+        }
+        if take_idx is .Some(ti) {
+            let kept2: Vec<AcpChild> = Vec.new_linear()
+            let idx: u64 = 0u64
+            Vec.drain_with(move kept) { move entry =>
+                if idx == ti {
+                    let prev = std.mem.replace(mut matched, .Some(move entry))
+                    if move prev is .Some(c) { AcpChild.abort(move c) }
+                } else {
+                    Vec.push_linear(mut kept2, move entry)
+                }
+                idx += 1u64
+            }
+            replace_acp_idle_items(mut pool, move kept2)
+        } else {
+            replace_acp_idle_items(mut pool, move kept)
+        }
+    } else {
+        replace_acp_idle_items(mut pool, move kept)
+    }
+    move matched
+}
+
+pub fn AcpIdlePool.checkin(mut pool: AcpIdlePool, move acp: AcpChild, now_ms: u64) needs { std.sys.Process } {
+    if !acp.is_alive() {
+        AcpChild.abort(move acp)
+        return
+    }
+    let target_backend = acp.backend
+    acp.last_used_ms = now_ms
+
+    let count_same: u64 = 0u64
+    let oldest_idx: Option<u64> = .None
+    let oldest_ts: u64 = std.u64.MAX
+    for i in 0u64..pool.items.len() {
+        if pool.items[i].backend == target_backend {
+            count_same += 1u64
+            if pool.items[i].last_used_ms < oldest_ts {
+                oldest_ts = pool.items[i].last_used_ms
+                oldest_idx = .Some(i)
+            }
+        }
+    }
+    if count_same >= ACP_MAX_IDLE_PER_BACKEND {
+        if oldest_idx is .Some(oi) {
+            let old = std.mem.replace(mut pool.items, Vec.new_linear())
+            let kept: Vec<AcpChild> = Vec.new_linear()
+            let idx: u64 = 0u64
+            Vec.drain_with(move old) { move entry =>
+                if idx == oi {
+                    AcpChild.abort(move entry)
+                } else {
+                    Vec.push_linear(mut kept, move entry)
+                }
+                idx += 1u64
+            }
+            replace_acp_idle_items(mut pool, move kept)
+        }
+    }
+    Vec.push_linear(mut pool.items, move acp)
+}
+
+pub fn AcpIdlePool.release_all(move pool: AcpIdlePool) needs { std.sys.Process } {
+    let AcpIdlePool { items } = move pool
+    Vec.drain_with(move items) { move c => AcpChild.abort(move c) }
+}
+
+// ── Shared Per-Backend ACP Catalog Cache + Bound Server Address ──
+
+pub struct AcpBackendCatalog {
+    pub models: Vec<PublishedModelEntry>,
+    pub wire_model_map: Map<str, str>,
+    pub fetched_at_ms: u64 = 0u64,
+}
+
+pub fn AcpBackendCatalog.new() -> AcpBackendCatalog {
+    AcpBackendCatalog { models: [], wire_model_map: Map.new(), fetched_at_ms: 0u64 }
+}
+
+pub fn AcpBackendCatalog.is_fresh(cat: AcpBackendCatalog, now_ms: u64) -> bool {
+    !cat.models.is_empty() && now_ms >= cat.fetched_at_ms && (now_ms - cat.fetched_at_ms) < MODEL_CATALOG_TTL_MS
+}
+
+pub struct AcpMetaState {
+    pub catalogs: Map<str, AcpBackendCatalog>,
+    pub actual_port: u16 = 8787u16,
+    pub bind_host: str = "127.0.0.1",
+}
+
+pub fn AcpMetaState.new(bind_host: str, actual_port: u16) -> AcpMetaState {
+    AcpMetaState {
+        catalogs: Map.new(),
+        actual_port,
+        bind_host: bind_host.clone(),
+    }
+}
+
+pub fn best_effort_cursor_token(
+    backend: BackendKind,
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    if !(backend is .CursorAcp || backend is .Grok) { return .None }
+    try { Option.Some(resolve_proxy_token(auth_shared, false)?) } catch { HttpErrorResponse => .None }
+}
+
+/// Lazily discover models for a single ACP backend on first `/<backend>/v1/models` request (cached 10 min).
+/// Reuses and returns the warm `AcpChild` to `idle_pool` so the very first user turn is instant!
+pub fn resolve_acp_backend_models(
+    backend: BackendKind,
+    cfg: ProxyConfig,
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
+    meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+) -> Result<Vec<PublishedModelEntry>, HttpErrorResponse>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let slug = backend.slug()
+    if !backend_is_enabled(backend, cfg) {
+        return .Err(HttpErrorResponse {
+            status: 503u16,
+            should_retry: false,
+            error_type: "server_error",
+            error_code: "${slug}_unavailable",
+            message: "${backend.display_name()} backend is disabled or its CLI is not installed",
+        })
+    }
+    let .Some(bin) = resolve_acp_bin(backend, cfg) else {
+        return .Err(HttpErrorResponse {
+            status: 503u16,
+            should_retry: false,
+            error_type: "server_error",
+            error_code: "${slug}_not_installed",
+            message: "${backend.display_name()} CLI not found on PATH or ~/.local/bin",
+        })
+    }
+
+    let now_ms = wall_epoch_ms()
+    let cached: Option<Vec<PublishedModelEntry>> = std.sync.Shared.with_mutex(meta_shared) { mut st =>
+        if st.catalogs.lookup(slug) is .Some(cat) {
+            if cat.is_fresh(now_ms) { .Some(cat.models.clone()) } else { .None }
+        } else {
+            .None
+        }
+    }
+    if cached is .Some(ms) { return .Ok(ms) }
+
+    let mono_now = acp_monotonic_ms()
+    let checked_out = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
+        pool.checkout(backend, .None, "/tmp", mono_now, cfg.acp_idle_ttl_ms)
+    }
+    let cursor_tok = best_effort_cursor_token(backend, auth_shared)
+    let acp_res: Result<AcpChild, str> = match move checked_out {
+        .Some(c) => .Ok(move c),
+        .None => AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok),
+    }
+    let acp = match move acp_res {
+        .Ok(c) => move c,
+        .Err(emsg) => return .Err(classify_acp_error(backend, emsg)),
+    }
+
+    let req_id = acp.next_id
+    acp.next_id += 1u64
+    let new_req = "{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}"
+    if !acp.send_line(new_req) {
+        let msg = acp.with_stderr_context("Failed to send ACP session/new")
+        AcpChild.abort(move acp)
+        return .Err(classify_acp_error(backend, msg))
+    }
+    let res_json = match acp_wait_for_response(mut acp, req_id, 20_000u64) {
+        .Ok(r) => r,
+        .Err(emsg) => {
+            AcpChild.abort(move acp)
+            return .Err(classify_acp_error(backend, emsg))
+        },
+    }
+    let (parsed, wire_map) = parse_acp_models(backend, res_json)
+    std.sync.Shared.with_mutex(idle_shared) { mut pool =>
+        pool.checkin(move acp, acp_monotonic_ms())
+    }
+    if !parsed.is_empty() {
+        std.sync.Shared.with_mutex(meta_shared) { mut st =>
+            st.catalogs.insert(slug, AcpBackendCatalog {
+                models: parsed.clone(),
+                wire_model_map: wire_map,
+                fetched_at_ms: wall_epoch_ms(),
+            })
+        }
+    }
+    .Ok(parsed)
+}

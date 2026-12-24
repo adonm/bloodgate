@@ -21,8 +21,18 @@ pub struct ProxyConfig {
     pub allow_insecure_local: bool = false,
     pub compress_runs: bool = true,
     pub held_run_ttl_ms: u64 = HELD_RUN_TTL_MS,
-    pub run_workers: u64 = 48u64,
-    pub conn_workers: u64 = 64u64,
+    pub run_workers: u64 = 12u64,
+    pub conn_workers: u64 = 16u64,
+    pub cursor_enabled: bool = true,
+    pub antigravity_enabled: bool = true,
+    pub cursor_acp_enabled: bool = true,
+    pub grok_enabled: bool = true,
+    pub agy_bin_override: Option<str> = .None,
+    pub agy_profile_override: Option<str> = .None,
+    pub cursor_acp_bin_override: Option<str> = .None,
+    pub grok_bin_override: Option<str> = .None,
+    pub acp_workers: u64 = 6u64,
+    pub acp_idle_ttl_ms: u64 = ACP_DEFAULT_IDLE_TTL_MS,
 }
 
 @derive(Eq, Show)
@@ -89,6 +99,7 @@ pub struct ResponseRecord {
     pub checkpoint: Vec<u8> = [],
     pub pending_call_ids: Vec<str> = [],
     pub held_run_id: Option<str> = .None,
+    pub response_json: str = "",
     pub read_only: bool = false,
     pub created_ms: u64 = 0u64,
 }
@@ -469,6 +480,10 @@ pub linear struct ProxyHandles {
     pub auth: std.sync.Shared<std.sync.Mutex<AuthState>>,
     pub held: std.sync.Shared<std.sync.Mutex<HeldRunPool>>,
     pub spawn_tx: std.sync.Sink<SpawnRunRequest>,
+    pub acp_meta: std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    pub acp_idle: std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    pub acp_mcp: std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    pub acp_spawn_tx: std.sync.Sink<SpawnAcpRunRequest>,
 }
 
 pub fn ProxyHandles.share(h: ProxyHandles) -> ProxyHandles {
@@ -477,11 +492,23 @@ pub fn ProxyHandles.share(h: ProxyHandles) -> ProxyHandles {
         auth: std.sync.Shared.share(h.auth),
         held: std.sync.Shared.share(h.held),
         spawn_tx: std.sync.Sink.share(h.spawn_tx),
+        acp_meta: std.sync.Shared.share(h.acp_meta),
+        acp_idle: std.sync.Shared.share(h.acp_idle),
+        acp_mcp: std.sync.Shared.share(h.acp_mcp),
+        acp_spawn_tx: std.sync.Sink.share(h.acp_spawn_tx),
     }
 }
 
-pub fn ProxyHandles.release(move h: ProxyHandles) {
-    let ProxyHandles { state, auth, held, spawn_tx } = move h
+pub fn ProxyHandles.release(move h: ProxyHandles) needs { std.sys.Process } {
+    let ProxyHandles { state, auth, held, spawn_tx, acp_meta, acp_idle, acp_mcp, acp_spawn_tx } = move h
+    std.sync.Sink.release(move acp_spawn_tx)
+    std.sync.Shared.release_mutex_with(move acp_mcp) { move reg =>
+        McpBridgeRegistry.release_all(move reg)
+    }
+    std.sync.Shared.release_mutex_with(move acp_idle) { move pool =>
+        AcpIdlePool.release_all(move pool)
+    }
+    std.sync.Shared.release_mutex(move acp_meta)
     std.sync.Sink.release(move spawn_tx)
     std.sync.Shared.release_mutex_with(move held) { move pool =>
         HeldRunPool.release_all(move pool)
@@ -1146,18 +1173,18 @@ pub fn run_live_cursor_worker(
     } = move req
 
     // Build RequestContext ONCE and reuse for both AgentRunRequest and ExecKind.RequestContext!
-    let req_ctx = encode_request_context(req_spec.instructions.clone(), req_spec.tools.clone(), req_spec.workspace_dir.clone())
-    let open_bytes = encode_run_request_with_context(req_spec.clone(), req_ctx.view_of())
+    let req_ctx = encode_request_context(req_spec.instructions, req_spec.tools, req_spec.workspace_dir)
+    let open_bytes = encode_run_request_with_context(req_spec, req_ctx.view_of())
     let cached_roots = std.sync.Shared.with_mutex(state_shared) { mut st => st.tls_roots.clone() }
 
     let client: BidiRunClient = match open_run_stream(
-        origin.clone(),
-        token.clone(),
-        device_ids.clone(),
+        origin,
+        token,
+        device_ids,
         compress,
         allow_insecure_local,
         open_bytes.view_of(),
-        cached_roots.clone(),
+        cached_roots,
         h2_pool,
         true,
     ) {
@@ -1257,13 +1284,13 @@ pub fn run_live_cursor_worker(
             }
             if now_ms >= last_heartbeat_ms && (now_ms - last_heartbeat_ms) >= EXEC_HEARTBEAT_INTERVAL_MS {
                 last_heartbeat_ms = now_ms
-                let hb_ok: bool = true
-                for i in 0..pending_calls.len() {
+                let hb_ok = for i in 0..pending_calls.len() {
                     let hb = encode_exec_heartbeat(pending_calls[i].exec_id)
                     if !send_control_frame(mut client, hb.view_of(), 2_000u64, ev_tx) {
-                        hb_ok = false
-                        break
+                        break false
                     }
+                } else {
+                    true
                 }
                 if !hb_ok { break }
             }
@@ -1319,13 +1346,13 @@ pub fn run_live_cursor_worker(
                 if client.reused_conn && !saw_headers && !is_holding {
                     BidiRunClient.close(move client)
                     match open_run_stream(
-                        origin.clone(),
-                        token.clone(),
-                        device_ids.clone(),
+                        origin,
+                        token,
+                        device_ids,
                         compress,
                         allow_insecure_local,
                         open_bytes.view_of(),
-                        cached_roots.clone(),
+                        cached_roots,
                         h2_pool,
                         false,
                     ) {
@@ -1369,13 +1396,13 @@ pub fn run_live_cursor_worker(
                 if client.reused_conn && !saw_headers && !is_holding {
                     BidiRunClient.close(move client)
                     match open_run_stream(
-                        origin.clone(),
-                        token.clone(),
-                        device_ids.clone(),
+                        origin,
+                        token,
+                        device_ids,
                         compress,
                         allow_insecure_local,
                         open_bytes.view_of(),
-                        cached_roots.clone(),
+                        cached_roots,
                         h2_pool,
                         false,
                     ) {
@@ -1407,13 +1434,13 @@ pub fn run_live_cursor_worker(
                 if client.reused_conn && !saw_headers && !is_holding {
                     BidiRunClient.close(move client)
                     match open_run_stream(
-                        origin.clone(),
-                        token.clone(),
-                        device_ids.clone(),
+                        origin,
+                        token,
+                        device_ids,
                         compress,
                         allow_insecure_local,
                         open_bytes.view_of(),
-                        cached_roots.clone(),
+                        cached_roots,
                         h2_pool,
                         false,
                     ) {
@@ -1711,8 +1738,8 @@ priv fn spawn_fresh_run_entry(
 ) -> Result<HeldRunEntry, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let token = try { resolve_proxy_token(handles.auth, force_refresh_token)? } catch { e => return .Err(e) }
-    let origin = try { resolve_proxy_agent_origin(handles.state, handles.auth, token.clone())? } catch { e => return .Err(e) }
-    let sel = resolve_proxy_model_selection(handles.state, handles.auth, token.clone(), req.model, req.reasoning_effort.clone())
+    let origin = try { resolve_proxy_agent_origin(handles.state, handles.auth, token)? } catch { e => return .Err(e) }
+    let sel = resolve_proxy_model_selection(handles.state, handles.auth, token, req.model, req.reasoning_effort)
 
     // Resolve sticky conversation_id and optional checkpoint snapshot.
     let (conv_id, checkpoint, abort_conv_id, ids, compress, allow_local) =
@@ -1887,6 +1914,241 @@ priv fn spawn_fresh_run_entry(
     })
 }
 
+priv const MAX_STORED_RESPONSE_JSON_BYTES: u64 = 2 * 1024 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct StreamDriverOptions {
+    pub read_only: bool = false,
+    pub is_fresh_cursor_run: bool = false,
+    pub persist_cursor_conv: bool = false,
+    pub ttl_ms: u64 = HELD_RUN_TTL_MS,
+    pub max_held: u64 = 0u64,
+}
+
+/// Unified OpenAI Responses API event-stream driver shared by Cursor and all ACP backends.
+/// Handles SSE/WS event emission, client-disconnect abort, held-run parking, and `ResponseRecord` persistence.
+pub fn drive_responses_stream(
+    move active_entry: HeldRunEntry,
+    req: ResponsesRequest,
+    handles: view ProxyHandles,
+    response_id: str,
+    created_s: u64,
+    opts: StreamDriverOptions,
+    cache_dir: Option<str>,
+    on_event: |ResponsesEvent| -> bool,
+) -> Result<str, HttpErrorResponse>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let builder = ResponseStreamBuilder.new(response_id, req.model, created_s)
+    let emitted_start: bool = false
+    let client_alive: bool = true
+    let retried_auth: bool = false
+    let retried_transport: bool = false
+
+    loop {
+        let step_ev = try { active_entry.ev_rx.recv()? } catch {
+            std.sync.ChannelClosed => {
+                let err = HttpErrorResponse {
+                    status: 502u16,
+                    should_retry: true,
+                    error_type: "server_error",
+                    error_code: "worker_closed",
+                    message: "Backend Run worker terminated unexpectedly",
+                }
+                HeldRunEntry.release_finished(move active_entry)
+                if !emitted_start { return .Err(err) }
+                let fevs = builder.finish_failed(err)
+                for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
+                return .Ok(builder.build_response_object_json("failed", .None))
+            },
+        }
+        match step_ev {
+            .Failed(err) => {
+                if !emitted_start && opts.is_fresh_cursor_run {
+                    if !retried_auth && is_pre_output_retryable_auth(err) {
+                        retried_auth = true
+                        HeldRunEntry.release_finished(move active_entry)
+                        match spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, true) {
+                            .Ok(next_entry) => {
+                                active_entry = move next_entry
+                                continue
+                            },
+                            .Err(err2) => return .Err(err2),
+                        }
+                    }
+                    if !retried_transport && is_pre_output_retryable_transport(err) {
+                        retried_transport = true
+                        HeldRunEntry.release_finished(move active_entry)
+                        match spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, false) {
+                            .Ok(next_entry) => {
+                                active_entry = move next_entry
+                                continue
+                            },
+                            .Err(err2) => return .Err(err2),
+                        }
+                    }
+                }
+                HeldRunEntry.release_finished(move active_entry)
+                if !emitted_start {
+                    return .Err(err)
+                }
+                let fevs = builder.finish_failed(err)
+                for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
+                return .Ok(builder.build_response_object_json("failed", .Some(err)))
+            },
+            .ThinkingDelta { text } => {
+                if !emitted_start {
+                    emitted_start = true
+                    let sevs = builder.start_events()
+                    for i in 0..sevs.len() {
+                        if !on_event(sevs[i]) { client_alive = false; break }
+                    }
+                }
+                if client_alive {
+                    let evs = builder.push_thinking_delta(text)
+                    for i in 0..evs.len() {
+                        if !on_event(evs[i]) { client_alive = false; break }
+                    }
+                }
+                if !client_alive {
+                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
+                    return .Ok(builder.build_response_object_json("incomplete", .None))
+                }
+            },
+            .TextDelta { text } => {
+                if !emitted_start {
+                    emitted_start = true
+                    let sevs = builder.start_events()
+                    for i in 0..sevs.len() {
+                        if !on_event(sevs[i]) { client_alive = false; break }
+                    }
+                }
+                if client_alive {
+                    let evs = builder.push_text_delta(text)
+                    for i in 0..evs.len() {
+                        if !on_event(evs[i]) { client_alive = false; break }
+                    }
+                }
+                if !client_alive {
+                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
+                    return .Ok(builder.build_response_object_json("incomplete", .None))
+                }
+            },
+            .ToolCall(pc) => {
+                if !emitted_start {
+                    emitted_start = true
+                    let sevs = builder.start_events()
+                    for i in 0..sevs.len() {
+                        if !on_event(sevs[i]) { client_alive = false; break }
+                    }
+                }
+                if client_alive {
+                    let evs = builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom)
+                    for i in 0..evs.len() {
+                        if !on_event(evs[i]) { client_alive = false; break }
+                    }
+                }
+                if !client_alive {
+                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
+                    return .Ok(builder.build_response_object_json("incomplete", .None))
+                }
+            },
+            .StepPaused { pending, usage, checkpoint } => {
+                if !emitted_start {
+                    emitted_start = true
+                    let sevs = builder.start_events()
+                    for i in 0..sevs.len() { let _ = on_event(sevs[i]) }
+                }
+                let call_ids: Vec<str> = []
+                for i in 0..pending.len() { call_ids.push(pending[i].call_id.clone()) }
+                let done_evs = builder.finish_completed(usage)
+                for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
+                let final_json = builder.build_response_object_json("completed", .None)
+                let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+
+                let conv_id = active_entry.conversation_id.clone()
+                let held_id = active_entry.held_id.clone()
+                if !opts.read_only {
+                    let pause_ms = wall_epoch_ms()
+                    active_entry.response_id = response_id.clone()
+                    active_entry.pending_call_ids = call_ids.clone()
+                    active_entry.last_active_ms = pause_ms
+                    std.sync.Shared.with_mutex(handles.held) { mut pool =>
+                        pool.insert(move active_entry)
+                    }
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        st.responses.insert(response_id.clone(), ResponseRecord {
+                            response_id: response_id.clone(),
+                            conversation_id: conv_id.clone(),
+                            prompt_cache_key: req.prompt_cache_key.clone(),
+                            checkpoint,
+                            pending_call_ids: call_ids,
+                            held_run_id: .Some(held_id),
+                            response_json: stored_json,
+                            read_only: false,
+                            created_ms: pause_ms,
+                        })
+                        st.prune(pause_ms, conv_id)
+                    }
+                } else {
+                    HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run")
+                }
+                return .Ok(final_json)
+            },
+            .TurnDone { usage, checkpoint } => {
+                if !emitted_start {
+                    emitted_start = true
+                    let sevs = builder.start_events()
+                    for i in 0..sevs.len() { let _ = on_event(sevs[i]) }
+                }
+                let done_evs = builder.finish_completed(usage)
+                for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
+                let final_json = builder.build_response_object_json("completed", .None)
+                let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+
+                let conv_id = active_entry.conversation_id.clone()
+                HeldRunEntry.release_finished(move active_entry)
+
+                if !opts.read_only {
+                    let finish_ms = wall_epoch_ms()
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        if opts.persist_cursor_conv {
+                            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
+                            if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
+                            rec.last_response_id = response_id.clone()
+                            rec.last_history_len = req.history.len()
+                            if req.store { rec.explicitly_stored = true }
+                            for i in 0..req.tool_outputs.len() {
+                                let _ = rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone())
+                            }
+                            rec.updated_ms = finish_ms
+                            st.conversations.insert(conv_id.clone(), move rec)
+                            st.blobs.touch(conv_id, finish_ms)
+                        }
+                        st.responses.insert(response_id.clone(), ResponseRecord {
+                            response_id: response_id.clone(),
+                            conversation_id: conv_id.clone(),
+                            prompt_cache_key: req.prompt_cache_key.clone(),
+                            checkpoint,
+                            pending_call_ids: [],
+                            held_run_id: .None,
+                            response_json: stored_json,
+                            read_only: false,
+                            created_ms: finish_ms,
+                        })
+                        st.prune(finish_ms, conv_id)
+                    }
+                    if opts.persist_cursor_conv {
+                        if req.prompt_cache_key is .Some(pck) {
+                            persist_conversation_snapshot(handles.state, pck, conv_id, cache_dir)
+                        }
+                    }
+                }
+                return .Ok(final_json)
+            },
+        }
+    }
+}
+
 /// Execute one OpenAI Responses API turn (either continuing a held live Cursor Run or opening a fresh
 /// checkpointed / seeded Run), invoking `on_event` for every OpenAI Responses event as it streams!
 pub fn execute_responses_turn(
@@ -1901,13 +2163,9 @@ pub fn execute_responses_turn(
 
     let cache_dir = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.cache_dir_override.clone() }
     if req.prompt_cache_key is .Some(pck) {
-        hydrate_session_if_missing(handles.state, pck, cache_dir.clone(), now_ms)
+        hydrate_session_if_missing(handles.state, pck, cache_dir, now_ms)
     }
 
-    // Reap expired held Runs opportunistically and detect read-only side-queries (`/btw`)
-    // against an existing `store: true` sticky conversation. Stateless clients such as OpenCode's
-    // `openai-compatible/responses` send `store: false` on every request, so they must still
-    // hold live Cursor Runs and maintain checkpoints & KV blobs.
     let (ttl_ms, run_workers, existing_explicitly_stored) = std.sync.Shared.with_mutex(handles.state) { mut st =>
         let exp_stored: bool = false
         if req.prompt_cache_key is .Some(pck) {
@@ -1926,8 +2184,6 @@ pub fn execute_responses_turn(
 
     let read_only = !req.store && existing_explicitly_stored && req.tools.is_empty() && req.tool_outputs.is_empty()
 
-    // 1. Check if this request continues a live Held Run (matching previous_response_id or any submitted call_id).
-    // Only continue a held Run when the client did not append a fresh user message after tool outputs.
     let continued_entry: Option<HeldRunEntry> = if !read_only && req.latest_user_text.is_empty() && !req.tool_outputs.is_empty() {
         if req.previous_response_id is .Some(prev_id) {
             let candidate = std.sync.Shared.with_mutex(handles.held) { mut pool =>
@@ -1938,7 +2194,6 @@ pub fn execute_responses_turn(
                     if outputs_match_pending(entry.pending_call_ids, req.tool_outputs) {
                         .Some(move entry)
                     } else {
-                        // Client branched or sent unrelated outputs: abort stale held Run and re-seed.
                         HeldRunEntry.abort_and_release(move entry, "branched from held response")
                         .None
                     }
@@ -1954,8 +2209,6 @@ pub fn execute_responses_turn(
         .None
     }
 
-    // 2. If continuing a live Held Run, send `.Continue` over its Channel. If the held worker died
-    // while tools ran locally and the client supplied full history, fall through to re-seed cleanly!
     let is_fresh_run: bool = false
     let active_opt: Option<HeldRunEntry> = match move continued_entry {
         .Some(entry) => {
@@ -1971,7 +2224,6 @@ pub fn execute_responses_turn(
                     _ => .None,
                 }
                 HeldRunEntry.abort_and_release(move entry, "held run worker closed")
-                // Full-history stateless clients (e.g. OpenCode) can seamlessly re-seed from req.history!
                 if req.previous_response_id is .None && !req.history.is_empty() {
                     .None
                 } else {
@@ -2002,218 +2254,29 @@ pub fn execute_responses_turn(
         .Some(e) => move e,
         .None => {
             is_fresh_run = true
-            match spawn_fresh_run_entry(req.clone(), handles, response_id.clone(), now_ms, ttl_ms, max_held, read_only, false) {
+            match spawn_fresh_run_entry(req, handles, response_id, now_ms, ttl_ms, max_held, read_only, false) {
                 .Ok(e) => move e,
                 .Err(err) => return .Err(err),
             }
         },
     }
 
-    // 3. Pump events from `active_entry.ev_rx` -> OpenAI Responses API events!
-    // Pre-output retries: at most 1 auth force-refresh retry (on HTTP 401) and 1 transient transport retry
-    // when opening a fresh Run before any bytes have been streamed to the client.
-    let builder = ResponseStreamBuilder.new(response_id.clone(), req.model.clone(), created_s)
-    let emitted_start: bool = false
-    let client_alive: bool = true
-    let retried_auth: bool = false
-    let retried_transport: bool = false
-
-    loop {
-        let step_ev = try { active_entry.ev_rx.recv()? } catch {
-            _ => {
-                let err = HttpErrorResponse {
-                    status: 502u16,
-                    should_retry: true,
-                    error_type: "server_error",
-                    error_code: "worker_closed",
-                    message: "Cursor Run worker terminated unexpectedly",
-                }
-                HeldRunEntry.release_finished(move active_entry)
-                if !emitted_start { return .Err(err) }
-                let fevs = builder.finish_failed(err)
-                for i in 0..fevs.len() { let _ = on_event(fevs[i].clone()) }
-                return .Ok(builder.build_response_object_json("failed", .None))
-            },
-        }
-        match step_ev {
-            .Failed(err) => {
-                if !emitted_start && is_fresh_run {
-                    if !retried_auth && is_pre_output_retryable_auth(err.clone()) {
-                        retried_auth = true
-                        HeldRunEntry.release_finished(move active_entry)
-                        match spawn_fresh_run_entry(req.clone(), handles, response_id.clone(), wall_epoch_ms(), ttl_ms, max_held, read_only, true) {
-                            .Ok(next_entry) => {
-                                active_entry = move next_entry
-                                continue
-                            },
-                            .Err(err2) => return .Err(err2),
-                        }
-                    }
-                    if !retried_transport && is_pre_output_retryable_transport(err.clone()) {
-                        retried_transport = true
-                        HeldRunEntry.release_finished(move active_entry)
-                        match spawn_fresh_run_entry(req.clone(), handles, response_id.clone(), wall_epoch_ms(), ttl_ms, max_held, read_only, false) {
-                            .Ok(next_entry) => {
-                                active_entry = move next_entry
-                                continue
-                            },
-                            .Err(err2) => return .Err(err2),
-                        }
-                    }
-                }
-                HeldRunEntry.release_finished(move active_entry)
-                if !emitted_start {
-                    // Error happened before any response event was streamed -> return HTTP error with x-should-retry!
-                    return .Err(err)
-                }
-                let fevs = builder.finish_failed(err.clone())
-                for i in 0..fevs.len() { let _ = on_event(fevs[i].clone()) }
-                return .Ok(builder.build_response_object_json("failed", .Some(err)))
-            },
-            .ThinkingDelta { text } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i].clone()) { client_alive = false; break }
-                    }
-                }
-                if client_alive {
-                    let evs = builder.push_thinking_delta(text)
-                    for i in 0..evs.len() {
-                        if !on_event(evs[i].clone()) { client_alive = false; break }
-                    }
-                }
-                if !client_alive {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                    return .Ok(builder.build_response_object_json("incomplete", .None))
-                }
-            },
-            .TextDelta { text } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i].clone()) { client_alive = false; break }
-                    }
-                }
-                if client_alive {
-                    let evs = builder.push_text_delta(text)
-                    for i in 0..evs.len() {
-                        if !on_event(evs[i].clone()) { client_alive = false; break }
-                    }
-                }
-                if !client_alive {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                    return .Ok(builder.build_response_object_json("incomplete", .None))
-                }
-            },
-            .ToolCall(pc) => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i].clone()) { client_alive = false; break }
-                    }
-                }
-                if client_alive {
-                    let evs = builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom)
-                    for i in 0..evs.len() {
-                        if !on_event(evs[i].clone()) { client_alive = false; break }
-                    }
-                }
-                if !client_alive {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                    return .Ok(builder.build_response_object_json("incomplete", .None))
-                }
-            },
-            .StepPaused { pending, usage, checkpoint } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() { let _ = on_event(sevs[i].clone()) }
-                }
-                let call_ids: Vec<str> = []
-                for i in 0..pending.len() { call_ids.push(pending[i].call_id.clone()) }
-                let done_evs = builder.finish_completed(usage)
-                for i in 0..done_evs.len() { let _ = on_event(done_evs[i].clone()) }
-                let final_json = builder.build_response_object_json("completed", .None)
-
-                let conv_id = active_entry.conversation_id.clone()
-                let held_id = active_entry.held_id.clone()
-                if !read_only {
-                    let pause_ms = wall_epoch_ms()
-                    active_entry.response_id = response_id.clone()
-                    active_entry.pending_call_ids = call_ids.clone()
-                    active_entry.last_active_ms = pause_ms
-                    std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                        pool.insert(move active_entry)
-                    }
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        st.responses.insert(response_id.clone(), ResponseRecord {
-                            response_id: response_id.clone(),
-                            conversation_id: conv_id.clone(),
-                            prompt_cache_key: req.prompt_cache_key.clone(),
-                            checkpoint,
-                            pending_call_ids: call_ids,
-                            held_run_id: .Some(held_id),
-                            read_only: false,
-                            created_ms: pause_ms,
-                        })
-                        st.prune(pause_ms, conv_id)
-                    }
-                } else {
-                    HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run")
-                }
-                return .Ok(final_json)
-            },
-            .TurnDone { usage, checkpoint } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() { let _ = on_event(sevs[i].clone()) }
-                }
-                let done_evs = builder.finish_completed(usage)
-                for i in 0..done_evs.len() { let _ = on_event(done_evs[i].clone()) }
-                let final_json = builder.build_response_object_json("completed", .None)
-
-                let conv_id = active_entry.conversation_id.clone()
-                HeldRunEntry.release_finished(move active_entry)
-
-                if !read_only {
-                    let finish_ms = wall_epoch_ms()
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
-                        if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
-                        rec.last_response_id = response_id.clone()
-                        rec.last_history_len = req.history.len()
-                        if req.store { rec.explicitly_stored = true }
-                        for i in 0..req.tool_outputs.len() {
-                            let _ = rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone())
-                        }
-                        rec.updated_ms = finish_ms
-                        st.conversations.insert(conv_id.clone(), move rec)
-                        st.blobs.touch(conv_id, finish_ms)
-                        st.responses.insert(response_id.clone(), ResponseRecord {
-                            response_id: response_id.clone(),
-                            conversation_id: conv_id.clone(),
-                            prompt_cache_key: req.prompt_cache_key.clone(),
-                            checkpoint,
-                            pending_call_ids: [],
-                            held_run_id: .None,
-                            read_only: false,
-                            created_ms: finish_ms,
-                        })
-                        st.prune(finish_ms, conv_id)
-                    }
-                    if req.prompt_cache_key is .Some(pck) {
-                        persist_conversation_snapshot(handles.state, pck, conv_id, cache_dir)
-                    }
-                }
-                return .Ok(final_json)
-            },
-        }
-    }
+    drive_responses_stream(
+        move active_entry,
+        req,
+        handles,
+        response_id,
+        created_s,
+        StreamDriverOptions {
+            read_only,
+            is_fresh_cursor_run: is_fresh_run,
+            persist_cursor_conv: true,
+            ttl_ms,
+            max_held,
+        },
+        cache_dir,
+        on_event,
+    )
 }
 
 test "held run pool insert checkout and expire" {

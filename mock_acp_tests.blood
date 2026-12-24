@@ -1,0 +1,584 @@
+namespace bloodgate
+
+test "per-backend routing and ACP model parsers (antigravity, cursor-acp, grok)" {
+    // 1. Per-backend route parser (combined /v1/* is rejected!)
+    assert parse_backend_route("/cursor/v1/responses") == .Some((.Cursor, "/responses"))
+    assert parse_backend_route("/cursor/v1/models") == .Some((.Cursor, "/models"))
+    assert parse_backend_route("/antigravity/v1/model/info") == .Some((.Antigravity, "/model/info"))
+    assert parse_backend_route("/cursor-acp/v1/responses") == .Some((.CursorAcp, "/responses"))
+    assert parse_backend_route("/grok/v1/usage?foo=bar") == .Some((.Grok, "/usage"))
+    assert parse_backend_route("/antigravity/v1/responses/resp_123") == .Some((.Antigravity, "/responses/resp_123"))
+    assert parse_backend_route("/cursor/v1/responses/resp_abc?include=all") == .Some((.Cursor, "/responses/resp_abc"))
+    assert parse_backend_route("/v1/responses") == .None
+    assert parse_backend_route("/v1/models") == .None
+
+    // 2. Antigravity model parsing (clean unprefixed IDs!)
+    let sample_ag = r#"{
+        "sessionId": "sess-1",
+        "models": {
+            "availableModels": [
+                {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                {"modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)"},
+                {"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"},
+                {"modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)"}
+            ]
+        },
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+            }
+        ]
+    }"#
+    let (ag_models, _) = parse_antigravity_acp_models(sample_ag)
+    assert ag_models.len() == 2u64
+    assert ag_models[0].id == "gemini-4-neon"
+    assert ag_models[0].owned_by == "antigravity"
+    assert ag_models[0].context_length == 1_000_000u64
+    assert ag_models[0].efforts == ["low", "high", "xhigh"]
+    assert ag_models[1].id == "claude-opus-5-5"
+    assert ag_models[1].context_length == 200_000u64
+
+    // 3. Cursor ACP bracketed model parsing + effort rewriting
+    let sample_cacp = r#"{
+        "sessionId": "c-1",
+        "models": {
+            "availableModels": [
+                {"modelId": "gemini-4-neon[context=300k,reasoning_effort=high]", "name": "Gemini Neon High"},
+                {"modelId": "grok-4.7[context=256k,reasoning_effort=high,fast=true]", "name": "Grok 4.7 High Fast\u200b\u200b"}
+            ]
+        }
+    }"#
+    let (cacp_models, cacp_wire) = parse_cursor_acp_models(sample_cacp)
+    assert cacp_models.len() == 2u64
+    assert cacp_models[0].id == "gemini-4-neon"
+    assert cacp_models[0].owned_by == "cursor-acp"
+    assert cacp_models[0].context_length == 300_000u64
+    assert cacp_wire.lookup("gemini-4-neon") == .Some("gemini-4-neon[context=300k,reasoning_effort=high]")
+    assert cacp_models[1].name == "Grok 4.7 High Fast"
+    assert rewrite_cursor_acp_effort("gemini-4-neon[context=300k,reasoning_effort=high]", "low")
+        == "gemini-4-neon[context=300k,reasoning_effort=low]"
+
+    // 4. Grok Build ACP model parsing (`_meta.contextWindows`, `reasoningEfforts`, `fast`)
+    let sample_grok = r#"{
+        "sessionId": "g-1",
+        "models": {
+            "availableModels": [
+                {
+                    "modelId": "grok-4.7",
+                    "name": "Grok 4.7",
+                    "_meta": {
+                        "totalContextTokens": 256000,
+                        "contextWindows": [256000, 500000],
+                        "supportsReasoningEffort": true,
+                        "reasoningEffort": "high",
+                        "reasoningEfforts": [
+                            {"value": "low", "default": false},
+                            {"value": "high", "default": true},
+                            {"value": "xhigh", "default": false}
+                        ],
+                        "modelOptions": [
+                            {"id": "fast", "kind": "boolean"}
+                        ]
+                    }
+                }
+            ]
+        }
+    }"#
+    let (grok_models, grok_wire) = parse_grok_acp_models(sample_grok)
+    assert grok_models.len() == 2u64
+    assert grok_models[0].id == "grok-4.7"
+    assert grok_models[0].context_length == 500_000u64
+    assert grok_models[0].efforts == ["low", "high", "xhigh"]
+    assert grok_models[0].default_effort == .Some("high")
+    assert grok_models[1].id == "grok-4.7-fast"
+    assert grok_wire.lookup("grok-4.7-fast") == .Some("grok-4.7")
+
+    // 5. Usage normalization, toolSummary stripping, permission policy
+    let u = normalize_acp_usage(14_349u64, 16_444u64, 216u64, 11_897u64, 153u64)
+    assert u.input_tokens == 14_133u64
+    assert u.cache_read == 11_897u64
+    assert strip_tool_summary_if_undeclared(
+        r#"{"path":"/tmp/a.txt","toolSummary":"Read"}"#,
+        r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+    ) == r#"{"path":"/tmp/a.txt"}"#
+    assert should_approve_acp_permission(r#"{"toolCall":{"name":"mcp_bloodgate_read_file","title":"Run mcp_bloodgate_read_file"}}"#)
+    assert should_approve_acp_permission(r#"{"toolCall":{"name":"ping_tool","title":"MCP: tool"}}"#)
+    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"run_command","title":"Run shell command"}}"#)
+}
+
+test "setup opencode merges per-backend bloodgate providers into jsonc without clobbering existing config" {
+    let existing = r#"{
+  // User comment preserved
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["opencode-mobile-notifications"],
+  "providers": {
+    "bloodgate": {
+      "name": "Old Bloodgate",
+      "package": "@opencode/ai/providers/openai-compatible/responses",
+      "settings": { "baseURL": "http://127.0.0.1:8787/v1" }
+    },
+    "local": {
+      "name": "Local (llama.cpp)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1" }
+    }
+  }
+}
+"#
+    let merged_res = merge_bloodgate_into_opencode_jsonc(
+        existing,
+        [.Cursor, .Antigravity, .CursorAcp, .Grok],
+        "127.0.0.1",
+        8787u16,
+        "openrouter",
+    )
+    assert merged_res.is_ok()
+    let merged = match merged_res { .Ok(s) => s, .Err(_) => "" }
+    // Preserved comment, plugins, and `local` provider
+    assert merged.contains("// User comment preserved")
+    assert merged.contains("opencode-mobile-notifications")
+    assert merged.contains("\"local\":")
+    // Replaced old combined `bloodgate` key with per-backend keys
+    assert !merged.contains("Old Bloodgate")
+    assert merged.contains("\"bloodgate-cursor\":")
+    assert merged.contains("http://127.0.0.1:8787/cursor/v1")
+    assert merged.contains("\"bloodgate-antigravity\":")
+    assert merged.contains("http://127.0.0.1:8787/antigravity/v1")
+    assert merged.contains("\"bloodgate-cursor-acp\":")
+    assert merged.contains("http://127.0.0.1:8787/cursor-acp/v1")
+    assert merged.contains("\"bloodgate-grok\":")
+    assert merged.contains("http://127.0.0.1:8787/grok/v1")
+}
+
+test "parse cli flags for all backends and setup opencode" {
+    provide { std.sys.Host } {
+        let (_, a1) = parse_cli(["login", "--backend", "antigravity"])
+        assert a1 == .Login { backend: .Antigravity, account: "default", api_key: .None, open_browser: true }
+
+        let (_, a2) = parse_cli(["usage", "--backend", "grok", "--json"])
+        assert a2 == .Usage { backend: .Grok, json: true }
+
+        let (_, a3) = parse_cli(["--spike", "-b", "cursor-acp"])
+        assert a3 == .Spike { backend: .CursorAcp }
+
+        let (c4, a4) = parse_cli([
+            "--no-cursor", "--no-antigravity", "--no-cursor-acp", "--no-grok",
+            "--agy-bin", "/opt/agy", "--cursor-acp-bin", "/opt/cagent", "--grok-bin", "/opt/grok",
+            "--acp-idle-secs", "45", "--acp-workers", "6",
+        ])
+        assert a4 == .Serve
+        assert !c4.cursor_enabled
+        assert !c4.antigravity_enabled
+        assert !c4.cursor_acp_enabled
+        assert !c4.grok_enabled
+        assert c4.agy_bin_override == .Some("/opt/agy")
+        assert c4.cursor_acp_bin_override == .Some("/opt/cagent")
+        assert c4.grok_bin_override == .Some("/opt/grok")
+        assert c4.acp_idle_ttl_ms == 45_000u64
+        assert c4.acp_workers == 6u64
+    }
+}
+
+test "ACP prompt builder budgets history newest-first and preserves latest_user_text" {
+    let huge_buf = std.bytes.Bytes.new()
+    for _ in 0u64..400u64 { huge_buf.push_str("0123456789") }
+    let huge_entry = bytes_to_str_or(huge_buf, "")
+    let req = ResponsesRequest {
+        model: "gemini-4-neon",
+        instructions: "Stay terse.",
+        history: [
+            HistoryEntry { role: "user", content: "OLDEST_MESSAGE_DROP_ME" },
+            HistoryEntry { role: "assistant", content: "MIDDLE_WITH_</conversation_history>_TAG ${huge_entry}" },
+            HistoryEntry { role: "user", content: "RECENT_TURN_KEEP_ME" },
+            HistoryEntry { role: "assistant", content: "LATEST_ASSISTANT_KEEP_ME" },
+        ],
+        latest_user_text: "ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE",
+    }
+    let prompt = build_acp_prompt_text_with_budget(.Antigravity, req, true, 365u64, 300u64)
+    // Active request is always last and completely intact
+    assert prompt.ends_with("ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE")
+    // Most recent prior entries are preserved in chronological order (including the last history entry!)
+    assert prompt.contains("RECENT_TURN_KEEP_ME")
+    assert prompt.contains("LATEST_ASSISTANT_KEEP_ME")
+    // Oldest entry was dropped to stay within budget and noted cleanly
+    assert !prompt.contains("OLDEST_MESSAGE_DROP_ME")
+    assert prompt.contains("earlier conversation entries omitted")
+    // Oversized middle entry was truncated cleanly and closing tag was escaped
+    assert prompt.contains("truncated")
+    assert prompt.contains("<\\/conversation_history>")
+    // Valid closing tag at the end of the history block
+    assert prompt.contains("</conversation_history>\n\nACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE")
+
+    // On reused sessions (`is_fresh_session = false`), only latest_user_text is sent
+    let reused = build_acp_prompt_text(.Antigravity, req, false)
+    assert reused == "ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE"
+}
+
+priv fn acp_test_http_delete(port: u16, path: str) -> str needs { std.sys.Net } {
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+    } catch { std.sys.IoError => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let _ = try { std.sys.Net.send(fd, req)? } catch { std.sys.IoError => return "" }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { std.sys.IoError => 0u64 }
+        if n == 0u64 { break }
+    }
+    bytes_to_str_or(buf, "")
+}
+
+priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net } {
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+    } catch { _ => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = try { std.sys.Net.send(fd, req)? } catch { _ => return "" }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+    }
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net } {
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+    } catch { _ => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let _ = try { std.sys.Net.send(fd, req)? } catch { _ => return "" }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+    }
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+priv fn acp_test_http_body(raw: str) -> str {
+    let sep = try { raw.find("\r\n\r\n")? } catch { _ => return "" }
+    raw[(sep + 4u64)..raw.len()].clone()
+}
+
+test "multi-backend ACP E2E: lazy isolation, per-backend routes, 404 on /v1, MCP tool loop, and idle reaping" {
+    provide { http.Client.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        let ag_bin = "${dir}/mock_agy.py"
+        let cacp_bin = "${dir}/mock_cursor_agent.py"
+        let grok_bin = "${dir}/mock_grok.py"
+        let ag_spawned = "${dir}/ag.spawned"
+        let cacp_spawned = "${dir}/cacp.spawned"
+        let grok_spawned = "${dir}/grok.spawned"
+        let ag_pidfile = "${dir}/ag.pid"
+
+        // 1. Mock Antigravity CLI (writes spawn sentinel + pidfile, tests native permission denial + MCP loop)
+        let ag_script = r#"#!/usr/bin/env python3
+import sys, os, json, urllib.request
+open(os.path.join(os.path.dirname(__file__), "ag.spawned"), "w").write("1")
+open(os.path.join(os.path.dirname(__file__), "ag.pid"), "w").write(str(os.getpid()))
+
+if len(sys.argv) > 1 and sys.argv[1] == "usage":
+    print(json.dumps({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"g5h","name":"5h","window":"5h","remaining_fraction":0.85}]}]}}}))
+    sys.exit(0)
+
+mcp_url = None
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+def mcp_post(payload):
+    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        b = r.read().decode()
+        return r.status, (json.loads(b) if b else None)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy","version":"1.6.4"}}})
+    elif m == "session/new":
+        svs = msg.get("params", {}).get("mcpServers", [])
+        if svs:
+            mcp_url = svs[0]["url"]
+            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+            mcp_post({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})
+            _, tl = mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+            assert any(t["name"] == "read_file" for t in tl["result"]["tools"])
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId":"ag-s1",
+            "models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},
+            "configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]
+        }})
+    elif m == "session/set_config_option":
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
+    elif m == "session/prompt":
+        send({"jsonrpc":"2.0","id":9001,"method":"session/request_permission","params":{"sessionId":"ag-s1","toolCall":{"toolCallId":"n1","name":"run_command","title":"Run shell"},"options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"reject_once","kind":"reject_once"}]}})
+        pr = json.loads(sys.stdin.readline().strip())
+        assert pr["result"]["outcome"]["optionId"] == "reject_once"
+        _, cres = mcp_post({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/x.txt","toolSummary":"Read x"}}})
+        txt = cres["result"]["content"][0]["text"]
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AG:" + txt}}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-s1","update":{"sessionUpdate":"usage_update","used":14349,"_meta":{"antigravity":{"turnUsage":{"inputTokens":16444,"outputTokens":216,"cachedReadTokens":11897,"thoughtTokens":153}}}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":16444,"outputTokens":216,"cachedReadTokens":11897,"thoughtTokens":153}}})
+"#
+
+        // 2. Mock Cursor ACP CLI (requires `authenticate` with methodId `cursor_login` + bracketed model)
+        let cacp_script = r#"#!/usr/bin/env python3
+import sys, os, json
+open(os.path.join(os.path.dirname(__file__), "cacp.spawned"), "w").write("1")
+authed = False
+chosen_model = ""
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "authenticate":
+        assert msg["params"]["methodId"] == "cursor_login"
+        authed = True
+        send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/new":
+        assert authed
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId":"ca-s1",
+            "models":{"availableModels":[{"modelId":"gemini-4-neon[context=300k,reasoning_effort=high]","name":"Gemini Neon High"}]}
+        }})
+    elif m == "session/set_config_option":
+        chosen_model = msg["params"]["value"]
+        send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ca-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CACP:" + chosen_model}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#
+
+        // 3. Mock Grok Build ACP CLI (requires `authenticate` with methodId `grok.com`, supports `-fast` & `reasoning_effort`)
+        let grok_script = r#"#!/usr/bin/env python3
+import sys, os, json
+open(os.path.join(os.path.dirname(__file__), "grok.spawned"), "w").write("1")
+if len(sys.argv) > 1 and sys.argv[1] == "usage":
+    print(json.dumps({"backend":"grok","remaining":90}))
+    sys.exit(0)
+authed = False
+state = {}
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "authenticate":
+        assert msg["params"]["methodId"] == "grok.com"
+        authed = True
+        send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/new":
+        assert authed
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId":"gk-s1",
+            "models":{"availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7","_meta":{"totalContextTokens":256000,"contextWindows":[256000,500000],"supportsReasoningEffort":True,"reasoningEfforts":[{"value":"low"},{"value":"high","default":True}],"modelOptions":[{"id":"fast"}]}}]}
+        }})
+    elif m == "session/set_config_option":
+        state[msg["params"]["configId"]] = msg["params"]["value"]
+        send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt":
+        reply = f"GROK:{state.get('model')}:{state.get('reasoning_effort')}:{state.get('fast')}"
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gk-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#
+
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
+        std.sys.Fs.write(cacp_bin, std.bytes.of_str(cacp_script))?
+        std.sys.Fs.write(grok_bin, std.bytes.of_str(grok_script))?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", ag_bin.clone(), cacp_bin.clone(), grok_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+        let no_auth_path = "${dir}/nonexistent-auth.json"
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            api_base: "http://127.0.0.1:1",
+                            auth_file_override: .Some(no_auth_path.clone()),
+                            cache_dir_override: .Some(""),
+                            allow_insecure_local: true,
+                            run_workers: 2u64,
+                            conn_workers: 8u64,
+                            cursor_enabled: true,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: true,
+                            grok_enabled: true,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            cursor_acp_bin_override: .Some(cacp_bin.clone()),
+                            grok_bin_override: .Some(grok_bin.clone()),
+                            acp_workers: 3u64,
+                            acp_idle_ttl_ms: 800u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // 1. /health reports all 4 backends + per-backend endpoints with ZERO child processes spawned!
+            let health = acp_test_http_body(acp_test_http_get(p, "/health"))
+            assert health.contains(r#""backends":["cursor","antigravity","cursor-acp","grok"]"#)
+            assert health.contains("/cursor/v1")
+            assert health.contains("/antigravity/v1")
+            assert health.contains("/cursor-acp/v1")
+            assert health.contains("/grok/v1")
+            assert !(try { std.sys.Fs.exists(ag_spawned)? } catch { _ => true })
+            assert !(try { std.sys.Fs.exists(cacp_spawned)? } catch { _ => true })
+            assert !(try { std.sys.Fs.exists(grok_spawned)? } catch { _ => true })
+
+            // 2. Old combined `/v1/models` and `/v1/responses` return 404 with helpful hint
+            let old_resp = acp_test_http_get(p, "/v1/models")
+            assert old_resp.starts_with("HTTP/1.1 404 ")
+            assert old_resp.contains("/cursor/v1")
+
+            // 3. Lazy isolation: hitting `/antigravity/v1/models` ONLY spawns `agy`!
+            let ag_models = acp_test_http_body(acp_test_http_get(p, "/antigravity/v1/models"))
+            assert ag_models.contains(r#""id":"gemini-4-neon""#)
+            assert ag_models.contains(r#""owned_by":"antigravity""#)
+            assert try { std.sys.Fs.exists(ag_spawned)? } catch { _ => false }
+            assert !(try { std.sys.Fs.exists(cacp_spawned)? } catch { _ => true })
+            assert !(try { std.sys.Fs.exists(grok_spawned)? } catch { _ => true })
+
+            // 4. Antigravity 2-turn MCP tool loop + permission denial + normalized usage
+            let t1_body = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "ag-s",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"Read /tmp/x.txt"}]
+            }"#))
+            let t1_cur = std.json.Cursor.new(t1_body)
+            let r1_id = try { t1_cur.opt_str("id")? ?? "" } catch { _ => "" }
+            assert !t1_body.contains("toolSummary")
+            let call_id: str = ""
+            if try { t1_cur.opt_field("output")? } catch { _ => .None } is .Some(oc) {
+                let oit = oc
+                loop {
+                    let nx = try { oit.next_elem()? } catch { _ => .None }
+                    let .Some(it) = nx else { break }
+                    if (try { it.opt_str("type")? ?? "" } catch { _ => "" }) == "function_call" {
+                        call_id = try { it.opt_str("call_id")? ?? "" } catch { _ => "" }
+                    }
+                }
+            }
+            assert call_id.starts_with("call_acp_")
+            let t2_body = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"ag-s\",\"previous_response_id\":\"${r1_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${call_id}\",\"output\":\"OK_88\"}]}"
+            ))
+            assert t2_body.contains("AG:OK_88")
+            assert t2_body.contains(r#""input_tokens":14133"#)
+            let r2_id = json_str(std.json.Cursor.new(t2_body), "id", "")
+            assert r2_id.starts_with("resp_")
+
+            // 4b. GET & DELETE /antigravity/v1/responses/<id> conformance
+            let got_r2 = acp_test_http_get(p, "/antigravity/v1/responses/${r2_id}")
+            assert got_r2.starts_with("HTTP/1.1 200 ")
+            assert got_r2.contains("AG:OK_88")
+            let del_r2 = acp_test_http_delete(p, "/antigravity/v1/responses/${r2_id}")
+            assert del_r2.starts_with("HTTP/1.1 200 ")
+            assert del_r2.contains(r#""deleted":true"#)
+            let gone_r2 = acp_test_http_get(p, "/antigravity/v1/responses/${r2_id}")
+            assert gone_r2.starts_with("HTTP/1.1 404 ")
+
+            // 5. Lazy Cursor ACP: authenticate + bracketed model effort rewrite
+            let cacp_models = acp_test_http_body(acp_test_http_get(p, "/cursor-acp/v1/models"))
+            assert cacp_models.contains(r#""id":"gemini-4-neon""#)
+            assert cacp_models.contains(r#""owned_by":"cursor-acp""#)
+            let cacp_turn = acp_test_http_body(acp_test_http_post(p, "/cursor-acp/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "reasoning": {"effort": "low"},
+                "input": [{"role":"user","content":"hi"}]
+            }"#))
+            assert cacp_turn.contains("CACP:gemini-4-neon[context=300k,reasoning_effort=low]")
+
+            // 6. Lazy Grok Build ACP: authenticate + `-fast` + `reasoning_effort` + `/grok/v1/usage`
+            let grok_models = acp_test_http_body(acp_test_http_get(p, "/grok/v1/models"))
+            assert grok_models.contains(r#""id":"grok-4.7""#)
+            assert grok_models.contains(r#""id":"grok-4.7-fast""#)
+            let grok_turn = acp_test_http_body(acp_test_http_post(p, "/grok/v1/responses", r#"{
+                "model": "grok-4.7-fast",
+                "stream": false,
+                "reasoning": {"effort": "low"},
+                "input": [{"role":"user","content":"hi"}]
+            }"#))
+            assert grok_turn.contains("GROK:grok-4.7:low:true")
+            let grok_usage = acp_test_http_body(acp_test_http_get(p, "/grok/v1/usage"))
+            assert grok_usage.contains("grok") && grok_usage.contains("90")
+
+            // 7. Automatic idle reaper terminates warm `mock_agy.py` after `acp_idle_ttl_ms` (800ms)
+            let ag_pid_str = try { std.sys.Fs.read_text(ag_pidfile)? } catch { _ => "" }
+            let ag_pid = try { std.num.parse_u64(ag_pid_str.trim())? } catch { _ => 0u64 }
+            assert ag_pid > 0u64
+            let reaped: bool = false
+            for _ in 0u64..30u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                let alive = try { std.sys.Process.kill(ag_pid, 0i32)?; true } catch { _ => false }
+                if !alive {
+                    reaped = true
+                    break
+                }
+            }
+            assert reaped
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        }
+    }
+}

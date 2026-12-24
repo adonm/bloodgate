@@ -16,6 +16,10 @@ pub struct ResponsesRequest {
     pub prompt_cache_key: Option<str> = .None,
     pub store: bool = true,
     pub reasoning_effort: Option<str> = .None,
+    pub tool_choice: str = "auto",
+    pub parallel_tool_calls: bool = true,
+    pub max_output_tokens: Option<u64> = .None,
+    pub temperature: Option<f64> = .None,
     pub tools: Vec<ToolSpec> = [],
     pub history: Vec<HistoryEntry> = [],
     pub latest_user_text: str = "",
@@ -31,12 +35,11 @@ pub struct ParseRequestError {
 
 priv fn decode_data_uri(uri: str) -> Option<(str, Vec<u8>)> {
     if !uri.starts_with("data:") { return .None }
-    let comma = try { uri.find(",")? } catch { _ => return .None }
+    let .Some(comma) = str_find_opt(uri, ",") else { return .None }
     let meta = uri[5u64..comma]
     let payload = uri[comma + 1u64..uri.len()]
     let is_b64 = meta.contains(";base64")
-    let semi: Option<u64> = try { .Some(meta.find(";")?) } catch { _ => .None }
-    let mime: str = match semi {
+    let mime: str = match str_find_opt(meta, ";") {
         .Some(idx) => meta[0..idx].clone(),
         .None => meta.clone(),
     }
@@ -44,7 +47,7 @@ priv fn decode_data_uri(uri: str) -> Option<(str, Vec<u8>)> {
     if is_b64 {
         let decoded = try {
             std.enc.base64_decode_vec_with(payload, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
-        } catch { _ => return .None }
+        } catch { std.Malformed => return .None }
         return .Some((resolved_mime, decoded))
     }
     .Some((resolved_mime, std.bytes.of_str(payload)))
@@ -56,14 +59,9 @@ pub fn extract_pdf_text(data: [u8]) -> Option<str> {
     let pages = try { pdf.collect_pages(data, mut doc)? } catch { _ => return .None }
     let out = std.bytes.Bytes.new()
     try { pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)? } catch { _ => return .None }
-    let txt = try { out.to_str()? } catch { _ => return .None }
+    let txt = bytes_to_str_or(out, "")
     let trimmed = txt.trim()
     if trimmed.is_empty() { .None } else { .Some(trimmed) }
-}
-
-priv fn cursor_raw_json(cur: std.json.Cursor) -> str {
-    let slice = try { cur.raw()? } catch { _ => return "{}" }
-    try { std.text.from_utf8_slice(slice)? } catch { _ => "{}" }
 }
 
 priv fn parse_content_parts(
@@ -71,9 +69,9 @@ priv fn parse_content_parts(
     mut text_buf: std.bytes.Bytes,
     mut images: Vec<ImageAttachment>,
 ) {
-    let kind = try { cur.kind()? } catch { _ => return }
+    let kind = json_kind(cur)
     if kind is .Str {
-        let s = try { cur.as_str()? } catch { _ => "" }
+        let s = json_as_str(cur) ?? ""
         if !s.is_empty() {
             if !text_buf.is_empty() { text_buf.push_byte('\n') }
             text_buf.push_str(s)
@@ -82,28 +80,28 @@ priv fn parse_content_parts(
     }
     if !(kind is .Array) { return }
     let it = cur
-    while try { it.next_elem()? } catch { _ => .None } is .Some(part) {
-        let pkind = try { part.kind()? } catch { _ => continue }
+    while json_next_elem(mut it) is .Some(part) {
+        let pkind = json_kind(part)
         if pkind is .Str {
-            let s = try { part.as_str()? } catch { _ => "" }
+            let s = json_as_str(part) ?? ""
             if !s.is_empty() {
                 if !text_buf.is_empty() { text_buf.push_byte('\n') }
                 text_buf.push_str(s)
             }
             continue
         }
-        let ptype = try { part.opt_str("type")? ?? "" } catch { _ => "" }
+        let ptype = json_str(part, "type", "")
         if ptype == "input_text" || ptype == "output_text" || ptype == "text" || ptype.is_empty() {
-            let s = try { part.opt_str("text")? ?? "" } catch { _ => "" }
+            let s = json_str(part, "text", "")
             if !s.is_empty() {
                 if !text_buf.is_empty() { text_buf.push_byte('\n') }
                 text_buf.push_str(s)
             }
         } else if ptype == "input_image" || ptype == "image_url" {
-            let url_str: str = match try { part.opt_str("image_url")? } catch { _ => .None } {
+            let url_str: str = match json_opt_str(part, "image_url") {
                 .Some(s) => s,
-                .None => match try { part.opt_field("image_url")? } catch { _ => .None } {
-                    .Some(obj) => try { obj.opt_str("url")? ?? "" } catch { _ => "" },
+                .None => match json_opt_field(part, "image_url") {
+                    .Some(obj) => json_str(obj, "url", ""),
                     .None => "",
                 },
             }
@@ -120,15 +118,15 @@ priv fn parse_content_parts(
                 })
             }
         } else if ptype == "input_file" {
-            let fname = try { part.opt_str("filename")? ?? "attachment.pdf" } catch { _ => "attachment.pdf" }
-            let fdata = try { part.opt_str("file_data")? ?? "" } catch { _ => "" }
+            let fname = json_str(part, "filename", "attachment.pdf")
+            let fdata = json_str(part, "file_data", "")
             if !fdata.is_empty() {
                 let decoded_opt: Option<(str, Vec<u8>)> = if fdata.starts_with("data:") {
                     decode_data_uri(fdata)
                 } else {
                     let raw_opt: Option<Vec<u8>> = try {
                         .Some(std.enc.base64_decode_vec_with(fdata, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
-                    } catch { _ => .None }
+                    } catch { std.Malformed => .None }
                     match raw_opt {
                         .Some(raw) => .Some(("application/pdf", raw)),
                         .None => .None,
@@ -146,7 +144,7 @@ priv fn parse_content_parts(
                         })
                         ""
                     } else {
-                        try { std.text.from_utf8(raw_bytes)? } catch { _ => "(Binary file ${fname})" }
+                        try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed => "(Binary file ${fname})" }
                     }
                     if !extracted.is_empty() {
                         if !text_buf.is_empty() { text_buf.push_byte('\n') }
@@ -159,83 +157,139 @@ priv fn parse_content_parts(
 }
 
 priv fn parse_output_field(cur: std.json.Cursor) -> str {
-    let kind = try { cur.kind()? } catch { _ => return "" }
+    let kind = json_kind(cur)
     if kind is .Str {
-        return try { cur.as_str()? } catch { _ => "" }
+        return json_as_str(cur) ?? ""
     }
     let buf = std.bytes.Bytes.new()
     let imgs: Vec<ImageAttachment> = []
     parse_content_parts(cur, mut buf, mut imgs)
-    try { buf.to_str()? } catch { _ => "" }
+    bytes_to_str_or(buf, "")
 }
 
-/// Parse an OpenAI Responses API `POST /v1/responses` (or WebSocket `response.create`) JSON body.
+priv fn append_instruction(mut instr_buf: std.bytes.Bytes, text: str) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+    if !instr_buf.is_empty() { instr_buf.push_str("\n\n") }
+    instr_buf.push_str(trimmed)
+}
+
+/// Parse an OpenAI Responses API `POST /<backend>/v1/responses` (or WebSocket `response.create`) JSON body.
 pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseRequestError } {
     let cur = std.json.Cursor.new(raw)
     let model = try { cur.opt_str("model")? ?? "" } catch {
-        _ => fail ParseRequestError { message: "invalid JSON request body" },
+        std.json.Bad => fail ParseRequestError { message: "invalid JSON request body" },
     }
     if model.trim().is_empty() {
         fail ParseRequestError { message: "missing required field `model`" }
     }
-    let stream = try { cur.opt_bool("stream")? ?? false } catch { _ => false }
-    let store = try { cur.opt_bool("store")? ?? true } catch { _ => true }
-    let previous_response_id = try { cur.opt_str("previous_response_id")? } catch { _ => .None }
-    let prompt_cache_key = try { cur.opt_str("prompt_cache_key")? } catch { _ => .None }
+    let stream = json_opt_bool(cur, "stream") ?? false
+    let store = json_opt_bool(cur, "store") ?? true
+    let previous_response_id = json_opt_str(cur, "previous_response_id")
+    let prompt_cache_key = json_opt_str(cur, "prompt_cache_key")
+    let parallel_tool_calls = json_opt_bool(cur, "parallel_tool_calls") ?? true
+    let max_output_tokens = json_opt_u64(cur, "max_output_tokens")
+    let temperature = json_opt_f64(cur, "temperature")
 
     let instr_buf = std.bytes.Bytes.new()
-    if try { cur.opt_str("instructions")? } catch { _ => .None } is .Some(ins) {
-        if !ins.trim().is_empty() { instr_buf.push_str(ins) }
+    if json_opt_str(cur, "instructions") is .Some(ins) {
+        append_instruction(mut instr_buf, ins)
     }
 
     // Reasoning effort: `reasoning.effort` or top-level `reasoning_effort`
-    let reasoning_effort: Option<str> = match try { cur.opt_field("reasoning")? } catch { _ => .None } {
-        .Some(rc) => try { rc.opt_str("effort")? } catch { _ => .None },
-        .None => try { cur.opt_str("reasoning_effort")? } catch { _ => .None },
+    let reasoning_effort: Option<str> = match json_opt_field(cur, "reasoning") {
+        .Some(rc) => json_opt_str(rc, "effort"),
+        .None => json_opt_str(cur, "reasoning_effort"),
     }
 
     // Optional workspace_dir hint in metadata
     let workspace_dir: str = "/tmp"
-    if try { cur.opt_field("metadata")? } catch { _ => .None } is .Some(mc) {
-        if try { mc.opt_str("workspace_dir")? } catch { _ => .None } is .Some(wd) {
+    if json_opt_field(cur, "metadata") is .Some(mc) {
+        if json_opt_str(mc, "workspace_dir") is .Some(wd) {
             if !wd.trim().is_empty() { workspace_dir = wd }
+        }
+    }
+
+    // `tool_choice`: `"none" | "auto" | "required"` or `{ "type": "function", "name": "..." }`
+    let tool_choice: str = "auto"
+    if json_opt_field(cur, "tool_choice") is .Some(tc) {
+        let tck = json_kind(tc)
+        if tck is .Str {
+            let s = std.text.ascii_lower_str((json_as_str(tc) ?? "auto").trim())
+            if s == "none" || s == "required" || s == "auto" {
+                tool_choice = s
+            }
+        } else if tck is .Object {
+            let tc_name = json_str(tc, "name", "")
+            if !tc_name.is_empty() {
+                tool_choice = "function:${tc_name}"
+            }
+        }
+    }
+
+    // Structured output: `text.format` (`json_object` or `json_schema`)
+    if json_opt_field(cur, "text") is .Some(txt_cur) {
+        if json_opt_field(txt_cur, "format") is .Some(fmt_cur) {
+            let ftype = std.text.ascii_lower_str(json_str(fmt_cur, "type", ""))
+            if ftype == "json_object" {
+                append_instruction(mut instr_buf, "OUTPUT FORMAT REQUIREMENT: Reply with a single valid JSON object and no surrounding prose or markdown fences.")
+            } else if ftype == "json_schema" {
+                let sname = json_str(fmt_cur, "name", "response")
+                let schema_raw: str = match json_opt_field(fmt_cur, "schema") {
+                    .Some(sc) => json_raw_str(sc, "{}"),
+                    .None => "{}",
+                }
+                append_instruction(mut instr_buf, "OUTPUT FORMAT REQUIREMENT: Reply ONLY with valid JSON conforming to schema '${sname}' (no markdown fences or prose): ${schema_raw}")
+            }
         }
     }
 
     // Tools: `type: "function"` and `type: "custom"` (freeform)
     let tools: Vec<ToolSpec> = []
-    if try { cur.opt_field("tools")? } catch { _ => .None } is .Some(t_arr) {
-        let tit = t_arr
-        while try { tit.next_elem()? } catch { _ => .None } is .Some(t) {
-            let ttype = try { t.opt_str("type")? ?? "function" } catch { _ => "function" }
-            if ttype == "function" {
-                let name = try { t.opt_str("name")? ?? "" } catch { _ => "" }
-                if name.is_empty() { continue }
-                let desc = try { t.opt_str("description")? ?? "" } catch { _ => "" }
-                let params_json: str = match try { t.opt_field("parameters")? } catch { _ => .None } {
-                    .Some(pc) => cursor_raw_json(pc),
-                    .None => r#"{"type":"object","properties":{}}"#,
+    if tool_choice != "none" {
+        if json_opt_field(cur, "tools") is .Some(t_arr) {
+            let tit = t_arr
+            while json_next_elem(mut tit) is .Some(t) {
+                let ttype = json_str(t, "type", "function")
+                if ttype == "function" {
+                    let name = json_str(t, "name", "")
+                    if name.is_empty() { continue }
+                    let desc = json_str(t, "description", "")
+                    let params_json: str = match json_opt_field(t, "parameters") {
+                        .Some(pc) => json_raw_str(pc, r#"{"type":"object","properties":{}}"#),
+                        .None => r#"{"type":"object","properties":{}}"#,
+                    }
+                    tools.push(ToolSpec {
+                        name,
+                        description: desc,
+                        parameters_json: params_json,
+                        server: "proxy",
+                        is_custom: false,
+                    })
+                } else if ttype == "custom" {
+                    let name = json_str(t, "name", "")
+                    if name.is_empty() { continue }
+                    let desc = json_str(t, "description", "Freeform custom tool")
+                    tools.push(ToolSpec {
+                        name,
+                        description: desc,
+                        parameters_json: r#"{"type":"object","properties":{"input":{"type":"string","description":"Raw freeform input string"}},"required":["input"]}"#,
+                        server: "proxy",
+                        is_custom: true,
+                    })
                 }
-                tools.push(ToolSpec {
-                    name,
-                    description: desc,
-                    parameters_json: params_json,
-                    server: "proxy",
-                    is_custom: false,
-                })
-            } else if ttype == "custom" {
-                let name = try { t.opt_str("name")? ?? "" } catch { _ => "" }
-                if name.is_empty() { continue }
-                let desc = try { t.opt_str("description")? ?? "Freeform custom tool" } catch { _ => "Freeform custom tool" }
-                tools.push(ToolSpec {
-                    name,
-                    description: desc,
-                    parameters_json: r#"{"type":"object","properties":{"input":{"type":"string","description":"Raw freeform input string"}},"required":["input"]}"#,
-                    server: "proxy",
-                    is_custom: true,
-                })
             }
         }
+    }
+
+    if tool_choice == "required" && !tools.is_empty() {
+        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke at least one of the provided tools before concluding.")
+    } else if tool_choice.starts_with("function:") && tool_choice.len() > 9u64 {
+        let req_fn = tool_choice[9u64..tool_choice.len()]
+        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke the tool '${req_fn}'.")
+    }
+    if !parallel_tool_calls && !tools.is_empty() {
+        append_instruction(mut instr_buf, "TOOL CALLING CONSTRAINT: Invoke at most one tool per step (do not make parallel tool calls).")
     }
 
     // Input items
@@ -244,15 +298,14 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
     let tool_outputs: Vec<SubmittedToolOutput> = []
     let latest_user_text: str = ""
 
-    if try { cur.opt_field("input")? } catch { _ => .None } is .Some(inp) {
-        let ikind = try { inp.kind()? } catch { _ => .Null }
+    if json_opt_field(cur, "input") is .Some(inp) {
+        let ikind = json_kind(inp)
         if ikind is .Str {
-            let s = try { inp.as_str()? } catch { _ => "" }
-            latest_user_text = s
+            latest_user_text = json_as_str(inp) ?? ""
         } else if ikind is .Array {
             let it = inp
-            while try { it.next_elem()? } catch { _ => .None } is .Some(item) {
-                let item_type = try { item.opt_str("type")? ?? "" } catch { _ => "" }
+            while json_next_elem(mut it) is .Some(item) {
+                let item_type = json_str(item, "type", "")
                 if item_type == "reasoning" || item_type == "item_reference" {
                     continue
                 }
@@ -261,8 +314,8 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
                         history.push(HistoryEntry { role: "user", content: latest_user_text })
                         latest_user_text = ""
                     }
-                    let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
-                    let out_text: str = match try { item.opt_field("output")? } catch { _ => .None } {
+                    let cid = json_str(item, "call_id", "")
+                    let out_text: str = match json_opt_field(item, "output") {
                         .Some(oc) => parse_output_field(oc),
                         .None => "",
                     }
@@ -275,8 +328,8 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
                         history.push(HistoryEntry { role: "user", content: latest_user_text })
                         latest_user_text = ""
                     }
-                    let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
-                    let out_text: str = match try { item.opt_field("output")? } catch { _ => .None } {
+                    let cid = json_str(item, "call_id", "")
+                    let out_text: str = match json_opt_field(item, "output") {
                         .Some(oc) => parse_output_field(oc),
                         .None => "",
                     }
@@ -289,34 +342,31 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
                         history.push(HistoryEntry { role: "user", content: latest_user_text })
                         latest_user_text = ""
                     }
-                    let name = try { item.opt_str("name")? ?? "" } catch { _ => "" }
-                    let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
-                    let args = try { item.opt_str("arguments")? ?? "{}" } catch { _ => "{}" }
+                    let name = json_str(item, "name", "")
+                    let cid = json_str(item, "call_id", "")
+                    let args = json_str(item, "arguments", "{}")
                     history.push(HistoryEntry { role: "assistant", content: "[Tool call ${name} (${cid})]: ${args}" })
                 } else if item_type == "custom_tool_call" {
                     if !latest_user_text.is_empty() {
                         history.push(HistoryEntry { role: "user", content: latest_user_text })
                         latest_user_text = ""
                     }
-                    let name = try { item.opt_str("name")? ?? "" } catch { _ => "" }
-                    let cid = try { item.opt_str("call_id")? ?? "" } catch { _ => "" }
-                    let inp_s = try { item.opt_str("input")? ?? "" } catch { _ => "" }
+                    let name = json_str(item, "name", "")
+                    let cid = json_str(item, "call_id", "")
+                    let inp_s = json_str(item, "input", "")
                     history.push(HistoryEntry { role: "assistant", content: "[Custom tool call ${name} (${cid})]: ${inp_s}" })
                 } else if item_type.is_empty() || item_type == "message" {
                     // Message item (or shorthand `{ role, content }`)
-                    let role = try { item.opt_str("role")? ?? "user" } catch { _ => "user" }
+                    let role = json_str(item, "role", "user")
                     let tbuf = std.bytes.Bytes.new()
-                    if try { item.opt_field("content")? } catch { _ => .None } is .Some(cc) {
+                    if json_opt_field(item, "content") is .Some(cc) {
                         parse_content_parts(cc, mut tbuf, mut images)
-                    } else if try { item.opt_str("text")? } catch { _ => .None } is .Some(tx) {
+                    } else if json_opt_str(item, "text") is .Some(tx) {
                         tbuf.push_str(tx)
                     }
-                    let content_str = try { tbuf.to_str()? } catch { _ => "" }
+                    let content_str = bytes_to_str_or(tbuf, "")
                     if role == "system" || role == "developer" {
-                        if !content_str.trim().is_empty() {
-                            if !instr_buf.is_empty() { instr_buf.push_str("\n\n") }
-                            instr_buf.push_str(content_str)
-                        }
+                        append_instruction(mut instr_buf, content_str)
                     } else if role == "assistant" {
                         if !latest_user_text.is_empty() {
                             history.push(HistoryEntry { role: "user", content: latest_user_text })
@@ -336,7 +386,7 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
         }
     }
 
-    let instructions = try { instr_buf.to_str()? } catch { _ => "" }
+    let instructions = bytes_to_str_or(instr_buf, "")
     ResponsesRequest {
         model,
         stream,
@@ -345,6 +395,10 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
         prompt_cache_key,
         store,
         reasoning_effort,
+        tool_choice,
+        parallel_tool_calls,
+        max_output_tokens,
+        temperature,
         tools,
         history,
         latest_user_text,
@@ -484,10 +538,10 @@ pub fn ResponseStreamBuilder.build_response_object_json(
     out.push_str(r#","output":["#)
     for i in 0..b.completed_items.len() {
         if i > 0u64 { out.push_byte(',') }
-        push_completed_item_json(mut out, b.completed_items[i].clone())
+        push_completed_item_json(mut out, b.completed_items[i])
     }
     out.push_str(r#"],"usage":"#)
-    push_usage_json(mut out, b.usage.clone())
+    push_usage_json(mut out, b.usage)
     match error_opt {
         .Some(err) => {
             out.push_str(r#","error":{"code":"#)
@@ -499,7 +553,7 @@ pub fn ResponseStreamBuilder.build_response_object_json(
         .None => out.push_str(r#","error":null"#),
     }
     out.push_byte('}')
-    try { out.to_str()? } catch { _ => "{}" }
+    bytes_to_str_or(out, "{}")
 }
 
 pub fn ResponseStreamBuilder.start_events(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
@@ -538,7 +592,7 @@ pub fn ResponseStreamBuilder.push_thinking_delta(mut b: ResponseStreamBuilder, d
         jb1.push_str(r#","type":"reasoning","status":"in_progress","summary":[]}}"#)
         out.push(ResponsesEvent {
             event_type: "response.output_item.added",
-            json: try { jb1.to_str()? } catch { _ => "{}" },
+            json: bytes_to_str_or(jb1, "{}"),
         })
         let s2 = b.next_seq()
         let jb2 = std.bytes.Bytes.new()
@@ -551,7 +605,7 @@ pub fn ResponseStreamBuilder.push_thinking_delta(mut b: ResponseStreamBuilder, d
         jb2.push_str(r#","summary_index":0,"part":{"type":"summary_text","text":""}}"#)
         out.push(ResponsesEvent {
             event_type: "response.reasoning_summary_part.added",
-            json: try { jb2.to_str()? } catch { _ => "{}" },
+            json: bytes_to_str_or(jb2, "{}"),
         })
     }
     b.reasoning_buf.push_str(delta)
@@ -568,7 +622,7 @@ pub fn ResponseStreamBuilder.push_thinking_delta(mut b: ResponseStreamBuilder, d
     jb3.push_byte('}')
     out.push(ResponsesEvent {
         event_type: "response.reasoning_summary_text.delta",
-        json: try { jb3.to_str()? } catch { _ => "{}" },
+        json: bytes_to_str_or(jb3, "{}"),
     })
     out
 }
@@ -576,7 +630,7 @@ pub fn ResponseStreamBuilder.push_thinking_delta(mut b: ResponseStreamBuilder, d
 pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
     if !b.reasoning_open { return [] }
     b.reasoning_open = false
-    let full = try { b.reasoning_buf.to_str()? } catch { _ => "" }
+    let full = bytes_to_str_or(b.reasoning_buf, "")
     b.reasoning_buf.clear()
     let item = CompletedOutputItem.Reasoning { id: b.reasoning_item_id.clone(), summary: full.clone() }
     b.completed_items.push(item.clone())
@@ -593,7 +647,7 @@ pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Ve
     j1.push_str(r#","summary_index":0,"text":"#)
     std.json.push_str(mut j1, full)
     j1.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.reasoning_summary_text.done", json: try { j1.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.reasoning_summary_text.done", json: bytes_to_str_or(j1, "{}") })
 
     let s2 = b.next_seq()
     let j2 = std.bytes.Bytes.new()
@@ -606,7 +660,7 @@ pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Ve
     j2.push_str(r#","summary_index":0,"part":{"type":"summary_text","text":"#)
     std.json.push_str(mut j2, full)
     j2.push_str(r#"}}"#)
-    out.push(ResponsesEvent { event_type: "response.reasoning_summary_part.done", json: try { j2.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.reasoning_summary_part.done", json: bytes_to_str_or(j2, "{}") })
 
     let s3 = b.next_seq()
     let j3 = std.bytes.Bytes.new()
@@ -617,7 +671,7 @@ pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Ve
     j3.push_str(r#","item":"#)
     push_completed_item_json(mut j3, item)
     j3.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.output_item.done", json: try { j3.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.output_item.done", json: bytes_to_str_or(j3, "{}") })
     out
 }
 
@@ -640,7 +694,7 @@ pub fn ResponseStreamBuilder.push_text_delta(mut b: ResponseStreamBuilder, delta
         j1.push_str(r#","item":{"id":"#)
         std.json.push_str(mut j1, b.message_item_id)
         j1.push_str(r#","type":"message","status":"in_progress","role":"assistant","content":[]}}"#)
-        out.push(ResponsesEvent { event_type: "response.output_item.added", json: try { j1.to_str()? } catch { _ => "{}" } })
+        out.push(ResponsesEvent { event_type: "response.output_item.added", json: bytes_to_str_or(j1, "{}") })
 
         let s2 = b.next_seq()
         let j2 = std.bytes.Bytes.new()
@@ -651,7 +705,7 @@ pub fn ResponseStreamBuilder.push_text_delta(mut b: ResponseStreamBuilder, delta
         j2.push_str(r#","output_index":"#)
         j2.push_u64(b.message_output_index)
         j2.push_str(r#","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}"#)
-        out.push(ResponsesEvent { event_type: "response.content_part.added", json: try { j2.to_str()? } catch { _ => "{}" } })
+        out.push(ResponsesEvent { event_type: "response.content_part.added", json: bytes_to_str_or(j2, "{}") })
     }
     b.message_buf.push_str(delta)
     let s3 = b.next_seq()
@@ -665,14 +719,14 @@ pub fn ResponseStreamBuilder.push_text_delta(mut b: ResponseStreamBuilder, delta
     j3.push_str(r#","content_index":0,"delta":"#)
     std.json.push_str(mut j3, delta)
     j3.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.output_text.delta", json: try { j3.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.output_text.delta", json: bytes_to_str_or(j3, "{}") })
     out
 }
 
 pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
     if !b.message_open { return [] }
     b.message_open = false
-    let full = try { b.message_buf.to_str()? } catch { _ => "" }
+    let full = bytes_to_str_or(b.message_buf, "")
     b.message_buf.clear()
     let item = CompletedOutputItem.Message { id: b.message_item_id.clone(), text: full.clone() }
     b.completed_items.push(item.clone())
@@ -689,7 +743,7 @@ pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<
     j1.push_str(r#","content_index":0,"text":"#)
     std.json.push_str(mut j1, full)
     j1.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.output_text.done", json: try { j1.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.output_text.done", json: bytes_to_str_or(j1, "{}") })
 
     let s2 = b.next_seq()
     let j2 = std.bytes.Bytes.new()
@@ -702,7 +756,7 @@ pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<
     j2.push_str(r#","content_index":0,"part":{"type":"output_text","text":"#)
     std.json.push_str(mut j2, full)
     j2.push_str(r#","annotations":[]}}"#)
-    out.push(ResponsesEvent { event_type: "response.content_part.done", json: try { j2.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.content_part.done", json: bytes_to_str_or(j2, "{}") })
 
     let s3 = b.next_seq()
     let j3 = std.bytes.Bytes.new()
@@ -713,7 +767,7 @@ pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<
     j3.push_str(r#","item":"#)
     push_completed_item_json(mut j3, item)
     j3.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.output_item.done", json: try { j3.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.output_item.done", json: bytes_to_str_or(j3, "{}") })
     out
 }
 
@@ -734,10 +788,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
 
     if is_custom {
         // Extract raw `input` string if wrapped as `{"input":"..."}` by Cursor.
-        let raw_input: str = match try { std.json.Cursor.new(args_json).opt_str("input")? } catch { _ => .None } {
-            .Some(s) => s,
-            .None => args_json.clone(),
-        }
+        let raw_input: str = json_opt_str(std.json.Cursor.new(args_json), "input") ?? args_json.clone()
         let item = CompletedOutputItem.CustomToolCall {
             id: item_id.clone(),
             call_id: call_id.clone(),
@@ -759,7 +810,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
         j1.push_str(r#","name":"#)
         std.json.push_str(mut j1, name)
         j1.push_str(r#","input":""}}"#)
-        out.push(ResponsesEvent { event_type: "response.output_item.added", json: try { j1.to_str()? } catch { _ => "{}" } })
+        out.push(ResponsesEvent { event_type: "response.output_item.added", json: bytes_to_str_or(j1, "{}") })
 
         let s2 = b.next_seq()
         let j2 = std.bytes.Bytes.new()
@@ -772,7 +823,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
         j2.push_str(r#","delta":"#)
         std.json.push_str(mut j2, raw_input)
         j2.push_byte('}')
-        out.push(ResponsesEvent { event_type: "response.custom_tool_call_input.delta", json: try { j2.to_str()? } catch { _ => "{}" } })
+        out.push(ResponsesEvent { event_type: "response.custom_tool_call_input.delta", json: bytes_to_str_or(j2, "{}") })
 
         let s3 = b.next_seq()
         let j3 = std.bytes.Bytes.new()
@@ -785,7 +836,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
         j3.push_str(r#","input":"#)
         std.json.push_str(mut j3, raw_input)
         j3.push_byte('}')
-        out.push(ResponsesEvent { event_type: "response.custom_tool_call_input.done", json: try { j3.to_str()? } catch { _ => "{}" } })
+        out.push(ResponsesEvent { event_type: "response.custom_tool_call_input.done", json: bytes_to_str_or(j3, "{}") })
 
         let s4 = b.next_seq()
         let j4 = std.bytes.Bytes.new()
@@ -796,7 +847,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
         j4.push_str(r#","item":"#)
         push_completed_item_json(mut j4, item)
         j4.push_byte('}')
-        out.push(ResponsesEvent { event_type: "response.output_item.done", json: try { j4.to_str()? } catch { _ => "{}" } })
+        out.push(ResponsesEvent { event_type: "response.output_item.done", json: bytes_to_str_or(j4, "{}") })
         return out
     }
 
@@ -821,7 +872,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
     j1.push_str(r#","name":"#)
     std.json.push_str(mut j1, name)
     j1.push_str(r#","arguments":""}}"#)
-    out.push(ResponsesEvent { event_type: "response.output_item.added", json: try { j1.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.output_item.added", json: bytes_to_str_or(j1, "{}") })
 
     let s2 = b.next_seq()
     let j2 = std.bytes.Bytes.new()
@@ -834,7 +885,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
     j2.push_str(r#","delta":"#)
     std.json.push_str(mut j2, args_json)
     j2.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.function_call_arguments.delta", json: try { j2.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.function_call_arguments.delta", json: bytes_to_str_or(j2, "{}") })
 
     let s3 = b.next_seq()
     let j3 = std.bytes.Bytes.new()
@@ -849,7 +900,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
     j3.push_str(r#","arguments":"#)
     std.json.push_str(mut j3, args_json)
     j3.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.function_call_arguments.done", json: try { j3.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.function_call_arguments.done", json: bytes_to_str_or(j3, "{}") })
 
     let s4 = b.next_seq()
     let j4 = std.bytes.Bytes.new()
@@ -860,7 +911,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
     j4.push_str(r#","item":"#)
     push_completed_item_json(mut j4, item)
     j4.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.output_item.done", json: try { j4.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "response.output_item.done", json: bytes_to_str_or(j4, "{}") })
     out
 }
 
@@ -868,7 +919,7 @@ pub fn ResponseStreamBuilder.finish_completed(mut b: ResponseStreamBuilder, usag
     let out = b.close_reasoning()
     let msg_ev = b.close_message()
     for i in 0..msg_ev.len() { out.push(msg_ev[i].clone()) }
-    b.usage = usage.clone()
+    b.usage = usage
     let resp_json = b.build_response_object_json("completed", .None)
     let seq = b.next_seq()
     out.push(ResponsesEvent {
@@ -892,7 +943,7 @@ pub fn ResponseStreamBuilder.finish_failed(mut b: ResponseStreamBuilder, err: Ht
     ebuf.push_str(r#","message":"#)
     std.json.push_str(mut ebuf, err.message)
     ebuf.push_str(r#","param":null}"#)
-    out.push(ResponsesEvent { event_type: "error", json: try { ebuf.to_str()? } catch { _ => "{}" } })
+    out.push(ResponsesEvent { event_type: "error", json: bytes_to_str_or(ebuf, "{}") })
     let s2 = b.next_seq()
     out.push(ResponsesEvent {
         event_type: "response.failed",
@@ -905,7 +956,7 @@ pub fn ResponseStreamBuilder.finish_failed(mut b: ResponseStreamBuilder, err: Ht
 pub fn format_sse_event(ev: ResponsesEvent) -> str {
     let out = std.bytes.Bytes.new()
     http.sse_event(mut out, ev.event_type, "", ev.json)
-    try { out.to_str()? } catch { _ => "" }
+    bytes_to_str_or(out, "")
 }
 
 test "parse responses request with tools, images, function_call_output, reasoning" {
@@ -949,6 +1000,43 @@ test "parse responses request with tools, images, function_call_output, reasonin
     assert req.images[0].mime_type == "image/png"
 }
 
+test "parse responses request honors tool_choice none, required, named function, parallel_tool_calls, and text.format" {
+    let raw_none = r#"{
+      "model": "gemini-4-neon",
+      "tool_choice": "none",
+      "max_output_tokens": 512,
+      "temperature": 0.2,
+      "text": { "format": { "type": "json_object" } },
+      "tools": [
+        { "type": "function", "name": "bash", "description": "run shell" }
+      ],
+      "input": "Return JSON only"
+    }"#
+    let r1 = parse_responses_request(raw_none)?
+    assert r1.tool_choice == "none"
+    assert r1.tools.is_empty()
+    assert r1.max_output_tokens == .Some(512u64)
+    assert r1.instructions.contains("valid JSON object")
+
+    let raw_fn = r#"{
+      "model": "gemini-4-neon",
+      "tool_choice": { "type": "function", "name": "read" },
+      "parallel_tool_calls": false,
+      "text": { "format": { "type": "json_schema", "name": "answer", "schema": { "type": "object" } } },
+      "tools": [
+        { "type": "function", "name": "read", "description": "read file" }
+      ],
+      "input": "Read foo"
+    }"#
+    let r2 = parse_responses_request(raw_fn)?
+    assert r2.tool_choice == "function:read"
+    assert !r2.parallel_tool_calls
+    assert r2.tools.len() == 1u64
+    assert r2.instructions.contains("invoke the tool 'read'")
+    assert r2.instructions.contains("at most one tool per step")
+    assert r2.instructions.contains("schema 'answer'")
+}
+
 test "parse stateless full-history tool continuation flushes user prompt chronologically and ignores reasoning" {
     let raw = r#"{
       "model": "gemini-4-neon-1m",
@@ -989,7 +1077,7 @@ test "stream builder produces ordered responses SSE events with usage" {
     assert fc_evs[fc_evs.len() - 1u64].event_type == "response.output_item.done"
     let done_evs = b.finish_completed(TurnUsage { input_tokens: 100u64, output_tokens: 20u64, cache_read: 50u64, cache_write: 0u64, reasoning_tokens: 8u64 })
     assert done_evs[done_evs.len() - 1u64].event_type == "response.completed"
-    let sse = format_sse_event(done_evs[done_evs.len() - 1u64].clone())
+    let sse = format_sse_event(done_evs[done_evs.len() - 1u64])
     assert sse.contains("event: response.completed")
     assert sse.contains("\"input_tokens\":100")
     assert sse.contains("\"cached_tokens\":50")

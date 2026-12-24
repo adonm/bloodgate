@@ -1,0 +1,776 @@
+namespace bloodgate
+
+// Live ACP Run worker, stdout JSON-RPC line processor, and ACP Responses API entrypoint.
+// Protocol codecs live in `acp_proto.blood`, loopback MCP bridge in `acp_mcp.blood`,
+// and warm child pooling / lazy catalog discovery in `acp_pool.blood`.
+
+pub linear struct SpawnAcpRunRequest {
+    pub backend: BackendKind,
+    pub req: ResponsesRequest,
+    pub response_id: str,
+    pub conversation_id: str,
+    pub cursor_token: Option<str>,
+    pub cmd_rx: std.sync.Channel<RunCommand>,
+    pub ev_tx: std.sync.Sink<RunStepEvent>,
+}
+
+pub fn SpawnAcpRunRequest.drop_unused(move r: SpawnAcpRunRequest) {
+    let SpawnAcpRunRequest { backend: _, req: _, response_id: _, conversation_id: _, cursor_token: _, cmd_rx, ev_tx } = move r
+    std.sync.Channel.close(cmd_rx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Sink.close(ev_tx)
+    std.sync.Sink.release(move ev_tx)
+}
+
+priv fn send_acp_permission_reply(mut acp: AcpChild, req_id_raw: str, option_id: str) {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_str(req_id_raw)
+    out.push_str(r#","result":{"outcome":{"outcome":"selected","optionId":"#)
+    std.json.push_str(mut out, option_id)
+    out.push_str(r#"}}}"#)
+    let _ = acp.send_line(bytes_to_str_or(out, "{}"))
+}
+
+priv fn abort_all_pending_invocations(move pending: Vec<McpToolInvocation>, reason: str) {
+    Vec.drain_with(move pending) { move inv => McpToolInvocation.abort_and_release(move inv, reason) }
+}
+
+priv fn resolve_wire_model_from_meta(
+    backend: BackendKind,
+    requested: str,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) -> str {
+    let slug = backend.slug()
+    let mapped: Option<str> = std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        if st.catalogs.lookup(slug) is .Some(cat) {
+            cat.wire_model_map.lookup(requested)
+        } else {
+            .None
+        }
+    }
+    mapped ?? requested.clone()
+}
+
+@derive(Copy)
+priv struct AcpPromptCounters {
+    pub last_used: u64 = 0u64,
+    pub last_in: u64 = 0u64,
+    pub last_out: u64 = 0u64,
+    pub last_cached: u64 = 0u64,
+    pub last_thought: u64 = 0u64,
+    pub last_activity_ms: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum AcpLineAction {
+    Continue,
+    TurnDone,
+    Failed,
+}
+
+/// Process a single JSON-RPC line emitted by an ACP child during `session/prompt`.
+/// Used across streaming, tool-coalescing, and held-tool-wait loops so no line is ever dropped.
+priv fn process_acp_stdout_line(
+    backend: BackendKind,
+    mut acp: AcpChild,
+    prompt_id: u64,
+    line: str,
+    ev_tx: view std.sync.Sink<RunStepEvent>,
+    mut counters: AcpPromptCounters,
+) -> AcpLineAction needs { std.sys.Clock } {
+    if line.is_empty() || !line.starts_with("{") { return .Continue }
+    counters.last_activity_ms = acp_monotonic_ms()
+    let cur = std.json.Cursor.new(line)
+
+    if json_opt_u64(cur, "id") is .Some(rid) {
+        if rid == prompt_id {
+            if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
+                let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, emsg)))
+                return .Failed
+            }
+            if json_opt_field(cur, "result") is .Some(rc) {
+                if json_opt_field(rc, "usage") is .Some(uc) {
+                    counters.last_in = json_opt_u64(uc, "inputTokens") ?? counters.last_in
+                    counters.last_out = json_opt_u64(uc, "outputTokens") ?? counters.last_out
+                    counters.last_cached = json_opt_u64(uc, "cachedReadTokens") ?? counters.last_cached
+                    counters.last_thought = json_opt_u64(uc, "thoughtTokens") ?? counters.last_thought
+                }
+            }
+            let final_usage = normalize_acp_usage(
+                counters.last_used,
+                counters.last_in,
+                counters.last_out,
+                counters.last_cached,
+                counters.last_thought,
+            )
+            let _ = ev_tx.try_send(.TurnDone { usage: final_usage, checkpoint: [] })
+            return .TurnDone
+        }
+    }
+
+    let method = json_str(cur, "method", "")
+    if method == "session/request_permission" {
+        if json_get_field(cur, "id") is .Some(ic) {
+            let id_raw = json_raw_str(ic, "")
+            let params_str = match json_opt_field(cur, "params") {
+                .Some(pc) => json_raw_str(pc, "{}"),
+                .None => "{}",
+            }
+            let appr = should_approve_acp_permission(params_str)
+            send_acp_permission_reply(mut acp, id_raw, pick_permission_option_id(params_str, appr))
+        }
+        return .Continue
+    }
+
+    if method == "session/update" {
+        let .Some(pcur) = json_opt_field(cur, "params") else { return .Continue }
+        let .Some(ucur) = json_opt_field(pcur, "update") else { return .Continue }
+        let kind = json_str(ucur, "sessionUpdate", "")
+
+        if kind == "agent_message_chunk" {
+            if json_opt_field(ucur, "content") is .Some(ccur) {
+                let txt = json_str(ccur, "text", "")
+                if !txt.is_empty() {
+                    let _ = ev_tx.try_send(.TextDelta { text: txt })
+                }
+            }
+        } else if kind == "agent_thought_chunk" {
+            if json_opt_field(ucur, "content") is .Some(ccur) {
+                let txt = json_str(ccur, "text", "")
+                if !txt.is_empty() {
+                    let _ = ev_tx.try_send(.ThinkingDelta { text: txt })
+                }
+            }
+        } else if kind == "usage_update" {
+            if json_opt_u64(ucur, "used") is .Some(u) {
+                if u > 0u64 { counters.last_used = u }
+            }
+            if json_opt_field(ucur, "_meta") is .Some(mc) {
+                if json_opt_field(mc, "antigravity") is .Some(agc) {
+                    if json_opt_field(agc, "turnUsage") is .Some(tuc) {
+                        counters.last_in = json_opt_u64(tuc, "inputTokens") ?? counters.last_in
+                        counters.last_out = json_opt_u64(tuc, "outputTokens") ?? counters.last_out
+                        counters.last_cached = json_opt_u64(tuc, "cachedReadTokens") ?? counters.last_cached
+                        counters.last_thought = json_opt_u64(tuc, "thoughtTokens") ?? counters.last_thought
+                    }
+                }
+            }
+        }
+    }
+    .Continue
+}
+
+priv fn apply_acp_session_config(
+    backend: BackendKind,
+    mut acp: AcpChild,
+    session_id: str,
+    req: ResponsesRequest,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) needs { std.sys.Clock } {
+    let req_model_trimmed = req.model.trim().clone()
+    match backend {
+        .Antigravity => {
+            let (base_model, suffix_eff) = split_trailing_effort_suffix(req_model_trimmed)
+            let target_eff: Option<str> = match req.reasoning_effort {
+                .Some(e) => if !e.trim().is_empty() { .Some(normalize_acp_thought_level(e)) } else { suffix_eff },
+                .None => suffix_eff,
+            }
+            if !base_model.is_empty() && acp.model != base_model {
+                let mid = acp.next_id
+                acp.next_id += 1u64
+                if acp.send_line(encode_acp_set_config_json(mid, session_id, "model", base_model)) {
+                    if acp_wait_for_response(mut acp, mid, 10_000u64) is .Ok(_) {
+                        acp.model = base_model.clone()
+                    }
+                }
+            }
+            if target_eff is .Some(eff) {
+                if acp.thought_level != eff {
+                    let tid = acp.next_id
+                    acp.next_id += 1u64
+                    if acp.send_line(encode_acp_set_config_json(tid, session_id, "thought_level", eff)) {
+                        if acp_wait_for_response(mut acp, tid, 10_000u64) is .Ok(_) {
+                            acp.thought_level = eff.clone()
+                        }
+                    }
+                }
+            }
+        },
+        .CursorAcp => {
+            let base_wire = resolve_wire_model_from_meta(.CursorAcp, req_model_trimmed, acp_meta)
+            let desired_wire: str = match req.reasoning_effort {
+                .Some(e) => if !e.trim().is_empty() {
+                    rewrite_cursor_acp_effort(base_wire, normalize_acp_thought_level(e))
+                } else { base_wire.clone() },
+                .None => base_wire.clone(),
+            }
+            if !desired_wire.is_empty() && acp.model != desired_wire {
+                let mid = acp.next_id
+                acp.next_id += 1u64
+                let ok1 = if acp.send_line(encode_acp_set_config_json(mid, session_id, "model", desired_wire)) {
+                    acp_wait_for_response(mut acp, mid, 10_000u64).is_ok()
+                } else { false }
+                if ok1 {
+                    acp.model = desired_wire.clone()
+                } else if desired_wire != base_wire {
+                    let mid2 = acp.next_id
+                    acp.next_id += 1u64
+                    if acp.send_line(encode_acp_set_config_json(mid2, session_id, "model", base_wire)) {
+                        if acp_wait_for_response(mut acp, mid2, 10_000u64) is .Ok(_) {
+                            acp.model = base_wire.clone()
+                        }
+                    }
+                }
+            }
+        },
+        .Grok => {
+            let lower_m = std.text.ascii_lower_str(req_model_trimmed)
+            let want_fast = lower_m.ends_with("-fast") && req_model_trimmed.len() > 5u64
+            let no_fast = if want_fast {
+                req_model_trimmed[0u64..(req_model_trimmed.len() - 5u64)].clone()
+            } else {
+                req_model_trimmed.clone()
+            }
+            let (base_model, suffix_eff) = split_trailing_effort_suffix(no_fast)
+            let wire_model = resolve_wire_model_from_meta(.Grok, base_model, acp_meta)
+            let target_eff: Option<str> = match req.reasoning_effort {
+                .Some(e) => if !e.trim().is_empty() { .Some(normalize_acp_thought_level(e)) } else { suffix_eff },
+                .None => suffix_eff,
+            }
+            if !wire_model.is_empty() && acp.model != wire_model {
+                let mid = acp.next_id
+                acp.next_id += 1u64
+                if acp.send_line(encode_acp_set_config_json(mid, session_id, "model", wire_model)) {
+                    if acp_wait_for_response(mut acp, mid, 10_000u64) is .Ok(_) {
+                        acp.model = wire_model.clone()
+                    }
+                }
+            }
+            if target_eff is .Some(eff) {
+                if acp.thought_level != eff {
+                    let tid = acp.next_id
+                    acp.next_id += 1u64
+                    if acp.send_line(encode_acp_set_config_json(tid, session_id, "reasoning_effort", eff)) {
+                        if acp_wait_for_response(mut acp, tid, 10_000u64) is .Ok(_) {
+                            acp.thought_level = eff.clone()
+                        }
+                    }
+                }
+            }
+            if acp.fast_mode != want_fast {
+                let fid = acp.next_id
+                acp.next_id += 1u64
+                let fval = if want_fast { "true" } else { "false" }
+                if acp.send_line(encode_acp_set_config_json(fid, session_id, "fast", fval)) {
+                    if acp_wait_for_response(mut acp, fid, 10_000u64) is .Ok(_) {
+                        acp.fast_mode = want_fast
+                    }
+                }
+            }
+        },
+        .Cursor => (),
+    }
+}
+
+/// Run a single live ACP turn (for Antigravity, Cursor ACP, or Grok Build) including suspended MCP tool pauses.
+pub fn run_live_acp_worker(
+    move spawn: SpawnAcpRunRequest,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let SpawnAcpRunRequest { backend, req, response_id: _, conversation_id: _, cursor_token, cmd_rx, ev_tx } = move spawn
+    let cfg = std.sync.Shared.with_mutex(state_shared) { mut st => st.config.clone() }
+    let (bind_host, actual_port) = std.sync.Shared.with_mutex(acp_meta) { mut m =>
+        (m.bind_host.clone(), m.actual_port)
+    }
+    let loopback_host = if bind_host == "0.0.0.0" || bind_host.is_empty() { "127.0.0.1" } else { bind_host }
+
+    let .Some(cli_bin) = resolve_acp_bin(backend, cfg) else {
+        let _ = ev_tx.try_send(.Failed(HttpErrorResponse {
+            status: 503u16,
+            should_retry: false,
+            error_type: "server_error",
+            error_code: "${backend.slug()}_not_installed",
+            message: "${backend.display_name()} CLI not found on PATH or ~/.local/bin",
+        }))
+        std.sync.Channel.close(cmd_rx)
+        std.sync.Channel.release(move cmd_rx)
+        std.sync.Sink.close(ev_tx)
+        std.sync.Sink.release(move ev_tx)
+        return
+    }
+
+    let cwd = if req.workspace_dir.trim().is_empty() { "/tmp" } else { req.workspace_dir.trim().clone() }
+    let checked_out = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
+        pool.checkout(backend, req.prompt_cache_key, cwd, acp_monotonic_ms(), cfg.acp_idle_ttl_ms)
+    }
+    let acp_res: Result<AcpChild, str> = match move checked_out {
+        .Some(c) => .Ok(move c),
+        .None => AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token),
+    }
+    let acp = match move acp_res {
+        .Ok(c) => move c,
+        .Err(err_msg) => {
+            let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
+            std.sync.Channel.close(cmd_rx)
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Sink.close(ev_tx)
+            std.sync.Sink.release(move ev_tx)
+            return
+        },
+    }
+
+    let can_reuse_session: bool = match acp.session_id {
+        .Some(_) => match (acp.cache_key, req.prompt_cache_key) {
+            (.Some(a), .Some(b)) => !a.is_empty() && a == b && acp.cwd == cwd,
+            _ => false,
+        },
+        .None => false,
+    }
+
+    let invoke_ch = std.sync.Channel.unbounded<McpToolInvocation>()
+    let invoke_tx = invoke_ch.sink()
+    let bridge_id: str = if can_reuse_session {
+        match acp.bridge_id {
+            .Some(bid) => bid.clone(),
+            .None => new_uuid_v4(),
+        }
+    } else {
+        new_uuid_v4()
+    }
+    let has_tools = !req.tools.is_empty()
+    let mcp_url_opt: Option<str> = if has_tools {
+        std.sync.Shared.with_mutex(acp_mcp) { mut reg =>
+            reg.register(bridge_id, req.tools, move invoke_tx)
+        }
+        .Some("http://${loopback_host}:${actual_port}/_internal/mcp/${bridge_id}")
+    } else {
+        std.sync.Sink.close(invoke_tx)
+        std.sync.Sink.release(move invoke_tx)
+        .None
+    }
+
+    let session_id: str = ""
+    let is_fresh_session: bool = !can_reuse_session
+    if can_reuse_session {
+        session_id = match acp.session_id {
+            .Some(s) => s.clone(),
+            .None => "",
+        }
+    } else {
+        let new_id = acp.next_id
+        acp.next_id += 1u64
+        let new_json = encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
+        if !acp.send_line(new_json) {
+            let err_msg = acp.with_stderr_context("Failed to send ACP session/new")
+            if has_tools {
+                std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+            }
+            AcpChild.abort(move acp)
+            let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
+            std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "session/new failed") }
+            std.sync.Channel.close(cmd_rx)
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Sink.close(ev_tx)
+            std.sync.Sink.release(move ev_tx)
+            return
+        }
+        match acp_wait_for_response(mut acp, new_id, 25_000u64) {
+            .Ok(res_json) => {
+                // Opportunistically populate model catalog + wire map if not cached yet.
+                let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
+                if !parsed_models.is_empty() {
+                    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+                        if st.catalogs.lookup(backend.slug()).is_none() {
+                            st.catalogs.insert(backend.slug(), AcpBackendCatalog {
+                                models: parsed_models,
+                                wire_model_map: wire_map,
+                                fetched_at_ms: wall_epoch_ms(),
+                            })
+                        }
+                    }
+                }
+                session_id = json_str(std.json.Cursor.new(res_json), "sessionId", "")
+                if session_id.is_empty() {
+                    if has_tools {
+                        std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+                    }
+                    AcpChild.abort(move acp)
+                    let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, "ACP session/new returned empty sessionId")))
+                    std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "empty sessionId") }
+                    std.sync.Channel.close(cmd_rx)
+                    std.sync.Channel.release(move cmd_rx)
+                    std.sync.Sink.close(ev_tx)
+                    std.sync.Sink.release(move ev_tx)
+                    return
+                }
+                acp.session_id = .Some(session_id.clone())
+                acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
+                acp.cache_key = req.prompt_cache_key.clone()
+                acp.cwd = cwd.clone()
+                acp.model = ""
+                acp.thought_level = ""
+                acp.fast_mode = false
+            },
+            .Err(err_msg) => {
+                if has_tools {
+                    std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+                }
+                AcpChild.abort(move acp)
+                let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
+                std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, err_msg) }
+                std.sync.Channel.close(cmd_rx)
+                std.sync.Channel.release(move cmd_rx)
+                std.sync.Sink.close(ev_tx)
+                std.sync.Sink.release(move ev_tx)
+                return
+            },
+        }
+    }
+
+    apply_acp_session_config(backend, mut acp, session_id, req, acp_meta)
+
+    // Send `session/prompt` with budgeted history so `latest_user_text` is never truncated.
+    let prompt_id = acp.next_id
+    acp.next_id += 1u64
+    let prompt_text = build_acp_prompt_text(backend, req, is_fresh_session)
+    let prompt_json = encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images)
+    if !acp.send_line(prompt_json) {
+        let err_msg = acp.with_stderr_context("Failed to send ACP session/prompt")
+        if has_tools {
+            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+        }
+        AcpChild.abort(move acp)
+        let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
+        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "prompt write failed") }
+        std.sync.Channel.close(cmd_rx)
+        std.sync.Channel.release(move cmd_rx)
+        std.sync.Sink.close(ev_tx)
+        std.sync.Sink.release(move ev_tx)
+        return
+    }
+
+    let counters = AcpPromptCounters { last_activity_ms: acp_monotonic_ms() }
+    let clean_finish: bool = false
+
+    loop {
+        // 1. Check if the ACP child invoked any client tool via our loopback HTTP MCP endpoint.
+        if has_tools {
+            if invoke_ch.try_recv() is .Ok(first_inv) {
+                counters.last_activity_ms = acp_monotonic_ms()
+                let batch: Vec<McpToolInvocation> = Vec.new_linear()
+                Vec.push_linear(mut batch, move first_inv)
+                let coal_end = acp_monotonic_ms() + 40u64
+                let coal_ended_turn: bool = false
+                while acp_monotonic_ms() < coal_end {
+                    match invoke_ch.try_recv() {
+                        .Ok(extra) => Vec.push_linear(mut batch, move extra),
+                        .Err(_) => {
+                            // Process any stdout line received while coalescing instead of discarding it.
+                            match acp.read_line(10u64) {
+                                .Line(cline) => {
+                                    match process_acp_stdout_line(backend, mut acp, prompt_id, cline, ev_tx, mut counters) {
+                                        .Continue => (),
+                                        .TurnDone => {
+                                            clean_finish = true
+                                            coal_ended_turn = true
+                                            break
+                                        },
+                                        .Failed => {
+                                            coal_ended_turn = true
+                                            break
+                                        },
+                                    }
+                                },
+                                _ => break,
+                            }
+                        },
+                    }
+                }
+                if coal_ended_turn {
+                    abort_all_pending_invocations(move batch, "prompt finished before tool pause")
+                    break
+                }
+
+                let pending_calls: Vec<PendingToolCall> = []
+                for bi in 0u64..batch.len() {
+                    let ptc = PendingToolCall {
+                        call_id: batch[bi].call_id.clone(),
+                        name: batch[bi].tool_name.clone(),
+                        args_json: batch[bi].args_json.clone(),
+                        is_custom: batch[bi].is_custom,
+                        exec_id: 0u32,
+                        exec_id_str: batch[bi].call_id.clone(),
+                        reply_kind: .Mcp,
+                    }
+                    let _ = ev_tx.try_send(.ToolCall(ptc.clone()))
+                    pending_calls.push(ptc)
+                }
+                let pause_usage = normalize_acp_usage(
+                    counters.last_used,
+                    counters.last_in,
+                    counters.last_out,
+                    counters.last_cached,
+                    counters.last_thought,
+                )
+                let _ = ev_tx.try_send(.StepPaused { pending: pending_calls, usage: pause_usage, checkpoint: [] })
+
+                // Park until Turn 2 delivers `RunCommand.Continue` or `Abort` with adaptive poll backoff.
+                let hold_start = acp_monotonic_ms()
+                let hold_ttl = cfg.held_run_ttl_ms
+                let resumed: bool = false
+                loop {
+                    match cmd_rx.try_recv() {
+                        .Ok(cmd) => {
+                            match cmd {
+                                .Abort { reason } => {
+                                    abort_all_pending_invocations(move batch, reason)
+                                    let _ = acp.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${session_id}\"}}")
+                                    resumed = false
+                                    break
+                                },
+                                .Continue { response_id: _, outputs } => {
+                                    Vec.drain_with(move batch) { move inv =>
+                                        let matched: Option<str> = for oi in 0..outputs.len() {
+                                            if outputs[oi].call_id == inv.call_id {
+                                                break .Some(outputs[oi].output.clone())
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                        match matched {
+                                            .Some(out_s) => McpToolInvocation.reply_and_release(move inv, out_s, false),
+                                            .None => McpToolInvocation.reply_and_release(move inv, "No output submitted for tool call", true),
+                                        }
+                                    }
+                                    resumed = true
+                                    counters.last_activity_ms = acp_monotonic_ms()
+                                    break
+                                },
+                            }
+                        },
+                        .Err(e) => {
+                            if e is .Closed {
+                                abort_all_pending_invocations(move batch, "client channel closed")
+                                resumed = false
+                                break
+                            }
+                            let now_hold = acp_monotonic_ms()
+                            if now_hold >= hold_start + hold_ttl {
+                                abort_all_pending_invocations(move batch, "held run TTL expired")
+                                resumed = false
+                                break
+                            }
+                            let held_for = now_hold - hold_start
+                            let wait_ms: u64 = if held_for < 500u64 { 20u64 } else if held_for < 5_000u64 { 80u64 } else { 200u64 }
+                            if acp.read_line(wait_ms) is .Line(hline) {
+                                match process_acp_stdout_line(backend, mut acp, prompt_id, hline, ev_tx, mut counters) {
+                                    .Continue => (),
+                                    .TurnDone => {
+                                        abort_all_pending_invocations(move batch, "prompt finished while held")
+                                        clean_finish = true
+                                        resumed = false
+                                        break
+                                    },
+                                    .Failed => {
+                                        abort_all_pending_invocations(move batch, "prompt failed while held")
+                                        resumed = false
+                                        break
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+                if !resumed { break }
+                continue
+            }
+        }
+
+        // 2. Check for abort while streaming.
+        if cmd_rx.try_recv() is .Ok(cmd) {
+            if cmd is .Abort { .. } {
+                let _ = acp.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${session_id}\"}}")
+                break
+            }
+        }
+
+        // 3. Poll next ACP JSON-RPC line from stdout.
+        match acp.read_line(50u64) {
+            .Timeout => {
+                if acp_monotonic_ms() >= counters.last_activity_ms + ACP_PROMPT_IDLE_TIMEOUT_MS {
+                    let msg = acp.with_stderr_context("${backend.display_name()} ACP stream timed out")
+                    let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
+                    break
+                }
+                continue
+            },
+            .Eof => {
+                let msg = acp.with_stderr_context("${backend.display_name()} ACP process exited during prompt")
+                let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
+                break
+            },
+            .Error(err) => {
+                let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err)))
+                break
+            },
+            .Line(line) => {
+                match process_acp_stdout_line(backend, mut acp, prompt_id, line, ev_tx, mut counters) {
+                    .Continue => (),
+                    .TurnDone => {
+                        clean_finish = true
+                        break
+                    },
+                    .Failed => break,
+                }
+            },
+        }
+    }
+
+    if has_tools {
+        std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+    }
+    std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "turn ended") }
+
+    if clean_finish {
+        std.sync.Shared.with_mutex(acp_idle) { mut pool =>
+            pool.checkin(move acp, acp_monotonic_ms())
+        }
+    } else {
+        AcpChild.abort(move acp)
+    }
+
+    std.sync.Channel.close(cmd_rx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Sink.close(ev_tx)
+    std.sync.Sink.release(move ev_tx)
+}
+
+pub fn acp_worker_loop(
+    spawn_rx: view std.sync.Channel<SpawnAcpRunRequest>,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    loop {
+        let req = try { spawn_rx.recv()? } catch { std.sync.ChannelClosed => break }
+        run_live_acp_worker(move req, state_shared, acp_meta, acp_idle, acp_mcp)
+    }
+}
+
+/// Execute one OpenAI Responses API turn against any ACP backend (`antigravity`, `cursor-acp`, `grok`),
+/// sharing the unified `drive_responses_stream` loop and `HeldRunPool` with Cursor.
+pub fn execute_acp_responses_turn(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    handles: view ProxyHandles,
+    on_event: |ResponsesEvent| -> bool,
+) -> Result<str, HttpErrorResponse>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let now_ms = wall_epoch_ms()
+    let created_s: u64 = now_ms / 1_000u64
+    let response_id = "resp_${new_uuid_v4()}"
+
+    let (ttl_ms, cfg) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        (st.config.held_run_ttl_ms, st.config.clone())
+    }
+    if !backend_is_enabled(backend, cfg) {
+        return .Err(HttpErrorResponse {
+            status: 503u16,
+            should_retry: false,
+            error_type: "server_error",
+            error_code: "${backend.slug()}_unavailable",
+            message: "${backend.display_name()} backend is disabled or its CLI is not installed",
+        })
+    }
+    let _ = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.reap_expired(now_ms, ttl_ms) }
+
+    let read_only = !req.store && req.tools.is_empty() && req.tool_outputs.is_empty()
+
+    // 1. Check if this turn continues a held live ACP Run (by `previous_response_id` or `call_id`).
+    let continued_entry: Option<HeldRunEntry> = if !read_only && req.latest_user_text.is_empty() && !req.tool_outputs.is_empty() {
+        if req.previous_response_id is .Some(prev_id) {
+            std.sync.Shared.with_mutex(handles.held) { mut pool => pool.checkout_by_response(prev_id) }
+        } else {
+            std.sync.Shared.with_mutex(handles.held) { mut pool => pool.checkout_matching_outputs(req.tool_outputs) }
+        }
+    } else {
+        .None
+    }
+
+    let active_entry: HeldRunEntry = match move continued_entry {
+        .Some(entry) => {
+            let _ = entry.cmd_tx.try_send(.Continue { response_id: response_id.clone(), outputs: req.tool_outputs.clone() })
+            move entry
+        },
+        .None => {
+            let cid = match req.prompt_cache_key {
+                .Some(k) => k.clone(),
+                .None => new_uuid_v4(),
+            }
+            let cursor_tok = best_effort_cursor_token(backend, handles.auth)
+            let cmd_ch = std.sync.Channel.unbounded<RunCommand>()
+            let c_tx = cmd_ch.sink()
+            let ev_ch = std.sync.Channel.unbounded<RunStepEvent>()
+            let e_tx = ev_ch.sink()
+            let spawn_req = SpawnAcpRunRequest {
+                backend,
+                req: req.clone(),
+                response_id: response_id.clone(),
+                conversation_id: cid.clone(),
+                cursor_token: cursor_tok,
+                cmd_rx: move cmd_ch,
+                ev_tx: move e_tx,
+            }
+            if handles.acp_spawn_tx.try_send(move spawn_req) is .Err(se) {
+                match move se {
+                    .Full { item } => SpawnAcpRunRequest.drop_unused(move item),
+                    .Closed { item } => SpawnAcpRunRequest.drop_unused(move item),
+                }
+                std.sync.Sink.release(move c_tx)
+                std.sync.Channel.close(ev_ch)
+                std.sync.Channel.release(move ev_ch)
+                return .Err(HttpErrorResponse {
+                    status: 503u16,
+                    should_retry: true,
+                    error_type: "server_error",
+                    error_code: "acp_worker_unavailable",
+                    message: "${backend.display_name()} ACP worker pool unavailable",
+                })
+            }
+            HeldRunEntry {
+                held_id: new_uuid_v4(),
+                response_id: response_id.clone(),
+                conversation_id: cid,
+                prompt_cache_key: req.prompt_cache_key.clone(),
+                pending_call_ids: [],
+                created_ms: now_ms,
+                last_active_ms: now_ms,
+                cmd_tx: move c_tx,
+                ev_rx: move ev_ch,
+            }
+        },
+    }
+
+    // 2. Drive the unified Responses API SSE/JSON stream, held-run parking, and ResponseRecord storage.
+    drive_responses_stream(
+        move active_entry,
+        req,
+        handles,
+        response_id,
+        created_s,
+        StreamDriverOptions {
+            read_only,
+            is_fresh_cursor_run: false,
+            persist_cursor_conv: false,
+            ttl_ms,
+            max_held: 0u64,
+        },
+        .None,
+        on_event,
+    )
+}
