@@ -52,13 +52,8 @@ priv fn resolve_wire_model_from_meta(
     mapped ?? requested.clone()
 }
 
-@derive(Copy)
 priv struct AcpPromptCounters {
-    pub last_used: u64 = 0u64,
-    pub last_in: u64 = 0u64,
-    pub last_out: u64 = 0u64,
-    pub last_cached: u64 = 0u64,
-    pub last_thought: u64 = 0u64,
+    pub usage: AcpUsageTracker = AcpUsageTracker {},
     pub last_activity_ms: u64 = 0u64,
 }
 
@@ -91,19 +86,10 @@ priv fn process_acp_stdout_line(
             }
             if json_opt_field(cur, "result") is .Some(rc) {
                 if json_opt_field(rc, "usage") is .Some(uc) {
-                    counters.last_in = json_opt_u64(uc, "inputTokens") ?? counters.last_in
-                    counters.last_out = json_opt_u64(uc, "outputTokens") ?? counters.last_out
-                    counters.last_cached = json_opt_u64(uc, "cachedReadTokens") ?? counters.last_cached
-                    counters.last_thought = json_opt_u64(uc, "thoughtTokens") ?? counters.last_thought
+                    counters.usage.observe_cursor(.None, uc)
                 }
             }
-            let final_usage = normalize_acp_usage(
-                counters.last_used,
-                counters.last_in,
-                counters.last_out,
-                counters.last_cached,
-                counters.last_thought,
-            )
+            let final_usage = counters.usage.take_step_usage()
             let _ = ev_tx.try_send(.TurnDone { usage: final_usage, checkpoint: [] })
             return .TurnDone
         }
@@ -143,17 +129,21 @@ priv fn process_acp_stdout_line(
                 }
             }
         } else if kind == "usage_update" {
-            if json_opt_u64(ucur, "used") is .Some(u) {
-                if u > 0u64 { counters.last_used = u }
-            }
+            let used_opt = json_opt_u64(ucur, "used")
+            let recorded_turn: bool = false
             if json_opt_field(ucur, "_meta") is .Some(mc) {
                 if json_opt_field(mc, "antigravity") is .Some(agc) {
                     if json_opt_field(agc, "turnUsage") is .Some(tuc) {
-                        counters.last_in = json_opt_u64(tuc, "inputTokens") ?? counters.last_in
-                        counters.last_out = json_opt_u64(tuc, "outputTokens") ?? counters.last_out
-                        counters.last_cached = json_opt_u64(tuc, "cachedReadTokens") ?? counters.last_cached
-                        counters.last_thought = json_opt_u64(tuc, "thoughtTokens") ?? counters.last_thought
+                        counters.usage.observe_cursor(used_opt, tuc)
+                        recorded_turn = true
                     }
+                }
+            }
+            if !recorded_turn {
+                if json_opt_field(ucur, "usage") is .Some(tuc) {
+                    counters.usage.observe_cursor(used_opt, tuc)
+                } else {
+                    counters.usage.observe_raw(used_opt, .None, .None, .None, .None)
                 }
             }
         }
@@ -463,13 +453,14 @@ pub fn run_live_acp_worker(
                 counters.last_activity_ms = acp_monotonic_ms()
                 let batch: Vec<McpToolInvocation> = Vec.new_linear()
                 Vec.push_linear(mut batch, move first_inv)
-                let coal_end = acp_monotonic_ms() + 40u64
+                let coal_end = acp_monotonic_ms() + 60u64
                 let coal_ended_turn: bool = false
                 while acp_monotonic_ms() < coal_end {
                     match invoke_ch.try_recv() {
                         .Ok(extra) => Vec.push_linear(mut batch, move extra),
                         .Err(_) => {
-                            // Process any stdout line received while coalescing instead of discarding it.
+                            // Process any stdout line received while coalescing instead of discarding it;
+                            // keep waiting through transient 10ms timeouts until the full coalescing window elapses.
                             match acp.read_line(10u64) {
                                 .Line(cline) => {
                                     match process_acp_stdout_line(backend, mut acp, prompt_id, cline, ev_tx, mut counters) {
@@ -485,7 +476,9 @@ pub fn run_live_acp_worker(
                                         },
                                     }
                                 },
-                                _ => break,
+                                .Timeout => (),
+                                .Eof => break,
+                                .Error(_) => break,
                             }
                         },
                     }
@@ -509,13 +502,7 @@ pub fn run_live_acp_worker(
                     let _ = ev_tx.try_send(.ToolCall(ptc.clone()))
                     pending_calls.push(ptc)
                 }
-                let pause_usage = normalize_acp_usage(
-                    counters.last_used,
-                    counters.last_in,
-                    counters.last_out,
-                    counters.last_cached,
-                    counters.last_thought,
-                )
+                let pause_usage = counters.usage.take_step_usage()
                 let _ = ev_tx.try_send(.StepPaused { pending: pending_calls, usage: pause_usage, checkpoint: [] })
 
                 // Park until Turn 2 delivers `RunCommand.Continue` or `Abort` with adaptive poll backoff.

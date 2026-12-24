@@ -41,7 +41,7 @@
 | **Zero-plugin autodiscovery** | Each `/<backend>/v1` serves standard OpenRouter (`/models`) and LiteLLM (`/model/info`) metadata with clean unprefixed model IDs — context/output windows, modalities, tool support, pricing, and exact `reasoning.supported_efforts`. |
 | **Pure Blood HTTP/2 + Official ACP** | Native Cursor H2 built on official Blood packages (`pkg/http`, `pkg/tls`, `pkg/proto`, `pkg/bsqlite`, `pkg/pdf`), plus a shared warm ACP pool (`agy`, `cursor-agent`, `grok`) with zero spoofed OAuth and automatic idle reaping. |
 | **Held-Run tool continuation** | Suspends live Cursor HTTP/2 Runs (3 s exec heartbeats, KV blobs) and ACP CLI sessions (loopback HTTP MCP bridge, denying native mutating tools) across multi-step tool calls. |
-| **Accurate token accounting** | Decodes Cursor `Checkpoint` field `#5` (`ConversationTokenDetails`) and ACP `usage_update.used` to normalize multi-step occupancy without double-counting `cached_tokens`, preventing false auto-compactions. |
+| **Accurate token accounting** | Decodes Cursor `Checkpoint` field `#5` (`ConversationTokenDetails`) and tracks per-step ACP deltas (`AcpUsageTracker` diffing cumulative `_meta.antigravity.turnUsage` / `result.usage` against per-step `usage_update.used`, deduping un-coalesced parallel pauses) so `cached_tokens` never clamps `input_tokens` to `0` or double-counts output/reasoning tokens. |
 | **Restart-resilient cache** | Atomically persists gzip-compressed protobuf session snapshots and KV blobs under `~/.cache/bloodgate/sessions/` (24 h TTL, lazy hydration) alongside bounded LRU+TTL in-memory eviction. |
 | **One-command OpenCode setup** | `bloodgate setup opencode` safely merges per-backend providers (`bloodgate-cursor`, `bloodgate-antigravity`, `bloodgate-cursor-acp`, `bloodgate-grok`) into `opencode.jsonc` while preserving comments and other providers. |
 
@@ -60,7 +60,8 @@ Multi-step agent loops require keeping upstream state alive across local tool ex
 </p>
 
 - **Pre-output resilience:** Automatically retries `401` with a serialized token refresh (`AuthState` mutex) and transparently reopens stale pooled `h2` sockets before any output bytes are flushed.
-- **Minimal wire overhead:** Advertises tools names-only in `RequestContext` field `#34` (`McpMetaToolOptions`), reuses one pre-encoded context buffer per Run, and uses an O(N) incremental HTTP/1.1 `ChunkedDecoder` with keep-alive connections.
+- **ACP loopback MCP & per-step usage deltas:** Denies native mutating CLI tools (`run_command`, `write_file`, etc.), routes client tool calls through an in-process loopback HTTP MCP server with 60 ms parallel coalescing, and diffs cumulative ACP `turnUsage` per step (`AcpUsageTracker`) so multi-step tool loops report exact per-step `input_tokens`, `cached_tokens`, `output_tokens`, and `reasoning_tokens`.
+- **Minimal wire overhead:** Advertises Cursor tools names-only in `RequestContext` field `#34` (`McpMetaToolOptions`), reuses one pre-encoded context buffer per Run, and uses an O(N) incremental HTTP/1.1 `ChunkedDecoder` with keep-alive connections.
 - **Multimodal & freeform tools:** Handles `function_call` / `custom_tool_call` matched by `call_id` (including empty-pattern Cursor `Grep` → `glob`, `ls` → `read`, `delete` → `shell`), `input_image` data URIs, and `input_file` PDFs via `pkg/pdf`.
 
 ## Install
@@ -109,10 +110,13 @@ install -m 0755 bloodgate ~/.local/bin/bloodgate
 ### 1. Sign in (standalone — no OpenCode required)
 
 ```sh
-bloodgate login
+bloodgate login                                  # Cursor browser OAuth PKCE
+bloodgate login --backend antigravity            # Official Antigravity CLI (`agy acp --login`)
+bloodgate login --backend cursor-acp             # Official Cursor Agent CLI (`cursor-agent login`)
+bloodgate login --backend grok                   # Official Grok Build CLI (`grok login`)
 ```
 
-Opens Cursor's OAuth PKCE browser sign-in (pass `--no-open` on headless machines) and writes credentials with `0600` permissions to `~/.config/bloodgate/auth.json`. Multiple named accounts and API keys are supported:
+Cursor OAuth PKCE saves credentials with `0600` permissions to `~/.config/bloodgate/auth.json` (pass `--no-open` on headless machines). Multiple named Cursor accounts and API keys are supported:
 
 ```sh
 bloodgate login --account work
@@ -123,14 +127,16 @@ printf '%s' "$CURSOR_API_KEY" | bloodgate login --account ci --api-key -
 
 ```sh
 bloodgate usage
+bloodgate usage --backend antigravity
 bloodgate --host 127.0.0.1 --port 8787
 ```
 
-Check health and run the live end-to-end HTTP/2 Connect-RPC smoke test:
+Check health and run a live end-to-end backend smoke test:
 
 ```sh
 curl -sf http://127.0.0.1:8787/health
-bloodgate --spike
+bloodgate --spike --backend cursor
+bloodgate --spike --backend antigravity
 ```
 
 <details>
@@ -233,7 +239,7 @@ bloodgate skill install --dir ~/.agents/skills
 | `<model>` *(unsuffixed)* | Defaults to the largest context tier (`1M` or `500K`) | `gemini-4-neon` (`1,000,000`), `gpt-5.4` (`1,000,000`), `grok-4.7` (`500,000`) |
 | `<model>-300k` / `-272k` / `-256k` / `-200k` | Smaller non-Max base context tier when a model has a larger Max tier | `gemini-4-neon-300k`, `gpt-5.4-272k` |
 | `<model>-fast` / `<model>-272k-fast` | Fast-lane speed tier when available upstream | `gpt-5.4-272k-fast` |
-| `<model>-1m` / `<model>-500k` | Backwards-compatible request aliases (accepted on `/v1/responses`) | `gemini-4-neon-1m` → `1M` tier |
+| `<model>-1m` / `<model>-500k` | Backwards-compatible request aliases (accepted on `/<backend>/v1/responses`) | `gemini-4-neon-1m` → `1M` tier |
 | `<model>#<effort>` | OpenCode reasoning effort variant mapped to `reasoning.effort` | `bloodgate-cursor/gemini-4-neon#high` |
 | `bloodgate-<backend>/<model>` | Per-backend OpenCode provider isolation with clean unprefixed model IDs | `bloodgate-antigravity/claude-opus-5-5`, `bloodgate-grok/grok-4.7` |
 
@@ -275,6 +281,8 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `GET` | `/<backend>/v1/model/info` | LiteLLM model metadata catalog (`max_input_tokens`, `max_output_tokens`, `reasoning_effort_levels`) |
 | `POST` | `/<backend>/v1/responses` | OpenAI Responses API (`stream: true` SSE and `stream: false` JSON, `store: false` isolation, `x-should-retry`) |
 | `GET` | `/<backend>/v1/responses` | RFC 6455 WebSocket channel (`OpenAI-Beta: responses_websockets=2026-02-06`; `response.create`, `response.interrupt`) |
+| `GET` | `/<backend>/v1/responses/<id>` | Retrieve a stored completed response object by ID |
+| `DELETE` | `/<backend>/v1/responses/<id>` | Delete a stored response and abort any active held run |
 | `GET` | `/<backend>/v1/usage` | Live backend quota / allowance snapshot |
 
 ## Configuration
@@ -286,9 +294,9 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `--account <NAME>` | `BLOODGATE_ACCOUNT` | *(active)* | Named Cursor account in `auth.json` |
 | `--auth-file <PATH>` | `BLOODGATE_AUTH_FILE` | `~/.config/bloodgate/auth.json` | Cursor credential store override |
 | `--cache-dir <PATH>` | `BLOODGATE_CACHE_DIR` | `~/.cache/bloodgate/sessions` | Atomic `.pb.gz` session cache directory |
-| — | `BLOODGATE_RUN_WORKERS` | `48` | Live Cursor Run worker pool size (`4..256`) |
-| — | `BLOODGATE_CONN_WORKERS` | `64` | Inbound HTTP/SSE/WS worker pool size (`4..512`) |
-| `--acp-workers <N>` | `BLOODGATE_ACP_WORKERS` | `8` | Shared ACP worker pool size (`1..64`) |
+| — | `BLOODGATE_RUN_WORKERS` | `12` | Live Cursor Run worker pool size (`4..256`) |
+| — | `BLOODGATE_CONN_WORKERS` | `16` | Inbound HTTP/SSE/WS worker pool size (`4..512`) |
+| `--acp-workers <N>` | `BLOODGATE_ACP_WORKERS` | `6` | Shared ACP worker pool size (`1..64`) |
 | `--acp-idle-secs <SECS>` | `BLOODGATE_ACP_IDLE_SECS` | `300` | Idle timeout before reaping warm ACP child processes |
 | `--api-base <URL>` | `CURSOR_API_BASE` | `https://api2.cursor.sh` | Cursor API base URL |
 | `--agent-url <URL>` | — | *(via `GetServerConfig`)* | Override Cursor agent Run origin |

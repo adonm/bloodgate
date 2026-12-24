@@ -218,7 +218,7 @@ pub fn normalize_acp_thought_level(raw: str) -> str {
     "high"
 }
 
-/// Normalize ACP usage into real per-step context occupancy (avoiding cumulative multi-step inflation).
+/// Normalize single-step ACP usage into real context occupancy (avoiding cumulative multi-step inflation).
 pub fn normalize_acp_usage(
     used: u64,
     input_tokens: u64,
@@ -233,7 +233,7 @@ pub fn normalize_acp_usage(
             input_tokens: inp,
             output_tokens,
             cache_read: cr,
-            reasoning_tokens: thought_tokens,
+            reasoning_tokens: std.num.min<u64>(thought_tokens, output_tokens),
         }
     }
     let total_in = input_tokens + cached_read
@@ -241,7 +241,112 @@ pub fn normalize_acp_usage(
         input_tokens: total_in,
         output_tokens,
         cache_read: cached_read,
-        reasoning_tokens: thought_tokens,
+        reasoning_tokens: std.num.min<u64>(thought_tokens, output_tokens),
+    }
+}
+
+/// Tracks per-step ACP token usage across multi-step tool-call turns within a single `session/prompt`.
+///
+/// Antigravity ACP emits `usage_update.used` as per-step context occupancy (`Δin + Δcached + Δout`),
+/// while `_meta.antigravity.turnUsage` and `result.usage` carry cumulative sums across all LLM steps
+/// in the prompt. Diffing cumulative counters per update keeps `cached_tokens` strictly below
+/// `input_tokens` (preventing false `input: 0` in OpenCode), avoids double-counting output/reasoning
+/// tokens across `StepPaused` boundaries, and suppresses duplicate emission on un-coalesced parallel
+/// tool pauses.
+@derive(Eq, Show)
+pub struct AcpUsageTracker {
+    pub last_used: u64 = 0u64,
+    pub cum_in: u64 = 0u64,
+    pub cum_out: u64 = 0u64,
+    pub cum_cached: u64 = 0u64,
+    pub cum_thought: u64 = 0u64,
+    pub step_in: u64 = 0u64,
+    pub step_out: u64 = 0u64,
+    pub step_cached: u64 = 0u64,
+    pub step_thought: u64 = 0u64,
+    pub emitted_out: u64 = 0u64,
+    pub emitted_thought: u64 = 0u64,
+    pub dirty: bool = false,
+}
+
+pub fn AcpUsageTracker.observe_raw(
+    mut t: AcpUsageTracker,
+    used_opt: Option<u64>,
+    in_opt: Option<u64>,
+    out_opt: Option<u64>,
+    cached_opt: Option<u64>,
+    thought_opt: Option<u64>,
+) {
+    if used_opt is .Some(u) {
+        if u > 0u64 {
+            if u != t.last_used { t.dirty = true }
+            t.last_used = u
+        }
+    }
+    let has_any = in_opt.is_some() || out_opt.is_some() || cached_opt.is_some() || thought_opt.is_some()
+    if !has_any { return }
+
+    let ni = in_opt ?? t.cum_in
+    let no = out_opt ?? t.cum_out
+    let nc = cached_opt ?? t.cum_cached
+    let nt = thought_opt ?? t.cum_thought
+    // Ignore identical repeats (e.g. `result.usage` echoing the final `usage_update.turnUsage`).
+    if ni == t.cum_in && no == t.cum_out && nc == t.cum_cached && nt == t.cum_thought {
+        return
+    }
+
+    let d_in = if ni >= t.cum_in { ni - t.cum_in } else { ni }
+    let d_out = if no >= t.cum_out { no - t.cum_out } else {
+        t.emitted_out = 0u64
+        no
+    }
+    let d_cached = if nc >= t.cum_cached { nc - t.cum_cached } else { nc }
+    let d_thought = if nt >= t.cum_thought { nt - t.cum_thought } else {
+        t.emitted_thought = 0u64
+        nt
+    }
+
+    t.step_in = d_in
+    t.step_out = d_out
+    t.step_cached = d_cached
+    t.step_thought = d_thought
+    t.cum_in = ni
+    t.cum_out = no
+    t.cum_cached = nc
+    t.cum_thought = nt
+    t.dirty = true
+}
+
+pub fn AcpUsageTracker.observe_cursor(mut t: AcpUsageTracker, used_opt: Option<u64>, uc: std.json.Cursor) {
+    t.observe_raw(
+        used_opt,
+        json_opt_u64(uc, "inputTokens"),
+        json_opt_u64(uc, "outputTokens"),
+        json_opt_u64(uc, "cachedReadTokens"),
+        json_opt_u64(uc, "thoughtTokens"),
+    )
+}
+
+pub fn AcpUsageTracker.take_step_usage(mut t: AcpUsageTracker) -> TurnUsage {
+    if !t.dirty { return TurnUsage {} }
+    let out_delta = if t.cum_out >= t.emitted_out { t.cum_out - t.emitted_out } else { t.step_out }
+    let thought_delta = if t.cum_thought >= t.emitted_thought { t.cum_thought - t.emitted_thought } else { t.step_thought }
+    t.emitted_out = t.cum_out
+    t.emitted_thought = t.cum_thought
+    t.dirty = false
+
+    let inp: u64 = if t.last_used > 0u64 {
+        if t.last_used > t.step_out { t.last_used - t.step_out } else { t.last_used }
+    } else {
+        t.step_in + t.step_cached
+    }
+    let cr = std.num.min<u64>(t.step_cached, inp)
+    let reas = std.num.min<u64>(thought_delta, out_delta)
+    TurnUsage {
+        input_tokens: inp,
+        output_tokens: out_delta,
+        cache_read: cr,
+        reasoning_tokens: reas,
     }
 }
 
