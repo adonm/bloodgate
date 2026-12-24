@@ -1,13 +1,13 @@
 # bloodgate
 
-Local multi-backend **OpenAI Responses API** gateway written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.21`) that bridges OpenCode V2 (and any Responses-compatible client) to proprietary/non-standard agent backends using **standard protocols only** — zero custom plugins required.
+Local multi-backend **OpenAI Responses API** gateway written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.22`) that bridges OpenCode V2 (and any Responses-compatible client) to proprietary/non-standard agent backends using **standard protocols only** — zero custom plugins required.
 
 **Active backends:**
 - `cursor` — Cursor's bidirectional HTTP/2 Connect-RPC agent protocol (`api2.cursor.sh` / `agentn.*.cursor.sh`)
 
 *(Designed so additional non-standard agent backends — e.g. Grok Build, Antigravity — can sit behind the same unified `/v1/models` + `/v1/responses` + WebSocket surface.)*
 
-> **Security caveat:** Blood `0.0.21`'s `pkg/tls` and `std.crypto` are pre-alpha and unaudited. Bind `bloodgate` on `127.0.0.1` for local development only — not as a multi-tenant production service.
+> **Security caveat:** Blood `0.0.22`'s `pkg/tls` and `std.crypto` are pre-alpha and unaudited. Bind `bloodgate` on `127.0.0.1` for local development only — not as a multi-tenant production service.
 
 ## Install
 
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | s
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.1.1 --dir ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.1.2 --dir ~/.local/bin
 ```
 
 ### Via `mise`
@@ -37,7 +37,7 @@ Or run once without installing globally:
 mise x github:adonm/bloodgate -- bloodgate --port 8787
 ```
 
-### From source (Blood `0.0.21`)
+### From source (Blood `0.0.22`)
 
 ```sh
 git clone https://github.com/adonm/bloodgate.git
@@ -207,3 +207,7 @@ Run the live Connect-RPC + bidirectional HTTP/2 smoke test:
 ```sh
 bloodgate --spike
 ```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
