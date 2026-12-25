@@ -16,6 +16,7 @@ pub enum BackendKind {
     CursorAcp,
     Grok,
     Antigravity,
+    Custom(u16),
 }
 
 pub fn BackendKind.slug(b: BackendKind) -> str {
@@ -24,6 +25,7 @@ pub fn BackendKind.slug(b: BackendKind) -> str {
         .CursorAcp => "cursor-acp",
         .Grok => "grok",
         .Antigravity => "antigravity",
+        .Custom(idx) => "custom-${idx}",
     }
 }
 
@@ -33,6 +35,7 @@ pub fn BackendKind.display_name(b: BackendKind) -> str {
         .CursorAcp => "Cursor ACP",
         .Grok => "Grok Build",
         .Antigravity => "Antigravity",
+        .Custom(idx) => "Custom ACP #${idx}",
     }
 }
 
@@ -180,6 +183,14 @@ pub fn resolve_acp_bin(backend: BackendKind, cfg: ProxyConfig) -> Option<str>
         .Antigravity => resolve_bin_on_host(cfg.agy_bin_override, "BLOODGATE_AGY_BIN", "agy"),
         .CursorAcp => resolve_bin_on_host(cfg.cursor_acp_bin_override, "BLOODGATE_CURSOR_ACP_BIN", "cursor-agent"),
         .Grok => resolve_bin_on_host(cfg.grok_bin_override, "BLOODGATE_GROK_BIN", "grok"),
+        .Custom(_) => match custom_acp_spec(backend, cfg) {
+            .Some(spec) => if spec.binary.starts_with("/") {
+                if fs_is_file_quiet(spec.binary) { .Some(spec.binary) } else { .None }
+            } else {
+                resolve_bin_on_host(.None, "", spec.binary)
+            },
+            .None => .None,
+        },
         .Cursor => .None,
     }
 }
@@ -192,6 +203,10 @@ pub fn backend_is_enabled(backend: BackendKind, cfg: ProxyConfig) -> bool
         .Antigravity => cfg.antigravity_enabled && resolve_acp_bin(.Antigravity, cfg).is_some(),
         .CursorAcp => cfg.cursor_acp_enabled && resolve_acp_bin(.CursorAcp, cfg).is_some(),
         .Grok => cfg.grok_enabled && resolve_acp_bin(.Grok, cfg).is_some(),
+        .Custom(_) => match custom_acp_spec(backend, cfg) {
+            .Some(spec) => spec.enabled && resolve_acp_bin(backend, cfg).is_some(),
+            .None => false,
+        },
     }
 }
 
@@ -202,6 +217,10 @@ pub fn available_backends(cfg: ProxyConfig) -> Vec<BackendKind>
     if backend_is_enabled(.Antigravity, cfg) { out.push(.Antigravity) }
     if backend_is_enabled(.CursorAcp, cfg) { out.push(.CursorAcp) }
     if backend_is_enabled(.Grok, cfg) { out.push(.Grok) }
+    for ci in 0u64..cfg.custom_acp_backends.len() {
+        let cb = BackendKind.Custom(ci.to_u16())
+        if backend_is_enabled(cb, cfg) { out.push(cb) }
+    }
     out
 }
 
@@ -221,12 +240,12 @@ pub fn build_health_json(
     out.push_str(r#","backends":["#)
     for i in 0..backends.len() {
         if i > 0u64 { out.push_byte(',') }
-        std.json.push_str(mut out, backends[i].slug())
+        std.json.push_str(mut out, backend_slug_for_config(backends[i], cfg))
     }
     out.push_str(r#"],"endpoints":{"#)
     for i in 0..backends.len() {
         if i > 0u64 { out.push_byte(',') }
-        let slug = backends[i].slug()
+        let slug = backend_slug_for_config(backends[i], cfg)
         std.json.push_str(mut out, slug)
         out.push_byte(':')
         std.json.push_str(mut out, "http://${host}:${bound_port}/${slug}/v1")
@@ -978,6 +997,7 @@ pub fn parse_acp_models(backend: BackendKind, result_json: str) -> (Vec<Publishe
         .Antigravity => parse_antigravity_acp_models(result_json),
         .CursorAcp => parse_cursor_acp_models(result_json),
         .Grok => parse_grok_acp_models(result_json),
+        .Custom(_) => parse_antigravity_acp_models(result_json),
         .Cursor => ([], Map.new()),
     }
 }
@@ -1547,7 +1567,8 @@ pub fn format_antigravity_usage_text(snap: AntigravityUsageSnapshot, bin: str) -
 pub fn run_acp_cli_login(backend: BackendKind, cfg: ProxyConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(bin) = resolve_acp_bin(backend, cfg) else {
-        std.sys.Stdio.eprintln("bloodgate: ${backend.display_name()} CLI not found on PATH or ~/.local/bin")
+        let dname = backend_display_name_for_config(backend, cfg)
+        std.sys.Stdio.eprintln("bloodgate: ${dname} CLI not found on PATH or ~/.local/bin")
         return 1u8
     }
     let args: Vec<str> = match backend {
@@ -1564,6 +1585,7 @@ pub fn run_acp_cli_login(backend: BackendKind, cfg: ProxyConfig) -> u8
         },
         .CursorAcp => ["login"],
         .Grok => ["login"],
+        .Custom(_) => ["login"],
         .Cursor => [],
     }
     let cmd = std.sys.command(bin)

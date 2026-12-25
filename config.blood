@@ -1,0 +1,300 @@
+namespace bloodgate
+
+// Declarative configuration file (`~/.config/bloodgate/config.json`) and
+// data-driven `AcpBackendSpec` registry for built-in and user-defined ACP CLIs.
+
+@derive(Eq, Show)
+pub struct AcpBackendSpec {
+    pub slug: str,
+    pub display_name: str,
+    pub binary: str,
+    pub args: Vec<str>,
+    pub auth_method: Option<str> = .None,
+    pub enabled: bool = true,
+}
+
+pub fn is_valid_backend_slug(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 32u64 { return false }
+    if s == "health" || s == "metrics" || s == "v1" || s == "_internal" { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Default path for bloodgate's optional declarative config file (`~/.config/bloodgate/config.json`).
+pub fn bloodgate_config_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODGATE_CONFIG_FILE") is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return std.path.join(std.path.join(t, "bloodgate"), "config.json")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(std.path.join(home, ".config"), "bloodgate"), "config.json")
+}
+
+/// Parse declarative JSON config and apply any present fields onto `cfg` (env vars and CLI flags
+/// applied afterwards naturally take precedence over config.json).
+pub fn apply_config_json(mut cfg: ProxyConfig, raw_json: str) -> bool {
+    if raw_json.trim().is_empty() { return false }
+    let cur = std.json.Cursor.new(raw_json)
+    if json_opt_str(cur, "host") is .Some(h) {
+        if !h.trim().is_empty() { cfg.host = h.trim().clone() }
+    }
+    if json_opt_u64(cur, "port") is .Some(p) {
+        if p <= 65_535u64 { cfg.port = p.to_u16() }
+    }
+    if json_opt_str(cur, "api_base") is .Some(b) {
+        if !b.trim().is_empty() { cfg.api_base = b.trim().clone() }
+    }
+    if json_opt_str(cur, "agent_url") is .Some(u) {
+        if !u.trim().is_empty() { cfg.agent_origin_override = .Some(u.trim().clone()) }
+    }
+    if json_opt_str(cur, "auth_file") is .Some(p) {
+        if !p.trim().is_empty() { cfg.auth_file_override = .Some(p.trim().clone()) }
+    }
+    if json_opt_str(cur, "account") is .Some(a) {
+        if !a.trim().is_empty() { cfg.account_override = .Some(a.trim().clone()) }
+    }
+    if json_opt_str(cur, "account_routing") is .Some(r) {
+        if parse_account_routing_strategy(r) is .Some(strat) {
+            cfg.account_routing = strat
+        }
+    }
+    if json_opt_str(cur, "cache_dir") is .Some(d) {
+        if !d.trim().is_empty() { cfg.cache_dir_override = .Some(d.trim().clone()) }
+    }
+    if json_opt_bool(cur, "compress_runs") is .Some(v) {
+        cfg.compress_runs = v
+    }
+    if json_opt_u64(cur, "run_workers") is .Some(w) {
+        if w >= 4u64 && w <= 256u64 { cfg.run_workers = w }
+    }
+    if json_opt_u64(cur, "conn_workers") is .Some(w) {
+        if w >= 4u64 && w <= 512u64 { cfg.conn_workers = w }
+    }
+    if json_opt_u64(cur, "acp_workers") is .Some(w) {
+        if w >= 1u64 && w <= 64u64 { cfg.acp_workers = w }
+    }
+    if json_opt_u64(cur, "acp_max_idle") is .Some(m) {
+        if m <= 32u64 { cfg.acp_max_idle_per_backend = m }
+    }
+    if json_opt_u64(cur, "acp_idle_secs") is .Some(s) {
+        if s >= 5u64 && s <= 86_400u64 { cfg.acp_idle_ttl_ms = s * 1_000u64 }
+    }
+    if json_opt_u64(cur, "acp_ttft_timeout_secs") is .Some(s) {
+        if s >= 5u64 && s <= 3_600u64 { cfg.acp_ttft_timeout_ms = s * 1_000u64 }
+    }
+    if json_opt_u64(cur, "acp_timeout_secs") is .Some(s) {
+        if s >= 15u64 && s <= 3_600u64 { cfg.acp_prompt_timeout_ms = s * 1_000u64 }
+    }
+    if json_opt_str(cur, "agy_bin") is .Some(p) {
+        if !p.trim().is_empty() { cfg.agy_bin_override = .Some(p.trim().clone()) }
+    }
+    if json_opt_str(cur, "agy_profile") is .Some(p) {
+        if !p.trim().is_empty() { cfg.agy_profile_override = .Some(p.trim().clone()) }
+    }
+    if json_opt_str(cur, "cursor_acp_bin") is .Some(p) {
+        if !p.trim().is_empty() { cfg.cursor_acp_bin_override = .Some(p.trim().clone()) }
+    }
+    if json_opt_str(cur, "grok_bin") is .Some(p) {
+        if !p.trim().is_empty() { cfg.grok_bin_override = .Some(p.trim().clone()) }
+    }
+    if json_opt_field(cur, "backends") is .Some(bc) {
+        if json_opt_bool(bc, "cursor") is .Some(v) { cfg.cursor_enabled = v }
+        if json_opt_bool(bc, "antigravity") is .Some(v) { cfg.antigravity_enabled = v }
+        if json_opt_bool(bc, "cursor-acp") is .Some(v) { cfg.cursor_acp_enabled = v }
+        if json_opt_bool(bc, "grok") is .Some(v) { cfg.grok_enabled = v }
+    }
+    if json_opt_field(cur, "custom_acp_backends") is .Some(arr) {
+        let it = arr
+        while json_next_elem(mut it) is .Some(el) {
+            let slug = std.text.ascii_lower_str(json_str(el, "slug", "").trim())
+            let binary = json_str(el, "binary", "").trim().clone()
+            if !is_valid_backend_slug(slug) || binary.is_empty() { continue }
+            if parse_backend_name(slug).is_some() { continue }
+            let display_raw = json_str(el, "display_name", "").trim().clone()
+            let display_name = if display_raw.is_empty() { slug.clone() } else { display_raw }
+            let args: Vec<str> = []
+            if json_opt_field(el, "args") is .Some(ac) {
+                let ait = ac
+                while json_next_elem(mut ait) is .Some(av) {
+                    if json_as_str(av) is .Some(arg_s) {
+                        args.push(arg_s)
+                    }
+                }
+            }
+            if args.is_empty() { args.push("acp") }
+            let auth_raw = json_str(el, "auth_method", "").trim().clone()
+            let auth_method: Option<str> = if auth_raw.is_empty() { .None } else { .Some(auth_raw) }
+            let enabled = json_opt_bool(el, "enabled") ?? true
+            // Replace existing custom entry with same slug if re-specified.
+            let replaced = for idx in 0u64..cfg.custom_acp_backends.len() {
+                if cfg.custom_acp_backends[idx].slug == slug {
+                    cfg.custom_acp_backends[idx] = AcpBackendSpec {
+                        slug: slug.clone(),
+                        display_name: display_name.clone(),
+                        binary: binary.clone(),
+                        args: args.clone(),
+                        auth_method: auth_method.clone(),
+                        enabled,
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced && cfg.custom_acp_backends.len() < 64u64 {
+                cfg.custom_acp_backends.push(AcpBackendSpec {
+                    slug,
+                    display_name,
+                    binary,
+                    args,
+                    auth_method,
+                    enabled,
+                })
+            }
+        }
+    }
+    true
+}
+
+/// Load `~/.config/bloodgate/config.json` (or `path_override`) if present and apply it onto `cfg`.
+pub fn load_config_file_into(mut cfg: ProxyConfig, path_override: Option<str>) -> bool
+    needs { std.sys.Env, std.sys.Fs } {
+    let path = match path_override {
+        .Some(p) => if p.trim().is_empty() { bloodgate_config_file_path() } else { p.trim().clone() },
+        .None => bloodgate_config_file_path(),
+    }
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return false }
+    apply_config_json(mut cfg, raw)
+}
+
+/// Look up a custom ACP backend spec by `BackendKind.Custom(idx)`.
+pub fn custom_acp_spec(backend: BackendKind, cfg: ProxyConfig) -> Option<AcpBackendSpec> {
+    match backend {
+        .Custom(idx) => {
+            let i = idx.to_u64()
+            if i < cfg.custom_acp_backends.len() {
+                .Some(cfg.custom_acp_backends[i].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Resolve a custom backend name against `cfg.custom_acp_backends`.
+pub fn parse_backend_name_with_config(raw: str, cfg: ProxyConfig) -> Option<BackendKind> {
+    if parse_backend_name(raw) is .Some(b) {
+        return .Some(b)
+    }
+    let lower = std.text.ascii_lower_str(raw.trim())
+    for i in 0u64..cfg.custom_acp_backends.len() {
+        if cfg.custom_acp_backends[i].slug == lower {
+            return .Some(.Custom(i.to_u16()))
+        }
+    }
+    .None
+}
+
+/// Return the canonical route slug for `backend`, resolving `BackendKind.Custom(idx)` via `cfg`.
+pub fn backend_slug_for_config(backend: BackendKind, cfg: ProxyConfig) -> str {
+    match custom_acp_spec(backend, cfg) {
+        .Some(spec) => spec.slug,
+        .None => backend.slug(),
+    }
+}
+
+/// Return the display name for `backend`, resolving `BackendKind.Custom(idx)` via `cfg`.
+pub fn backend_display_name_for_config(backend: BackendKind, cfg: ProxyConfig) -> str {
+    match custom_acp_spec(backend, cfg) {
+        .Some(spec) => spec.display_name,
+        .None => backend.display_name(),
+    }
+}
+
+/// Parse `/<backend>/v1/...` or `/<backend>/...` supporting both built-in and custom ACP backends.
+pub fn parse_backend_route_with_config(raw_path: str, cfg: ProxyConfig) -> Option<(BackendKind, str)> {
+    if parse_backend_route(raw_path) is .Some(hit) {
+        return .Some(hit)
+    }
+    let path: str = match str_find_opt(raw_path, "?") {
+        .Some(q) => raw_path[0u64..q].clone(),
+        .None => raw_path.clone(),
+    }
+    if !path.starts_with("/") || path.len() < 3u64 { return .None }
+    let rest = path[1u64..path.len()]
+    let .Some(slash) = str_find_opt(rest, "/") else { return .None }
+    let prefix = rest[0u64..slash]
+    let .Some(backend) = parse_backend_name_with_config(prefix, cfg) else { return .None }
+    let tail = rest[slash..rest.len()]
+    let sub: str = if tail == "/v1/models" || tail == "/models" {
+        "/models"
+    } else if tail.starts_with("/v1/models/") && tail.len() > 11u64 {
+        "/models/${tail[11u64..tail.len()]}"
+    } else if tail.starts_with("/models/") && tail.len() > 8u64 {
+        tail.clone()
+    } else if tail == "/v1/model/info" || tail == "/model/info" {
+        "/model/info"
+    } else if tail == "/v1/responses" || tail == "/responses" {
+        "/responses"
+    } else if tail.starts_with("/v1/responses/") && tail.len() > 14u64 {
+        "/responses/${tail[14u64..tail.len()]}"
+    } else if tail.starts_with("/responses/") && tail.len() > 11u64 {
+        tail.clone()
+    } else if tail == "/v1/usage" || tail == "/usage" {
+        "/usage"
+    } else {
+        return .None
+    }
+    .Some((backend, sub))
+}
+
+test "declarative config.json parsing and custom AcpBackendSpec registry" {
+    let cfg = ProxyConfig {}
+    let raw = r#"{
+        "host": "127.0.0.1",
+        "port": 9191,
+        "account_routing": "round-robin",
+        "acp_max_idle": 3,
+        "acp_ttft_timeout_secs": 30,
+        "backends": { "grok": false },
+        "custom_acp_backends": [
+            {
+                "slug": "kiro",
+                "display_name": "Kiro CLI",
+                "binary": "/usr/local/bin/kiro-cli",
+                "args": ["acp", "--stdio"],
+                "auth_method": "aws_sso",
+                "enabled": true
+            }
+        ]
+    }"#
+    assert apply_config_json(mut cfg, raw)
+    assert cfg.port == 9191u16
+    assert cfg.account_routing == .RoundRobin
+    assert cfg.acp_max_idle_per_backend == 3u64
+    assert cfg.acp_ttft_timeout_ms == 30_000u64
+    assert !cfg.grok_enabled
+    assert cfg.custom_acp_backends.len() == 1u64
+    assert cfg.custom_acp_backends[0].slug == "kiro"
+    assert cfg.custom_acp_backends[0].auth_method == .Some("aws_sso")
+
+    let parsed_b = parse_backend_name_with_config("kiro", cfg)
+    assert parsed_b == .Some(.Custom(0u16))
+    assert backend_slug_for_config(.Custom(0u16), cfg) == "kiro"
+    assert backend_display_name_for_config(.Custom(0u16), cfg) == "Kiro CLI"
+    assert parse_backend_route_with_config("/kiro/v1/responses", cfg) == .Some((.Custom(0u16), "/responses"))
+    assert parse_backend_route_with_config("/kiro/v1/models", cfg) == .Some((.Custom(0u16), "/models"))
+}
