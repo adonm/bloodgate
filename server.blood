@@ -1356,15 +1356,18 @@ priv fn dispatch_http_request(
 
         if sub.starts_with("/responses/") && sub.ends_with("/input_items") && sub.len() > 23u64 {
             let rid = sub[11u64..(sub.len() - 12u64)]
-            let exists: bool = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                if st.responses.lookup(rid) is .Some(rec) {
+            let (exists_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                let ok = if st.responses.lookup(rid) is .Some(rec) {
                     rec.backend == backend && !rec.response_json.is_empty()
                 } else {
                     false
                 }
+                (ok, st.config.cache_dir_override.clone())
             }
+            let exists = exists_mem
+                || (backend.is_acp() && load_acp_response_disk(cache_dir_opt, backend.slug(), rid, wall_epoch_ms(), RESPONSE_TTL_MS).is_some())
             if exists {
-                return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka) && ka
+                return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka, req_id) && ka
             }
             return send_error_response(fd, HttpErrorResponse {
                 status: 404u16,
@@ -1372,13 +1375,13 @@ priv fn dispatch_http_request(
                 error_type: "invalid_request_error",
                 error_code: "not_found",
                 message: "Response '${rid}' not found",
-            }, ka) && ka
+            }, ka, req_id) && ka
         }
 
         if sub.starts_with("/responses/") && sub.len() > 11u64 {
             let rid = sub[11u64..sub.len()]
-            let found_json: Option<str> = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                if st.responses.lookup(rid) is .Some(rec) {
+            let (found_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                let hit: Option<str> = if st.responses.lookup(rid) is .Some(rec) {
                     if rec.backend == backend && !rec.response_json.is_empty() {
                         .Some(rec.response_json.clone())
                     } else {
@@ -1387,16 +1390,28 @@ priv fn dispatch_http_request(
                 } else {
                     .None
                 }
+                (hit, st.config.cache_dir_override.clone())
+            }
+            let found_json: Option<str> = match found_mem {
+                .Some(b) => .Some(b),
+                .None => if backend.is_acp() {
+                    match load_acp_response_disk(cache_dir_opt, backend.slug(), rid, wall_epoch_ms(), RESPONSE_TTL_MS) {
+                        .Some(disk_rec) => if !disk_rec.response_json.is_empty() { .Some(disk_rec.response_json) } else { .None },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                },
             }
             return match found_json {
-                .Some(body) => send_json_response(fd, 200u16, body, [], ka) && ka,
+                .Some(body) => send_json_response(fd, 200u16, body, [], ka, req_id) && ka,
                 .None => send_error_response(fd, HttpErrorResponse {
                     status: 404u16,
                     should_retry: false,
                     error_type: "invalid_request_error",
                     error_code: "not_found",
                     message: "Response '${rid}' not found",
-                }, ka) && ka,
+                }, ka, req_id) && ka,
             }
         }
 
@@ -1411,17 +1426,24 @@ priv fn dispatch_http_request(
 
     if req.method is .Delete && sub.starts_with("/responses/") && sub.len() > 11u64 {
         let rid = sub[11u64..sub.len()]
-        let removed: bool = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let (removed_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
             let matches_backend: bool = match st.responses.get_view(rid) {
                 .Some(rec) => rec.backend == backend,
                 .None => false,
             }
-            if matches_backend {
+            let r = if matches_backend {
                 st.remove_response(rid).is_some()
             } else {
                 false
             }
+            (r, st.config.cache_dir_override.clone())
         }
+        let removed_disk: bool = if backend.is_acp() {
+            delete_acp_response_disk(cache_dir_opt, backend.slug(), rid)
+        } else {
+            false
+        }
+        let removed = removed_mem || removed_disk
         let held_opt = std.sync.Shared.with_mutex(handles.held) { mut pool =>
             pool.checkout_by_response_for_backend(backend, rid)
         }

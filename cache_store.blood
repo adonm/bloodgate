@@ -323,6 +323,137 @@ pub fn prune_expired_disk_sessions(
     }
 }
 
+// ── Cross-Restart ACP Response & Transcript Persistence (`acp-resp-<sha256>.json`) ──
+
+priv const MAX_ACP_RESPONSE_DISK_BYTES: u64 = 2 * 1024 * 1024u64
+
+pub struct PersistedAcpResponse {
+    pub backend_slug: str,
+    pub response_id: str,
+    pub prompt_cache_key: Option<str> = .None,
+    pub created_ms: u64 = 0u64,
+    pub response_json: str = "",
+    pub transcript: Vec<HistoryEntry> = [],
+}
+
+priv fn acp_response_disk_path(dir: str, backend_slug: str, response_id: str) -> str {
+    let key = "${backend_slug}:${response_id}"
+    let digest: [u8; 32] = std.crypto.sha256(key)
+    let hex = std.enc.hex_32(digest)
+    std.path.join(dir, "acp-resp-${hex}.json")
+}
+
+pub fn encode_persisted_acp_response_json(rec: PersistedAcpResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + rec.response_json.len())
+    out.push_str(r#"{"v":1,"backend":"#)
+    std.json.push_str(mut out, rec.backend_slug)
+    out.push_str(r#","response_id":"#)
+    std.json.push_str(mut out, rec.response_id)
+    if rec.prompt_cache_key is .Some(pck) {
+        if !pck.is_empty() {
+            out.push_str(r#","prompt_cache_key":"#)
+            std.json.push_str(mut out, pck)
+        }
+    }
+    out.push_str(r#","created_ms":"#)
+    out.push_u64(rec.created_ms)
+    out.push_str(r#","response_json":"#)
+    std.json.push_str(mut out, rec.response_json)
+    out.push_str(r#","transcript":["#)
+    let max_entries = if rec.transcript.len() > 64u64 { 64u64 } else { rec.transcript.len() }
+    let start_idx = rec.transcript.len() - max_entries
+    for i in start_idx..rec.transcript.len() {
+        if i > start_idx { out.push_byte(',') }
+        out.push_str(r#"{"role":"#)
+        std.json.push_str(mut out, rec.transcript[i].role)
+        out.push_str(r#","content":"#)
+        std.json.push_str(mut out, rec.transcript[i].content)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn decode_persisted_acp_response_json(raw: str) -> Option<PersistedAcpResponse> {
+    if raw.trim().is_empty() { return .None }
+    let cur = std.json.Cursor.new(raw)
+    let backend_slug = json_str(cur, "backend", "")
+    let response_id = json_str(cur, "response_id", "")
+    if backend_slug.is_empty() || response_id.is_empty() { return .None }
+    let pck_raw = json_str(cur, "prompt_cache_key", "")
+    let prompt_cache_key: Option<str> = if pck_raw.is_empty() { .None } else { .Some(pck_raw) }
+    let created_ms = json_opt_u64(cur, "created_ms") ?? 0u64
+    let response_json = json_str(cur, "response_json", "")
+    let transcript: Vec<HistoryEntry> = []
+    if json_opt_field(cur, "transcript") is .Some(tc) {
+        let it = tc
+        while json_next_elem(mut it) is .Some(el) {
+            let role = json_str(el, "role", "")
+            let content = json_str(el, "content", "")
+            if !role.is_empty() && !content.is_empty() {
+                transcript.push(HistoryEntry { role, content })
+            }
+        }
+    }
+    .Some(PersistedAcpResponse {
+        backend_slug,
+        response_id,
+        prompt_cache_key,
+        created_ms,
+        response_json,
+        transcript,
+    })
+}
+
+pub fn save_acp_response_disk(
+    cache_dir_override: Option<str>,
+    rec: PersistedAcpResponse,
+) needs { std.sys.Env, std.sys.Fs } {
+    if rec.response_id.is_empty() || rec.backend_slug.is_empty() { return }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
+    if !ensure_private_cache_dir(dir) { return }
+    let encoded = encode_persisted_acp_response_json(rec)
+    if encoded.len() > MAX_ACP_RESPONSE_DISK_BYTES { return }
+    let path = acp_response_disk_path(dir, rec.backend_slug, rec.response_id)
+    let _ = try { write_private_atomic(path, std.bytes.of_str(encoded).view_of())? } catch { std.sys.IoError => () }
+}
+
+pub fn load_acp_response_disk(
+    cache_dir_override: Option<str>,
+    backend_slug: str,
+    response_id: str,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> Option<PersistedAcpResponse> needs { std.sys.Env, std.sys.Fs } {
+    if response_id.is_empty() || backend_slug.is_empty() { return .None }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return .None }
+    let path = acp_response_disk_path(dir, backend_slug, response_id)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let raw_bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_ACP_RESPONSE_DISK_BYTES)? } catch { _ => return .None }
+    let raw = try { raw_bytes.to_str()? } catch { _ => return .None }
+    let .Some(rec) = decode_persisted_acp_response_json(raw) else { return .None }
+    if rec.backend_slug != backend_slug || rec.response_id != response_id { return .None }
+    if now_ms > 0u64 && ttl_ms > 0u64 && rec.created_ms > 0u64 {
+        if now_ms >= rec.created_ms && (now_ms - rec.created_ms) > ttl_ms {
+            let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+            return .None
+        }
+    }
+    .Some(rec)
+}
+
+pub fn delete_acp_response_disk(
+    cache_dir_override: Option<str>,
+    backend_slug: str,
+    response_id: str,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if response_id.is_empty() || backend_slug.is_empty() { return false }
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return false }
+    let path = acp_response_disk_path(dir, backend_slug, response_id)
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError => false }
+}
+
 test "persisted session snapshot atomic save load permissions and ttl expiration" {
     provide { std.sys.Host } {
     let tmp = std.r#test.TempDir.with_prefix("bloodgate-cache-")?
@@ -427,5 +558,42 @@ test "prune_expired_disk_sessions enforces ttl and bounded byte quota" {
     assert !(std.sys.Fs.exists(f1)?)
     assert !(std.sys.Fs.exists(f2)?)
     assert std.sys.Fs.exists(keep_other)?
+    }
+}
+
+test "cross-restart ACP response and transcript disk persistence round-trip, TTL, and delete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodgate-acp-resp-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = std.path.join(tmp.path(), "sessions")
+
+        let rec = PersistedAcpResponse {
+            backend_slug: "antigravity",
+            response_id: "resp_acp_123",
+            prompt_cache_key: .Some("sess_persist_1"),
+            created_ms: 100_000u64,
+            response_json: r#"{"id":"resp_acp_123","status":"completed"}"#,
+            transcript: [
+                HistoryEntry { role: "user", content: "hello" },
+                HistoryEntry { role: "assistant", content: "hi there" },
+            ],
+        }
+        save_acp_response_disk(.Some(dir.clone()), rec)
+        let .Some(loaded) = load_acp_response_disk(.Some(dir.clone()), "antigravity", "resp_acp_123", 120_000u64, 60_000u64) else {
+            assert false
+            return
+        }
+        assert loaded.response_id == "resp_acp_123"
+        assert loaded.prompt_cache_key == .Some("sess_persist_1")
+        assert loaded.response_json.contains("completed")
+        assert loaded.transcript.len() == 2u64
+        assert loaded.transcript[1].content == "hi there"
+
+        // Cross-backend isolation: cursor-acp cannot see antigravity response.
+        assert load_acp_response_disk(.Some(dir.clone()), "cursor-acp", "resp_acp_123", 120_000u64, 60_000u64) is .None
+
+        // Delete removes disk record cleanly.
+        assert delete_acp_response_disk(.Some(dir.clone()), "antigravity", "resp_acp_123")
+        assert load_acp_response_disk(.Some(dir), "antigravity", "resp_acp_123", 120_000u64, 60_000u64) is .None
     }
 }
