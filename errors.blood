@@ -91,7 +91,12 @@ pub fn classify_connect_error(code: str, message: str, cursor_error: Option<u64>
             message: if message.is_empty() { "Cursor permission denied" } else { message.clone() },
         }
     }
-    if code == "invalid_argument" || code == "failed_precondition" || code == "out_of_range" || code == "not_found" {
+    if code == "invalid_argument"
+        || code == "failed_precondition"
+        || code == "out_of_range"
+        || code == "not_found"
+        || code == "already_exists"
+    {
         let st = connect_code_to_http_status(code)
         return HttpErrorResponse {
             status: st,
@@ -99,6 +104,24 @@ pub fn classify_connect_error(code: str, message: str, cursor_error: Option<u64>
             error_type: "invalid_request_error",
             error_code: code.clone(),
             message: if message.is_empty() { "Cursor rejected the request ($code)" } else { message.clone() },
+        }
+    }
+    if code == "canceled" {
+        return HttpErrorResponse {
+            status: connect_code_to_http_status(code),
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "canceled",
+            message: if message.is_empty() { "Cursor request canceled" } else { message.clone() },
+        }
+    }
+    if code == "unimplemented" {
+        return HttpErrorResponse {
+            status: connect_code_to_http_status(code),
+            should_retry: false,
+            error_type: "server_error",
+            error_code: "unimplemented",
+            message: if message.is_empty() { "Cursor upstream method unimplemented" } else { message.clone() },
         }
     }
     if code == "resource_exhausted" {
@@ -123,7 +146,7 @@ pub fn classify_connect_error(code: str, message: str, cursor_error: Option<u64>
             message: if message.is_empty() { "Cursor rate or plan limit reached" } else { message.clone() },
         }
     }
-    if code == "unavailable" || code == "deadline_exceeded" || code == "aborted" {
+    if code == "unavailable" || code == "deadline_exceeded" || code == "aborted" || code == "internal" {
         let st = connect_code_to_http_status(code)
         return HttpErrorResponse {
             status: st,
@@ -133,8 +156,16 @@ pub fn classify_connect_error(code: str, message: str, cursor_error: Option<u64>
             message: if message.is_empty() { "Cursor upstream temporarily unavailable ($code)" } else { message.clone() },
         }
     }
-    // Non-retryable internal/unknown server errors capped below 500 if explicitly non-retryable,
-    // or 502 with retry=true for transient upstream faults.
+    if code == "data_loss" {
+        return HttpErrorResponse {
+            status: connect_code_to_http_status(code),
+            should_retry: false,
+            error_type: "server_error",
+            error_code: "data_loss",
+            message: if message.is_empty() { "Cursor upstream data loss error" } else { message.clone() },
+        }
+    }
+    // Unknown or transport-level Connect error -> 502 with retry=true.
     HttpErrorResponse {
         status: 502u16,
         should_retry: true,
@@ -170,7 +201,7 @@ pub fn classify_auth_error(err: AuthError) -> HttpErrorResponse {
         .Rejected { status, detail } => HttpErrorResponse {
             status: if status == 403u16 { 403u16 } else { 401u16 },
             should_retry: false,
-            error_type: "authentication_error",
+            error_type: if status == 403u16 { "permission_error" } else { "authentication_error" },
             error_code: "auth_rejected",
             message: detail.clone(),
         },
@@ -248,10 +279,13 @@ pub fn encode_openai_error_json(err: HttpErrorResponse) -> str {
     std.json.push_str(mut out, err.message)
     out.push_str(r#","type":"#)
     std.json.push_str(mut out, err.error_type)
-    out.push_str(r#","code":"#)
+    out.push_str(r#","param":null,"code":"#)
     std.json.push_str(mut out, err.error_code)
     out.push_str(r#"}}"#)
-    try { out.to_str()? } catch { _ => r#"{"error":{"message":"internal error","type":"server_error","code":"internal"}}"# }
+    bytes_into_str_or(
+        move out,
+        r#"{"error":{"message":"internal error","type":"server_error","param":null,"code":"internal"}}"#,
+    )
 }
 
 test "error classification and x-should-retry mapping" {
@@ -272,6 +306,28 @@ test "error classification and x-should-retry mapping" {
     assert non_limit.status == 400u16
     assert !non_limit.should_retry
 
+    let canceled = classify_connect_error("canceled", "client closed", .None)
+    assert canceled.status == 499u16
+    assert !canceled.should_retry
+
+    let exists = classify_connect_error("already_exists", "dup", .None)
+    assert exists.status == 409u16
+    assert !exists.should_retry
+
+    let unimpl = classify_connect_error("unimplemented", "missing rpc", .None)
+    assert unimpl.status == 501u16
+    assert !unimpl.should_retry
+
+    let internal = classify_connect_error("internal", "boom", .None)
+    assert internal.status == 500u16
+    assert internal.should_retry
+
+    let loss = classify_connect_error("data_loss", "corrupt", .None)
+    assert loss.status == 500u16
+    assert !loss.should_retry
+
     let body = encode_openai_error_json(refusal)
     assert body.contains("content_filter")
+    assert body.contains("\"param\":null")
+    assert json_is_valid(body)
 }

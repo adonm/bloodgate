@@ -27,13 +27,33 @@ priv fn read_first_line_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
     if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
+priv fn is_virtual_net_iface(name: str) -> bool {
+    name == "lo"
+        || name.starts_with("veth")
+        || name.starts_with("docker")
+        || name.starts_with("br-")
+        || name.starts_with("virbr")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("tailscale")
+        || name.starts_with("wg")
+        || name.starts_with("cni")
+        || name.starts_with("flannel")
+        || name.starts_with("podman")
+}
+
 priv fn first_non_zero_mac() -> Option<str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list("/sys/class/net")? } catch { _ => return .None }
+    let names: Vec<str> = []
     for entry in entries {
-        if entry.name == "lo" { continue }
-        let addr_path = "/sys/class/net/${entry.name}/address"
+        if is_virtual_net_iface(entry.name) { continue }
+        names.push(entry.name.clone())
+    }
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    for i in 0..names.len() {
+        let addr_path = "/sys/class/net/${names[i]}/address"
         if read_first_line_trimmed(addr_path) is .Some(mac) {
-            if mac != "00:00:00:00:00:00" && mac.len() >= 17 {
+            if mac != "00:00:00:00:00:00" && mac.len() >= 17u64 {
                 return .Some(mac)
             }
         }
@@ -99,8 +119,60 @@ pub fn wall_epoch_ms() -> u64 needs { std.sys.Clock } {
     if ns <= 0 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
 }
 
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(std.enc.hex_digit_lower(((b >> 4) & 0x0fu8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+}
+
+priv fn uuid_v4_from_seed(seed: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(seed)
+    let b: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5],
+        (digest[6] & 0x0fu8) | 0x40u8,
+        digest[7],
+        (digest[8] & 0x3fu8) | 0x80u8,
+        digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        push_hex_byte(mut out, b[i])
+    }
+    try { out.to_str()? } catch { _ => "f47ac10b-58cc-4372-a567-0e02b2c3d479" }
+}
+
+priv fn fallback_uuid_from_clock(mono_ns: u64, wall_ns: i64, salt: u64, tag: str) -> str {
+    let seed = std.bytes.Bytes.with_capacity(48u64 + tag.len())
+    seed.push_str("bloodgate-uuid-v4:")
+    seed.push_u64_be(mono_ns)
+    seed.push_u64_be(wall_ns.to_u64())
+    seed.push_u64_be(salt)
+    seed.push_str(tag)
+    uuid_v4_from_seed(seed.view_of())
+}
+
 pub fn new_uuid_v4() -> str needs { std.sys.Random } {
-    try { std.Uuid.v4()?.text() } catch { _ => "00000000-0000-4000-8000-000000000000" }
+    try { std.Uuid.v4()?.text() } catch {
+        e => {
+            let extra: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(16u64)?) } catch { _ => .None }
+            match extra {
+                .Some(raw) => uuid_v4_from_seed(raw.view_of()),
+                .None => uuid_v4_from_seed("bloodgate-uuid-fallback:${std.text.show(e)}"),
+            }
+        },
+    }
+}
+
+/// Generate a UUID v4, falling back to a unique SHA-256 derivation mixing monotonic clock,
+/// wall clock, and salt if OS RNG fails.
+pub fn new_uuid_v4_with_clock(salt: u64) -> str needs { std.sys.Clock, std.sys.Random } {
+    try { std.Uuid.v4()?.text() } catch {
+        e => fallback_uuid_from_clock(std.sys.Clock.now(), std.time.wall_ns(), salt, std.text.show(e)),
+    }
 }
 
 pub fn build_unary_headers(token: str, ids: DeviceIds) -> http.ClientHeaders
@@ -113,7 +185,7 @@ pub fn build_unary_headers(token: str, ids: DeviceIds) -> http.ClientHeaders
     h.set("x-cursor-client-version", CURSOR_CLIENT_VERSION)?
     h.set("x-cursor-checksum", create_cursor_checksum_header(wall_epoch_ms(), ids))?
     h.set("x-ghost-mode", "true")?
-    h.set("x-request-id", new_uuid_v4())?
+    h.set("x-request-id", new_uuid_v4_with_clock(1u64))?
     h
 }
 
@@ -138,7 +210,7 @@ pub fn build_run_h2_headers(
         http.H2Field.new("x-cursor-checksum", create_cursor_checksum_header(wall_epoch_ms(), ids)),
         http.H2Field.new("x-ghost-mode", "true"),
         http.H2Field.new("x-cursor-streaming", "true"),
-        http.H2Field.new("x-request-id", new_uuid_v4()),
+        http.H2Field.new("x-request-id", new_uuid_v4_with_clock(2u64)),
         http.H2Field.new("user-agent", "connect-es/1.6.1"),
     ]
     if compress {
@@ -154,4 +226,28 @@ test "checksum header format and obfuscation" {
     let hdr = create_cursor_checksum_header(1_700_000_000_000u64, ids)
     assert hdr.ends_with("abc/def")
     assert !hdr.contains("=")
+}
+
+test "virtual interface filter and fallback uuid v4" {
+    assert is_virtual_net_iface("lo")
+    assert is_virtual_net_iface("veth1234")
+    assert is_virtual_net_iface("docker0")
+    assert is_virtual_net_iface("br-abc123")
+    assert is_virtual_net_iface("virbr0")
+    assert is_virtual_net_iface("tun0")
+    assert is_virtual_net_iface("tap0")
+    assert is_virtual_net_iface("tailscale0")
+    assert is_virtual_net_iface("wg0")
+    assert is_virtual_net_iface("cni0")
+    assert is_virtual_net_iface("flannel.1")
+    assert is_virtual_net_iface("podman0")
+    assert !is_virtual_net_iface("eth0")
+    assert !is_virtual_net_iface("enp3s0")
+
+    let u1 = fallback_uuid_from_clock(100u64, 1_700_000_000_000_000_000i64, 1u64, "err")
+    let u2 = fallback_uuid_from_clock(101u64, 1_700_000_000_000_000_000i64, 1u64, "err")
+    assert u1.len() == 36u64
+    assert u1 != "00000000-0000-4000-8000-000000000000"
+    assert u1 != u2
+    assert u1.byte(14u64) == '4'
 }

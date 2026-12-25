@@ -3,6 +3,9 @@ namespace bloodgate
 pub const HELD_RUN_TTL_MS: u64 = 900_000u64       // 15 minutes
 pub const EXEC_HEARTBEAT_INTERVAL_MS: u64 = 3_000u64
 pub const RUN_READ_IDLE_TIMEOUT_MS: u64 = 120_000u64
+pub const AGENT_ORIGIN_TTL_MS: u64 = 1_800_000u64 // 30 minutes
+pub const DISK_PRUNE_INTERVAL_MS: u64 = 300_000u64 // 5 minutes
+pub const MAX_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024u64
 pub const MAX_CONVERSATIONS: u64 = 64u64
 pub const MAX_RESPONSES: u64 = 256u64
 pub const RESPONSE_TTL_MS: u64 = 7_200_000u64     // 2 hours
@@ -21,7 +24,7 @@ pub struct ProxyConfig {
     pub allow_insecure_local: bool = false,
     pub compress_runs: bool = true,
     pub held_run_ttl_ms: u64 = HELD_RUN_TTL_MS,
-    pub run_workers: u64 = 12u64,
+    pub run_workers: u64 = 24u64,
     pub conn_workers: u64 = 64u64,
     pub cursor_enabled: bool = true,
     pub antigravity_enabled: bool = true,
@@ -72,6 +75,7 @@ pub enum RunStepEvent {
     ToolCall(PendingToolCall),
     StepPaused { pending: Vec<PendingToolCall>, usage: TurnUsage, checkpoint: Vec<u8> },
     TurnDone { usage: TurnUsage, checkpoint: Vec<u8> },
+    TurnIncomplete { reason: str, usage: TurnUsage, checkpoint: Vec<u8> },
     Failed(HttpErrorResponse),
 }
 
@@ -83,6 +87,7 @@ pub struct ConversationRecord {
     pub updated_ms: u64 = 0u64,
     pub explicitly_stored: bool = false,
     pub last_history_len: u64 = 0u64,
+    pub history_fingerprint: u64 = 0u64,
     pub delivered_call_ids: Set<str>,
 }
 
@@ -94,6 +99,7 @@ pub fn ConversationRecord.new(conversation_id: str) -> ConversationRecord {
 }
 
 pub struct ResponseRecord {
+    pub backend: BackendKind = .Cursor,
     pub response_id: str,
     pub conversation_id: str,
     pub prompt_cache_key: Option<str> = .None,
@@ -105,17 +111,45 @@ pub struct ResponseRecord {
     pub created_ms: u64 = 0u64,
 }
 
+/// Cached pre-serialized Cursor model catalog payloads (invalidated on catalog refresh).
+pub struct ModelCatalogCache {
+    pub published: Vec<PublishedModelEntry> = [],
+    pub models_json: str = "",
+    pub model_info_json: str = "",
+    pub fetched_at_ms: u64 = 0u64,
+}
+
+pub fn ModelCatalogCache.new() -> ModelCatalogCache {
+    ModelCatalogCache {}
+}
+
+pub fn ModelCatalogCache.is_fresh(c: ModelCatalogCache, now_ms: u64) -> bool {
+    !c.models_json.is_empty() && now_ms >= c.fetched_at_ms && (now_ms - c.fetched_at_ms) < MODEL_CATALOG_TTL_MS
+}
+
+/// Async background disk persistence job for session snapshots.
+pub struct PersistJob {
+    pub cache_dir: Option<str>,
+    pub cache_key: str,
+    pub snap: PersistedSession,
+    pub now_ms: u64,
+}
+
 /// Discardable shared proxy state (models, agent origin, cached TLS roots, KV blobs, conversations, responses).
 pub struct ProxyState {
     pub config: ProxyConfig,
     pub device_ids: DeviceIds,
     pub agent_origin: Option<str> = .None,
+    pub agent_origin_fetched_ms: u64 = 0u64,
     pub tls_roots: Option<tls.TrustStore> = .None,
     pub catalog: ModelCatalog,
+    pub catalog_cache: ModelCatalogCache,
     pub blobs: BlobStore,
     pub conversations: Map<str, ConversationRecord>,
     pub cache_key_to_conv: Map<str, str>,
     pub responses: Map<str, ResponseRecord>,
+    pub responses_bytes: u64 = 0u64,
+    pub usage_cache: Map<str, (u64, str)>,
 }
 
 pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Option<tls.TrustStore> = .None) -> ProxyState {
@@ -124,13 +158,69 @@ pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Opt
         config: config.clone(),
         device_ids: device_ids.clone(),
         agent_origin,
+        agent_origin_fetched_ms: 0u64,
         tls_roots: tls_roots.clone(),
         catalog: ModelCatalog.new(),
+        catalog_cache: ModelCatalogCache.new(),
         blobs: BlobStore.new(),
         conversations: Map.new(),
         cache_key_to_conv: Map.new(),
         responses: Map.new(),
+        responses_bytes: 0u64,
+        usage_cache: Map.new(),
     }
+}
+
+pub fn ProxyState.insert_response(mut st: ProxyState, rid: str, rec: ResponseRecord) {
+    let add_bytes = rec.checkpoint.len()
+    if st.responses.remove(rid) is .Some(prev) {
+        let prev_bytes = prev.checkpoint.len()
+        if st.responses_bytes >= prev_bytes {
+            st.responses_bytes -= prev_bytes
+        } else {
+            st.responses_bytes = 0u64
+        }
+    }
+    st.responses_bytes += add_bytes
+    st.responses.insert(rid.clone(), rec.clone())
+}
+
+pub fn ProxyState.remove_response(mut st: ProxyState, rid: str) -> Option<ResponseRecord> {
+    let removed = st.responses.remove(rid)
+    if removed is .Some(prev) {
+        let prev_bytes = prev.checkpoint.len()
+        if st.responses_bytes >= prev_bytes {
+            st.responses_bytes -= prev_bytes
+        } else {
+            st.responses_bytes = 0u64
+        }
+        return .Some(prev)
+    }
+    .None
+}
+
+/// Compute a 64-bit SHA-256 prefix fingerprint over `history[0..prefix_len]` to detect
+/// same-length in-place edits or rewinds before resuming a cached checkpoint.
+priv fn compute_history_fingerprint(history: Vec<HistoryEntry>, prefix_len: u64) -> u64 {
+    let n = std.num.min<u64>(prefix_len, history.len())
+    if n == 0u64 { return 0u64 }
+    let h = std.crypto.Sha256.new()
+    for i in 0..n {
+        h.update(std.bytes.of_str(history[i].role).view_of())
+        h.update(b"\x00")
+        h.update(std.bytes.of_str(history[i].content).view_of())
+        h.update(b"\x1f")
+    }
+    let digest: [u8; 32] = h.finish()
+    let v: u64 = digest[0].to_u64()
+        | (digest[1].to_u64() << 8u64)
+        | (digest[2].to_u64() << 16u64)
+        | (digest[3].to_u64() << 24u64)
+        | (digest[4].to_u64() << 32u64)
+        | (digest[5].to_u64() << 40u64)
+        | (digest[6].to_u64() << 48u64)
+        | (digest[7].to_u64() << 56u64)
+    if v == 0u64 { 1u64 } else { v }
 }
 
 priv fn remove_conversation_data(mut st: ProxyState, conv_id: str) {
@@ -210,7 +300,7 @@ pub fn ProxyState.prune(mut st: ProxyState, now_ms: u64, protected_conv_id: str)
         remove_conversation_data(mut st, drop_cid)
     }
 
-    // 3. Prune expired responses (2h TTL), cap response count, and cap total response checkpoint bytes.
+    // 3. Prune expired responses (2h TTL), cap response count, and cap total response checkpoint bytes (O(N log N)).
     if now_ms > 0u64 {
         let rids = st.responses.keys_view()
         let exp_rids: Vec<str> = []
@@ -223,34 +313,31 @@ pub fn ProxyState.prune(mut st: ProxyState, now_ms: u64, protected_conv_id: str)
             }
         }
         for i in 0..exp_rids.len() {
-            let _ = st.responses.remove(exp_rids[i])
+            let _ = st.remove_response(exp_rids[i])
         }
     }
-    loop {
-        let total_cp_bytes: u64 = 0u64
+    if st.responses.len() > MAX_RESPONSES || st.responses_bytes > MAX_RESPONSE_CHECKPOINT_BYTES {
         let rids = st.responses.keys_view()
-        let oldest_rid: Option<str> = .None
-        let oldest_ts: u64 = std.u64.MAX
+        let order: Vec<(u64, str)> = Vec.with_capacity(rids.len)
         for i in 0..rids.len {
             let rid = rids[i]
             if st.responses.get_view(rid) is .Some(r) {
-                total_cp_bytes += r.checkpoint.len()
-                if oldest_rid is .None || r.created_ms < oldest_ts {
-                    oldest_rid = .Some(rid.clone())
-                    oldest_ts = r.created_ms
-                }
+                order.push((r.created_ms, rid.clone()))
             }
         }
-        if st.responses.len() <= MAX_RESPONSES && total_cp_bytes <= MAX_RESPONSE_CHECKPOINT_BYTES {
-            break
+        order.sort_by_key { p => p.0 }
+        for i in 0..order.len() {
+            if st.responses.len() <= MAX_RESPONSES && st.responses_bytes <= MAX_RESPONSE_CHECKPOINT_BYTES {
+                break
+            }
+            let _ = st.remove_response(order[i].1)
         }
-        let .Some(drop_rid) = oldest_rid else { break }
-        let _ = st.responses.remove(drop_rid)
     }
 }
 
-/// Linear entry for a live suspended Cursor Run waiting on client tool execution.
+/// Linear entry for a live suspended Run waiting on client tool execution.
 pub linear struct HeldRunEntry {
+    pub backend: BackendKind = .Cursor,
     pub held_id: str,
     pub response_id: str,
     pub conversation_id: str,
@@ -310,37 +397,32 @@ priv fn replace_entries(mut pool: HeldRunPool, move next: Vec<HeldRunEntry>) {
     }
 }
 
-/// Evict the oldest idle held Run(s) when the pool reaches `max_held`, preventing worker starvation.
+/// Evict the oldest idle held Run(s) in a single drain pass when the pool exceeds `max_held`.
 pub fn HeldRunPool.evict_oldest_if_over(mut pool: HeldRunPool, max_held: u64) -> u64 {
-    if pool.entries.len() <= max_held { return 0u64 }
-    let evicted: u64 = 0u64
-    while pool.entries.len() > max_held {
-        let old = std.mem.replace(mut pool.entries, Vec.new_linear())
-        let kept: Vec<HeldRunEntry> = Vec.new_linear()
-        let oldest_ts: u64 = std.u64.MAX
-        let oldest_id: str = ""
-        // First pass via drain -> kept to find oldest, then second drain to evict.
-        let staging: Vec<HeldRunEntry> = Vec.new_linear()
-        Vec.drain_with(move old) { move e =>
-            if e.last_active_ms < oldest_ts || oldest_id.is_empty() {
-                oldest_ts = e.last_active_ms
-                oldest_id = e.held_id.clone()
-            }
-            Vec.push_linear(mut staging, move e)
-        }
-        let dropped: bool = false
-        Vec.drain_with(move staging) { move e =>
-            if !dropped && e.held_id == oldest_id {
-                dropped = true
-                HeldRunEntry.abort_and_release(move e, "evicted to free worker slot")
-                evicted += 1u64
-            } else {
-                Vec.push_linear(mut kept, move e)
-            }
-        }
-        replace_entries(mut pool, move kept)
-        if !dropped { break }
+    let cur_len = pool.entries.len()
+    if cur_len <= max_held { return 0u64 }
+    let to_evict = cur_len - max_held
+    let order: Vec<(u64, str)> = Vec.with_capacity(cur_len)
+    for i in 0..cur_len {
+        order.push((pool.entries[i].last_active_ms, pool.entries[i].held_id.clone()))
     }
+    order.sort_by_key { p => p.0 }
+    let victims: Set<str> = Set.new()
+    for i in 0..to_evict {
+        let _ = victims.insert(order[i].1.clone())
+    }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let evicted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        if evicted < to_evict && victims.contains(e.held_id) {
+            HeldRunEntry.abort_and_release(move e, "evicted to free worker slot")
+            evicted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
     evicted
 }
 
@@ -361,6 +443,31 @@ pub fn HeldRunPool.reap_expired(mut pool: HeldRunPool, now_ms: u64, ttl_ms: u64)
     }
     replace_entries(mut pool, move kept)
     reaped
+}
+
+/// Check out a held Run matching `response_id` scoped to `backend`.
+pub fn HeldRunPool.checkout_by_response_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    response_id: str,
+) -> Option<HeldRunEntry> {
+    if pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && e.backend == backend && e.response_id == response_id {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
 }
 
 /// Check out a held Run matching `response_id` (and optionally verifying `call_ids` belong to it).
@@ -411,6 +518,31 @@ pub fn HeldRunPool.checkout_by_call_id(
     found
 }
 
+/// Check out a held Run matching any submitted tool output scoped to `backend`.
+pub fn HeldRunPool.checkout_matching_outputs_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    outputs: Vec<SubmittedToolOutput>,
+) -> Option<HeldRunEntry> {
+    if outputs.is_empty() || pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && e.backend == backend && outputs_match_pending(e.pending_call_ids, outputs) {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
+}
+
 /// Check out a held Run matching any submitted tool output (scans full-history outputs from newest to oldest).
 pub fn HeldRunPool.checkout_matching_outputs(
     mut pool: HeldRunPool,
@@ -435,6 +567,29 @@ pub fn HeldRunPool.checkout_matching_outputs(
     found
 }
 
+/// Abort and remove any held Run owned by `conversation_id` scoped to `backend`.
+pub fn HeldRunPool.abort_conversation_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    conversation_id: str,
+    reason: str,
+) -> u64 {
+    if pool.entries.is_empty() { return 0u64 }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let aborted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        if e.backend == backend && e.conversation_id == conversation_id {
+            HeldRunEntry.abort_and_release(move e, reason.clone())
+            aborted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    aborted
+}
+
 /// Abort and remove any held Run owned by `conversation_id` (e.g. on fresh turn, branch, or compaction).
 pub fn HeldRunPool.abort_conversation(mut pool: HeldRunPool, conversation_id: str, reason: str) -> u64 {
     if pool.entries.is_empty() { return 0u64 }
@@ -443,6 +598,33 @@ pub fn HeldRunPool.abort_conversation(mut pool: HeldRunPool, conversation_id: st
     let aborted: u64 = 0u64
     Vec.drain_with(move old) { move e =>
         if e.conversation_id == conversation_id {
+            HeldRunEntry.abort_and_release(move e, reason.clone())
+            aborted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    aborted
+}
+
+/// Abort and remove any held Run matching `prompt_cache_key` scoped to `backend`.
+pub fn HeldRunPool.abort_cache_key_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    cache_key: str,
+    reason: str,
+) -> u64 {
+    if cache_key.is_empty() || pool.entries.is_empty() { return 0u64 }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let aborted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        let matches = e.backend == backend && match e.prompt_cache_key {
+            .Some(k) => k == cache_key,
+            .None => false,
+        }
+        if matches {
             HeldRunEntry.abort_and_release(move e, reason.clone())
             aborted += 1u64
         } else {
@@ -503,6 +685,8 @@ pub linear struct ProxyHandles {
     pub auth: std.sync.Shared<std.sync.Mutex<AuthState>>,
     pub held: std.sync.Shared<std.sync.Mutex<HeldRunPool>>,
     pub spawn_tx: std.sync.Sink<SpawnRunRequest>,
+    pub persist_tx: std.sync.Sink<PersistJob>,
+    pub catalog_lock: std.sync.Shared<std.sync.Mutex<u64>>,
     pub acp_meta: std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     pub acp_idle: std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     pub acp_mcp: std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
@@ -515,6 +699,8 @@ pub fn ProxyHandles.share(h: ProxyHandles) -> ProxyHandles {
         auth: std.sync.Shared.share(h.auth),
         held: std.sync.Shared.share(h.held),
         spawn_tx: std.sync.Sink.share(h.spawn_tx),
+        persist_tx: std.sync.Sink.share(h.persist_tx),
+        catalog_lock: std.sync.Shared.share(h.catalog_lock),
         acp_meta: std.sync.Shared.share(h.acp_meta),
         acp_idle: std.sync.Shared.share(h.acp_idle),
         acp_mcp: std.sync.Shared.share(h.acp_mcp),
@@ -523,7 +709,7 @@ pub fn ProxyHandles.share(h: ProxyHandles) -> ProxyHandles {
 }
 
 pub fn ProxyHandles.release(move h: ProxyHandles) needs { std.sys.Process } {
-    let ProxyHandles { state, auth, held, spawn_tx, acp_meta, acp_idle, acp_mcp, acp_spawn_tx } = move h
+    let ProxyHandles { state, auth, held, spawn_tx, persist_tx, catalog_lock, acp_meta, acp_idle, acp_mcp, acp_spawn_tx } = move h
     std.sync.Sink.release(move acp_spawn_tx)
     std.sync.Shared.release_mutex_with(move acp_mcp) { move reg =>
         McpBridgeRegistry.release_all(move reg)
@@ -532,6 +718,8 @@ pub fn ProxyHandles.release(move h: ProxyHandles) needs { std.sys.Process } {
         AcpIdlePool.release_all(move pool)
     }
     std.sync.Shared.release_mutex(move acp_meta)
+    std.sync.Shared.release_mutex(move catalog_lock)
+    std.sync.Sink.release(move persist_tx)
     std.sync.Sink.release(move spawn_tx)
     std.sync.Shared.release_mutex_with(move held) { move pool =>
         HeldRunPool.release_all(move pool)
@@ -559,7 +747,7 @@ pub fn resolve_proxy_token(
 
 priv fn is_auth_rejection(err: TransportError) -> bool {
     match err {
-        .Rpc { code, status, detail } => {
+        .Rpc { code, status, detail, .. } => {
             !is_content_refusal_message(detail) && (status == 401u16 || code == "unauthenticated")
         },
         _ => false,
@@ -573,8 +761,19 @@ pub fn resolve_proxy_agent_origin(
 ) -> str
     needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random }
     fails { HttpErrorResponse } {
+    let now_ms = wall_epoch_ms()
     let (cached, api_base, ids) = std.sync.Shared.with_mutex(state_shared) { mut st =>
-        (st.agent_origin.clone(), st.config.api_base.clone(), st.device_ids.clone())
+        let valid: Option<str> = if st.config.agent_origin_override is .Some(ov) {
+            .Some(ov.clone())
+        } else if st.agent_origin is .Some(orig) {
+            let fresh = st.agent_origin_fetched_ms > 0u64
+                && now_ms >= st.agent_origin_fetched_ms
+                && (now_ms - st.agent_origin_fetched_ms) < AGENT_ORIGIN_TTL_MS
+            if fresh { .Some(orig.clone()) } else { .None }
+        } else {
+            .None
+        }
+        (valid, st.config.api_base.clone(), st.device_ids.clone())
     }
     if cached is .Some(origin) { return origin }
     let origin = try {
@@ -584,15 +783,31 @@ pub fn resolve_proxy_agent_origin(
             if is_auth_rejection(e.clone()) {
                 let refreshed = resolve_proxy_token(auth_shared, true)?
                 try { fetch_agent_url(api_base, refreshed, ids)? } catch {
-                    e2 => fail classify_transport_error(e2),
+                    e2 => fail classify_transport_rpc_error(e2),
                 }
             } else {
-                fail classify_transport_error(e)
+                fail classify_transport_rpc_error(e)
             }
         },
     }
-    std.sync.Shared.with_mutex(state_shared) { mut st => st.agent_origin = .Some(origin.clone()) }
+    let fetched_ms = wall_epoch_ms()
+    std.sync.Shared.with_mutex(state_shared) { mut st =>
+        st.agent_origin = .Some(origin.clone())
+        st.agent_origin_fetched_ms = fetched_ms
+    }
     origin
+}
+
+priv fn build_model_catalog_cache(models: Vec<ModelCatalogEntry>, now_ms: u64) -> ModelCatalogCache {
+    let published = build_published_models(models)
+    let models_json = format_published_models_openai_json(published.clone(), now_ms)
+    let model_info_json = format_published_models_litellm_json(published.clone())
+    ModelCatalogCache {
+        published,
+        models_json,
+        model_info_json,
+        fetched_at_ms: now_ms,
+    }
 }
 
 pub fn resolve_proxy_models(
@@ -617,20 +832,120 @@ pub fn resolve_proxy_models(
             if is_auth_rejection(e.clone()) {
                 let refreshed = resolve_proxy_token(auth_shared, true)?
                 try { fetch_cursor_models(api_base, refreshed, ids)? } catch {
-                    e2 => fail classify_transport_error(e2),
+                    e2 => fail classify_transport_rpc_error(e2),
                 }
             } else {
-                fail classify_transport_error(e)
+                fail classify_transport_rpc_error(e)
             }
         },
     }
+    let cache = build_model_catalog_cache(models.clone(), now_ms)
     std.sync.Shared.with_mutex(state_shared) { mut st =>
         st.catalog = ModelCatalog { models: models.clone(), fetched_at_ms: now_ms }
+        st.catalog_cache = cache
     }
     models
 }
 
-/// Resolve a model selection without deep-cloning the entire model catalog on cache hits.
+/// Single-flight Cursor model catalog refresh returning cached pre-serialized `/models` and `/model/info` payloads.
+pub fn resolve_proxy_catalog_cache(
+    handles: view ProxyHandles,
+    token: str,
+) -> ModelCatalogCache
+    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random }
+    fails { HttpErrorResponse } {
+    let now_ms = wall_epoch_ms()
+    let fast_opt: Option<ModelCatalogCache> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        if st.catalog.is_fresh(now_ms) && st.catalog_cache.is_fresh(now_ms) {
+            .Some(st.catalog_cache.clone())
+        } else {
+            .None
+        }
+    }
+    if fast_opt is .Some(c) { return c }
+
+    // Single-flight cold-cache refresh using `catalog_lock` (`0` = idle, `1` = leader refreshing)
+    // without holding any mutex across network I/O.
+    let is_leader: bool = false
+    let wait_ticks: u64 = 0u64
+    while !is_leader {
+        let claimed: bool = std.sync.Shared.with_mutex(handles.catalog_lock) { mut flag =>
+            if flag == 0u64 {
+                flag = 1u64
+                true
+            } else {
+                false
+            }
+        }
+        if claimed {
+            is_leader = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+        wait_ticks += 1u64
+        let now_w = wall_epoch_ms()
+        let hit_opt: Option<ModelCatalogCache> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+            if st.catalog.is_fresh(now_w) && st.catalog_cache.is_fresh(now_w) {
+                .Some(st.catalog_cache.clone())
+            } else {
+                .None
+            }
+        }
+        if hit_opt is .Some(c) { return c }
+        if wait_ticks >= 400u64 {
+            break
+        }
+    }
+    defer {
+        if is_leader {
+            std.sync.Shared.with_mutex(handles.catalog_lock) { mut flag => flag = 0u64 }
+        }
+    }
+
+    let now2 = wall_epoch_ms()
+    let (recheck_opt, api_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let f: Option<ModelCatalogCache> = if st.catalog.is_fresh(now2) && st.catalog_cache.is_fresh(now2) {
+            .Some(st.catalog_cache.clone())
+        } else {
+            .None
+        }
+        (f, st.config.api_base.clone(), st.device_ids.clone())
+    }
+    if recheck_opt is .Some(c) { return c }
+
+    let models_res: Result<Vec<ModelCatalogEntry>, HttpErrorResponse> = try {
+        .Ok(fetch_cursor_models(api_base.clone(), token, ids.clone())?)
+    } catch {
+        e => {
+            if is_auth_rejection(e.clone()) {
+                let tok_res: Result<str, HttpErrorResponse> = try { Result.Ok(resolve_proxy_token(handles.auth, true)?) } catch { e_auth => Result.Err(e_auth) }
+                match tok_res {
+                    .Ok(refreshed) => try {
+                        .Ok(fetch_cursor_models(api_base, refreshed, ids)?)
+                    } catch {
+                        e2 => .Err(classify_transport_rpc_error(e2)),
+                    },
+                    .Err(e_auth) => .Err(e_auth),
+                }
+            } else {
+                .Err(classify_transport_rpc_error(e))
+            }
+        },
+    }
+    let models = match models_res {
+        .Ok(m) => m,
+        .Err(err) => fail err,
+    }
+    let fetched_ms = wall_epoch_ms()
+    let cache = build_model_catalog_cache(models.clone(), fetched_ms)
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.catalog = ModelCatalog { models: models.clone(), fetched_at_ms: fetched_ms }
+        st.catalog_cache = cache.clone()
+    }
+    cache
+}
+
+/// Resolve a model selection outside the `ProxyState` mutex.
 pub fn resolve_proxy_model_selection(
     state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
     auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
@@ -640,17 +955,45 @@ pub fn resolve_proxy_model_selection(
 ) -> ResolvedModelSelection
     needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
     let now_ms = wall_epoch_ms()
-    let cached_sel: Option<ResolvedModelSelection> = std.sync.Shared.with_mutex(state_shared) { mut st =>
+    let cached_models: Option<Vec<ModelCatalogEntry>> = std.sync.Shared.with_mutex(state_shared) { mut st =>
         if st.catalog.is_fresh(now_ms) {
-            .Some(resolve_model_selection(st.catalog.models, requested_model, reasoning_effort.clone()))
+            .Some(st.catalog.models.clone())
         } else {
             .None
         }
     }
-    if cached_sel is .Some(sel) { return sel }
-    let models: Vec<ModelCatalogEntry> = try {
-        resolve_proxy_models(state_shared, auth_shared, token)?
-    } catch { _ => [] }
+    let models: Vec<ModelCatalogEntry> = match cached_models {
+        .Some(m) => m,
+        .None => try {
+            resolve_proxy_models(state_shared, auth_shared, token)?
+        } catch { _ => [] },
+    }
+    resolve_model_selection(models, requested_model, reasoning_effort)
+}
+
+/// Resolve a model selection using single-flight catalog refresh and executing matching outside `ProxyState` mutex.
+priv fn resolve_proxy_model_selection_with_handles(
+    handles: view ProxyHandles,
+    token: str,
+    requested_model: str,
+    reasoning_effort: Option<str>,
+) -> ResolvedModelSelection
+    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    let now_ms = wall_epoch_ms()
+    let cached_models: Option<Vec<ModelCatalogEntry>> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        if st.catalog.is_fresh(now_ms) {
+            .Some(st.catalog.models.clone())
+        } else {
+            .None
+        }
+    }
+    let models: Vec<ModelCatalogEntry> = match cached_models {
+        .Some(m) => m,
+        .None => {
+            let _ = try { let _ = resolve_proxy_catalog_cache(handles, token)?; () } catch { _ => () }
+            std.sync.Shared.with_mutex(handles.state) { mut st => st.catalog.models.clone() }
+        },
+    }
     resolve_model_selection(models, requested_model, reasoning_effort)
 }
 
@@ -713,7 +1056,7 @@ priv fn shell_single_quote(s: str) -> str {
         }
     }
     out.push_byte('\'')
-    try { out.to_str()? } catch { _ => "''" }
+    bytes_into_str_or(move out, "''")
 }
 
 priv fn make_json_obj_1(k1: str, v1: str) -> str {
@@ -723,7 +1066,7 @@ priv fn make_json_obj_1(k1: str, v1: str) -> str {
     b.push_byte(':')
     std.json.push_str(mut b, v1)
     b.push_byte('}')
-    try { b.to_str()? } catch { _ => "{}" }
+    bytes_into_str_or(move b, "{}")
 }
 
 priv fn make_json_obj_2(k1: str, v1: str, k2: str, v2: str) -> str {
@@ -737,25 +1080,7 @@ priv fn make_json_obj_2(k1: str, v1: str, k2: str, v2: str) -> str {
     b.push_byte(':')
     std.json.push_str(mut b, v2)
     b.push_byte('}')
-    try { b.to_str()? } catch { _ => "{}" }
-}
-
-priv fn make_json_obj_3(k1: str, v1: str, k2: str, v2: str, k3: str, v3: str) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_byte('{')
-    std.json.push_str(mut b, k1)
-    b.push_byte(':')
-    std.json.push_str(mut b, v1)
-    b.push_byte(',')
-    std.json.push_str(mut b, k2)
-    b.push_byte(':')
-    std.json.push_str(mut b, v2)
-    b.push_byte(',')
-    std.json.push_str(mut b, k3)
-    b.push_byte(':')
-    std.json.push_str(mut b, v3)
-    b.push_byte('}')
-    try { b.to_str()? } catch { _ => "{}" }
+    bytes_into_str_or(move b, "{}")
 }
 
 pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -> Option<PendingToolCall> {
@@ -895,7 +1220,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
                 },
             }
         },
-        .Grep { pattern, path, glob, output_mode, tool_call_id, .. } => {
+        .Grep { pattern, path, glob, output_mode, case_insensitive, tool_call_id } => {
             let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
             let pat_trimmed = pattern.trim()
             if pat_trimmed.is_empty() {
@@ -927,15 +1252,22 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
                 .Some(t) => t.name,
                 .None => "grep",
             }
-            let args = if !path.is_empty() && !glob.is_empty() {
-                make_json_obj_3("pattern", pattern, "path", path, "include", glob)
-            } else if !path.is_empty() {
-                make_json_obj_2("pattern", pattern, "path", path)
-            } else if !glob.is_empty() {
-                make_json_obj_2("pattern", pattern, "include", glob)
-            } else {
-                make_json_obj_1("pattern", pattern)
+            let b = std.bytes.Bytes.new()
+            b.push_str(r#"{"pattern":"#)
+            std.json.push_str(mut b, pattern)
+            if !path.is_empty() {
+                b.push_str(r#","path":"#)
+                std.json.push_str(mut b, path)
             }
+            if !glob.is_empty() {
+                b.push_str(r#","include":"#)
+                std.json.push_str(mut b, glob)
+            }
+            if case_insensitive {
+                b.push_str(r#","case_insensitive":true"#)
+            }
+            b.push_byte('}')
+            let args = bytes_into_str_or(move b, make_json_obj_1("pattern", pattern))
             let files_mode = output_mode == "files_with_matches"
             .Some(PendingToolCall {
                 call_id: cid,
@@ -994,64 +1326,93 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
     }
 }
 
+/// Detect unambiguous structured JSON tool error outputs (`{"is_error":true}`, `{"isError":true}`,
+/// or `{"error":<non-empty string | object | true>}`) while keeping normal text outputs `is_error = false`.
+priv fn is_tool_error_output(output: str) -> bool {
+    let trimmed = output.trim()
+    if !trimmed.starts_with("{") { return false }
+    let cur = std.json.Cursor.new(trimmed)
+    if !(json_kind(cur) is .Object) { return false }
+    if json_opt_bool(cur, "is_error") == .Some(true) || json_opt_bool(cur, "isError") == .Some(true) {
+        return true
+    }
+    if json_opt_field(cur, "error") is .Some(ec) {
+        match json_kind(ec) {
+            .Str => {
+                if json_as_str(ec) is .Some(s) {
+                    return !s.trim().is_empty()
+                }
+            },
+            .Object => return true,
+            .Bool => {
+                let b: bool = try { ec.as_bool()? } catch { std.json.Bad => false }
+                return b
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
 priv fn send_exec_result_frames(
     mut client: BidiRunClient,
     call: PendingToolCall,
     output: str,
+    is_error: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
   fails { TransportError } {
     match call.reply_kind {
         .Mcp => {
-            let msg = encode_mcp_exec_result(call.exec_id, call.exec_id_str, output, false)
+            let msg = encode_mcp_exec_result(call.exec_id, call.exec_id_str, output, is_error)
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
         },
         .Shell { command, cwd, streaming } => {
             if streaming {
-                let frames = encode_shell_stream_results(call.exec_id, call.exec_id_str, cwd, output, false)
+                let frames = encode_shell_stream_results(call.exec_id, call.exec_id_str, cwd, output, is_error)
                 for i in 0..frames.len() {
                     client.send_message(frames[i].view_of(), 10_000u64)?
                 }
             } else {
-                let msg = encode_shell_exec_result(call.exec_id, call.exec_id_str, command, cwd, output, false)
+                let msg = encode_shell_exec_result(call.exec_id, call.exec_id_str, command, cwd, output, is_error)
                 client.send_message(msg.view_of(), 10_000u64)?
                 let sc = encode_exec_stream_close(call.exec_id)
                 client.send_message(sc.view_of(), 10_000u64)?
             }
         },
         .Read { path } => {
-            let msg = encode_read_exec_result(call.exec_id, call.exec_id_str, path, output, false)
+            let msg = encode_read_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
         },
         .Write { path } => {
-            let msg = encode_write_exec_result(call.exec_id, call.exec_id_str, path, output, false)
+            let msg = encode_write_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
         },
         .Delete { path } => {
-            let msg = encode_delete_exec_result(call.exec_id, call.exec_id_str, path, output, false)
+            let msg = encode_delete_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
         },
         .Grep { pattern, path, files_mode } => {
-            let msg = encode_grep_exec_result(call.exec_id, call.exec_id_str, pattern, path, output, files_mode, false)
+            let msg = encode_grep_exec_result(call.exec_id, call.exec_id_str, pattern, path, output, files_mode, is_error)
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
         },
         .Ls { path } => {
-            let msg = encode_ls_exec_result(call.exec_id, call.exec_id_str, path, output, false)
+            let msg = encode_ls_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
         },
         .Subagent => {
-            let msg = encode_subagent_exec_result(call.exec_id, call.exec_id_str, output, false)
+            let msg = encode_subagent_exec_result(call.exec_id, call.exec_id_str, output, is_error)
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
@@ -1059,13 +1420,13 @@ priv fn send_exec_result_frames(
     }
 }
 
-priv fn find_output_for_call(outputs: Vec<SubmittedToolOutput>, call_id: str) -> str {
+priv fn find_output_for_call_opt(outputs: Vec<SubmittedToolOutput>, call_id: str) -> Option<str> {
     let n = outputs.len()
     for i in 0..n {
         let idx = n - 1u64 - i
-        if outputs[idx].call_id == call_id { return outputs[idx].output.clone() }
+        if outputs[idx].call_id == call_id { return .Some(outputs[idx].output.clone()) }
     }
-    ""
+    .None
 }
 
 // ── Live Run Worker ──
@@ -1175,6 +1536,58 @@ priv fn open_run_stream(
     .Ok(move client)
 }
 
+priv fn classify_non200_run_error(
+    status: u16,
+    raw_body: str,
+    trailer_error: Option<EndStreamError>,
+    retry_after_ms: Option<u64>,
+) -> HttpErrorResponse {
+    let trimmed = raw_body.trim()
+    if !trimmed.is_empty() && trimmed.starts_with("{") {
+        let cur = std.json.Cursor.new(trimmed)
+        let err_cur = match json_opt_field(cur, "error") {
+            .Some(ec) => ec,
+            .None => cur,
+        }
+        let parsed = parse_connect_error_json(err_cur)
+        let msg = if parsed.message.is_empty() { trimmed.clone() } else { parsed.message }
+        if !parsed.code.is_empty() || parsed.cursor_error.is_some() || is_content_refusal_message(msg) {
+            let out = classify_connect_error(parsed.code, msg, parsed.cursor_error)
+            if retry_after_ms is .Some(ms) { out.retry_after_ms = .Some(ms) }
+            return out
+        }
+    }
+    if is_content_refusal_message(trimmed) {
+        let out = classify_connect_error("invalid_argument", trimmed, .None)
+        if retry_after_ms is .Some(ms) { out.retry_after_ms = .Some(ms) }
+        return out
+    }
+    if trailer_error is .Some(terr) {
+        let out = classify_connect_error(terr.code, terr.message, terr.cursor_error)
+        if retry_after_ms is .Some(ms) { out.retry_after_ms = .Some(ms) }
+        return out
+    }
+    let err_type: str = if status == 401u16 {
+        "authentication_error"
+    } else if status == 403u16 {
+        "permission_error"
+    } else if status == 429u16 {
+        "rate_limit_error"
+    } else if status < 500u16 {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    }
+    HttpErrorResponse {
+        status,
+        should_retry: status >= 500u16 || status == 429u16,
+        error_type: err_type,
+        error_code: "http_${status}",
+        message: if !trimmed.is_empty() { trimmed } else { "Cursor Run returned HTTP ${status}" },
+        retry_after_ms,
+    }
+}
+
 /// Execute a single live Cursor Run from open through zero or more held tool-execution pauses
 /// until TurnEnded, error, abort, or hold timeout.
 pub fn run_live_cursor_worker(
@@ -1213,7 +1626,7 @@ pub fn run_live_cursor_worker(
     ) {
         .Ok(c) => move c,
         .Err(e) => {
-            let _ = ev_tx.try_send(.Failed(classify_transport_error(e)))
+            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
             std.sync.Channel.close(cmd_rx)
             std.sync.Channel.release(move cmd_rx)
             std.sync.Sink.close(ev_tx)
@@ -1232,6 +1645,8 @@ pub fn run_live_cursor_worker(
     }
     let last_usage = TurnUsage {}
     let pending_calls: Vec<PendingToolCall> = []
+    let late_calls: Vec<PendingToolCall> = []
+    let late_events: Vec<RunStepEvent> = []
     let expected_tool_count: u32 = 0u32
     let first_tool_seen_ms: u64 = 0u64
     let is_holding: bool = false
@@ -1258,27 +1673,61 @@ pub fn run_live_cursor_worker(
                     .Continue { outputs, .. } => {
                         if is_holding {
                             let failed_send: Option<TransportError> = .None
+                            let remaining_pending: Vec<PendingToolCall> = []
                             for i in 0..pending_calls.len() {
                                 let pc = pending_calls[i].clone()
-                                let out_str = find_output_for_call(outputs, pc.call_id)
-                                let err_opt: Option<TransportError> = try {
-                                    send_exec_result_frames(mut client, pc, out_str)?
-                                    .None
-                                } catch { e => .Some(e) }
-                                if err_opt is .Some(e) {
-                                    failed_send = .Some(e)
-                                    break
+                                match find_output_for_call_opt(outputs, pc.call_id) {
+                                    .Some(out_str) => {
+                                        let is_err = is_tool_error_output(out_str)
+                                        let err_opt: Option<TransportError> = try {
+                                            send_exec_result_frames(mut client, pc, out_str, is_err)?
+                                            .None
+                                        } catch { e => .Some(e) }
+                                        if err_opt is .Some(e) {
+                                            failed_send = .Some(e)
+                                            break
+                                        }
+                                    },
+                                    .None => {
+                                        // Keep unanswered parallel tool calls pending instead of fabricating "".
+                                        remaining_pending.push(pc)
+                                    },
                                 }
                             }
                             if failed_send is .Some(e) {
-                                let _ = ev_tx.try_send(.Failed(classify_transport_error(e)))
+                                let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
                                 break
+                            }
+                            if !remaining_pending.is_empty() {
+                                pending_calls = remaining_pending
+                                hold_start_ms = wall_epoch_ms()
+                                last_heartbeat_ms = hold_start_ms
+                                let _ = ev_tx.try_send(.StepPaused {
+                                    pending: pending_calls.clone(),
+                                    usage: TurnUsage {},
+                                    checkpoint: latest_checkpoint.clone(),
+                                })
+                                continue
                             }
                             pending_calls.clear()
                             expected_tool_count = 0u32
                             first_tool_seen_ms = 0u64
                             is_holding = false
                             last_inbound_ms = wall_epoch_ms()
+                            // Flush any deltas or late parallel tool calls that arrived while holding.
+                            for li in 0..late_events.len() {
+                                let _ = ev_tx.try_send(late_events[li].clone())
+                            }
+                            late_events.clear()
+                            if !late_calls.is_empty() {
+                                first_tool_seen_ms = last_inbound_ms
+                                for lc in 0..late_calls.len() {
+                                    let lpc = late_calls[lc].clone()
+                                    pending_calls.push(lpc.clone())
+                                    let _ = ev_tx.try_send(.ToolCall(lpc))
+                                }
+                                late_calls.clear()
+                            }
                         }
                     },
                 }
@@ -1316,6 +1765,15 @@ pub fn run_live_cursor_worker(
                     true
                 }
                 if !hb_ok { break }
+                let late_hb_ok = for i in 0..late_calls.len() {
+                    let hb = encode_exec_heartbeat(late_calls[i].exec_id)
+                    if !send_control_frame(mut client, hb.view_of(), 2_000u64, ev_tx) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !late_hb_ok { break }
             }
         } else {
             // If we collected at least one tool call and either reached expected_tool_count or 150ms elapsed,
@@ -1353,10 +1811,10 @@ pub fn run_live_cursor_worker(
             }
         }
 
-        // Adaptive poll interval while holding: snappy 10ms for fast tools, 50ms mid-range, 200ms long holds.
+        // Low-latency adaptive poll interval while holding: 10ms fast, 25ms mid-range, 50ms max.
         let poll_ms: u64 = if is_holding {
             let held_for = if now_ms >= hold_start_ms { now_ms - hold_start_ms } else { 0u64 }
-            if held_for < 500u64 { 10u64 } else if held_for < 5_000u64 { 50u64 } else { 200u64 }
+            if held_for < 500u64 { 10u64 } else if held_for < 5_000u64 { 25u64 } else { 50u64 }
         } else if !pending_calls.is_empty() {
             40u64
         } else {
@@ -1385,7 +1843,7 @@ pub fn run_live_cursor_worker(
                             continue
                         },
                         .Err(e2) => {
-                            let _ = ev_tx.try_send(.Failed(classify_transport_error(e2)))
+                            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e2)))
                             std.sync.Channel.close(cmd_rx)
                             std.sync.Channel.release(move cmd_rx)
                             std.sync.Sink.close(ev_tx)
@@ -1394,7 +1852,7 @@ pub fn run_live_cursor_worker(
                         },
                     }
                 }
-                let _ = ev_tx.try_send(.Failed(classify_transport_error(e)))
+                let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
                 break
             },
         }
@@ -1404,13 +1862,13 @@ pub fn run_live_cursor_worker(
                 saw_headers = true
                 last_inbound_ms = wall_epoch_ms()
                 if status != 0u16 && status != 200u16 {
-                    let http_err = HttpErrorResponse {
+                    let raw_body = read_non200_error_body(mut client, 3_000u64)
+                    let http_err = classify_non200_run_error(
                         status,
-                        should_retry: status >= 500u16 || status == 429u16,
-                        error_type: if status == 401u16 { "authentication_error" } else { "server_error" },
-                        error_code: "http_${status}",
-                        message: "Cursor Run returned HTTP ${status}",
-                    }
+                        raw_body,
+                        client.trailer_error.clone(),
+                        client.retry_after_ms,
+                    )
                     let _ = ev_tx.try_send(.Failed(http_err))
                     break
                 }
@@ -1435,7 +1893,7 @@ pub fn run_live_cursor_worker(
                             continue
                         },
                         .Err(e2) => {
-                            let _ = ev_tx.try_send(.Failed(classify_transport_error(e2)))
+                            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e2)))
                             std.sync.Channel.close(cmd_rx)
                             std.sync.Channel.release(move cmd_rx)
                             std.sync.Sink.close(ev_tx)
@@ -1473,7 +1931,7 @@ pub fn run_live_cursor_worker(
                             continue
                         },
                         .Err(e2) => {
-                            let _ = ev_tx.try_send(.Failed(classify_transport_error(e2)))
+                            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e2)))
                             std.sync.Channel.close(cmd_rx)
                             std.sync.Channel.release(move cmd_rx)
                             std.sync.Sink.close(ev_tx)
@@ -1496,7 +1954,9 @@ pub fn run_live_cursor_worker(
                 last_inbound_ms = wall_epoch_ms()
                 if frame.is_end_stream() {
                     if parse_end_stream_error(frame) is .Some(err) {
-                        let _ = ev_tx.try_send(.Failed(classify_connect_error(err.code, err.message, err.cursor_error)))
+                        let http_err = classify_connect_error(err.code, err.message, err.cursor_error)
+                        if client.retry_after_ms is .Some(ms) { http_err.retry_after_ms = .Some(ms) }
+                        let _ = ev_tx.try_send(.Failed(http_err))
                     } else {
                         clean_eos = true
                         let cp_details = decode_checkpoint_token_details(latest_checkpoint.view_of())
@@ -1505,7 +1965,7 @@ pub fn run_live_cursor_worker(
                     }
                     break
                 }
-                let payload = try { decode_connect_payload(frame)? } catch {
+                let payload = try { decode_connect_payload_owned(move frame)? } catch {
                     e => {
                         let _ = ev_tx.try_send(.Failed(classify_transport_error(.Framing { detail: std.text.show(e) })))
                         break
@@ -1514,20 +1974,56 @@ pub fn run_live_cursor_worker(
                 let msg = try { decode_server_message(payload.view_of())? } catch { _ => continue }
                 match msg {
                     .TextDelta { text } => {
-                        if !is_holding { let _ = ev_tx.try_send(.TextDelta { text }) }
+                        if is_holding {
+                            late_events.push(.TextDelta { text })
+                        } else {
+                            let _ = ev_tx.try_send(.TextDelta { text })
+                        }
                     },
                     .ThinkingDelta { text } => {
-                        if !is_holding { let _ = ev_tx.try_send(.ThinkingDelta { text }) }
+                        if is_holding {
+                            late_events.push(.ThinkingDelta { text })
+                        } else {
+                            let _ = ev_tx.try_send(.ThinkingDelta { text })
+                        }
                     },
                     .TurnEnded { usage } => {
                         last_usage = usage
+                        // Briefly drain up to 3 short polls to catch trailing Checkpoint and EndStream frames
+                        // so checkpoints aren't lost and clean H2 sockets return to H2ConnPool reliably.
+                        for _ in 0u64..3u64 {
+                            if client.remote_closed { break }
+                            let tail = try { client.poll_event(25u64)? } catch { _ => .Timeout }
+                            match tail {
+                                .Timeout => break,
+                                .EndOfStream => break,
+                                .Reset { .. } => break,
+                                .Headers { .. } => (),
+                                .Frame(tf) => {
+                                    if tf.is_end_stream() {
+                                        break
+                                    }
+                                    let t_payload = try { decode_connect_payload_owned(move tf)? } catch { _ => continue }
+                                    let t_msg = try { decode_server_message(t_payload.view_of())? } catch { _ => continue }
+                                    if t_msg is .Checkpoint { bytes } {
+                                        latest_checkpoint = bytes.clone()
+                                        if !read_only && !conv_id.is_empty() {
+                                            let cp_ts = wall_epoch_ms()
+                                            std.sync.Shared.with_mutex(state_shared) { mut st =>
+                                                let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
+                                                rec.checkpoint = bytes
+                                                rec.updated_ms = cp_ts
+                                                st.conversations.insert(conv_id.clone(), move rec)
+                                                st.blobs.touch(conv_id, cp_ts)
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        }
                         let cp_details = decode_checkpoint_token_details(latest_checkpoint.view_of())
                         let norm = normalize_turn_usage(usage, cp_details, prior_used_tokens, false)
                         let _ = ev_tx.try_send(.TurnDone { usage: norm, checkpoint: latest_checkpoint.clone() })
-                        // Drain optional trailing EndStream frame briefly so the H2 socket can be pooled cleanly.
-                        if !client.remote_closed {
-                            let _ = try { client.poll_event(100u64)? } catch { _ => .Timeout }
-                        }
                         clean_eos = client.remote_closed
                         break
                     },
@@ -1556,7 +2052,8 @@ pub fn run_live_cursor_worker(
                     },
                     .ExecAbort { id } => {
                         let _ = remove_pending_exec(mut pending_calls, id)
-                        if is_holding && pending_calls.is_empty() {
+                        let _ = remove_pending_exec(mut late_calls, id)
+                        if is_holding && pending_calls.is_empty() && late_calls.is_empty() {
                             let _ = ev_tx.try_send(.Failed(HttpErrorResponse {
                                 status: 499u16,
                                 should_retry: true,
@@ -1597,9 +2094,13 @@ pub fn run_live_cursor_worker(
                             _ => {
                                 let eid = exec_req.id
                                 if exec_to_pending_tool_call(move exec_req, tools) is .Some(pc) {
-                                    if first_tool_seen_ms == 0u64 { first_tool_seen_ms = wall_epoch_ms() }
-                                    pending_calls.push(pc.clone())
-                                    if !is_holding { let _ = ev_tx.try_send(.ToolCall(pc)) }
+                                    if is_holding {
+                                        late_calls.push(pc)
+                                    } else {
+                                        if first_tool_seen_ms == 0u64 { first_tool_seen_ms = wall_epoch_ms() }
+                                        pending_calls.push(pc.clone())
+                                        let _ = ev_tx.try_send(.ToolCall(pc))
+                                    }
                                 } else {
                                     // Never leave an unsupported ExecServerMessage dangling open.
                                     let sc = encode_exec_stream_close(eid)
@@ -1719,11 +2220,29 @@ priv fn hydrate_session_if_missing(
     }
 }
 
+/// Background disk persistence worker loop: encodes/writes session snapshots off the HTTP worker thread
+/// and periodically prunes expired or over-quota session files on disk.
+pub fn persist_worker_loop(rx: view std.sync.Channel<PersistJob>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let last_prune_ms: u64 = 0u64
+    loop {
+        let job = try { rx.recv()? } catch { _ => break }
+        save_session_snapshot(job.cache_dir.clone(), job.cache_key, job.snap)
+        let now_ms = if job.now_ms > 0u64 { job.now_ms } else { wall_epoch_ms() }
+        if last_prune_ms == 0u64 || (now_ms >= last_prune_ms && (now_ms - last_prune_ms) >= DISK_PRUNE_INTERVAL_MS) {
+            last_prune_ms = now_ms
+            prune_expired_disk_sessions(job.cache_dir, now_ms, CONVERSATION_TTL_MS, MAX_DISK_CACHE_BYTES)
+        }
+    }
+}
+
 priv fn persist_conversation_snapshot(
     state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    persist_tx: view std.sync.Sink<PersistJob>,
     cache_key: str,
     conv_id: str,
     cache_dir: Option<str>,
+    now_ms: u64,
 ) needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() || conv_id.is_empty() { return }
     let snap_opt: Option<PersistedSession> = std.sync.Shared.with_mutex(state_shared) { mut st =>
@@ -1745,7 +2264,23 @@ priv fn persist_conversation_snapshot(
         })
     }
     if snap_opt is .Some(snap) {
-        save_session_snapshot(cache_dir, cache_key, snap)
+        let job = PersistJob {
+            cache_dir: cache_dir.clone(),
+            cache_key: cache_key.clone(),
+            snap,
+            now_ms,
+        }
+        match persist_tx.try_send(move job) {
+            .Ok(()) => (),
+            .Err(se) => {
+                // Bounded queue full or shutting down: fall back synchronously so durability is never lost.
+                let fallback = match move se {
+                    .Full { item } => item,
+                    .Closed { item } => item,
+                }
+                save_session_snapshot(fallback.cache_dir, fallback.cache_key, fallback.snap)
+            },
+        }
     }
 }
 
@@ -1762,7 +2297,7 @@ priv fn spawn_fresh_run_entry(
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let token = try { resolve_proxy_token(handles.auth, force_refresh_token)? } catch { e => return .Err(e) }
     let origin = try { resolve_proxy_agent_origin(handles.state, handles.auth, token)? } catch { e => return .Err(e) }
-    let sel = resolve_proxy_model_selection(handles.state, handles.auth, token, req.model, req.reasoning_effort)
+    let sel = resolve_proxy_model_selection_with_handles(handles, token, req.model, req.reasoning_effort)
 
     // Resolve sticky conversation_id and optional checkpoint snapshot.
     let (conv_id, checkpoint, abort_conv_id, ids, compress, allow_local) =
@@ -1771,18 +2306,20 @@ priv fn spawn_fresh_run_entry(
             let cp: Vec<u8> = []
             let abort_cid: Option<str> = .None
 
-            // Case A: previous_response_id points to a known response snapshot -> resume its checkpoint (or branch cleanly).
+            // Case A: previous_response_id points to a known Cursor response snapshot -> resume its checkpoint (or branch cleanly).
             if req.previous_response_id is .Some(prev_id) {
                 if st.responses.lookup(prev_id) is .Some(prev_rec) {
-                    let prev_cid = prev_rec.conversation_id.clone()
-                    cid = prev_cid.clone()
-                    if req.tool_outputs.is_empty() && !prev_rec.checkpoint.is_empty() {
-                        cp = prev_rec.checkpoint.clone()
-                    } else if !prev_rec.checkpoint.is_empty() {
-                        cid = new_uuid_v4()
-                        cp = []
+                    if prev_rec.backend == .Cursor {
+                        let prev_cid = prev_rec.conversation_id.clone()
+                        cid = prev_cid.clone()
+                        if req.tool_outputs.is_empty() && !prev_rec.checkpoint.is_empty() {
+                            cp = prev_rec.checkpoint.clone()
+                        } else if !prev_rec.checkpoint.is_empty() {
+                            cid = new_uuid_v4()
+                            cp = []
+                        }
+                        if !read_only { abort_cid = .Some(prev_cid) }
                     }
-                    if !read_only { abort_cid = .Some(prev_cid) }
                 }
             }
 
@@ -1792,10 +2329,15 @@ priv fn spawn_fresh_run_entry(
                     if !pck.is_empty() {
                         if st.cache_key_to_conv.lookup(pck) is .Some(existing_cid) {
                             let can_resume: bool = false
+                            let has_user_turn = req.has_latest_user_turn || !req.latest_user_text.is_empty() || !req.images.is_empty()
                             if st.conversations.lookup(existing_cid) is .Some(crec) {
+                                let fp_matches = crec.last_history_len == 0u64
+                                    || crec.history_fingerprint == 0u64
+                                    || compute_history_fingerprint(req.history, crec.last_history_len) == crec.history_fingerprint
                                 if !crec.checkpoint.is_empty()
-                                    && !req.latest_user_text.is_empty()
+                                    && has_user_turn
                                     && req.history.len() >= crec.last_history_len
+                                    && fp_matches
                                     && all_outputs_already_delivered(crec.delivered_call_ids, req.tool_outputs) {
                                     cid = existing_cid.clone()
                                     cp = crec.checkpoint.clone()
@@ -1803,7 +2345,7 @@ priv fn spawn_fresh_run_entry(
                                 }
                             }
                             if !can_resume {
-                                // Re-seeding from full history (compaction, expired held Run, etc.):
+                                // Re-seeding from full history (compaction, edit/rewind, expired held Run, etc.):
                                 // mint a fresh conversation_id and prune the replaced conversation's blobs.
                                 cid = new_uuid_v4()
                                 cp = []
@@ -1850,7 +2392,7 @@ priv fn spawn_fresh_run_entry(
 
     if abort_conv_id is .Some(old_cid) {
         let _ = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-            pool.abort_conversation(old_cid, "superseded by new turn")
+            pool.abort_conversation_for_backend(.Cursor, old_cid, "superseded by new turn")
         }
     }
     // Keep headroom in the Run worker pool so held Runs can never starve/deadlock fresh turns or subagents.
@@ -1925,6 +2467,7 @@ priv fn spawn_fresh_run_entry(
     }
 
     .Ok(HeldRunEntry {
+        backend: .Cursor,
         held_id: new_uuid_v4(),
         response_id: response_id.clone(),
         conversation_id: conv_id,
@@ -1942,6 +2485,7 @@ priv const SSE_KEEPALIVE_INTERVAL_NS: u64 = 15_000_000_000u64
 
 @derive(Copy, Eq, Show)
 pub struct StreamDriverOptions {
+    pub backend: BackendKind = .Cursor,
     pub read_only: bool = false,
     pub is_fresh_cursor_run: bool = false,
     pub persist_cursor_conv: bool = false,
@@ -1962,7 +2506,7 @@ pub fn drive_responses_stream(
     on_event: |ResponsesEvent| -> bool,
 ) -> Result<str, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let builder = ResponseStreamBuilder.new(response_id, req.model, created_s)
+    let builder = ResponseStreamBuilder.from_request(response_id, req, created_s)
     let emitted_start: bool = false
     let client_alive: bool = true
     let retried_auth: bool = false
@@ -1990,9 +2534,9 @@ pub fn drive_responses_stream(
                 }
                 HeldRunEntry.release_finished(move active_entry)
                 if !emitted_start { return .Err(err) }
-                let fevs = builder.finish_failed(err)
+                let fevs = builder.finish_failed(err.clone())
                 for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
-                return .Ok(builder.build_response_object_json("failed", .None))
+                return .Ok(builder.build_response_object_json("failed", .Some(err)))
             },
         }
         match step_ev {
@@ -2011,6 +2555,13 @@ pub fn drive_responses_stream(
                     }
                     if !retried_transport && is_pre_output_retryable_transport(err) {
                         retried_transport = true
+                        // Invalidate cached agent_origin before retrying in case the regional backend rotated.
+                        std.sync.Shared.with_mutex(handles.state) { mut st =>
+                            if st.config.agent_origin_override is .None {
+                                st.agent_origin = .None
+                                st.agent_origin_fetched_ms = 0u64
+                            }
+                        }
                         HeldRunEntry.release_finished(move active_entry)
                         match spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, false) {
                             .Ok(next_entry) => {
@@ -2025,7 +2576,7 @@ pub fn drive_responses_stream(
                 if !emitted_start {
                     return .Err(err.clone())
                 }
-                let fevs = builder.finish_failed(err)
+                let fevs = builder.finish_failed(err.clone())
                 for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
                 return .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
             },
@@ -2090,41 +2641,111 @@ pub fn drive_responses_stream(
                 if !emitted_start {
                     emitted_start = true
                     let sevs = builder.start_events()
-                    for i in 0..sevs.len() { let _ = on_event(sevs[i]) }
+                    for i in 0..sevs.len() {
+                        if !on_event(sevs[i]) { client_alive = false; break }
+                    }
                 }
                 let call_ids: Vec<str> = []
                 for i in 0..pending.len() { call_ids.push(pending[i].call_id.clone()) }
-                let done_evs = builder.finish_completed(usage)
-                for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
-                let final_json = builder.build_response_object_json("completed", .None)
-                let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+                let (done_evs, final_json) = builder.finish_completed_with_json(usage)
+                if client_alive {
+                    for i in 0..done_evs.len() {
+                        if !on_event(done_evs[i]) { client_alive = false; break }
+                    }
+                }
+                if !client_alive {
+                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected during step pause")
+                    return .Ok(final_json)
+                }
 
                 let conv_id = active_entry.conversation_id.clone()
                 let held_id = active_entry.held_id.clone()
                 if !opts.read_only {
                     let pause_ms = wall_epoch_ms()
+                    active_entry.backend = opts.backend
                     active_entry.response_id = response_id.clone()
                     active_entry.pending_call_ids = call_ids.clone()
                     active_entry.last_active_ms = pause_ms
                     std.sync.Shared.with_mutex(handles.held) { mut pool =>
                         pool.insert(move active_entry)
                     }
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        st.responses.insert(response_id.clone(), ResponseRecord {
-                            response_id: response_id.clone(),
-                            conversation_id: conv_id.clone(),
-                            prompt_cache_key: req.prompt_cache_key.clone(),
-                            checkpoint: checkpoint.clone(),
-                            pending_call_ids: call_ids,
-                            held_run_id: .Some(held_id),
-                            response_json: stored_json,
-                            read_only: false,
-                            created_ms: pause_ms,
-                        })
-                        st.prune(pause_ms, conv_id)
+                    if req.store {
+                        let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+                        std.sync.Shared.with_mutex(handles.state) { mut st =>
+                            st.insert_response(response_id.clone(), ResponseRecord {
+                                backend: opts.backend,
+                                response_id: response_id.clone(),
+                                conversation_id: conv_id.clone(),
+                                prompt_cache_key: req.prompt_cache_key.clone(),
+                                checkpoint: checkpoint.clone(),
+                                pending_call_ids: call_ids,
+                                held_run_id: .Some(held_id),
+                                response_json: stored_json,
+                                read_only: false,
+                                created_ms: pause_ms,
+                            })
+                            st.prune(pause_ms, conv_id)
+                        }
                     }
                 } else {
                     HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run")
+                }
+                return .Ok(final_json)
+            },
+            .TurnIncomplete { reason, usage, checkpoint } => {
+                if !emitted_start {
+                    emitted_start = true
+                    let sevs = builder.start_events()
+                    for i in 0..sevs.len() {
+                        if !on_event(sevs[i]) { client_alive = false; break }
+                    }
+                }
+                builder.usage = usage
+                let inc_evs = builder.finish_incomplete(reason)
+                if client_alive {
+                    for i in 0..inc_evs.len() { let _ = on_event(inc_evs[i]) }
+                }
+                let final_json = builder.build_response_object_json("incomplete", .None)
+                let conv_id = active_entry.conversation_id.clone()
+                HeldRunEntry.release_finished(move active_entry)
+
+                if !opts.read_only {
+                    let finish_ms = wall_epoch_ms()
+                    let hist_fp = compute_history_fingerprint(req.history, req.history.len())
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        if opts.persist_cursor_conv && !checkpoint.is_empty() {
+                            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
+                            rec.checkpoint = checkpoint.clone()
+                            rec.last_response_id = response_id.clone()
+                            rec.last_history_len = req.history.len()
+                            rec.history_fingerprint = hist_fp
+                            if req.store { rec.explicitly_stored = true }
+                            rec.updated_ms = finish_ms
+                            st.conversations.insert(conv_id.clone(), move rec)
+                            st.blobs.touch(conv_id, finish_ms)
+                        }
+                        if req.store {
+                            let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+                            st.insert_response(response_id.clone(), ResponseRecord {
+                                backend: opts.backend,
+                                response_id: response_id.clone(),
+                                conversation_id: conv_id.clone(),
+                                prompt_cache_key: req.prompt_cache_key.clone(),
+                                checkpoint: checkpoint.clone(),
+                                pending_call_ids: [],
+                                held_run_id: .None,
+                                response_json: stored_json,
+                                read_only: false,
+                                created_ms: finish_ms,
+                            })
+                        }
+                        st.prune(finish_ms, conv_id)
+                    }
+                    if opts.persist_cursor_conv && !checkpoint.is_empty() {
+                        if req.prompt_cache_key is .Some(pck) {
+                            persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
+                        }
+                    }
                 }
                 return .Ok(final_json)
             },
@@ -2134,22 +2755,22 @@ pub fn drive_responses_stream(
                     let sevs = builder.start_events()
                     for i in 0..sevs.len() { let _ = on_event(sevs[i]) }
                 }
-                let done_evs = builder.finish_completed(usage)
+                let (done_evs, final_json) = builder.finish_completed_with_json(usage)
                 for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
-                let final_json = builder.build_response_object_json("completed", .None)
-                let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
 
                 let conv_id = active_entry.conversation_id.clone()
                 HeldRunEntry.release_finished(move active_entry)
 
                 if !opts.read_only {
                     let finish_ms = wall_epoch_ms()
+                    let hist_fp = compute_history_fingerprint(req.history, req.history.len())
                     std.sync.Shared.with_mutex(handles.state) { mut st =>
                         if opts.persist_cursor_conv {
                             let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
                             if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
                             rec.last_response_id = response_id.clone()
                             rec.last_history_len = req.history.len()
+                            rec.history_fingerprint = hist_fp
                             if req.store { rec.explicitly_stored = true }
                             for i in 0..req.tool_outputs.len() {
                                 let _ = rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone())
@@ -2158,22 +2779,26 @@ pub fn drive_responses_stream(
                             st.conversations.insert(conv_id.clone(), move rec)
                             st.blobs.touch(conv_id, finish_ms)
                         }
-                        st.responses.insert(response_id.clone(), ResponseRecord {
-                            response_id: response_id.clone(),
-                            conversation_id: conv_id.clone(),
-                            prompt_cache_key: req.prompt_cache_key.clone(),
-                            checkpoint: checkpoint.clone(),
-                            pending_call_ids: [],
-                            held_run_id: .None,
-                            response_json: stored_json,
-                            read_only: false,
-                            created_ms: finish_ms,
-                        })
+                        if req.store {
+                            let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+                            st.insert_response(response_id.clone(), ResponseRecord {
+                                backend: opts.backend,
+                                response_id: response_id.clone(),
+                                conversation_id: conv_id.clone(),
+                                prompt_cache_key: req.prompt_cache_key.clone(),
+                                checkpoint: checkpoint.clone(),
+                                pending_call_ids: [],
+                                held_run_id: .None,
+                                response_json: stored_json,
+                                read_only: false,
+                                created_ms: finish_ms,
+                            })
+                        }
                         st.prune(finish_ms, conv_id)
                     }
                     if opts.persist_cursor_conv {
                         if req.prompt_cache_key is .Some(pck) {
-                            persist_conversation_snapshot(handles.state, pck, conv_id, cache_dir)
+                            persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
                         }
                     }
                 }
@@ -2218,10 +2843,12 @@ pub fn execute_responses_turn(
 
     let read_only = !req.store && existing_explicitly_stored && req.tools.is_empty() && req.tool_outputs.is_empty()
 
-    let continued_entry: Option<HeldRunEntry> = if !read_only && req.latest_user_text.is_empty() && !req.tool_outputs.is_empty() {
+    // Continue a held live Cursor Run even when `latest_user_text` is non-empty alongside `tool_outputs`
+    // (e.g., OpenCode synthetic `<additional_context>` / `<background-result>` injections).
+    let continued_entry: Option<HeldRunEntry> = if !read_only && !req.tool_outputs.is_empty() {
         if req.previous_response_id is .Some(prev_id) {
             let candidate = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                pool.checkout_by_response(prev_id)
+                pool.checkout_by_response_for_backend(.Cursor, prev_id)
             }
             match move candidate {
                 .Some(entry) => {
@@ -2236,7 +2863,7 @@ pub fn execute_responses_turn(
             }
         } else {
             std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                pool.checkout_matching_outputs(req.tool_outputs)
+                pool.checkout_matching_outputs_for_backend(.Cursor, req.tool_outputs)
             }
         }
     } else {
@@ -2246,11 +2873,31 @@ pub fn execute_responses_turn(
     let is_fresh_run: bool = false
     let active_opt: Option<HeldRunEntry> = match move continued_entry {
         .Some(entry) => {
-            let delivered_ids = entry.pending_call_ids.clone()
+            let effective_outputs = req.tool_outputs.clone()
+            let extra_text = req.latest_user_text.trim()
+            if !extra_text.is_empty() && !entry.pending_call_ids.is_empty() {
+                let target_idx: Option<u64> = .None
+                for oi in 0..effective_outputs.len() {
+                    if entry.pending_call_ids.contains(effective_outputs[oi].call_id) {
+                        target_idx = .Some(oi)
+                    }
+                }
+                if target_idx is .Some(ti) {
+                    let prev_out = effective_outputs[ti].output.clone()
+                    let sep = if prev_out.is_empty() { "" } else { "\n\n" }
+                    effective_outputs[ti].output = "${prev_out}${sep}<additional_context>\n${extra_text}\n</additional_context>"
+                }
+            }
+            let delivered_ids: Vec<str> = []
+            for di in 0..entry.pending_call_ids.len() {
+                if find_output_for_call_opt(effective_outputs, entry.pending_call_ids[di]).is_some() {
+                    delivered_ids.push(entry.pending_call_ids[di].clone())
+                }
+            }
             let cont_conv_id = entry.conversation_id.clone()
             let send_res = entry.cmd_tx.try_send(.Continue {
                 response_id: response_id.clone(),
-                outputs: req.tool_outputs.clone(),
+                outputs: effective_outputs,
             })
             if send_res is .Err(_) {
                 let queued_err: Option<HttpErrorResponse> = match entry.ev_rx.try_recv() {
@@ -2302,6 +2949,7 @@ pub fn execute_responses_turn(
         response_id,
         created_s,
         StreamDriverOptions {
+            backend: .Cursor,
             read_only,
             is_fresh_cursor_run: is_fresh_run,
             persist_cursor_conv: true,
@@ -2403,9 +3051,77 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
     // 6. Delete without `delete` tool -> emulates via `shell` `rm -f --`.
     let d1 = exec_to_pending_tool_call(
         ExecRequest { id: 6u32, exec_id: "e6", kind: .Delete { path: "/tmp/a b.txt", tool_call_id: "tc6" } },
-        oc2_tools,
+        oc2_tools.clone(),
     )
     let .Some(pc6) = d1 else { assert false; return }
     assert pc6.name == "shell"
     assert pc6.args_json.contains("rm -f -- '/tmp/a b.txt'")
+
+    // 7. Grep with case_insensitive = true forwards `"case_insensitive":true`.
+    let g4 = exec_to_pending_tool_call(
+        ExecRequest { id: 7u32, exec_id: "e7", kind: .Grep { pattern: "Foo", path: "/repo", glob: "", output_mode: "content", case_insensitive: true, tool_call_id: "tc7" } },
+        oc2_tools,
+    )
+    let .Some(pc7) = g4 else { assert false; return }
+    assert pc7.name == "grep"
+    assert pc7.args_json.contains(r#""case_insensitive":true"#)
+}
+
+test "backend isolation, tool error detection, and history fingerprint divergence" {
+    // 1. Backend-scoped HeldRunPool isolation
+    let pool = HeldRunPool.new()
+    let c1 = std.sync.Channel.unbounded<RunCommand>()
+    let s1 = c1.sink()
+    let e1 = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Antigravity,
+        held_id: "h_ag",
+        response_id: "resp_shared",
+        conversation_id: "conv_1",
+        prompt_cache_key: .Some("pck_shared"),
+        pending_call_ids: ["call_x"],
+        created_ms: 1_000u64,
+        last_active_ms: 1_000u64,
+        cmd_tx: move s1,
+        ev_rx: move e1,
+    })
+    std.sync.Channel.release(move c1)
+    let miss = pool.checkout_by_response_for_backend(.Cursor, "resp_shared")
+    match move miss {
+        .Some(entry) => {
+            HeldRunEntry.release_finished(move entry)
+            assert false
+        },
+        .None => (),
+    }
+    assert pool.abort_cache_key_for_backend(.Cursor, "pck_shared", "other backend") == 0u64
+    let hit = pool.checkout_by_response_for_backend(.Antigravity, "resp_shared")
+    match move hit {
+        .Some(entry) => {
+            assert entry.held_id == "h_ag"
+            HeldRunEntry.release_finished(move entry)
+        },
+        .None => assert false,
+    }
+    HeldRunPool.release_all(move pool)
+
+    // 2. Structured JSON tool error detection
+    assert is_tool_error_output(r#"{"is_error":true,"message":"boom"}"#)
+    assert is_tool_error_output(r#"{"error":"permission denied"}"#)
+    assert !is_tool_error_output(r#"{"error":null,"ok":true}"#)
+    assert !is_tool_error_output("normal text mentioning error: 0")
+
+    // 3. History fingerprint detects same-length in-place edits
+    let h1: Vec<HistoryEntry> = [
+        HistoryEntry { role: "user", content: "hello" },
+        HistoryEntry { role: "assistant", content: "world" },
+    ]
+    let h2: Vec<HistoryEntry> = [
+        HistoryEntry { role: "user", content: "edited" },
+        HistoryEntry { role: "assistant", content: "world" },
+    ]
+    let fp1 = compute_history_fingerprint(h1, 2u64)
+    let fp2 = compute_history_fingerprint(h2, 2u64)
+    assert fp1 != 0u64
+    assert fp1 != fp2
 }

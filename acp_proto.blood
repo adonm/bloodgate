@@ -74,6 +74,10 @@ pub fn parse_backend_route(raw_path: str) -> Option<(BackendKind, str)> {
     let tail = rest[slash..rest.len()]
     let sub: str = if tail == "/v1/models" || tail == "/models" {
         "/models"
+    } else if tail.starts_with("/v1/models/") && tail.len() > 11u64 {
+        "/models/${tail[11u64..tail.len()]}"
+    } else if tail.starts_with("/models/") && tail.len() > 8u64 {
+        tail.clone()
     } else if tail == "/v1/model/info" || tail == "/model/info" {
         "/model/info"
     } else if tail == "/v1/responses" || tail == "/responses" {
@@ -98,40 +102,74 @@ priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError => false }
 }
 
+pub fn fs_is_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .File { return true }
+        if st.kind is .Symlink {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+            let is_f: bool = try {
+                let fst = std.sys.Fs.stat_fd(fd)?
+                fst.kind is .File
+            } catch { std.sys.IoError => false }
+            std.sys.Fs.close_quiet(move fd)
+            return is_f
+        }
+        false
+    } catch { std.sys.IoError => false }
+}
+
+pub fn fs_is_dir_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .Dir { return true }
+        if st.kind is .Symlink {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+            let is_d: bool = try {
+                let fst = std.sys.Fs.stat_fd(fd)?
+                fst.kind is .Dir
+            } catch { std.sys.IoError => false }
+            std.sys.Fs.close_quiet(move fd)
+            return is_d
+        }
+        false
+    } catch { std.sys.IoError => false }
+}
+
 // ── Binary Discovery & Lazy Backend Availability ──
 
 priv fn resolve_bin_on_host(override_opt: Option<str>, env_var: str, bin_name: str) -> Option<str>
     needs { std.sys.Env, std.sys.Fs } {
     if override_opt is .Some(p) {
         let trimmed = p.trim()
-        if !trimmed.is_empty() && fs_exists_quiet(trimmed) {
+        if !trimmed.is_empty() && fs_is_file_quiet(trimmed) {
             return .Some(trimmed.clone())
         }
         return .None
     }
     if std.sys.Env.var(env_var) is .Some(env_p) {
         let trimmed = env_p.trim()
-        if !trimmed.is_empty() && fs_exists_quiet(trimmed) {
+        if !trimmed.is_empty() && fs_is_file_quiet(trimmed) {
             return .Some(trimmed.clone())
         }
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        let local_bin = "${home}/.local/bin/${bin_name}"
-        if fs_exists_quiet(local_bin) { return .Some(local_bin) }
-    }
-    let usr_local = "/usr/local/bin/${bin_name}"
-    if fs_exists_quiet(usr_local) { return .Some(usr_local) }
-    let usr_bin = "/usr/bin/${bin_name}"
-    if fs_exists_quiet(usr_bin) { return .Some(usr_bin) }
     if std.sys.Env.var("PATH") is .Some(path_env) {
         let dirs = path_env.split(":")
         for i in 0..dirs.len() {
             let dir = dirs[i].trim()
             if dir.is_empty() { continue }
             let cand = "${dir}/${bin_name}"
-            if fs_exists_quiet(cand) { return .Some(cand) }
+            if fs_is_file_quiet(cand) { return .Some(cand) }
         }
     }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local_bin = "${home}/.local/bin/${bin_name}"
+        if fs_is_file_quiet(local_bin) { return .Some(local_bin) }
+    }
+    let usr_local = "/usr/local/bin/${bin_name}"
+    if fs_is_file_quiet(usr_local) { return .Some(usr_local) }
+    let usr_bin = "/usr/bin/${bin_name}"
+    if fs_is_file_quiet(usr_bin) { return .Some(usr_bin) }
     .None
 }
 
@@ -187,7 +225,7 @@ pub fn build_health_json(cfg: ProxyConfig, version: str, bind_host: str, bound_p
         std.json.push_str(mut out, "http://${host}:${bound_port}/${slug}/v1")
     }
     out.push_str(r#"}}"#)
-    bytes_to_str_or(out, r#"{"status":"ok","service":"bloodgate"}"#)
+    bytes_into_str_or(move out, r#"{"status":"ok","service":"bloodgate"}"#)
 }
 
 // ── Model Normalization, Effort Parsing, and Usage Accounting ──
@@ -212,9 +250,10 @@ pub fn split_trailing_effort_suffix(raw_model: str) -> (str, Option<str>) {
 
 pub fn normalize_acp_thought_level(raw: str) -> str {
     let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.is_empty() || lower == "none" || lower == "off" || lower == "disabled" { return "" }
     if lower == "minimal" || lower == "low" { return "low" }
     if lower == "medium" || lower == "med" { return "medium" }
-    if lower == "xhigh" || lower == "max" || lower == "extra" { return "xhigh" }
+    if lower == "xhigh" || lower == "max" || lower == "extra" || lower == "extra-high" || lower == "extra_high" { return "xhigh" }
     "high"
 }
 
@@ -227,7 +266,7 @@ pub fn normalize_acp_usage(
     thought_tokens: u64,
 ) -> TurnUsage {
     if used > 0u64 {
-        let inp: u64 = if used > output_tokens { used - output_tokens } else { used }
+        let inp: u64 = if used > output_tokens { used - output_tokens } else { 0u64 }
         let cr: u64 = if cached_read > inp { inp } else { cached_read }
         return TurnUsage {
             input_tokens: inp,
@@ -306,10 +345,15 @@ pub fn AcpUsageTracker.observe_raw(
         nt
     }
 
-    t.step_in = d_in
-    t.step_out = d_out
-    t.step_cached = d_cached
-    t.step_thought = d_thought
+    if used_opt.is_none() && d_in == 0u64 && d_cached == 0u64 && (t.step_in > 0u64 || t.step_cached > 0u64) {
+        t.step_out += d_out
+        t.step_thought += d_thought
+    } else {
+        t.step_in = d_in
+        t.step_out = d_out
+        t.step_cached = d_cached
+        t.step_thought = d_thought
+    }
     t.cum_in = ni
     t.cum_out = no
     t.cum_cached = nc
@@ -317,14 +361,22 @@ pub fn AcpUsageTracker.observe_raw(
     t.dirty = true
 }
 
+priv fn first_some_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a.is_some() { a } else { b }
+}
+
 pub fn AcpUsageTracker.observe_cursor(mut t: AcpUsageTracker, used_opt: Option<u64>, uc: std.json.Cursor) {
-    t.observe_raw(
-        used_opt,
-        json_opt_u64(uc, "inputTokens"),
-        json_opt_u64(uc, "outputTokens"),
-        json_opt_u64(uc, "cachedReadTokens"),
-        json_opt_u64(uc, "thoughtTokens"),
+    let in_opt = first_some_u64(json_opt_u64(uc, "inputTokens"), json_opt_u64(uc, "input_tokens"))
+    let out_opt = first_some_u64(json_opt_u64(uc, "outputTokens"), json_opt_u64(uc, "output_tokens"))
+    let cached_opt = first_some_u64(
+        first_some_u64(json_opt_u64(uc, "cachedReadTokens"), json_opt_u64(uc, "cacheReadTokens")),
+        first_some_u64(json_opt_u64(uc, "cached_read_tokens"), json_opt_u64(uc, "cache_read_tokens")),
     )
+    let thought_opt = first_some_u64(
+        first_some_u64(json_opt_u64(uc, "thoughtTokens"), json_opt_u64(uc, "thought_tokens")),
+        first_some_u64(json_opt_u64(uc, "reasoning_tokens"), json_opt_u64(uc, "reasoningTokens")),
+    )
+    t.observe_raw(used_opt, in_opt, out_opt, cached_opt, thought_opt)
 }
 
 pub fn AcpUsageTracker.take_step_usage(mut t: AcpUsageTracker) -> TurnUsage {
@@ -336,7 +388,7 @@ pub fn AcpUsageTracker.take_step_usage(mut t: AcpUsageTracker) -> TurnUsage {
     t.dirty = false
 
     let inp: u64 = if t.last_used > 0u64 {
-        if t.last_used > t.step_out { t.last_used - t.step_out } else { t.last_used }
+        if t.last_used > t.step_out { t.last_used - t.step_out } else { 0u64 }
     } else {
         t.step_in + t.step_cached
     }
@@ -364,20 +416,22 @@ priv fn push_unique_str(mut list: Vec<str>, val: str) {
 }
 
 priv fn strip_zero_width(raw: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let bv = std.bytes.of_str(raw)
-    let b = bv.view_of()
+    if std.bytes.find_byte_opt(raw, 0xE2u8).is_none() {
+        return raw.trim().clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
     let i: u64 = 0u64
-    while i < b.len {
+    while i < n {
         // Strip UTF-8 U+200B (0xE2 0x80 0x8B) zero-width space emitted by cursor-agent model names.
-        if i + 2u64 < b.len && b[i] == 0xE2u8 && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x8Bu8 {
+        if i + 2u64 < n && raw.byte(i) == 0xE2u8 && raw.byte(i + 1u64) == 0x80u8 && raw.byte(i + 2u64) == 0x8Bu8 {
             i += 3u64
             continue
         }
-        out.push_byte(b[i])
+        out.push_byte(raw.byte(i))
         i += 1u64
     }
-    let cleaned = bytes_to_str_or(out, raw)
+    let cleaned = bytes_into_str_or(move out, raw)
     cleaned.trim().clone()
 }
 
@@ -393,14 +447,88 @@ priv fn split_bracket_model_id(raw: str) -> (str, str) {
     }
 }
 
+priv fn parse_scaled_token_count(raw: str) -> Option<u64> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return .None }
+    let last = s.byte(s.len() - 1u64)
+    let (num_s, mult): (str, u64) = if last == 'k' {
+        (s[0u64..(s.len() - 1u64)].clone(), 1_000u64)
+    } else if last == 'm' {
+        (s[0u64..(s.len() - 1u64)].clone(), 1_000_000u64)
+    } else {
+        (s.clone(), 1u64)
+    }
+    if num_s.is_empty() { return .None }
+    let int_part: u64 = 0u64
+    let frac_part: u64 = 0u64
+    let frac_scale: u64 = 1u64
+    let seen_dot: bool = false
+    let seen_digit: bool = false
+    for i in 0u64..num_s.len() {
+        let ch = num_s.byte(i)
+        if ch == '.' && !seen_dot {
+            seen_dot = true
+            continue
+        }
+        if ch < '0' || ch > '9' { return .None }
+        seen_digit = true
+        let d = (ch - '0').to_u64()
+        if !seen_dot {
+            int_part = int_part * 10u64 + d
+        } else if frac_scale < 1_000_000u64 {
+            frac_part = frac_part * 10u64 + d
+            frac_scale *= 10u64
+        }
+    }
+    if !seen_digit { return .None }
+    let total = int_part * mult + (frac_part * mult) / frac_scale
+    if total > 0u64 { .Some(total) } else { .None }
+}
+
+priv fn bracket_params_context_label(params: str) -> str {
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return ""
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
+            if k == "context" || k == "ctx" || k == "context_window" {
+                return std.text.ascii_lower_str(kv[(eq + 1u64)..kv.len()].trim())
+            }
+        }
+    }
+    ""
+}
+
+priv fn bracket_params_is_fast(params: str) -> bool {
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return false
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
+            if k == "fast" {
+                let v = std.text.ascii_lower_str(kv[(eq + 1u64)..kv.len()].trim())
+                return v == "true" || v == "1" || v == "yes"
+            }
+        }
+    }
+    false
+}
+
 priv fn parse_context_from_bracket_params(params: str) -> u64 {
-    let lower = std.text.ascii_lower_str(params)
-    if lower.contains("context=1m") { return 1_000_000u64 }
-    if lower.contains("context=500k") { return 500_000u64 }
-    if lower.contains("context=300k") { return 300_000u64 }
-    if lower.contains("context=272k") { return 272_000u64 }
-    if lower.contains("context=256k") { return 256_000u64 }
-    if lower.contains("context=200k") { return 200_000u64 }
+    let label = bracket_params_context_label(params)
+    if !label.is_empty() {
+        if parse_scaled_token_count(label) is .Some(n) {
+            return n
+        }
+    }
     200_000u64
 }
 
@@ -421,7 +549,8 @@ priv fn bracket_params_default_effort(params: str) -> Option<str> {
             let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
             let v = kv[(eq + 1u64)..kv.len()].trim()
             if k == "reasoning_effort" || k == "effort" || k == "reasoning" {
-                return .Some(normalize_acp_thought_level(v))
+                let norm = normalize_acp_thought_level(v)
+                return if norm.is_empty() { .None } else { .Some(norm) }
             }
         }
     }
@@ -436,7 +565,7 @@ pub fn rewrite_cursor_acp_effort(wire_id: str, target_effort: str) -> str {
     }
     let inner = params[1u64..(params.len() - 1u64)].clone()
     let parts = inner.split(",")
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(wire_id.len() + target_effort.len() + 8u64)
     out.push_str(base)
     out.push_byte('[')
     let replaced: bool = false
@@ -458,7 +587,7 @@ pub fn rewrite_cursor_acp_effort(wire_id: str, target_effort: str) -> str {
     }
     out.push_byte(']')
     if !replaced { return wire_id.clone() }
-    bytes_to_str_or(out, wire_id)
+    bytes_into_str_or(move out, wire_id)
 }
 
 /// Parse Antigravity ACP `session/new` result into clean unprefixed `PublishedModelEntry` items (`owned_by: "antigravity"`).
@@ -492,6 +621,7 @@ pub fn parse_antigravity_acp_models(result_json: str) -> (Vec<PublishedModelEntr
     let base_ids: Vec<str> = []
     let base_names: Map<str, str> = Map.new()
     let default_thought: Option<str> = .None
+    let config_thought_efforts: Vec<str> = []
 
     if json_opt_field(cur, "configOptions") is .Some(ccur) {
         let iter = ccur
@@ -499,7 +629,19 @@ pub fn parse_antigravity_acp_models(result_json: str) -> (Vec<PublishedModelEntr
             let cat = json_opt_str(opt, "category") ?? json_str(opt, "id", "")
             if cat == "thought_level" {
                 if json_opt_str(opt, "currentValue") is .Some(cv) {
-                    if !cv.is_empty() { default_thought = .Some(normalize_acp_thought_level(cv)) }
+                    let norm = normalize_acp_thought_level(cv)
+                    if !norm.is_empty() { default_thought = .Some(norm) }
+                }
+                if json_opt_field(opt, "options") is .Some(ocur) {
+                    let oiter = ocur
+                    while json_next_elem(mut oiter) is .Some(oitem) {
+                        let val = json_str(oitem, "value", "")
+                        if val.is_empty() { continue }
+                        let norm = normalize_acp_thought_level(val)
+                        if !norm.is_empty() {
+                            push_unique_str(mut config_thought_efforts, norm)
+                        }
+                    }
                 }
             } else if cat == "model" {
                 if json_opt_field(opt, "options") is .Some(ocur) {
@@ -532,7 +674,10 @@ pub fn parse_antigravity_acp_models(result_json: str) -> (Vec<PublishedModelEntr
     for i in 0..base_ids.len() {
         let bid = base_ids[i].clone()
         let raw_name = base_names.lookup(bid) ?? bid.clone()
-        let raw_effs = efforts_by_base.lookup(bid) ?? []
+        let raw_effs = match efforts_by_base.lookup(bid) {
+            .Some(es) => if !es.is_empty() { es } else { config_thought_efforts.clone() },
+            .None => config_thought_efforts.clone(),
+        }
         let sorted_effs: Vec<str> = []
         for oi in 0..ordered_efforts_ref.len() {
             let cand = ordered_efforts_ref[oi]
@@ -575,12 +720,25 @@ pub fn parse_antigravity_acp_models(result_json: str) -> (Vec<PublishedModelEntr
     (out, wire_map)
 }
 
+priv struct CursorAcpTierAccum {
+    pub base_id: str,
+    pub ctx: u64,
+    pub ctx_label: str,
+    pub is_fast: bool,
+    pub wire_id: str,
+    pub name: str,
+    pub has_eff_param: bool,
+    pub efforts: Vec<str>,
+    pub default_effort: Option<str>,
+}
+
 /// Parse Cursor ACP (`cursor-agent acp`) `session/new` models into clean unprefixed entries + bracket wire map.
+/// Preserves distinct `(context, fast)` tiers and records only the reasoning efforts actually observed in brackets.
 pub fn parse_cursor_acp_models(result_json: str) -> (Vec<PublishedModelEntry>, Map<str, str>) {
     let cur = std.json.Cursor.new(result_json)
-    let out: Vec<PublishedModelEntry> = []
-    let wire_map: Map<str, str> = Map.new()
-    let seen: Set<str> = Set.new()
+    let tiers: Vec<CursorAcpTierAccum> = []
+    let tier_index_by_key: Map<str, u64> = Map.new()
+    let base_tier_counts: Map<str, u64> = Map.new()
 
     if json_opt_field(cur, "models") is .Some(mcur) {
         if json_opt_field(mcur, "availableModels") is .Some(acur) {
@@ -590,28 +748,103 @@ pub fn parse_cursor_acp_models(result_json: str) -> (Vec<PublishedModelEntry>, M
                 if wire_id.is_empty() { continue }
                 let raw_name = strip_zero_width(json_opt_str(item, "name") ?? wire_id)
                 let (base_id, params) = split_bracket_model_id(wire_id)
-                if base_id.is_empty() || seen.contains(base_id) { continue }
-                seen.insert(base_id.clone())
-                wire_map.insert(base_id.clone(), wire_id.clone())
+                if base_id.is_empty() { continue }
 
                 let ctx = parse_context_from_bracket_params(params)
-                let max_out: u64 = if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+                let ctx_label = bracket_params_context_label(params)
+                let is_fast = bracket_params_is_fast(params)
                 let has_eff = bracket_params_support_effort(params)
-                let efforts: Vec<str> = if has_eff { ["low", "medium", "high", "xhigh"] } else { [] }
-                let def_eff: Option<str> = if has_eff { bracket_params_default_effort(params) } else { .None }
-                out.push(PublishedModelEntry {
-                    id: base_id.clone(),
-                    base_id,
-                    name: raw_name,
-                    owned_by: "cursor-acp",
-                    context_length: ctx,
-                    max_output_tokens: max_out,
-                    supports_reasoning: has_eff,
-                    efforts,
-                    default_effort: def_eff,
-                })
+                let eff_opt = bracket_params_default_effort(params)
+                let fast_tag = if is_fast { "1" } else { "0" }
+                let tier_key = "${base_id}|${ctx}|${fast_tag}"
+
+                match tier_index_by_key.lookup(tier_key) {
+                    .Some(tidx) => {
+                        if has_eff { tiers[tidx].has_eff_param = true }
+                        if eff_opt is .Some(eff) {
+                            let cur_effs = tiers[tidx].efforts.clone()
+                            push_unique_str(mut cur_effs, eff.clone())
+                            tiers[tidx].efforts = cur_effs
+                            if tiers[tidx].default_effort.is_none() {
+                                tiers[tidx].default_effort = .Some(eff.clone())
+                            }
+                        }
+                    },
+                    .None => {
+                        let effs: Vec<str> = []
+                        if eff_opt is .Some(eff) {
+                            effs.push(eff.clone())
+                        }
+                        let tidx = tiers.len()
+                        tier_index_by_key.insert(tier_key, tidx)
+                        let prev_cnt = base_tier_counts.lookup(base_id) ?? 0u64
+                        base_tier_counts.insert(base_id.clone(), prev_cnt + 1u64)
+                        tiers.push(CursorAcpTierAccum {
+                            base_id,
+                            ctx,
+                            ctx_label,
+                            is_fast,
+                            wire_id: wire_id.clone(),
+                            name: raw_name,
+                            has_eff_param: has_eff,
+                            efforts: effs,
+                            default_effort: eff_opt,
+                        })
+                    },
+                }
             }
         }
+    }
+
+    let ordered_efforts_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
+    let out: Vec<PublishedModelEntry> = []
+    let wire_map: Map<str, str> = Map.new()
+    let used_ids: Set<str> = Set.new()
+
+    for i in 0u64..tiers.len() {
+        let t = tiers[i]
+        let tier_count = base_tier_counts.lookup(t.base_id) ?? 1u64
+        let pub_id: str = if tier_count == 1u64 {
+            t.base_id.clone()
+        } else if !t.is_fast && !used_ids.contains(t.base_id) {
+            t.base_id.clone()
+        } else if t.is_fast && !used_ids.contains("${t.base_id}-fast") {
+            "${t.base_id}-fast"
+        } else if !t.ctx_label.is_empty() && !t.is_fast && !used_ids.contains("${t.base_id}-${t.ctx_label}") {
+            "${t.base_id}-${t.ctx_label}"
+        } else if !t.ctx_label.is_empty() && t.is_fast && !used_ids.contains("${t.base_id}-${t.ctx_label}-fast") {
+            "${t.base_id}-${t.ctx_label}-fast"
+        } else if !used_ids.contains(t.base_id) {
+            t.base_id.clone()
+        } else {
+            "${t.base_id}-${i}"
+        }
+        used_ids.insert(pub_id.clone())
+        wire_map.insert(pub_id.clone(), t.wire_id.clone())
+
+        let sorted_effs: Vec<str> = []
+        for oi in 0..ordered_efforts_ref.len() {
+            let cand = ordered_efforts_ref[oi]
+            for ri in 0..t.efforts.len() {
+                if t.efforts[ri] == cand {
+                    sorted_effs.push(cand.clone())
+                    break
+                }
+            }
+        }
+        let max_out: u64 = if t.ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+        let supports_r = !sorted_effs.is_empty() || t.has_eff_param
+        out.push(PublishedModelEntry {
+            id: pub_id,
+            base_id: t.base_id.clone(),
+            name: t.name.clone(),
+            owned_by: "cursor-acp",
+            context_length: t.ctx,
+            max_output_tokens: max_out,
+            supports_reasoning: supports_r,
+            efforts: sorted_effs,
+            default_effort: t.default_effort.clone(),
+        })
     }
     (out, wire_map)
 }
@@ -649,7 +882,8 @@ pub fn parse_grok_acp_models(result_json: str) -> (Vec<PublishedModelEntry>, Map
                     }
                     supports_reasoning = json_opt_bool(meta, "supportsReasoningEffort") ?? false
                     if json_opt_str(meta, "reasoningEffort") is .Some(re) {
-                        if !re.is_empty() { def_eff = .Some(normalize_acp_thought_level(re)) }
+                        let norm = normalize_acp_thought_level(re)
+                        if !norm.is_empty() { def_eff = .Some(norm) }
                     }
                     if json_opt_field(meta, "reasoningEfforts") is .Some(re_arr) {
                         let re_it = re_arr
@@ -657,9 +891,11 @@ pub fn parse_grok_acp_models(result_json: str) -> (Vec<PublishedModelEntry>, Map
                             let ev = json_opt_str(el, "value") ?? json_str(el, "id", "")
                             if !ev.is_empty() {
                                 let norm = normalize_acp_thought_level(ev)
-                                push_unique_str(mut efforts, norm)
-                                if json_opt_bool(el, "default") ?? false {
-                                    def_eff = .Some(norm)
+                                if !norm.is_empty() {
+                                    push_unique_str(mut efforts, norm.clone())
+                                    if json_opt_bool(el, "default") ?? false {
+                                        def_eff = .Some(norm)
+                                    }
                                 }
                             }
                         }
@@ -717,15 +953,15 @@ pub fn parse_acp_models(backend: BackendKind, result_json: str) -> (Vec<Publishe
 
 // ── Budgeted ACP Prompt Builder & JSON-RPC Encoders ──
 
-priv fn utf8_floor_boundary(bytes: [u8], pos: u64) -> u64 {
+pub fn utf8_floor_boundary(bytes: [u8], pos: u64) -> u64 {
     let i = if pos > bytes.len { bytes.len } else { pos }
-    while i > 0u64 && (bytes[i] & 0xC0u8) == 0x80u8 {
+    while i > 0u64 && i < bytes.len && (bytes[i] & 0xC0u8) == 0x80u8 {
         i -= 1u64
     }
     i
 }
 
-priv fn utf8_ceil_boundary(bytes: [u8], pos: u64) -> u64 {
+pub fn utf8_ceil_boundary(bytes: [u8], pos: u64) -> u64 {
     let i = if pos > bytes.len { bytes.len } else { pos }
     while i < bytes.len && (bytes[i] & 0xC0u8) == 0x80u8 {
         i += 1u64
@@ -734,28 +970,40 @@ priv fn utf8_ceil_boundary(bytes: [u8], pos: u64) -> u64 {
 }
 
 priv fn escape_acp_history_text(s: str) -> str {
+    if str_find_opt(s, "</").is_none() {
+        return s.clone()
+    }
     s.replace("</conversation_history>", "<\\/conversation_history>")
         .replace("</system_instructions>", "<\\/system_instructions>")
 }
 
 priv fn truncate_history_entry(s: str, max_bytes: u64) -> str {
     if max_bytes == 0u64 || s.len() <= max_bytes { return s.clone() }
-    let bv = std.bytes.of_str(s)
-    let raw = bv.view_of()
+    if max_bytes <= 64u64 {
+        let cut = utf8_floor_boundary(s, max_bytes)
+        return s[0u64..cut].clone()
+    }
     let marker_reserve: u64 = 64u64
-    let keep = if max_bytes > marker_reserve { max_bytes - marker_reserve } else { max_bytes / 2u64 }
-    let head_end = utf8_floor_boundary(raw, (keep * 3u64) / 5u64)
+    let keep = max_bytes - marker_reserve
+    let head_end = utf8_floor_boundary(s, (keep * 3u64) / 5u64)
     let tail_want = keep - head_end
-    let tail_start = if raw.len > tail_want { utf8_ceil_boundary(raw, raw.len - tail_want) } else { raw.len }
+    let tail_start = if s.len() > tail_want { utf8_ceil_boundary(s, s.len() - tail_want) } else { s.len() }
     if tail_start <= head_end {
-        return s.clone()
+        let cut = utf8_floor_boundary(s, max_bytes)
+        return s[0u64..cut].clone()
     }
     let omitted = tail_start - head_end
-    let out = std.bytes.Bytes.with_capacity(max_bytes + 32u64)
-    out.push_bytes(raw[0u64..head_end])
-    out.push_str("\n[... truncated ${omitted} bytes ...]\n")
-    out.push_bytes(raw[tail_start..raw.len])
-    bytes_to_str_or(out, s)
+    let marker = "\n[... truncated ${omitted} bytes ...]\n"
+    let tail_len = s.len() - tail_start
+    if head_end + marker.len() + tail_len > max_bytes {
+        let cut = utf8_floor_boundary(s, max_bytes)
+        return s[0u64..cut].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(head_end + marker.len() + tail_len)
+    out.push_str(s[0u64..head_end])
+    out.push_str(marker)
+    out.push_str(s[tail_start..s.len()])
+    bytes_into_str_or(move out, s)
 }
 
 /// Build an ACP prompt while bounding replayed history newest-first so `latest_user_text` is never truncated.
@@ -769,12 +1017,13 @@ pub fn build_acp_prompt_text_with_budget(
     let out = std.bytes.Bytes.new()
     // For ACP backends without native `_meta.antigravity.systemPrompt.append`, inject instructions on fresh sessions.
     if is_fresh_session && !(backend is .Antigravity) {
-        let has_inst = !req.instructions.trim().is_empty()
+        let inst_trimmed = req.instructions.trim()
+        let has_inst = !inst_trimmed.is_empty()
         let has_tools = !req.tools.is_empty()
         if has_inst || has_tools {
             out.push_str("<system_instructions>\n")
             if has_inst {
-                out.push_str(req.instructions.trim())
+                out.push_str(escape_acp_history_text(inst_trimmed))
                 out.push_byte('\n')
             }
             if has_tools {
@@ -784,20 +1033,16 @@ pub fn build_acp_prompt_text_with_budget(
         }
     }
 
-    // Separate prior conversation history from the active final turn.
-    let active_turn: str = if !req.latest_user_text.is_empty() {
-        req.latest_user_text.clone()
-    } else if !req.history.is_empty() {
-        req.history[req.history.len() - 1u64].content.clone()
+    // Separate prior conversation history from the active final turn without popping assistant turns
+    // or misclassifying image-only user turns.
+    let (active_turn, prior_count): (str, u64) = if !req.latest_user_text.is_empty() {
+        (req.latest_user_text.clone(), req.history.len())
+    } else if req.has_latest_user_turn || !req.images.is_empty() {
+        ("", req.history.len())
+    } else if !req.history.is_empty() && req.history[req.history.len() - 1u64].role == "user" {
+        (req.history[req.history.len() - 1u64].content.clone(), req.history.len() - 1u64)
     } else {
-        ""
-    }
-    let prior_count: u64 = if !req.latest_user_text.is_empty() {
-        req.history.len()
-    } else if req.history.len() > 1u64 {
-        req.history.len() - 1u64
-    } else {
-        0u64
+        ("", req.history.len())
     }
 
     if is_fresh_session && prior_count > 0u64 && max_history_bytes > 0u64 {
@@ -809,13 +1054,30 @@ pub fn build_acp_prompt_text_with_budget(
             idx -= 1u64
             let h = req.history[idx]
             if h.content.is_empty() { continue }
-            let safe = escape_acp_history_text(truncate_history_entry(h.content, max_entry_bytes))
+            let safe_raw = escape_acp_history_text(truncate_history_entry(h.content, max_entry_bytes))
+            let safe = if max_entry_bytes > 0u64 && safe_raw.len() > max_entry_bytes {
+                truncate_history_entry(safe_raw, max_entry_bytes)
+            } else {
+                safe_raw
+            }
             let formatted = "[${h.role}]: ${safe}\n\n"
             if used_bytes + formatted.len() > max_history_bytes {
                 // If nothing has been kept yet, fit a trimmed version of the most recent prior entry.
-                if rev_selected.is_empty() && max_history_bytes > 96u64 {
-                    let tight = escape_acp_history_text(truncate_history_entry(h.content, max_history_bytes - 48u64))
-                    rev_selected.push("[${h.role}]: ${tight}\n\n")
+                let overhead = h.role.len() + 6u64
+                if rev_selected.is_empty() && max_history_bytes > overhead + 16u64 {
+                    let tight_budget = max_history_bytes - overhead
+                    let tight_raw = escape_acp_history_text(truncate_history_entry(h.content, tight_budget))
+                    let tight = if tight_raw.len() > tight_budget {
+                        truncate_history_entry(tight_raw, tight_budget)
+                    } else {
+                        tight_raw
+                    }
+                    let tight_fmt = "[${h.role}]: ${tight}\n\n"
+                    if tight_fmt.len() <= max_history_bytes {
+                        rev_selected.push(tight_fmt)
+                    } else {
+                        omitted_count += 1u64
+                    }
                 } else {
                     omitted_count += 1u64
                 }
@@ -842,7 +1104,7 @@ pub fn build_acp_prompt_text_with_budget(
     if !active_turn.is_empty() {
         out.push_str(active_turn)
     }
-    bytes_to_str_or(out, active_turn)
+    bytes_into_str_or(move out, active_turn)
 }
 
 pub fn build_acp_prompt_text(backend: BackendKind, req: ResponsesRequest, is_fresh_session: bool) -> str {
@@ -904,7 +1166,7 @@ priv fn encode_acp_session_open_json(
             if !sys_buf.is_empty() { sys_buf.push_str("\n\n") }
             sys_buf.push_str("IMPORTANT: When tools are needed, always call the provided mcp_bloodgate_* tools rather than built-in filesystem or shell tools.")
         }
-        let sys_str = bytes_to_str_or(sys_buf, "")
+        let sys_str = bytes_into_str_or(move sys_buf, "")
         if !sys_str.is_empty() {
             if wrote_meta { out.push_byte(',') }
             out.push_str(r#""systemPrompt":{"append":"#)
@@ -914,7 +1176,7 @@ priv fn encode_acp_session_open_json(
         out.push_str(r#"}}"#)
     }
     out.push_str(r#"}}"#)
-    bytes_to_str_or(out, "{}")
+    bytes_into_str_or(move out, "{}")
 }
 
 pub fn encode_acp_session_new_json(
@@ -941,7 +1203,7 @@ pub fn encode_acp_session_resume_json(
 }
 
 pub fn encode_acp_set_config_json(req_id: u64, session_id: str, config_id: str, value: str) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(128u64 + session_id.len() + config_id.len() + value.len())
     out.push_str(r#"{"jsonrpc":"2.0","id":"#)
     out.push_u64(req_id)
     out.push_str(r#","method":"session/set_config_option","params":{"sessionId":"#)
@@ -951,7 +1213,7 @@ pub fn encode_acp_set_config_json(req_id: u64, session_id: str, config_id: str, 
     out.push_str(r#","value":"#)
     std.json.push_str(mut out, value)
     out.push_str(r#"}}"#)
-    bytes_to_str_or(out, "{}")
+    bytes_into_str_or(move out, "{}")
 }
 
 pub fn encode_acp_prompt_json(
@@ -960,7 +1222,11 @@ pub fn encode_acp_prompt_json(
     text: str,
     images: Vec<ImageAttachment>,
 ) -> str {
-    let out = std.bytes.Bytes.new()
+    let est: u64 = 128u64 + session_id.len() + text.len()
+    for i in 0u64..images.len() {
+        est += 64u64 + ((images[i].data.len() * 4u64) / 3u64) + images[i].mime_type.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(est)
     out.push_str(r#"{"jsonrpc":"2.0","id":"#)
     out.push_u64(req_id)
     out.push_str(r#","method":"session/prompt","params":{"sessionId":"#)
@@ -972,9 +1238,9 @@ pub fn encode_acp_prompt_json(
         first = false
         let img = images[i]
         let b64 = std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard)
-        out.push_str(r#"{"type":"image","data":"#)
-        std.json.push_str(mut out, b64)
-        out.push_str(r#","mimeType":"#)
+        out.push_str(r#"{"type":"image","data":""#)
+        out.push_str(b64)
+        out.push_str(r#"","mimeType":"#)
         std.json.push_str(mut out, img.mime_type)
         out.push_byte('}')
     }
@@ -985,13 +1251,33 @@ pub fn encode_acp_prompt_json(
         out.push_byte('}')
     }
     out.push_str(r#"]}}"#)
-    bytes_to_str_or(out, "{}")
+    bytes_into_str_or(move out, "{}")
+}
+
+priv fn acp_msg_has_http_status(lower: str, code: str) -> bool {
+    lower.contains("http ${code}")
+        || lower.contains("http/1.1 ${code}")
+        || lower.contains("http/2 ${code}")
+        || lower.contains("status ${code}")
+        || lower.contains("status=${code}")
+        || lower.contains("status: ${code}")
+        || lower.contains("code ${code}")
+        || lower.contains("code=${code}")
+        || lower.contains("code: ${code}")
+        || lower.contains("error ${code}")
+        || lower.contains("(${code})")
 }
 
 pub fn classify_acp_error(backend: BackendKind, msg: str) -> HttpErrorResponse {
     let slug = backend.slug()
     let lower = std.text.ascii_lower_str(msg)
-    if lower.contains("429") || lower.contains("quota") || lower.contains("rate limit") || lower.contains("exhausted") {
+    if acp_msg_has_http_status(lower, "429")
+        || lower.contains("quota")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("resource exhausted")
+        || lower.contains("exhausted") {
         return HttpErrorResponse {
             status: 429u16,
             should_retry: false,
@@ -1000,7 +1286,9 @@ pub fn classify_acp_error(backend: BackendKind, msg: str) -> HttpErrorResponse {
             message: msg.clone(),
         }
     }
-    if lower.contains("permission denied") || lower.contains("isn't available for this account") {
+    if lower.contains("permission denied")
+        || lower.contains("isn't available for this account")
+        || acp_msg_has_http_status(lower, "403") {
         return HttpErrorResponse {
             status: 403u16,
             should_retry: false,
@@ -1009,7 +1297,11 @@ pub fn classify_acp_error(backend: BackendKind, msg: str) -> HttpErrorResponse {
             message: msg.clone(),
         }
     }
-    if lower.contains("unauthenticated") || lower.contains("not signed in") || lower.contains("authentication required") || lower.contains("401") {
+    if lower.contains("unauthenticated")
+        || lower.contains("unauthorized")
+        || lower.contains("not signed in")
+        || lower.contains("authentication required")
+        || acp_msg_has_http_status(lower, "401") {
         return HttpErrorResponse {
             status: 401u16,
             should_retry: false,
@@ -1094,9 +1386,10 @@ pub fn fetch_antigravity_usage(bin: str, profile_opt: Option<str>) -> Result<Ant
     needs { std.sys.Process } {
     let args: Vec<str> = ["usage", "--json"]
     if profile_opt is .Some(prof) {
-        if !prof.trim().is_empty() {
+        let trimmed = prof.trim()
+        if !trimmed.is_empty() && trimmed != "user" && trimmed != "default" {
             args.push("--app-data-dir")
-            args.push(prof.trim().clone())
+            args.push(trimmed.clone())
         }
     }
     let cmd = std.sys.command(bin)
@@ -1167,7 +1460,7 @@ pub fn encode_antigravity_usage_json(snap: AntigravityUsageSnapshot) -> str {
         out.push_str("]}")
     }
     out.push_str("]}")
-    bytes_to_str_or(out, "{}")
+    bytes_into_str_or(move out, "{}")
 }
 
 pub fn format_antigravity_usage_text(snap: AntigravityUsageSnapshot, bin: str) -> str {
@@ -1188,7 +1481,7 @@ pub fn format_antigravity_usage_text(snap: AntigravityUsageSnapshot, bin: str) -
             out.push_byte('\n')
         }
     }
-    bytes_to_str_or(out, "")
+    bytes_into_str_or(move out, "")
 }
 
 /// Delegate ACP backend sign-in directly to the official CLI (`agy acp --login`, `cursor-agent login`, `grok login`).
@@ -1202,9 +1495,10 @@ pub fn run_acp_cli_login(backend: BackendKind, cfg: ProxyConfig) -> u8
         .Antigravity => {
             let a: Vec<str> = ["acp", "--login"]
             if cfg.agy_profile_override is .Some(prof) {
-                if !prof.trim().is_empty() {
+                let trimmed = prof.trim()
+                if !trimmed.is_empty() && trimmed != "user" && trimmed != "default" {
                     a.push("--app-data-dir")
-                    a.push(prof.trim().clone())
+                    a.push(trimmed.clone())
                 }
             }
             a
@@ -1252,7 +1546,7 @@ pub fn run_acp_spike(backend: BackendKind, cfg: ProxyConfig) -> u8
     }
     std.sys.Stdio.eprintln("spike($slug): using $bin")
 
-    let cursor_tok: Option<str> = if backend is .CursorAcp || backend is .Grok {
+    let cursor_tok: Option<str> = if backend is .CursorAcp {
         let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
         if (try { Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?) } catch { _ => .None }) is .Some(loaded) {
             auth.apply_loaded(move loaded)
@@ -1292,10 +1586,12 @@ pub fn run_acp_spike(backend: BackendKind, cfg: ProxyConfig) -> u8
     std.sys.Stdio.eprintln("spike($slug): session/new ok (sessionId=$sid, models=${models.len()})")
 
     if backend is .Antigravity {
-        let set_m = acp.next_id
-        acp.next_id += 1u64
-        let _ = acp.send_line(encode_acp_set_config_json(set_m, sid, "model", "gemini-4-carbon"))
-        let _ = acp_wait_for_response(mut acp, set_m, 10_000u64)
+        if !models.is_empty() {
+            let set_m = acp.next_id
+            acp.next_id += 1u64
+            let _ = acp.send_line(encode_acp_set_config_json(set_m, sid, "model", models[0].id))
+            let _ = acp_wait_for_response(mut acp, set_m, 10_000u64)
+        }
         let set_t = acp.next_id
         acp.next_id += 1u64
         let _ = acp.send_line(encode_acp_set_config_json(set_t, sid, "thought_level", "low"))
@@ -1307,13 +1603,11 @@ pub fn run_acp_spike(backend: BackendKind, cfg: ProxyConfig) -> u8
     let _ = acp.send_line(encode_acp_prompt_json(pid, sid, "Reply with the single word: PONG", []))
     let text_out = std.bytes.Bytes.new()
     let got_done: bool = false
-    let last_used: u64 = 0u64
-    let last_in: u64 = 0u64
-    let last_out: u64 = 0u64
-    let last_cached: u64 = 0u64
-    let last_thought: u64 = 0u64
-    let deadline = acp_monotonic_ms() + 45_000u64
-    while acp_monotonic_ms() < deadline && !got_done {
+    let tracker = AcpUsageTracker {}
+    let start_ms = acp_monotonic_ms()
+    while !got_done {
+        let now_ms = acp_monotonic_ms()
+        if now_ms >= start_ms && (now_ms - start_ms) >= 45_000u64 { break }
         match acp.read_line(250u64) {
             .Timeout => continue,
             .Eof => break,
@@ -1321,46 +1615,84 @@ pub fn run_acp_spike(backend: BackendKind, cfg: ProxyConfig) -> u8
             .Line(line) => {
                 if line.is_empty() || !line.starts_with("{") { continue }
                 let cur = std.json.Cursor.new(line)
-                if json_opt_u64(cur, "id") is .Some(rid) {
-                    if rid == pid {
-                        if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
-                            std.sys.Stdio.eprintln("spike($slug): prompt error: $emsg")
+                let method = json_str(cur, "method", "")
+                if method.is_empty() {
+                    if json_opt_u64(cur, "id") is .Some(rid) {
+                        if rid == pid {
+                            if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
+                                std.sys.Stdio.eprintln("spike($slug): prompt error: $emsg")
+                                break
+                            }
+                            if json_opt_field(cur, "result") is .Some(rc) {
+                                if json_opt_field(rc, "usage") is .Some(uc) {
+                                    tracker.observe_cursor(.None, uc)
+                                }
+                            }
+                            got_done = true
                             break
                         }
-                        if json_opt_field(cur, "result") is .Some(rc) {
-                            if json_opt_field(rc, "usage") is .Some(uc) {
-                                last_in = json_opt_u64(uc, "inputTokens") ?? last_in
-                                last_out = json_opt_u64(uc, "outputTokens") ?? last_out
-                                last_cached = json_opt_u64(uc, "cachedReadTokens") ?? last_cached
-                                last_thought = json_opt_u64(uc, "thoughtTokens") ?? last_thought
-                            }
-                        }
-                        got_done = true
-                        break
                     }
+                    continue
                 }
-                if json_str(cur, "method", "") == "session/update" {
+                if method == "session/request_permission" {
+                    if json_get_field(cur, "id") is .Some(ic) {
+                        let id_raw = json_raw_str(ic, "")
+                        let params_str = match json_opt_field(cur, "params") {
+                            .Some(pc) => json_raw_str(pc, "{}"),
+                            .None => "{}",
+                        }
+                        send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, false))
+                    }
+                    continue
+                }
+                if method == "session/update" {
                     if json_opt_field(cur, "params") is .Some(pc) {
                         if json_opt_field(pc, "update") is .Some(uc) {
                             let kind = json_str(uc, "sessionUpdate", "")
                             if kind == "agent_message_chunk" {
                                 if json_opt_field(uc, "content") is .Some(cc) {
-                                    text_out.push_str(json_str(cc, "text", ""))
+                                    if json_kind(cc) is .Array {
+                                        let cit = cc
+                                        while json_next_elem(mut cit) is .Some(el) {
+                                            text_out.push_str(json_str(el, "text", ""))
+                                        }
+                                    } else {
+                                        text_out.push_str(json_str(cc, "text", ""))
+                                    }
                                 }
                             } else if kind == "usage_update" {
-                                if json_opt_u64(uc, "used") is .Some(u) {
-                                    if u > 0u64 { last_used = u }
+                                let used_opt = json_opt_u64(uc, "used")
+                                let recorded: bool = false
+                                if json_opt_field(uc, "_meta") is .Some(mc) {
+                                    if json_opt_field(mc, "antigravity") is .Some(agc) {
+                                        if json_opt_field(agc, "turnUsage") is .Some(tuc) {
+                                            tracker.observe_cursor(used_opt, tuc)
+                                            recorded = true
+                                        }
+                                    }
+                                }
+                                if !recorded {
+                                    if json_opt_field(uc, "usage") is .Some(tuc) {
+                                        tracker.observe_cursor(used_opt, tuc)
+                                    } else {
+                                        tracker.observe_raw(used_opt, .None, .None, .None, .None)
+                                    }
                                 }
                             }
                         }
                     }
+                    continue
+                }
+                if json_get_field(cur, "id") is .Some(ic) {
+                    let id_raw = json_raw_str(ic, "")
+                    send_acp_method_not_found(mut acp, id_raw, method)
                 }
             },
         }
     }
     AcpChild.abort(move acp)
-    let usage = normalize_acp_usage(last_used, last_in, last_out, last_cached, last_thought)
-    let reply = bytes_to_str_or(text_out, "")
+    let usage = tracker.take_step_usage()
+    let reply = bytes_into_str_or(move text_out, "")
     std.sys.Stdio.eprintln("spike($slug): usage in=${usage.input_tokens} out=${usage.output_tokens} cache_read=${usage.cache_read} reasoning=${usage.reasoning_tokens}")
     std.sys.Stdio.eprintln("spike($slug): assistant text = [${reply.trim()}]")
     if got_done { 0u8 } else { 1u8 }

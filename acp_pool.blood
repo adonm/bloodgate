@@ -5,6 +5,8 @@ namespace bloodgate
 
 priv const ACP_STDERR_TAIL_MAX: u64 = 4_096u64
 priv const ACP_MAX_SAVED_SESSIONS: u64 = 256u64
+priv const ACP_MAX_LINE_BYTES: u64 = 32 * 1024 * 1024u64
+priv const ACP_RX_COMPACT_THRESHOLD: u64 = 65_536u64
 priv const ACP_ISOLATED_AGY_SETTINGS_JSON: str = r#"{"allowNonWorkspaceAccess":false,"artifactReviewPolicy":"always-proceed","toolPermission":"ask","trustedWorkspaces":[]}"#
 
 @derive(Eq, Show)
@@ -19,6 +21,7 @@ pub linear struct AcpChild {
     pub backend: BackendKind,
     pub child: std.sys.IoChild,
     pub rx: std.bytes.Bytes,
+    pub rx_pos: u64,
     pub stderr_buf: std.bytes.Bytes,
     pub next_id: u64,
     pub session_id: Option<str>,
@@ -28,6 +31,9 @@ pub linear struct AcpChild {
     pub model: str,
     pub thought_level: str,
     pub fast_mode: bool,
+    pub has_tools: bool,
+    pub tools_hash: u64,
+    pub instructions_hash: u64,
     pub last_used_ms: u64,
 }
 
@@ -95,12 +101,21 @@ priv fn prepare_isolated_agy_gemini_dir() -> Option<str>
     .Some(rel_dir)
 }
 
+priv fn resolve_valid_acp_cwd(cwd: str) -> str needs { std.sys.Fs } {
+    let trimmed = cwd.trim()
+    if !trimmed.is_empty() && fs_is_dir_quiet(trimmed) {
+        return trimmed.clone()
+    }
+    "/tmp"
+}
+
 priv fn make_acp_spawn_command(
     backend: BackendKind,
     bin: str,
     cfg: ProxyConfig,
     cwd: str,
     cursor_token_opt: Option<str>,
+    cached_agy_dir: Option<str> = .None,
 ) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args: Vec<str> = match backend {
         .Antigravity => {
@@ -114,7 +129,8 @@ priv fn make_acp_spawn_command(
                     }
                 },
                 .None => {
-                    if prepare_isolated_agy_gemini_dir() is .Some(rel_dir) {
+                    let iso_opt = if cached_agy_dir.is_some() { cached_agy_dir } else { prepare_isolated_agy_gemini_dir() }
+                    if iso_opt is .Some(rel_dir) {
                         a.push("--gemini-dir")
                         a.push(rel_dir)
                     }
@@ -126,12 +142,12 @@ priv fn make_acp_spawn_command(
         .Grok => ["agent", "stdio"],
         .Cursor => [],
     }
+    let valid_cwd = resolve_valid_acp_cwd(cwd)
     let cmd = std.sys.command(bin)
     cmd.args = args
-    cmd.cwd = cwd.clone()
+    cmd.cwd = valid_cwd
     cmd.env = match backend {
         .CursorAcp => build_env_with_cursor_token(cursor_token_opt),
-        .Grok => build_env_with_cursor_token(cursor_token_opt),
         _ => .None,
     }
     cmd.stdout = std.sys.Stream.Capture
@@ -142,7 +158,9 @@ priv fn make_acp_spawn_command(
 pub fn AcpChild.drain_stderr(mut acp: AcpChild, wait_ns: u64) {
     let _ = try { acp.child.read_stderr_within(mut acp.stderr_buf, wait_ns)? } catch { std.sys.IoError => 0u64 }
     if acp.stderr_buf.len() > ACP_STDERR_TAIL_MAX {
-        acp.stderr_buf.consume(acp.stderr_buf.len() - ACP_STDERR_TAIL_MAX)
+        let drop_raw = acp.stderr_buf.len() - ACP_STDERR_TAIL_MAX
+        let safe_drop = utf8_ceil_boundary(acp.stderr_buf.view_of(), drop_raw)
+        acp.stderr_buf.consume(safe_drop)
     }
 }
 
@@ -154,6 +172,9 @@ pub fn AcpChild.stderr_tail(mut acp: AcpChild) -> str {
         return trimmed.clone()
     }
     let start = trimmed.len() - 400u64
+    while start < trimmed.len() && (trimmed.byte(start) & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
     trimmed[start..trimmed.len()].trim().clone()
 }
 
@@ -166,57 +187,103 @@ pub fn AcpChild.with_stderr_context(mut acp: AcpChild, base_msg: str) -> str {
 }
 
 pub fn AcpChild.send_line(mut acp: AcpChild, json_line: str) -> bool {
-    let buf = std.bytes.Bytes.with_capacity(json_line.len() + 1u64)
-    buf.push_str(json_line)
-    buf.push_byte('\n')
     try {
-        acp.child.write_all(buf.view_of())?
+        if !json_line.is_empty() {
+            acp.child.write_all(json_line)?
+        }
+        acp.child.write_all(b"\n")?
         true
     } catch { std.sys.IoError => false }
 }
 
-priv fn find_lf(buf: [u8]) -> Option<u64> {
-    for i in 0u64..buf.len {
-        if buf[i] == '\n' { return .Some(i) }
+priv fn acp_take_buffered_line(mut acp: AcpChild, scan_from: u64) -> Option<str> {
+    let total = acp.rx.len()
+    if acp.rx_pos >= total {
+        if acp.rx_pos > 0u64 {
+            acp.rx.clear()
+            acp.rx_pos = 0u64
+        }
+        return .None
     }
-    .None
+    let start = if scan_from < acp.rx_pos { acp.rx_pos } else if scan_from > total { total } else { scan_from }
+    let buf = acp.rx.view_of()
+    let pos = std.bytes.find_byte(buf, start, buf.len, '\n')
+    if pos >= buf.len { return .None }
+    let line = utf8_slice_or(acp.rx.view_range(acp.rx_pos, pos), "")
+    acp.rx_pos = pos + 1u64
+    if acp.rx_pos == acp.rx.len() {
+        acp.rx.clear()
+        acp.rx_pos = 0u64
+    } else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD {
+        acp.rx.consume(acp.rx_pos)
+        acp.rx_pos = 0u64
+    }
+    .Some(line.trim().clone())
 }
 
-pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine {
-    if find_lf(acp.rx.view_of()) is .Some(pos) {
-        let line = utf8_slice_or(acp.rx.view_range(0u64, pos), "")
-        acp.rx.consume(pos + 1u64)
-        return .Line(line.trim().clone())
+pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine needs { std.sys.Clock } {
+    if acp_take_buffered_line(mut acp, acp.rx_pos) is .Some(line) {
+        return .Line(line)
     }
-    let n = try {
-        acp.child.read_stdout_within(mut acp.rx, timeout_ms * 1_000_000u64)?
-    } catch {
-        e => {
-            if e.kind is .TimedOut {
-                acp.drain_stderr(0u64)
-                return .Timeout
+    if acp.rx.len() >= acp.rx_pos && (acp.rx.len() - acp.rx_pos) > ACP_MAX_LINE_BYTES {
+        return .Error(acp.with_stderr_context("ACP stdout line exceeded max size"))
+    }
+    let start_ms = acp_monotonic_ms()
+    let scan_from = acp.rx.len()
+    loop {
+        if acp.rx_pos > 0u64 && acp.rx_pos == acp.rx.len() {
+            acp.rx.clear()
+            acp.rx_pos = 0u64
+            scan_from = 0u64
+        } else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD {
+            acp.rx.consume(acp.rx_pos)
+            acp.rx_pos = 0u64
+            scan_from = acp.rx.len()
+        }
+        let now_ms = acp_monotonic_ms()
+        let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+        let rem_ms = if elapsed < timeout_ms { timeout_ms - elapsed } else { 0u64 }
+        let n = try {
+            acp.child.read_stdout_within(mut acp.rx, rem_ms * 1_000_000u64)?
+        } catch {
+            e => {
+                if e.kind is .TimedOut {
+                    acp.drain_stderr(0u64)
+                    return .Timeout
+                }
+                return .Error(acp.with_stderr_context(std.text.show(e)))
+            },
+        }
+        if acp_take_buffered_line(mut acp, scan_from) is .Some(line) {
+            return .Line(line)
+        }
+        scan_from = acp.rx.len()
+        let unread = if acp.rx.len() >= acp.rx_pos { acp.rx.len() - acp.rx_pos } else { 0u64 }
+        if unread > ACP_MAX_LINE_BYTES {
+            return .Error(acp.with_stderr_context("ACP stdout line exceeded max size"))
+        }
+        if n == 0u64 {
+            if unread > 0u64 {
+                let tail = utf8_slice_or(acp.rx.view_range(acp.rx_pos, acp.rx.len()), "")
+                acp.rx.clear()
+                acp.rx_pos = 0u64
+                return .Line(tail.trim().clone())
             }
-            return .Error(acp.with_stderr_context(std.text.show(e)))
-        },
+            acp.drain_stderr(0u64)
+            return .Eof
+        }
+        let after_ms = acp_monotonic_ms()
+        let after_elapsed = if after_ms >= start_ms { after_ms - start_ms } else { 0u64 }
+        if after_elapsed >= timeout_ms {
+            return .Timeout
+        }
     }
-    if find_lf(acp.rx.view_of()) is .Some(pos) {
-        let line = utf8_slice_or(acp.rx.view_range(0u64, pos), "")
-        acp.rx.consume(pos + 1u64)
-        return .Line(line.trim().clone())
-    }
-    if n == 0u64 {
-        acp.drain_stderr(0u64)
-        let exited = try { acp.child.try_wait()? } catch { std.sys.IoError => .None }
-        if exited.is_some() { return .Eof }
-        return .Timeout
-    }
-    .Timeout
 }
 
 pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } {
     let AcpChild {
-        backend: _, child, rx: _, stderr_buf: _, next_id: _, session_id: _, bridge_id: _, cache_key: _,
-        cwd: _, model: _, thought_level: _, fast_mode: _, last_used_ms: _,
+        backend: _, child, rx: _, rx_pos: _, stderr_buf: _, next_id: _, session_id: _, bridge_id: _, cache_key: _,
+        cwd: _, model: _, thought_level: _, fast_mode: _, has_tools: _, tools_hash: _, instructions_hash: _, last_used_ms: _,
     } = move acp
     std.sys.IoChild.abort(move child)
 }
@@ -224,6 +291,32 @@ pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } {
 pub fn AcpChild.is_alive(mut acp: AcpChild) -> bool {
     let exited = try { acp.child.try_wait()? } catch { std.sys.IoError => return false }
     exited.is_none()
+}
+
+pub fn send_acp_permission_outcome(mut acp: AcpChild, req_id_raw: str, option_id: str) {
+    if req_id_raw.is_empty() || req_id_raw == "null" { return }
+    let out = std.bytes.Bytes.with_capacity(96u64 + req_id_raw.len() + option_id.len())
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_str(req_id_raw)
+    if option_id.is_empty() {
+        out.push_str(r#","result":{"outcome":{"outcome":"cancelled"}}}"#)
+    } else {
+        out.push_str(r#","result":{"outcome":{"outcome":"selected","optionId":"#)
+        std.json.push_str(mut out, option_id)
+        out.push_str(r#"}}}"#)
+    }
+    let _ = acp.send_line(bytes_into_str_or(move out, "{}"))
+}
+
+pub fn send_acp_method_not_found(mut acp: AcpChild, req_id_raw: str, method: str) {
+    if req_id_raw.is_empty() || req_id_raw == "null" { return }
+    let out = std.bytes.Bytes.with_capacity(96u64 + req_id_raw.len() + method.len())
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_str(req_id_raw)
+    out.push_str(r#","error":{"code":-32601,"message":"#)
+    std.json.push_str(mut out, "Method not found: ${method}")
+    out.push_str(r#"}}"#)
+    let _ = acp.send_line(bytes_into_str_or(move out, "{}"))
 }
 
 pub fn extract_jsonrpc_error_msg(cur: std.json.Cursor) -> Option<str> {
@@ -247,10 +340,11 @@ pub fn acp_wait_for_response(mut acp: AcpChild, expected_id: u64, timeout_ms: u6
     let start_ms = acp_monotonic_ms()
     loop {
         let now_ms = acp_monotonic_ms()
-        if now_ms >= start_ms + timeout_ms {
+        if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
             return .Err(acp.with_stderr_context("Timed out waiting for ${acp.backend.display_name()} ACP response (id=${expected_id})"))
         }
-        let rem = (start_ms + timeout_ms) - now_ms
+        let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+        let rem = timeout_ms - elapsed
         let step = if rem > 250u64 { 250u64 } else { rem }
         match acp.read_line(step) {
             .Timeout => continue,
@@ -259,6 +353,25 @@ pub fn acp_wait_for_response(mut acp: AcpChild, expected_id: u64, timeout_ms: u6
             .Line(line) => {
                 if line.is_empty() || !line.starts_with("{") { continue }
                 let cur = std.json.Cursor.new(line)
+                let method = json_str(cur, "method", "")
+                if !method.is_empty() {
+                    // Handle unsolicited server-to-client requests so the child never deadlocks.
+                    if json_get_field(cur, "id") is .Some(ic) {
+                        let id_raw = json_raw_str(ic, "")
+                        if !id_raw.is_empty() && id_raw != "null" {
+                            if method == "session/request_permission" {
+                                let params_str = match json_opt_field(cur, "params") {
+                                    .Some(pc) => json_raw_str(pc, "{}"),
+                                    .None => "{}",
+                                }
+                                send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, false))
+                            } else {
+                                send_acp_method_not_found(mut acp, id_raw, method)
+                            }
+                        }
+                    }
+                    continue
+                }
                 if json_opt_u64(cur, "id") is .Some(rid) {
                     if rid == expected_id {
                         if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
@@ -289,8 +402,10 @@ pub fn AcpChild.spawn_and_init(
     cfg: ProxyConfig,
     cwd: str,
     cursor_token_opt: Option<str>,
+    cached_agy_dir: Option<str> = .None,
 ) -> Result<AcpChild, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let cmd = make_acp_spawn_command(backend, bin, cfg, cwd, cursor_token_opt)
+    let valid_cwd = resolve_valid_acp_cwd(cwd)
+    let cmd = make_acp_spawn_command(backend, bin, cfg, valid_cwd, cursor_token_opt, cached_agy_dir)
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Capture,
@@ -305,18 +420,22 @@ pub fn AcpChild.spawn_and_init(
         backend,
         child,
         rx: std.bytes.Bytes.new(),
+        rx_pos: 0u64,
         stderr_buf: std.bytes.Bytes.new(),
         next_id: 2u64,
         session_id: .None,
         bridge_id: .None,
         cache_key: .None,
-        cwd: cwd.clone(),
+        cwd: valid_cwd,
         model: "",
         thought_level: "",
         fast_mode: false,
+        has_tools: false,
+        tools_hash: 0u64,
+        instructions_hash: 0u64,
         last_used_ms: acp_monotonic_ms(),
     }
-    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.2"}}}"#
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.3"}}}"#
     if !acp.send_line(init_req) {
         let msg = acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI")
         AcpChild.abort(move acp)
@@ -361,34 +480,114 @@ pub fn AcpIdlePool.new() -> AcpIdlePool {
     AcpIdlePool { items: Vec.new_linear() }
 }
 
-priv fn replace_acp_idle_items(mut pool: AcpIdlePool, move kept: Vec<AcpChild>) needs { std.sys.Process } {
+priv fn acp_entry_expired(last_used_ms: u64, now_ms: u64, idle_ttl_ms: u64) -> bool {
+    now_ms >= last_used_ms && (now_ms - last_used_ms) >= idle_ttl_ms
+}
+
+pub fn abort_acp_children(move children: Vec<AcpChild>) needs { std.sys.Process } {
+    Vec.drain_with(move children) { move c => AcpChild.abort(move c) }
+}
+
+priv fn replace_acp_idle_items_empty(mut pool: AcpIdlePool, move kept: Vec<AcpChild>, mut evicted: Vec<AcpChild>) {
     let empty = std.mem.replace(mut pool.items, move kept)
-    Vec.drain_with(move empty) { move c => AcpChild.abort(move c) }
+    Vec.drain_with(move empty) { move c => Vec.push_linear(mut evicted, move c) }
 }
 
 pub fn AcpIdlePool.len(pool: AcpIdlePool) -> u64 {
     pool.items.len()
 }
 
-/// Terminate and remove any idle ACP children that exceeded `idle_ttl_ms` or exited.
-pub fn AcpIdlePool.reap_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms: u64) -> u64
-    needs { std.sys.Process } {
-    if pool.items.len() == 0u64 { return 0u64 }
+/// Remove expired or exited idle ACP children and return them so callers can abort outside the mutex.
+pub fn AcpIdlePool.take_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms: u64) -> Vec<AcpChild> {
+    if pool.items.len() == 0u64 { return Vec.new_linear() }
+    let expired_out: Vec<AcpChild> = Vec.new_linear()
     let old = std.mem.replace(mut pool.items, Vec.new_linear())
     let kept: Vec<AcpChild> = Vec.new_linear()
-    let reaped: u64 = 0u64
     Vec.drain_with(move old) { move entry =>
-        let expired = now_ms >= entry.last_used_ms + idle_ttl_ms
+        let expired = acp_entry_expired(entry.last_used_ms, now_ms, idle_ttl_ms)
         let alive = !expired && entry.is_alive()
         if !alive {
-            AcpChild.abort(move entry)
-            reaped += 1u64
+            Vec.push_linear(mut expired_out, move entry)
         } else {
             Vec.push_linear(mut kept, move entry)
         }
     }
-    replace_acp_idle_items(mut pool, move kept)
-    reaped
+    replace_acp_idle_items_empty(mut pool, move kept, mut expired_out)
+    move expired_out
+}
+
+/// Terminate and remove any idle ACP children that exceeded `idle_ttl_ms` or exited.
+pub fn AcpIdlePool.reap_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms: u64) -> u64
+    needs { std.sys.Process } {
+    let expired = pool.take_expired(now_ms, idle_ttl_ms)
+    let count = expired.len()
+    abort_acp_children(move expired)
+    count
+}
+
+/// Check out a warm ACP child and return any expired/dead children to abort outside the mutex.
+pub fn AcpIdlePool.checkout_with_evicted(
+    mut pool: AcpIdlePool,
+    backend: BackendKind,
+    cache_key: Option<str>,
+    cwd: str,
+    now_ms: u64,
+    idle_ttl_ms: u64,
+) -> (Option<AcpChild>, Vec<AcpChild>) {
+    let old = std.mem.replace(mut pool.items, Vec.new_linear())
+    let kept: Vec<AcpChild> = Vec.new_linear()
+    let evicted: Vec<AcpChild> = Vec.new_linear()
+    let matched: Option<AcpChild> = .None
+    Vec.drain_with(move old) { move entry =>
+        let expired = acp_entry_expired(entry.last_used_ms, now_ms, idle_ttl_ms)
+        let alive = !expired && entry.is_alive()
+        if !alive {
+            Vec.push_linear(mut evicted, move entry)
+        } else {
+            let exact = entry.backend == backend && match (cache_key, entry.cache_key) {
+                (.Some(ck), .Some(eck)) => !ck.is_empty() && ck == eck && entry.cwd == cwd,
+                _ => false,
+            }
+            if matched.is_none() && exact {
+                let prev = std.mem.replace(mut matched, .Some(move entry))
+                if move prev is .Some(c) { Vec.push_linear(mut evicted, move c) }
+            } else {
+                Vec.push_linear(mut kept, move entry)
+            }
+        }
+    }
+    // 2. If no exact `(cache_key, cwd)` match, only reuse an unbound warm idle child (e.g. from model
+    //    discovery) for the same backend AND matching `cwd`; never steal another session's bound child.
+    if matched.is_none() {
+        let take_idx: Option<u64> = .None
+        for i in 0u64..kept.len() {
+            if kept[i].backend == backend
+                && kept[i].session_id.is_none()
+                && kept[i].cache_key.is_none()
+                && kept[i].cwd == cwd {
+                take_idx = .Some(i)
+            }
+        }
+        if take_idx is .Some(ti) {
+            let kept2: Vec<AcpChild> = Vec.new_linear()
+            let idx: u64 = 0u64
+            Vec.drain_with(move kept) { move entry =>
+                if idx == ti {
+                    let prev = std.mem.replace(mut matched, .Some(move entry))
+                    if move prev is .Some(c) { Vec.push_linear(mut evicted, move c) }
+                } else {
+                    Vec.push_linear(mut kept2, move entry)
+                }
+                idx += 1u64
+            }
+            replace_acp_idle_items_empty(mut pool, move kept2, mut evicted)
+        } else {
+            replace_acp_idle_items_empty(mut pool, move kept, mut evicted)
+        }
+    } else {
+        replace_acp_idle_items_empty(mut pool, move kept, mut evicted)
+    }
+    (move matched, move evicted)
 }
 
 pub fn AcpIdlePool.checkout(
@@ -399,62 +598,15 @@ pub fn AcpIdlePool.checkout(
     now_ms: u64,
     idle_ttl_ms: u64,
 ) -> Option<AcpChild> needs { std.sys.Process } {
-    let old = std.mem.replace(mut pool.items, Vec.new_linear())
-    let kept: Vec<AcpChild> = Vec.new_linear()
-    let matched: Option<AcpChild> = .None
-    Vec.drain_with(move old) { move entry =>
-        let expired = now_ms >= entry.last_used_ms + idle_ttl_ms
-        let alive = !expired && entry.is_alive()
-        if !alive {
-            AcpChild.abort(move entry)
-        } else {
-            let exact = entry.backend == backend && match (cache_key, entry.cache_key) {
-                (.Some(ck), .Some(eck)) => !ck.is_empty() && ck == eck && entry.cwd == cwd,
-                _ => false,
-            }
-            if matched.is_none() && exact {
-                let prev = std.mem.replace(mut matched, .Some(move entry))
-                if move prev is .Some(c) { AcpChild.abort(move c) }
-            } else {
-                Vec.push_linear(mut kept, move entry)
-            }
-        }
-    }
-    // 2. If no exact `(cache_key, cwd)` match, only reuse an unbound warm idle child (e.g. from model
-    //    discovery) for the same backend; never steal another session's bound child process.
-    if matched.is_none() {
-        let take_idx: Option<u64> = .None
-        for i in 0u64..kept.len() {
-            if kept[i].backend == backend && kept[i].session_id.is_none() && kept[i].cache_key.is_none() {
-                take_idx = .Some(i)
-            }
-        }
-        if take_idx is .Some(ti) {
-            let kept2: Vec<AcpChild> = Vec.new_linear()
-            let idx: u64 = 0u64
-            Vec.drain_with(move kept) { move entry =>
-                if idx == ti {
-                    let prev = std.mem.replace(mut matched, .Some(move entry))
-                    if move prev is .Some(c) { AcpChild.abort(move c) }
-                } else {
-                    Vec.push_linear(mut kept2, move entry)
-                }
-                idx += 1u64
-            }
-            replace_acp_idle_items(mut pool, move kept2)
-        } else {
-            replace_acp_idle_items(mut pool, move kept)
-        }
-    } else {
-        replace_acp_idle_items(mut pool, move kept)
-    }
+    let (matched, evicted) = pool.checkout_with_evicted(backend, cache_key, cwd, now_ms, idle_ttl_ms)
+    abort_acp_children(move evicted)
     move matched
 }
 
-pub fn AcpIdlePool.checkin(mut pool: AcpIdlePool, move acp: AcpChild, now_ms: u64) needs { std.sys.Process } {
+/// Check in a warm ACP child, returning any evicted (or dead) child so the caller can abort outside the mutex.
+pub fn AcpIdlePool.checkin_evicting(mut pool: AcpIdlePool, move acp: AcpChild, now_ms: u64) -> Option<AcpChild> {
     if !acp.is_alive() {
-        AcpChild.abort(move acp)
-        return
+        return .Some(move acp)
     }
     let target_backend = acp.backend
     acp.last_used_ms = now_ms
@@ -471,23 +623,33 @@ pub fn AcpIdlePool.checkin(mut pool: AcpIdlePool, move acp: AcpChild, now_ms: u6
             }
         }
     }
+    let evicted: Option<AcpChild> = .None
     if count_same >= ACP_MAX_IDLE_PER_BACKEND {
         if oldest_idx is .Some(oi) {
-            let old = std.mem.replace(mut pool.items, Vec.new_linear())
-            let kept: Vec<AcpChild> = Vec.new_linear()
-            let idx: u64 = 0u64
-            Vec.drain_with(move old) { move entry =>
-                if idx == oi {
-                    AcpChild.abort(move entry)
-                } else {
-                    Vec.push_linear(mut kept, move entry)
-                }
-                idx += 1u64
+            let removed_opt: Option<AcpChild> = try {
+                Option.Some(pool.items.swap_remove(oi)?)
+            } catch { std.NotFound => .None }
+            match move removed_opt {
+                .Some(rem) => {
+                    let prev = std.mem.replace(mut evicted, .Some(move rem))
+                    match move prev {
+                        .Some(p) => Vec.push_linear(mut pool.items, move p),
+                        .None => (),
+                    }
+                },
+                .None => (),
             }
-            replace_acp_idle_items(mut pool, move kept)
         }
     }
     Vec.push_linear(mut pool.items, move acp)
+    move evicted
+}
+
+pub fn AcpIdlePool.checkin(mut pool: AcpIdlePool, move acp: AcpChild, now_ms: u64) needs { std.sys.Process } {
+    match pool.checkin_evicting(move acp, now_ms) {
+        .Some(ev) => AcpChild.abort(move ev),
+        .None => (),
+    }
 }
 
 pub fn AcpIdlePool.release_all(move pool: AcpIdlePool) needs { std.sys.Process } {
@@ -521,6 +683,9 @@ pub struct AcpMetaState {
     pub catalogs: Map<str, AcpBackendCatalog>,
     pub saved_sessions: Map<str, AcpSavedSession>,
     pub active_session_ids: Map<str, bool>,
+    pub discovering_backends: Map<str, bool>,
+    pub resolved_bins: Map<str, str>,
+    pub isolated_agy_dir_cache: Option<str> = .None,
     pub actual_port: u16 = 8787u16,
     pub mcp_port: u16 = 8787u16,
     pub bind_host: str = "127.0.0.1",
@@ -532,10 +697,63 @@ pub fn AcpMetaState.new(bind_host: str, actual_port: u16, mcp_port: u16 = 0u16) 
         catalogs: Map.new(),
         saved_sessions: Map.new(),
         active_session_ids: Map.new(),
+        discovering_backends: Map.new(),
+        resolved_bins: Map.new(),
+        isolated_agy_dir_cache: .None,
         actual_port,
         mcp_port: eff_mcp,
         bind_host: bind_host.clone(),
     }
+}
+
+pub fn resolve_cached_isolated_agy_dir(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cached = std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        st.isolated_agy_dir_cache.clone()
+    }
+    if cached.is_some() { return cached }
+    let prepared = prepare_isolated_agy_gemini_dir()
+    if prepared is .Some(rel_dir) {
+        std.sync.Shared.with_mutex(acp_meta) { mut st =>
+            st.isolated_agy_dir_cache = .Some(rel_dir.clone())
+        }
+        return .Some(rel_dir)
+    }
+    .None
+}
+
+pub fn resolve_acp_bin_cached(
+    backend: BackendKind,
+    cfg: ProxyConfig,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let slug = backend.slug()
+    let has_override = match backend {
+        .Antigravity => cfg.agy_bin_override.is_some(),
+        .CursorAcp => cfg.cursor_acp_bin_override.is_some(),
+        .Grok => cfg.grok_bin_override.is_some(),
+        .Cursor => false,
+    }
+    if !has_override {
+        let cached = std.sync.Shared.with_mutex(acp_meta) { mut st =>
+            st.resolved_bins.lookup(slug)
+        }
+        if cached is .Some(p) {
+            if !p.is_empty() && fs_is_file_quiet(p) {
+                return .Some(p)
+            }
+        }
+    }
+    let resolved = resolve_acp_bin(backend, cfg)
+    if !has_override {
+        if resolved is .Some(p) {
+            std.sync.Shared.with_mutex(acp_meta) { mut st =>
+                st.resolved_bins.insert(slug, p.clone())
+            }
+        }
+    }
+    resolved
 }
 
 priv fn acp_active_session_lease_key(backend: BackendKind, session_id: str) -> str {
@@ -581,6 +799,35 @@ priv fn acp_saved_session_disk_path(dir: str, map_key: str) -> str {
     std.path.join(dir, "acp-${hex}.json")
 }
 
+priv fn insert_acp_saved_session_capped(mut st: AcpMetaState, mkey: str, saved: AcpSavedSession) {
+    st.saved_sessions.insert(mkey.clone(), saved.clone())
+    while st.saved_sessions.len() > ACP_MAX_SAVED_SESSIONS {
+        let keys = st.saved_sessions.keys_view()
+        let victim: Option<str> = .None
+        let victim_ts: u64 = std.u64.MAX
+        for i in 0..keys.len {
+            let k = keys[i]
+            if k == mkey { continue }
+            if st.saved_sessions.get_view(k) is .Some(v) {
+                if victim is .None || v.updated_ms < victim_ts {
+                    victim = .Some(k.clone())
+                    victim_ts = v.updated_ms
+                }
+            }
+        }
+        let .Some(drop_k) = victim else { break }
+        let _ = st.saved_sessions.remove(drop_k)
+    }
+}
+
+priv fn unlink_acp_saved_session_disk(cache_dir_override: Option<str>, mkey: str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
+    let path = acp_saved_session_disk_path(dir, mkey)
+    if fs_exists_quiet(path) {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+    }
+}
+
 pub fn load_acp_saved_session(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     backend: BackendKind,
@@ -590,32 +837,51 @@ pub fn load_acp_saved_session(
 ) -> Option<AcpSavedSession> needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() { return .None }
     let mkey = acp_saved_session_map_key(backend, cache_key)
-    let mem_opt: Option<AcpSavedSession> = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        st.saved_sessions.lookup(mkey)
+    let (mem_opt, mem_expired): (Option<AcpSavedSession>, bool) = std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        match st.saved_sessions.lookup(mkey) {
+            .None => (.None, false),
+            .Some(s) => {
+                let expired = s.session_id.is_empty()
+                    || (now_ms > 0u64 && s.updated_ms > 0u64 && now_ms >= s.updated_ms && (now_ms - s.updated_ms) > CONVERSATION_TTL_MS)
+                if expired {
+                    let _ = st.saved_sessions.remove(mkey.clone())
+                    (.None, true)
+                } else {
+                    (.Some(s), false)
+                }
+            },
+        }
     }
     if mem_opt is .Some(s) {
-        if !s.session_id.is_empty() {
-            if now_ms == 0u64 || s.updated_ms == 0u64 || (now_ms >= s.updated_ms && (now_ms - s.updated_ms) <= CONVERSATION_TTL_MS) {
-                return .Some(s)
-            }
-        }
+        return .Some(s)
+    }
+    if mem_expired {
+        unlink_acp_saved_session_disk(cache_dir_override, mkey)
+        return .None
     }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return .None }
     let path = acp_saved_session_disk_path(dir, mkey)
     if !fs_exists_quiet(path) { return .None }
     let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
-    if raw.trim().is_empty() { return .None }
+    if raw.trim().is_empty() {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+        return .None
+    }
     let cur = std.json.Cursor.new(raw)
     let sid = json_str(cur, "session_id", "")
-    if sid.is_empty() { return .None }
+    if sid.is_empty() {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+        return .None
+    }
     let cwd = json_str(cur, "cwd", "")
     let updated_ms = json_opt_u64(cur, "updated_ms") ?? 0u64
     if now_ms > 0u64 && updated_ms > 0u64 && now_ms >= updated_ms && (now_ms - updated_ms) > CONVERSATION_TTL_MS {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
         return .None
     }
     let saved = AcpSavedSession { session_id: sid, cwd, updated_ms }
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        st.saved_sessions.insert(mkey, saved.clone())
+        insert_acp_saved_session_capped(mut st, mkey, saved.clone())
     }
     .Some(saved)
 }
@@ -633,30 +899,13 @@ pub fn save_acp_saved_session(
     let mkey = acp_saved_session_map_key(backend, cache_key)
     let saved = AcpSavedSession { session_id: session_id.clone(), cwd: cwd.clone(), updated_ms: now_ms }
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        st.saved_sessions.insert(mkey.clone(), saved.clone())
-        while st.saved_sessions.len() > ACP_MAX_SAVED_SESSIONS {
-            let keys = st.saved_sessions.keys_view()
-            let victim: Option<str> = .None
-            let victim_ts: u64 = std.u64.MAX
-            for i in 0..keys.len {
-                let k = keys[i]
-                if k == mkey { continue }
-                if st.saved_sessions.get_view(k) is .Some(v) {
-                    if victim is .None || v.updated_ms < victim_ts {
-                        victim = .Some(k.clone())
-                        victim_ts = v.updated_ms
-                    }
-                }
-            }
-            let .Some(drop_k) = victim else { break }
-            let _ = st.saved_sessions.remove(drop_k)
-        }
+        insert_acp_saved_session_capped(mut st, mkey.clone(), saved.clone())
     }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
     if !fs_exists_quiet(dir) {
         let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return }
     }
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(96u64 + session_id.len() + cwd.len())
     out.push_str(r#"{"session_id":"#)
     std.json.push_str(mut out, session_id)
     out.push_str(r#","cwd":"#)
@@ -665,7 +914,7 @@ pub fn save_acp_saved_session(
     out.push_u64(now_ms)
     out.push_byte('}')
     let path = acp_saved_session_disk_path(dir, mkey)
-    let _ = try { std.sys.Fs.write_atomic(path, out.view_of())? } catch { _ => () }
+    let _ = try { write_private_atomic(path, out.view_of())? } catch { std.sys.IoError => () }
 }
 
 pub fn forget_acp_saved_session(
@@ -679,23 +928,20 @@ pub fn forget_acp_saved_session(
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
         let _ = st.saved_sessions.remove(mkey.clone())
     }
-    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
-    let path = acp_saved_session_disk_path(dir, mkey)
-    if fs_exists_quiet(path) {
-        let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("{}").view_of())? } catch { _ => () }
-    }
+    unlink_acp_saved_session_disk(cache_dir_override, mkey)
 }
 
 pub fn best_effort_cursor_token(
     backend: BackendKind,
     auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
-    if !(backend is .CursorAcp || backend is .Grok) { return .None }
+    if !(backend is .CursorAcp) { return .None }
     try { Option.Some(resolve_proxy_token(auth_shared, false)?) } catch { HttpErrorResponse => .None }
 }
 
 /// Lazily discover models for a single ACP backend on first `/<backend>/v1/models` request (cached 10 min).
-/// Reuses and returns the warm `AcpChild` to `idle_pool` so the very first user turn is instant!
+/// Uses single-flight coordination so concurrent cold `/models` calls do not spawn duplicate children,
+/// and returns the warm `AcpChild` to `idle_pool` so the very first user turn is instant!
 pub fn resolve_acp_backend_models(
     backend: BackendKind,
     cfg: ProxyConfig,
@@ -714,7 +960,7 @@ pub fn resolve_acp_backend_models(
             message: "${backend.display_name()} backend is disabled or its CLI is not installed",
         })
     }
-    let .Some(bin) = resolve_acp_bin(backend, cfg) else {
+    let .Some(bin) = resolve_acp_bin_cached(backend, cfg, meta_shared) else {
         return .Err(HttpErrorResponse {
             status: 503u16,
             should_retry: false,
@@ -724,24 +970,59 @@ pub fn resolve_acp_backend_models(
         })
     }
 
-    let now_ms = wall_epoch_ms()
-    let cached: Option<Vec<PublishedModelEntry>> = std.sync.Shared.with_mutex(meta_shared) { mut st =>
-        if st.catalogs.lookup(slug) is .Some(cat) {
-            if cat.is_fresh(now_ms) { .Some(cat.models.clone()) } else { .None }
-        } else {
-            .None
+    let acquired_discover: bool = false
+    let wait_start = acp_monotonic_ms()
+    loop {
+        let now_ms = wall_epoch_ms()
+        let (hit_opt, got_lock): (Option<Vec<PublishedModelEntry>>, bool) = std.sync.Shared.with_mutex(meta_shared) { mut st =>
+            let fresh_hit: Option<Vec<PublishedModelEntry>> = if st.catalogs.lookup(slug) is .Some(cat) {
+                if cat.is_fresh(now_ms) { .Some(cat.models.clone()) } else { .None }
+            } else {
+                .None
+            }
+            if fresh_hit.is_some() {
+                (fresh_hit, false)
+            } else if st.discovering_backends.lookup(slug).is_some() {
+                (.None, false)
+            } else {
+                st.discovering_backends.insert(slug.clone(), true)
+                (.None, true)
+            }
+        }
+        if hit_opt is .Some(ms) { return .Ok(ms) }
+        if got_lock {
+            acquired_discover = true
+            break
+        }
+        let now_mono = acp_monotonic_ms()
+        if now_mono >= wait_start && (now_mono - wait_start) >= 25_000u64 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+    }
+    defer {
+        if acquired_discover {
+            std.sync.Shared.with_mutex(meta_shared) { mut st =>
+                let _ = st.discovering_backends.remove(slug)
+            }
         }
     }
-    if cached is .Some(ms) { return .Ok(ms) }
 
     let mono_now = acp_monotonic_ms()
-    let checked_out = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
-        pool.checkout(backend, .None, "/tmp", mono_now, cfg.acp_idle_ttl_ms)
+    let (checked_out, expired_evicted) = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
+        pool.checkout_with_evicted(backend, .None, "/tmp", mono_now, cfg.acp_idle_ttl_ms)
     }
+    abort_acp_children(move expired_evicted)
+
     let cursor_tok = best_effort_cursor_token(backend, auth_shared)
+    let cached_agy_dir: Option<str> = if backend is .Antigravity && cfg.agy_profile_override.is_none() {
+        resolve_cached_isolated_agy_dir(meta_shared)
+    } else {
+        .None
+    }
     let acp_res: Result<AcpChild, str> = match move checked_out {
         .Some(c) => .Ok(move c),
-        .None => AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok),
+        .None => AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok, cached_agy_dir),
     }
     let acp = match move acp_res {
         .Ok(c) => move c,
@@ -764,12 +1045,20 @@ pub fn resolve_acp_backend_models(
         },
     }
     let (parsed, wire_map) = parse_acp_models(backend, res_json)
-    std.sync.Shared.with_mutex(idle_shared) { mut pool =>
-        pool.checkin(move acp, acp_monotonic_ms())
+    if acp.is_alive() {
+        let evicted_opt = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
+            pool.checkin_evicting(move acp, acp_monotonic_ms())
+        }
+        match move evicted_opt {
+            .Some(ev) => AcpChild.abort(move ev),
+            .None => (),
+        }
+    } else {
+        AcpChild.abort(move acp)
     }
     if !parsed.is_empty() {
         std.sync.Shared.with_mutex(meta_shared) { mut st =>
-            st.catalogs.insert(slug, AcpBackendCatalog {
+            st.catalogs.insert(slug.clone(), AcpBackendCatalog {
                 models: parsed.clone(),
                 wire_model_map: wire_map,
                 fetched_at_ms: wall_epoch_ms(),

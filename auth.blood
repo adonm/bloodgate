@@ -1,6 +1,7 @@
 namespace bloodgate
 
 pub const TOKEN_EXPIRY_THRESHOLD_MS: u64 = 300_000u64
+pub const AUTH_STAT_CHECK_INTERVAL_MS: u64 = 1_500u64
 priv const SIGN_IN_POLICY_VIOLATION: str = "sign_in_policy_violation"
 
 @derive(Eq, Show)
@@ -35,6 +36,7 @@ pub struct LoadedCredential {
     pub account: Option<str> = .None,
     pub store_path: Option<str> = .None,
     pub stat_sig: Option<(i64, u64)> = .None,
+    pub source_stat_sig: Option<(i64, u64)> = .None,
 }
 
 @derive(Eq, Show)
@@ -56,12 +58,12 @@ pub fn is_exchangeable_api_key(value: str) -> bool {
     value.starts_with("crsr_") || value.starts_with("grok_")
 }
 
-/// Decode the middle payload segment of a JWT as raw UTF-8 JSON text.
+/// Decode the middle payload segment of a 3-segment JWT as raw UTF-8 JSON text.
 pub fn decode_jwt_payload_json(jwt: str) -> Option<str> {
     let parts = jwt.split(".")
-    if parts.len() < 2 { return .None }
+    if parts.len() != 3u64 { return .None }
+    if parts[0].is_empty() || parts[1].is_empty() { return .None }
     let seg = parts[1]
-    if seg.is_empty() { return .None }
     let decoded = try {
         std.enc.base64_decode_vec_with(seg, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Lenient)?
     } catch { _ => return .None }
@@ -83,11 +85,16 @@ pub fn decode_jwt_sub(jwt: str) -> Option<str> {
     try { cur.opt_str("sub")? } catch { _ => .None }
 }
 
-/// Check if a JWT is missing `exp` or expires within `threshold_ms` of `now_ms`.
-pub fn is_token_expiring_soon(jwt: str, now_ms: u64, threshold_ms: u64) -> bool {
-    let .Some(exp_ms) = decode_jwt_expiry_ms(jwt) else { return true }
+priv fn is_expiry_soon(exp_ms: u64, now_ms: u64, threshold_ms: u64) -> bool {
     if exp_ms <= now_ms { return true }
     (exp_ms - now_ms) < threshold_ms
+}
+
+/// Check if a JWT has an `exp` claim that is expired or within `threshold_ms` of `now_ms`.
+/// Returns `false` for opaque non-JWT tokens or tokens without an `exp` claim.
+pub fn is_token_expiring_soon(jwt: str, now_ms: u64, threshold_ms: u64) -> bool {
+    let .Some(exp_ms) = decode_jwt_expiry_ms(jwt) else { return false }
+    is_expiry_soon(exp_ms, now_ms, threshold_ms)
 }
 
 priv fn parse_cursor_auth_entry(cur: std.json.Cursor) -> Option<StoredCredential> {
@@ -172,8 +179,8 @@ pub fn parse_bloodgate_auth_store(raw: str) -> BloodgateAuthStore {
     let accts_opt = try { cur.opt_field("accounts")? } catch { _ => .None }
     if accts_opt is .Some(accts) {
         let it = accts
-        while try { it.next_field()? } catch { _ => .None } is .Some(f) {
-            let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => continue }
+        while json_next_field(mut it) is .Some(f) {
+            let .Some(key) = json_field_key_str(f) else { continue }
             if key.is_empty() { continue }
             if parse_cursor_auth_entry(f.value) is .Some(cred) {
                 store.accounts.insert(move key, move cred)
@@ -236,7 +243,7 @@ pub fn encode_bloodgate_auth_store(store: BloodgateAuthStore) -> str {
         push_stored_credential_json(mut out, cred)
     }
     out.push_str("}}")
-    let compact = try { out.to_str()? } catch { _ => r#"{"accounts":{}}"# }
+    let compact = bytes_into_str_or(move out, r#"{"accounts":{}}"#)
     let pretty = try { std.json.format_pretty(compact)? } catch { _ => compact }
     "${pretty}\n"
 }
@@ -267,13 +274,14 @@ priv fn ensure_private_parent_dir(path: str) needs { std.sys.Fs } fails { AuthEr
     }
 }
 
-/// Atomically persist `BloodgateAuthStore` with private permissions (`0600` on new files).
+/// Atomically replace `path` with `bytes` via an exclusive `0600` sibling temp file and rename.
+/// Atomically persist `BloodgateAuthStore` with private permissions (`0700` dir, `0600` file).
 pub fn save_bloodgate_auth_store(path: str, store: BloodgateAuthStore)
     needs { std.sys.Fs }
     fails { AuthError } {
     ensure_private_parent_dir(path)?
     let encoded = encode_bloodgate_auth_store(store)
-    try { std.sys.Fs.write(path, std.bytes.of_str(encoded))? } catch {
+    try { write_private_atomic(path, std.bytes.of_str(encoded).view_of())? } catch {
         e => fail .Transient { detail: "could not write auth store $path: ${std.text.show(e)}" },
     }
 }
@@ -368,6 +376,21 @@ priv fn pick_store_account(
 pub fn file_stat_sig(path: str) -> Option<(i64, u64)> needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
     .Some((st.modified.ns, st.len))
+}
+
+priv fn fallback_stat_sig(path: str) -> Option<(i64, u64)> needs { std.sys.Fs } {
+    let base = file_stat_sig(path)
+    if !path.ends_with(".db") { return base }
+    let wal = file_stat_sig("${path}-wal")
+    match (base, wal) {
+        (.Some((bm, bl)), .Some((wm, wl))) => {
+            let max_m = if wm > bm { wm } else { bm }
+            .Some((max_m, std.u64.wrapping_add(bl, wl)))
+        },
+        (.Some(b), .None) => .Some(b),
+        (.None, .Some(w)) => .Some(w),
+        (.None, .None) => .None,
+    }
 }
 
 priv fn opencode_data_dir() -> str needs { std.sys.Env } {
@@ -523,10 +546,23 @@ pub fn load_stored_credential_info(
     // Fallback to OpenCode SQLite / legacy auth files when bloodgate has no saved account yet.
     let db_path = std.path.join(opencode_data_dir(), "opencode.db")
     if load_from_opencode_db(db_path) is .Some((label_opt, cred)) {
-        return LoadedCredential { cred, source: db_path, account: label_opt, stat_sig: bg_sig }
+        let src_sig = fallback_stat_sig(db_path)
+        return LoadedCredential {
+            cred,
+            source: db_path,
+            account: label_opt,
+            stat_sig: bg_sig,
+            source_stat_sig: src_sig,
+        }
     }
     if load_from_fallback_files() is .Some((src, cred)) {
-        return LoadedCredential { cred, source: src, stat_sig: bg_sig }
+        let src_sig = fallback_stat_sig(src)
+        return LoadedCredential {
+            cred,
+            source: src,
+            stat_sig: bg_sig,
+            source_stat_sig: src_sig,
+        }
     }
     fail .NotFound { detail: "no Cursor credential found — run 'bloodgate login' to sign in" }
 }
@@ -623,9 +659,12 @@ pub fn try_open_browser(url: str) -> bool needs { std.sys.Process } {
         cmd.stderr = std.sys.Stream.Null
         cmd.timeout_ns = 3_000_000_000u64
         let ok = try {
-            let _ = std.sys.Process.run(cmd)?
-            true
-        } catch { _ => false }
+            let out = std.sys.Process.run(cmd)?
+            !out.timed_out && out.status == std.sys.Exit.Code { code: 0u8 }
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
         if ok { return true }
     }
     false
@@ -679,7 +718,7 @@ pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
     payload.push_str(r#","refresh_token":"#)
     std.json.push_str(mut payload, refresh_token)
     payload.push_byte('}')
-    let body = try { payload.to_str()? } catch { _ => "{}" }
+    let body = bytes_into_str_or(move payload, "{}")
     let req = try {
         http.ClientRequest.post(url)
             .with_header("content-type", "application/json")?
@@ -691,7 +730,32 @@ pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
         e => fail .Transient { detail: "session refresh network error: ${std.text.show(e)}" },
     }
     let body_text = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
-    if resp.status < 200 || resp.status >= 300 {
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let cur = std.json.Cursor.new(body_text)
+        let err_code = json_opt_str(cur, "error") ?? ""
+        let err_lower = std.text.ascii_lower_str(err_code)
+        let should_logout = try { cur.bool_or("shouldLogout", false)? } catch { std.json.Bad => false }
+        if err_lower == SIGN_IN_POLICY_VIOLATION {
+            fail .PolicyBlocked { detail: "session refresh blocked by Cursor policy ($SIGN_IN_POLICY_VIOLATION)" }
+        }
+        if should_logout {
+            fail .LoggedOut { detail: "Cursor ended the session (HTTP ${resp.status}, shouldLogout=true)" }
+        }
+        if err_lower == "invalid_grant"
+            || err_lower == "access_denied"
+            || err_lower == "invalid_token"
+            || err_lower == "unauthorized_client"
+            || err_lower == "session_revoked"
+            || err_lower == "token_revoked"
+            || err_lower == "revoked"
+        {
+            let st: u16 = if resp.status == 403u16 { 403u16 } else { 401u16 }
+            fail .Rejected { status: st, detail: "session refresh rejected ($err_code, HTTP ${resp.status})" }
+        }
+        if resp.status == 401u16 || resp.status == 403u16 {
+            let suffix = if err_code.is_empty() { "" } else { ": $err_code" }
+            fail .Rejected { status: resp.status, detail: "session refresh rejected (HTTP ${resp.status}${suffix})" }
+        }
         fail .Transient { detail: "session refresh failed with HTTP ${resp.status}" }
     }
     let cur = std.json.Cursor.new(body_text)
@@ -710,6 +774,13 @@ pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
     access
 }
 
+priv fn effective_oauth_expiry_ms(access: str, persisted_expires_ms: u64) -> Option<u64> {
+    if persisted_expires_ms > 0u64 {
+        return .Some(persisted_expires_ms)
+    }
+    decode_jwt_expiry_ms(access)
+}
+
 /// Mutable in-memory credential state for on-demand token resolution, hot-reload & renewal.
 pub struct AuthState {
     pub api_base: str,
@@ -717,10 +788,15 @@ pub struct AuthState {
     pub account: Option<str> = .None,
     pub credential: Option<StoredCredential> = .None,
     pub cached_access: Option<str> = .None,
+    pub cached_access_exp_ms: Option<u64> = .None,
     pub loaded_source: str = "",
     pub loaded_account: Option<str> = .None,
     pub loaded_store_path: Option<str> = .None,
     pub loaded_stat: Option<(i64, u64)> = .None,
+    pub loaded_source_stat: Option<(i64, u64)> = .None,
+    pub last_stat_check_ms: u64 = 0u64,
+    pub has_stat_checked: bool = false,
+    pub stat_check_interval_ms: u64 = AUTH_STAT_CHECK_INTERVAL_MS,
 }
 
 pub fn AuthState.new(api_base: str, auth_file: Option<str>, account: Option<str>) -> AuthState {
@@ -734,37 +810,69 @@ pub fn AuthState.new(api_base: str, auth_file: Option<str>, account: Option<str>
 pub fn AuthState.apply_loaded(mut state: AuthState, move loaded: LoadedCredential) {
     state.credential = .Some(loaded.cred)
     state.cached_access = .None
+    state.cached_access_exp_ms = .None
     state.loaded_source = loaded.source
     state.loaded_account = loaded.account
     state.loaded_store_path = loaded.store_path
     state.loaded_stat = loaded.stat_sig
+    state.loaded_source_stat = loaded.source_stat_sig
 }
 
-/// Resolve a valid Bearer JWT, hot-reloading if bloodgate's auth store changed on disk
-/// and refreshing/exchanging on demand if expiring soon or forced.
+/// Resolve a valid Bearer JWT, hot-reloading if bloodgate's auth store or active fallback store
+/// changed on disk (throttled on hot requests) and refreshing/exchanging on demand if expiring soon or forced.
 pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
     fails { AuthError } {
-    let watch_path = match state.auth_file {
-        .Some(p) => p.clone(),
-        .None => bloodgate_auth_file_path(),
-    }
-    let cur_sig = file_stat_sig(watch_path)
-    if state.credential is .Some(_) && cur_sig != state.loaded_stat {
-        state.credential = .None
-        state.cached_access = .None
-        state.loaded_store_path = .None
-        state.loaded_account = .None
-        state.loaded_source = ""
+    let mono_now_ms = std.sys.Clock.now() / 1_000_000u64
+    let should_stat = state.credential is .Some(_)
+        && (force_refresh
+            || !state.has_stat_checked
+            || state.stat_check_interval_ms == 0u64
+            || mono_now_ms < state.last_stat_check_ms
+            || (mono_now_ms - state.last_stat_check_ms) >= state.stat_check_interval_ms)
+    if should_stat {
+        state.last_stat_check_ms = mono_now_ms
+        state.has_stat_checked = true
+        let watch_path = match state.auth_file {
+            .Some(p) => p.clone(),
+            .None => bloodgate_auth_file_path(),
+        }
+        let cur_sig = file_stat_sig(watch_path)
+        let changed: bool = cur_sig != state.loaded_stat
+        if !changed
+            && state.loaded_store_path is .None
+            && !state.loaded_source.is_empty()
+            && !state.loaded_source.starts_with("env:")
+        {
+            let cur_src_sig = fallback_stat_sig(state.loaded_source)
+            if cur_src_sig != state.loaded_source_stat {
+                changed = true
+            }
+        }
+        if changed {
+            state.credential = .None
+            state.cached_access = .None
+            state.cached_access_exp_ms = .None
+            state.loaded_store_path = .None
+            state.loaded_account = .None
+            state.loaded_source = ""
+            state.loaded_source_stat = .None
+        }
     }
     if state.credential is .None {
         let loaded = load_stored_credential_info(state.auth_file, state.account)?
         state.apply_loaded(move loaded)
+        state.last_stat_check_ms = mono_now_ms
+        state.has_stat_checked = true
     }
     let now_ms = wall_epoch_ms()
     if !force_refresh {
         if state.cached_access is .Some(tok) {
-            if !is_token_expiring_soon(tok, now_ms, TOKEN_EXPIRY_THRESHOLD_MS) {
+            let expiring = match state.cached_access_exp_ms {
+                .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, TOKEN_EXPIRY_THRESHOLD_MS),
+                .None => false,
+            }
+            if !expiring {
                 return tok.clone()
             }
         }
@@ -772,21 +880,30 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
     let cred = state.credential.clone() ?? fail .NotFound { detail: "missing credential" }
     match cred {
         .AccessToken { access } => {
+            state.cached_access_exp_ms = decode_jwt_expiry_ms(access)
             state.cached_access = .Some(access.clone())
             access
         },
         .ApiKey { key } => {
             let (access, _refresh) = exchange_api_key(key, state.api_base)?
+            state.cached_access_exp_ms = decode_jwt_expiry_ms(access)
             state.cached_access = .Some(access.clone())
             access
         },
-        .OAuth { access, refresh, .. } => {
-            if !force_refresh && !access.is_empty() && !is_token_expiring_soon(access, now_ms, TOKEN_EXPIRY_THRESHOLD_MS) {
+        .OAuth { access, refresh, expires_ms } => {
+            let exp_opt = effective_oauth_expiry_ms(access, expires_ms)
+            let expiring_soon = match exp_opt {
+                .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, TOKEN_EXPIRY_THRESHOLD_MS),
+                .None => false,
+            }
+            if !force_refresh && !access.is_empty() && !expiring_soon {
+                state.cached_access_exp_ms = exp_opt
                 state.cached_access = .Some(access.clone())
                 return access
             }
             if refresh.is_empty() {
                 if !access.is_empty() {
+                    state.cached_access_exp_ms = exp_opt
                     state.cached_access = .Some(access.clone())
                     return access
                 }
@@ -797,8 +914,13 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
             } catch {
                 e => {
                     // If the existing token is not yet expired and refresh had a transient error, keep using it.
-                    if !force_refresh && !access.is_empty() && !is_token_expiring_soon(access, now_ms, 0u64) {
+                    let already_expired = match exp_opt {
+                        .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, 0u64),
+                        .None => false,
+                    }
+                    if !force_refresh && !access.is_empty() && !already_expired {
                         if e is .Transient { .. } {
+                            state.cached_access_exp_ms = exp_opt
                             state.cached_access = .Some(access.clone())
                             return access
                         }
@@ -807,19 +929,23 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
                 },
             }
             // Cursor IDE stores the renewed access token as both access and refresh.
-            let exp = decode_jwt_expiry_ms(renewed) ?? 0u64
+            let renewed_exp_opt = decode_jwt_expiry_ms(renewed)
+            let exp = renewed_exp_opt ?? 0u64
             let renewed_cred = StoredCredential.OAuth {
                 access: renewed.clone(),
                 refresh: renewed.clone(),
                 expires_ms: exp,
             }
             state.credential = .Some(renewed_cred.clone())
+            state.cached_access_exp_ms = renewed_exp_opt
             state.cached_access = .Some(renewed.clone())
             if state.loaded_store_path is .Some(sp) {
                 if state.loaded_account is .Some(acct_name) {
                     let _ = try {
                         let _ = save_account_credential(sp, acct_name, renewed_cred, false)?
                         state.loaded_stat = file_stat_sig(sp)
+                        state.last_stat_check_ms = mono_now_ms
+                        state.has_stat_checked = true
                     } catch { _ => () }
                 }
             }
@@ -845,6 +971,12 @@ test "decode jwt payload exp and sub" {
     assert decode_jwt_expiry_ms(jwt) == .Some(2_000_000_000_000u64)
     assert !is_token_expiring_soon(jwt, 1_999_000_000_000u64, 300_000u64)
     assert is_token_expiring_soon(jwt, 1_999_999_900_000u64, 300_000u64)
+
+    // Opaque non-JWT tokens and JWTs without `exp` must NOT be treated as expiring soon.
+    assert !is_token_expiring_soon("opaque_api_token_without_dots", 1_999_999_900_000u64, 300_000u64)
+    assert !is_token_expiring_soon("two.segments", 1_999_999_900_000u64, 300_000u64)
+    let no_exp_b64 = std.enc.base64_str(r#"{"sub":"auth0|user_123"}"#, std.enc.Base64.UrlNoPad)
+    assert !is_token_expiring_soon("eyJhbGciOiJIUzI1NiJ9.${no_exp_b64}.sig", 1_999_999_900_000u64, 300_000u64)
 }
 
 test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
@@ -853,7 +985,8 @@ test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
     let tmp = std.r#test.TempDir.with_prefix("bloodgate-auth-")?
     defer { let _ = try std.r#test.TempDir.close(move tmp) }
 
-    let store_path = std.path.join(std.path.join(tmp.path(), "bloodgate"), "auth.json")
+    let store_dir = std.path.join(tmp.path(), "bloodgate")
+    let store_path = std.path.join(store_dir, "auth.json")
     let p1 = std.enc.base64_str(r#"{"sub":"auth0|user_one","exp":4000000000}"#, std.enc.Base64.UrlNoPad)
     let jwt1 = "eyJhbGciOiJIUzI1NiJ9.${p1}.sig1"
     let p2 = std.enc.base64_str(r#"{"sub":"auth0|user_two","exp":4000000000}"#, std.enc.Base64.UrlNoPad)
@@ -865,6 +998,14 @@ test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
         .OAuth { access: jwt1.clone(), refresh: jwt1.clone(), expires_ms: 4_000_000_000_000u64 },
         true,
     )?
+    let st_file = std.sys.Fs.stat(store_path)?
+    if st_file.mode != 0u16 {
+        assert (st_file.mode & 0x3Fu16) == 0u16
+    }
+    let st_dir = std.sys.Fs.stat(store_dir)?
+    if st_dir.mode != 0u16 {
+        assert (st_dir.mode & 0x3Fu16) == 0u16
+    }
     let _ = save_account_credential(
         store_path,
         "personal",
@@ -883,13 +1024,19 @@ test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
     let loaded2 = load_stored_credential_info(.Some(store_path.clone()), .None)?
     assert loaded2.account == .Some("personal")
 
-    // Verify AuthState picks up store changes automatically when file stat changes.
+    // Verify AuthState caches parsed expiry and throttles stat checks, while reloading when interval elapses.
     let auth = AuthState.new(CURSOR_API_BASE, .Some(store_path.clone()), .None)
     let tok1 = auth.resolve_token(false)?
     assert tok1 == jwt2
+    assert auth.cached_access_exp_ms == .Some(4_000_000_000_000u64)
     let _ = switch_active_account(store_path, "work")?
     // Force a size change by adding a third account so stat_sig is guaranteed distinct even within 1ns.
     let _ = save_account_credential(store_path, "extra", .ApiKey { key: "crsr_extra" }, false)?
+    // Within throttle window, cached token is returned without stat'ing disk.
+    let tok_cached = auth.resolve_token(false)?
+    assert tok_cached == jwt2
+    // Once stat check interval is cleared/elapsed, AuthState picks up store changes automatically.
+    auth.stat_check_interval_ms = 0u64
     let tok2 = auth.resolve_token(false)?
     assert tok2 == jwt1
 

@@ -24,10 +24,14 @@ pub fn json_opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
     try { cur.opt_f64(key)? } catch { std.json.Bad => .None }
 }
 
+/// Look up an object field by key, returning `.None` if the key is absent OR its value is JSON `null`
+/// (or if the cursor is not positioned on a valid JSON object).
 pub fn json_opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     try { cur.opt_field(key)? } catch { std.json.Bad => .None }
 }
 
+/// Look up an object field by key while preserving JSON `null` values (returns `.Some` positioned at
+/// `null`, and `.None` only if the key is absent or the JSON is malformed).
 pub fn json_get_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     try { cur.get_field(key)? } catch { std.json.Bad => .None }
 }
@@ -38,6 +42,21 @@ pub fn json_next_elem(mut cur: std.json.Cursor) -> Option<std.json.Cursor> {
 
 pub fn json_next_field(mut cur: std.json.Cursor) -> Option<std.json.Field> {
     try { cur.next_field()? } catch { std.json.Bad => .None }
+}
+
+/// Decode and unescape a JSON object field's key into an owned `str`.
+pub fn json_field_key_str(f: std.json.Field) -> Option<str> {
+    try { Option.Some(f.key_str()?) } catch { std.json.Bad => .None }
+}
+
+/// Strictly validate that `raw` contains exactly one RFC 8259 top-level JSON value
+/// (allowing only RFC 8259 whitespace before/after, with zero heap allocations).
+pub fn json_is_valid(raw: str) -> bool {
+    let cur = std.json.Cursor.new(raw)
+    try {
+        if cur.next_doc()? is .None { return false }
+        cur.at_end()
+    } catch { std.json.Bad => false }
 }
 
 pub fn json_kind(cur: std.json.Cursor) -> std.json.Kind {
@@ -57,6 +76,11 @@ pub fn json_raw_str(cur: std.json.Cursor, fallback: str) -> str {
     try { std.text.from_utf8_slice(slice)? } catch { std.Malformed => fallback.clone() }
 }
 
+/// Zero-copy transfer of an owned UTF-8 `Bytes` buffer into `str`, returning `fallback` on invalid UTF-8.
+pub fn bytes_into_str_or(move b: std.bytes.Bytes, fallback: str) -> str {
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => fallback.clone() }
+}
+
 pub fn bytes_to_str_or(b: std.bytes.Bytes, fallback: str) -> str {
     try { b.to_str()? } catch { std.Malformed => fallback.clone() }
 }
@@ -67,4 +91,27 @@ pub fn utf8_slice_or(slice: [u8], fallback: str) -> str {
 
 pub fn str_find_opt(haystack: str, needle: str) -> Option<u64> {
     try { Option.Some(haystack.find(needle)?) } catch { std.NotFound => .None }
+}
+
+test "json_helpers validation, key unescaping, null semantics, and zero-copy bytes" {
+    assert json_is_valid(r#"{"a":1,"b":[true,null,"ok"]}"#)
+    assert json_is_valid("  42  ")
+    assert !json_is_valid("")
+    assert !json_is_valid("   ")
+    assert !json_is_valid("{")
+    assert !json_is_valid(r#"{"a":1} trailing"#)
+    assert !json_is_valid(r#"{"a":1}{"b":2}"#)
+
+    let cur = std.json.Cursor.new(r#"{"k":null,"a\nb":1}"#)
+    assert json_opt_field(cur, "k") is .None
+    assert json_get_field(cur, "k") is .Some(_)
+    assert json_get_field(cur, "missing") is .None
+
+    let it = std.json.Cursor.new(r#"{"a\nb":1}"#)
+    let .Some(f) = json_next_field(mut it) else { assert false; return () }
+    assert json_field_key_str(f) == .Some("a\nb")
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("hello")
+    assert bytes_into_str_or(move b, "fallback") == "hello"
 }

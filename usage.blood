@@ -63,26 +63,28 @@ priv fn cursor_field_any(cur: std.json.Cursor, camel: str, snake: str) -> Option
     }
 }
 
-priv fn json_num_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<f64> {
-    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+priv fn cursor_as_f64_opt(c: std.json.Cursor) -> Option<f64> {
     match json_kind(c) {
-        .Number => try { .Some(c.as_f64()?) } catch { std.json.Bad => .None },
+        .Number => {
+            let v = try { c.as_f64()? } catch { std.json.Bad => return .None }
+            if std.f64.is_finite(v) { .Some(v) } else { .None }
+        },
         .Str => {
             let s = json_as_str(c) ?? ""
-            try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed => .None }
+            let v = try { std.num.parse_f64(s.trim())? } catch { std.Malformed => return .None }
+            if std.f64.is_finite(v) { .Some(v) } else { .None }
         },
         _ => .None,
     }
 }
 
-priv fn json_u64_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<u64> {
-    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+priv fn cursor_as_u64_opt(c: std.json.Cursor) -> Option<u64> {
     match json_kind(c) {
         .Number => match json_as_u64(c) {
             .Some(u) => .Some(u),
             .None => {
                 let f = try { c.as_f64()? } catch { std.json.Bad => return .None }
-                if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+                if std.f64.is_finite(f) && f >= 0.0 { .Some(f.to_u64()) } else { .None }
             },
         },
         .Str => {
@@ -93,13 +95,28 @@ priv fn json_u64_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<u64
     }
 }
 
-priv fn json_str_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<str> {
-    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+priv fn cursor_as_nonempty_str_opt(c: std.json.Cursor) -> Option<str> {
     let .Some(s) = json_as_str(c) else { return .None }
     if s.trim().is_empty() { .None } else { .Some(s) }
 }
 
+priv fn json_num_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<f64> {
+    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+    cursor_as_f64_opt(c)
+}
+
+priv fn json_u64_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<u64> {
+    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+    cursor_as_u64_opt(c)
+}
+
+priv fn json_str_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<str> {
+    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
+    cursor_as_nonempty_str_opt(c)
+}
+
 priv fn clamp_pct(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
     if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
 }
 
@@ -335,7 +352,58 @@ pub fn apply_usage_summary(move snap: CursorUsageSnapshot, summary_json: str) ->
     snap
 }
 
-/// Fetch recent 7-day usage spend from `GetFilteredUsageEvents` (paged, verified against total count).
+priv struct ParsedUsageEvent {
+    pub event_id: Option<str> = .None,
+    pub timestamp_ms: Option<u64> = .None,
+    pub charged_cents: Option<f64> = .None,
+    pub tokens: u64 = 0u64,
+    pub total_cents: Option<f64> = .None,
+}
+
+priv fn parse_token_usage(tu: std.json.Cursor) -> (u64, Option<f64>) {
+    let inp: u64 = 0u64
+    let outp: u64 = 0u64
+    let cw: u64 = 0u64
+    let cr: u64 = 0u64
+    let total_cents: Option<f64> = .None
+    let it = tu
+    while json_next_field(mut it) is .Some(f) {
+        if f.key_eq("inputTokens") || f.key_eq("input_tokens") {
+            inp = cursor_as_u64_opt(f.value) ?? inp
+        } else if f.key_eq("outputTokens") || f.key_eq("output_tokens") {
+            outp = cursor_as_u64_opt(f.value) ?? outp
+        } else if f.key_eq("cacheWriteTokens") || f.key_eq("cache_write_tokens") {
+            cw = cursor_as_u64_opt(f.value) ?? cw
+        } else if f.key_eq("cacheReadTokens") || f.key_eq("cache_read_tokens") {
+            cr = cursor_as_u64_opt(f.value) ?? cr
+        } else if f.key_eq("totalCents") || f.key_eq("total_cents") {
+            total_cents = cursor_as_f64_opt(f.value)
+        }
+    }
+    (inp + outp + cw + cr, total_cents)
+}
+
+priv fn parse_usage_event(ev: std.json.Cursor) -> ParsedUsageEvent {
+    let out = ParsedUsageEvent {}
+    let it = ev
+    while json_next_field(mut it) is .Some(f) {
+        if f.key_eq("usageEventId") || f.key_eq("usage_event_id") {
+            out.event_id = cursor_as_nonempty_str_opt(f.value)
+        } else if f.key_eq("timestamp") {
+            out.timestamp_ms = cursor_as_u64_opt(f.value)
+        } else if f.key_eq("chargedCents") || f.key_eq("charged_cents") {
+            out.charged_cents = cursor_as_f64_opt(f.value)
+        } else if f.key_eq("tokenUsage") || f.key_eq("token_usage") {
+            let (used, tc) = parse_token_usage(f.value)
+            out.tokens = used
+            out.total_cents = tc
+        }
+    }
+    out
+}
+
+/// Fetch recent 7-day usage spend from `GetFilteredUsageEvents` (paged, single-pass per event,
+/// returning best-effort accumulated spend without discarding on count drift or deduplication).
 priv fn fetch_recent_spend(
     api_base: str,
     token: str,
@@ -350,65 +418,63 @@ priv fn fetch_recent_spend(
     let metered_ok: bool = true
     let cost_cents: f64 = 0.0
     let timed: u64 = 0u64
-    let expected_opt: Option<u64> = .None
-    let observed: u64 = 0u64
+    let fetched_any: bool = false
 
     for page in 1u64..=USAGE_EVENTS_MAX_PAGES {
         let body = "{\"startDate\":\"${since_ms}\",\"endDate\":\"${now_ms}\",\"page\":${page},\"pageSize\":${USAGE_EVENTS_PAGE_SIZE}}"
         let raw = try {
             unary_connect_json(api_base, DASHBOARD_GET_EVENTS_PROC, body, token, ids, 20_000u64)?
-        } catch { _ => return .None }
-        let cur = std.json.Cursor.new(raw)
-        let expected = json_u64_opt(cur, "totalUsageEventsCount", "total_usage_events_count") ?? 0u64
-        match expected_opt {
-            .Some(prev) => if prev != expected { return .None },
-            .None => expected_opt = .Some(expected),
+        } catch {
+            _ => {
+                if !fetched_any { return .None }
+                break
+            },
         }
+        fetched_any = true
+        let cur = std.json.Cursor.new(raw)
         let rows_opt = cursor_field_any(cur, "usageEventsDisplay", "usage_events_display")
         let row_count: u64 = 0u64
+        let page_timed: u64 = 0u64
+        let page_in_window: u64 = 0u64
         if rows_opt is .Some(arr) {
             let it = arr
-            while try { it.next_elem()? } catch { _ => .None } is .Some(ev) {
+            while json_next_elem(mut it) is .Some(ev) {
                 row_count += 1u64
-                if json_str_opt(ev, "usageEventId", "usage_event_id") is .Some(eid) {
+                let parsed = parse_usage_event(ev)
+                if parsed.event_id is .Some(eid) {
                     if seen_ids.contains(eid) { continue }
                     let _ = seen_ids.insert(move eid)
                 }
-                observed += 1u64
-                if json_u64_opt(ev, "timestamp", "timestamp") is .None { continue }
+                let .Some(ts) = parsed.timestamp_ms else { continue }
+                page_timed += 1u64
+                if ts < since_ms { continue }
+                page_in_window += 1u64
                 timed += 1u64
-                match json_num_opt(ev, "chargedCents", "charged_cents") {
+                match parsed.charged_cents {
                     .Some(cc) => if cc >= 0.0 { metered_cents += cc } else { metered_ok = false },
                     .None => metered_ok = false,
                 }
-                if cursor_field_any(ev, "tokenUsage", "token_usage") is .Some(tu) {
-                    let inp = json_u64_opt(tu, "inputTokens", "input_tokens") ?? 0u64
-                    let outp = json_u64_opt(tu, "outputTokens", "output_tokens") ?? 0u64
-                    let cw = json_u64_opt(tu, "cacheWriteTokens", "cache_write_tokens") ?? 0u64
-                    let cr = json_u64_opt(tu, "cacheReadTokens", "cache_read_tokens") ?? 0u64
-                    let used = inp + outp + cw + cr
-                    if used > 0u64 {
-                        total_tokens += used
-                        total_requests += 1u64
-                        let tc = json_num_opt(tu, "totalCents", "total_cents") ?? 0.0
-                        if tc >= 0.0 { cost_cents += tc }
-                    }
+                if parsed.tokens > 0u64 {
+                    total_tokens += parsed.tokens
+                    total_requests += 1u64
+                    let tc = parsed.total_cents ?? 0.0
+                    if tc >= 0.0 { cost_cents += tc }
                 }
             }
         }
-        if row_count < USAGE_EVENTS_PAGE_SIZE {
-            if observed != expected { return .None }
-            return .Some(UsageSpend {
-                days: USAGE_SPEND_DAYS,
-                since_ms,
-                metered_usd: if metered_ok && timed > 0u64 { .Some(metered_cents / 100.0) } else { .None },
-                cost_usd: .Some(cost_cents / 100.0),
-                tokens: total_tokens,
-                requests: total_requests,
-            })
+        if row_count == 0u64 || row_count < USAGE_EVENTS_PAGE_SIZE || (page_timed > 0u64 && page_in_window == 0u64) {
+            break
         }
     }
-    .None
+    if !fetched_any { return .None }
+    .Some(UsageSpend {
+        days: USAGE_SPEND_DAYS,
+        since_ms,
+        metered_usd: if metered_ok && timed > 0u64 { .Some(metered_cents / 100.0) } else { .None },
+        cost_usd: .Some(cost_cents / 100.0),
+        tokens: total_tokens,
+        requests: total_requests,
+    })
 }
 
 priv fn fetch_dashboard_summary_fallback(
@@ -465,6 +531,10 @@ pub fn fetch_cursor_usage(
 }
 
 priv fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_byte('0')
+        return ()
+    }
     out.push_str(std.text.show(v))
 }
 
@@ -554,10 +624,11 @@ pub fn encode_usage_snapshot_json(s: CursorUsageSnapshot) -> str {
         out.push_byte('}')
     }
     out.push_byte('}')
-    try { out.to_str()? } catch { _ => "{}" }
+    bytes_into_str_or(move out, "{}")
 }
 
 priv fn format_fixed_1(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0.0" }
     let neg = v < 0.0
     let abs_v = if neg { 0.0 - v } else { v }
     let tenths: u64 = (abs_v * 10.0 + 0.5).to_u64()
@@ -568,6 +639,7 @@ priv fn format_fixed_1(v: f64) -> str {
 }
 
 priv fn format_fixed_2(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0.00" }
     let neg = v < 0.0
     let abs_v = if neg { 0.0 - v } else { v }
     let cents: u64 = (abs_v * 100.0 + 0.5).to_u64()
@@ -669,7 +741,7 @@ pub fn format_usage_snapshot_text(
     if s.message is .Some(msg) {
         out.push_str("Note:    $msg\n")
     }
-    try { out.to_str()? } catch { _ => "" }
+    bytes_into_str_or(move out, "")
 }
 
 test "normalize cursor usage snapshot and encode json" {
@@ -700,9 +772,45 @@ test "normalize cursor usage snapshot and encode json" {
     let json = encode_usage_snapshot_json(snap.clone())
     assert json.contains("Pro usage active")
     assert json.contains("thirdParty")
+    assert json_is_valid(json)
     let text = format_usage_snapshot_text(snap, .Some("default"), "~/.config/bloodgate/auth.json")
     assert text.contains("Account: default")
     assert text.contains("Plan:    Pro ($20/mo) [monthly]")
     assert text.contains("Total: 25.0% ($12.50 / $50.00)")
     assert text.contains("Extra:   $3.00 / $100.00")
+}
+
+test "usage push_f64 guards NaN and Infinity and single-pass event parser" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    push_f64(mut buf, std.f64.NAN)
+    buf.push_byte(',')
+    push_f64(mut buf, std.f64.INFINITY)
+    buf.push_byte(',')
+    push_f64(mut buf, std.f64.NEG_INFINITY)
+    buf.push_byte(',')
+    push_f64(mut buf, 12.5)
+    buf.push_byte(']')
+    let encoded = bytes_into_str_or(move buf, "")
+    assert json_is_valid(encoded)
+    assert encoded == "[0,0,0,12.5]"
+
+    let ev_raw = r#"{
+        "usage_event_id": "evt_1",
+        "timestamp": "1701000000000",
+        "charged_cents": 42.5,
+        "token_usage": {
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "cache_write_tokens": 10,
+            "cache_read_tokens": 5,
+            "total_cents": 12.25
+        }
+    }"#
+    let parsed = parse_usage_event(std.json.Cursor.new(ev_raw))
+    assert parsed.event_id == .Some("evt_1")
+    assert parsed.timestamp_ms == .Some(1701000000000u64)
+    assert parsed.charged_cents == .Some(42.5)
+    assert parsed.tokens == 165u64
+    assert parsed.total_cents == .Some(12.25)
 }

@@ -3,20 +3,28 @@ namespace bloodgate
 // Shared in-process loopback HTTP MCP bridge (`POST /_internal/mcp/<bridge_id>`)
 // plus ACP permission filtering and tool-argument normalization.
 
+/// Return true only when `schema_json` explicitly declares `"toolSummary"` under `"properties"`.
+priv fn schema_declares_tool_summary(schema_json: str) -> bool {
+    let scur = std.json.Cursor.new(schema_json)
+    let .Some(props) = json_opt_field(scur, "properties") else { return false }
+    json_get_field(props, "toolSummary").is_some()
+}
+
 /// Remove Antigravity's auto-injected `toolSummary` field from tool arguments unless the tool schema declares it.
 pub fn strip_tool_summary_if_undeclared(args_json: str, schema_json: str) -> str {
-    if schema_json.contains("\"toolSummary\"") || !args_json.contains("\"toolSummary\"") {
+    if (!args_json.contains("toolSummary") && !args_json.contains("\\u"))
+        || schema_declares_tool_summary(schema_json) {
         return args_json.clone()
     }
     let cur = std.json.Cursor.new(args_json)
     if !(json_kind(cur) is .Object) { return args_json.clone() }
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(args_json.len())
     out.push_byte('{')
     let first: bool = true
     let iter = cur
     while json_next_field(mut iter) is .Some(field) {
-        let key = utf8_slice_or(field.key_raw, "")
-        if key.is_empty() || key == "toolSummary" { continue }
+        let .Some(key) = json_field_key_str(field) else { continue }
+        if key == "toolSummary" { continue }
         let raw_val = try { field.value.raw()? } catch { std.json.Bad => continue }
         if !first { out.push_byte(',') }
         first = false
@@ -25,7 +33,34 @@ pub fn strip_tool_summary_if_undeclared(args_json: str, schema_json: str) -> str
         out.push_bytes(raw_val)
     }
     out.push_byte('}')
-    bytes_to_str_or(out, args_json)
+    bytes_into_str_or(move out, args_json)
+}
+
+priv fn is_known_native_acp_tool(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name.trim())
+    lower == "run_command"
+        || lower == "command_status"
+        || lower == "send_command_input"
+        || lower == "write_file"
+        || lower == "write_to_file"
+        || lower == "edit_file"
+        || lower == "replace_file_content"
+        || lower == "multi_replace_file_content"
+        || lower == "read_file"
+        || lower == "view_file"
+        || lower == "view_file_outline"
+        || lower == "view_code_item"
+        || lower == "delete_file"
+        || lower == "shell"
+        || lower == "bash"
+        || lower == "terminal"
+        || lower == "exec"
+        || lower == "find_by_name"
+        || lower == "grep_search"
+        || lower == "list_dir"
+        || lower == "read_url_content"
+        || lower == "search_web"
+        || lower == "browser_subagent"
 }
 
 /// Approve permission requests ONLY for our loopback `bloodgate` MCP tools; reject native mutating tools
@@ -35,40 +70,99 @@ pub fn should_approve_acp_permission(params_json: str) -> bool {
     let .Some(tc) = json_opt_field(cur, "toolCall") else { return false }
     let name = json_str(tc, "name", "")
     if name.starts_with(ACP_MCP_TOOL_PREFIX) || name.starts_with("bloodgate_") { return true }
+    if is_known_native_acp_tool(name) { return false }
     let title = json_str(tc, "title", "")
-    if title.contains(ACP_MCP_TOOL_PREFIX) || title.starts_with("MCP:") {
+    if title.starts_with("MCP:") {
         return true
+    }
+    false
+}
+
+/// Verify permission requests against the session's registered MCP tools (handles both prefixed
+/// `mcp_bloodgate_<name>` and unprefixed `<name>` when explicitly flagged as `MCP:` in the title).
+pub fn should_approve_acp_permission_for_tools(params_json: str, registered_tools: Vec<ToolSpec>) -> bool {
+    if registered_tools.is_empty() { return false }
+    let cur = std.json.Cursor.new(params_json)
+    let .Some(tc) = json_opt_field(cur, "toolCall") else { return false }
+    let name = json_str(tc, "name", "")
+    if name.starts_with(ACP_MCP_TOOL_PREFIX) || name.starts_with("bloodgate_") {
+        let stripped: str = if name.starts_with(ACP_MCP_TOOL_PREFIX) {
+            name[ACP_MCP_TOOL_PREFIX.len()..name.len()].clone()
+        } else {
+            name[10u64..name.len()].clone()
+        }
+        for i in 0u64..registered_tools.len() {
+            if registered_tools[i].name == stripped || registered_tools[i].name == name {
+                return true
+            }
+        }
+        return false
+    }
+    let title = json_str(tc, "title", "")
+    if title.starts_with("MCP:") {
+        if !name.is_empty() {
+            for i in 0u64..registered_tools.len() {
+                if registered_tools[i].name == name { return true }
+            }
+            return false
+        }
+        for i in 0u64..registered_tools.len() {
+            let tname = registered_tools[i].name
+            if !tname.is_empty()
+                && (title == "MCP: ${tname}"
+                    || title == "MCP: ${ACP_MCP_SERVER_NAME}/${tname}"
+                    || title == "MCP: ${ACP_MCP_TOOL_PREFIX}${tname}") {
+                return true
+            }
+        }
     }
     false
 }
 
 pub fn pick_permission_option_id(params_json: str, approve: bool) -> str {
     let cur = std.json.Cursor.new(params_json)
-    let fallback = if approve { "allow_once" } else { "reject_once" }
-    let .Some(ocur) = json_opt_field(cur, "options") else { return fallback }
+    let .Some(ocur) = json_opt_field(cur, "options") else {
+        return if approve { "allow_once" } else { "" }
+    }
+    let best_once: str = ""
+    let best_always: str = ""
+    let best_other: str = ""
     let first_id: str = ""
-    let last_id: str = ""
     let iter = ocur
     while json_next_elem(mut iter) is .Some(item) {
         let oid = json_str(item, "optionId", "")
         if oid.is_empty() { continue }
         if first_id.is_empty() { first_id = oid.clone() }
-        last_id = oid.clone()
         let kind = std.text.ascii_lower_str(json_str(item, "kind", ""))
+        let name = std.text.ascii_lower_str(json_str(item, "name", ""))
         let lower_id = std.text.ascii_lower_str(oid)
         if approve {
-            if kind.contains("allow_once") || lower_id == "allow_once" || kind.contains("allow") {
-                return oid
+            if kind == "allow_once" || lower_id == "allow_once" {
+                if best_once.is_empty() { best_once = oid.clone() }
+            } else if kind == "allow_always" || lower_id == "allow_always" {
+                if best_always.is_empty() { best_always = oid.clone() }
+            } else if kind.contains("allow") || lower_id.contains("allow") || name.contains("allow") {
+                if best_other.is_empty() { best_other = oid.clone() }
             }
         } else {
-            if kind.contains("reject_once") || lower_id == "reject_once" || kind.contains("reject") || lower_id.contains("deny") || lower_id.contains("reject") {
-                return oid
+            if kind == "reject_once" || lower_id == "reject_once" {
+                if best_once.is_empty() { best_once = oid.clone() }
+            } else if kind == "reject_always" || lower_id == "reject_always" {
+                if best_always.is_empty() { best_always = oid.clone() }
+            } else if kind.contains("reject")
+                || lower_id.contains("reject")
+                || lower_id.contains("deny")
+                || name.contains("reject")
+                || name.contains("deny") {
+                if best_other.is_empty() { best_other = oid.clone() }
             }
         }
     }
+    if !best_once.is_empty() { return best_once }
+    if !best_always.is_empty() { return best_always }
+    if !best_other.is_empty() { return best_other }
     if approve && !first_id.is_empty() { return first_id }
-    if !approve && !last_id.is_empty() { return last_id }
-    fallback
+    if approve { "allow_once" } else { "" }
 }
 
 @derive(Eq, Show)
@@ -113,15 +207,11 @@ pub fn McpBridgeSlot.release(move slot: McpBridgeSlot) {
 
 pub linear struct McpBridgeRegistry {
     pub slots: Vec<McpBridgeSlot>,
+    pub index_by_id: Map<str, u64>,
 }
 
 pub fn McpBridgeRegistry.new() -> McpBridgeRegistry {
-    McpBridgeRegistry { slots: Vec.new_linear() }
-}
-
-priv fn replace_mcp_slots(mut reg: McpBridgeRegistry, move kept: Vec<McpBridgeSlot>) {
-    let empty = std.mem.replace(mut reg.slots, move kept)
-    Vec.drain_with(move empty) { move s => McpBridgeSlot.release(move s) }
+    McpBridgeRegistry { slots: Vec.new_linear(), index_by_id: Map.new() }
 }
 
 pub fn McpBridgeRegistry.register(
@@ -130,34 +220,28 @@ pub fn McpBridgeRegistry.register(
     tools: Vec<ToolSpec>,
     move invoke_tx: std.sync.Sink<McpToolInvocation>,
 ) {
-    let old = std.mem.replace(mut reg.slots, Vec.new_linear())
-    let kept: Vec<McpBridgeSlot> = Vec.new_linear()
-    Vec.drain_with(move old) { move s =>
-        if s.bridge_id == bridge_id {
-            McpBridgeSlot.release(move s)
-        } else {
-            Vec.push_linear(mut kept, move s)
-        }
-    }
-    Vec.push_linear(mut kept, McpBridgeSlot { bridge_id: bridge_id.clone(), tools: tools.clone(), invoke_tx })
-    replace_mcp_slots(mut reg, move kept)
+    reg.unregister(bridge_id)
+    let new_idx = reg.slots.len()
+    Vec.push_linear(mut reg.slots, McpBridgeSlot { bridge_id: bridge_id.clone(), tools: tools.clone(), invoke_tx })
+    reg.index_by_id.insert(bridge_id.clone(), new_idx)
 }
 
 pub fn McpBridgeRegistry.unregister(mut reg: McpBridgeRegistry, bridge_id: str) {
-    let old = std.mem.replace(mut reg.slots, Vec.new_linear())
-    let kept: Vec<McpBridgeSlot> = Vec.new_linear()
-    Vec.drain_with(move old) { move s =>
-        if s.bridge_id == bridge_id {
-            McpBridgeSlot.release(move s)
-        } else {
-            Vec.push_linear(mut kept, move s)
-        }
+    let .Some(idx) = reg.index_by_id.remove(bridge_id) else { return }
+    let removed_opt: Option<McpBridgeSlot> = try {
+        Option.Some(reg.slots.swap_remove(idx)?)
+    } catch { std.NotFound => .None }
+    match move removed_opt {
+        .Some(removed) => McpBridgeSlot.release(move removed),
+        .None => (),
     }
-    replace_mcp_slots(mut reg, move kept)
+    if idx < reg.slots.len() {
+        reg.index_by_id.insert(reg.slots[idx].bridge_id.clone(), idx)
+    }
 }
 
 pub fn McpBridgeRegistry.release_all(move reg: McpBridgeRegistry) {
-    let McpBridgeRegistry { slots } = move reg
+    let McpBridgeRegistry { slots, index_by_id: _ } = move reg
     Vec.drain_with(move slots) { move s => McpBridgeSlot.release(move s) }
 }
 
@@ -169,8 +253,34 @@ priv fn push_jsonrpc_id(mut out: std.bytes.Bytes, id_raw: str) {
     }
 }
 
+priv fn format_jsonrpc_error_json(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + id_raw.len() + message.len())
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    push_jsonrpc_id(mut out, id_raw)
+    out.push_str(r#","error":{"code":"#)
+    out.push_i64(code)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, message)
+    out.push_str(r#"}}"#)
+    bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#)
+}
+
+priv fn negotiate_mcp_protocol_version(cur: std.json.Cursor) -> str {
+    let requested: str = match json_opt_field(cur, "params") {
+        .Some(pc) => json_str(pc, "protocolVersion", ""),
+        .None => "",
+    }
+    if requested == "2024-11-05"
+        || requested == "2025-03-26"
+        || requested == "2025-06-18"
+        || requested == "2025-11-25" {
+        return requested
+    }
+    "2025-11-25"
+}
+
 priv fn format_mcp_tools_list_json(id_raw: str, tools: Vec<ToolSpec>) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(128u64 + tools.len() * 192u64)
     out.push_str(r#"{"jsonrpc":"2.0","id":"#)
     push_jsonrpc_id(mut out, id_raw)
     out.push_str(r#","result":{"tools":["#)
@@ -196,11 +306,11 @@ priv fn format_mcp_tools_list_json(id_raw: str, tools: Vec<ToolSpec>) -> str {
         out.push_byte('}')
     }
     out.push_str(r#"]}}"#)
-    bytes_to_str_or(out, r#"{"jsonrpc":"2.0","id":null,"result":{"tools":[]}}"#)
+    bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","id":null,"result":{"tools":[]}}"#)
 }
 
 priv fn format_mcp_tool_result_json(id_raw: str, output: str, is_error: bool) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(128u64 + id_raw.len() + output.len())
     out.push_str(r#"{"jsonrpc":"2.0","id":"#)
     push_jsonrpc_id(mut out, id_raw)
     out.push_str(r#","result":{"content":[{"type":"text","text":"#)
@@ -208,7 +318,7 @@ priv fn format_mcp_tool_result_json(id_raw: str, output: str, is_error: bool) ->
     out.push_str(r#"}],"isError":"#)
     out.push_str(if is_error { "true" } else { "false" })
     out.push_str(r#"}}"#)
-    bytes_to_str_or(out, r#"{"jsonrpc":"2.0","id":null,"result":{"content":[],"isError":true}}"#)
+    bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","id":null,"result":{"content":[],"isError":true}}"#)
 }
 
 /// Handle a loopback HTTP MCP JSON-RPC request from any ACP child (`POST /_internal/mcp/<bridge_id>`).
@@ -220,7 +330,13 @@ pub fn handle_internal_mcp_request(
     let text = try { std.text.from_utf8_slice(body)? } catch {
         std.Malformed => return (400u16, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid UTF-8"}}"#),
     }
+    if !json_is_valid(text) {
+        return (400u16, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#)
+    }
     let cur = std.json.Cursor.new(text)
+    if !(json_kind(cur) is .Object) {
+        return (400u16, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#)
+    }
     let method = json_str(cur, "method", "")
     let id_raw: str = match json_get_field(cur, "id") {
         .Some(ic) => json_raw_str(ic, ""),
@@ -228,29 +344,45 @@ pub fn handle_internal_mcp_request(
     }
 
     if id_raw.is_empty() {
+        if method.is_empty() {
+            return (400u16, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#)
+        }
         return (202u16, "")
+    }
+    if method.is_empty() {
+        return (400u16, format_jsonrpc_error_json(id_raw, -32600i64, "Invalid Request"))
     }
 
     if method == "initialize" || method == "server/discover" {
-        let out = std.bytes.Bytes.new()
+        let proto_ver = negotiate_mcp_protocol_version(cur)
+        let out = std.bytes.Bytes.with_capacity(192u64 + id_raw.len() + proto_ver.len())
         out.push_str(r#"{"jsonrpc":"2.0","id":"#)
         push_jsonrpc_id(mut out, id_raw)
-        out.push_str(r#","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"bloodgate","version":"0.2.2"}}}"#)
-        return (200u16, bytes_to_str_or(out, "{}"))
+        out.push_str(r#","result":{"protocolVersion":"#)
+        std.json.push_str(mut out, proto_ver)
+        out.push_str(r#","capabilities":{"tools":{}},"serverInfo":{"name":"bloodgate","version":"0.2.3"}}}"#)
+        return (200u16, bytes_into_str_or(move out, "{}"))
+    }
+
+    if method == "ping" {
+        let out = std.bytes.Bytes.with_capacity(64u64 + id_raw.len())
+        out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+        push_jsonrpc_id(mut out, id_raw)
+        out.push_str(r#","result":{}}"#)
+        return (200u16, bytes_into_str_or(move out, "{}"))
     }
 
     if method == "tools/list" {
-        let tools: Vec<ToolSpec> = std.sync.Shared.with_mutex(registry) { mut reg =>
-            let found: Vec<ToolSpec> = []
-            for i in 0u64..reg.slots.len() {
-                if reg.slots[i].bridge_id == bridge_id {
-                    found = reg.slots[i].tools.clone()
-                    break
-                }
+        let tools_opt: Option<Vec<ToolSpec>> = std.sync.Shared.with_mutex(registry) { mut reg =>
+            match reg.index_by_id.lookup(bridge_id) {
+                .Some(idx) => .Some(reg.slots[idx].tools.clone()),
+                .None => .None,
             }
-            found
         }
-        return (200u16, format_mcp_tools_list_json(id_raw, tools))
+        return match tools_opt {
+            .Some(tools) => (200u16, format_mcp_tools_list_json(id_raw, tools)),
+            .None => (200u16, format_jsonrpc_error_json(id_raw, -32001i64, "Unknown MCP bridge session")),
+        }
     }
 
     if method == "tools/call" {
@@ -266,40 +398,61 @@ pub fn handle_internal_mcp_request(
             },
             .None => "{}",
         }
+        let lookup_name: str = if tool_name.starts_with(ACP_MCP_TOOL_PREFIX) {
+            tool_name[ACP_MCP_TOOL_PREFIX.len()..tool_name.len()].clone()
+        } else {
+            tool_name.clone()
+        }
+
+        // Look up slot and tool metadata under lock, then normalize JSON arguments OUTSIDE the lock.
+        let (bridge_found, tool_found, canonical_name, is_custom, schema_json): (bool, bool, str, bool, str) =
+            std.sync.Shared.with_mutex(registry) { mut reg =>
+                match reg.index_by_id.lookup(bridge_id) {
+                    .None => (false, false, "", false, "{}"),
+                    .Some(idx) => {
+                        let matched: bool = false
+                        let cname: str = ""
+                        let is_c: bool = false
+                        let sch: str = "{}"
+                        for ti in 0u64..reg.slots[idx].tools.len() {
+                            let tn = reg.slots[idx].tools[ti].name
+                            if tn == tool_name || tn == lookup_name {
+                                matched = true
+                                cname = tn.clone()
+                                is_c = reg.slots[idx].tools[ti].is_custom
+                                sch = reg.slots[idx].tools[ti].parameters_json.clone()
+                                break
+                            }
+                        }
+                        (true, matched, cname, is_c, sch)
+                    },
+                }
+            }
+        if !bridge_found {
+            return (200u16, format_mcp_tool_result_json(id_raw, "ACP MCP bridge inactive for session", true))
+        }
+        if !tool_found {
+            return (200u16, format_mcp_tool_result_json(id_raw, "Unknown tool: ${tool_name}", true))
+        }
+
+        let clean_args = if is_custom {
+            json_opt_str(std.json.Cursor.new(raw_args), "input") ?? raw_args.clone()
+        } else {
+            strip_tool_summary_if_undeclared(raw_args, schema_json)
+        }
 
         let reply_ch = std.sync.Channel.unbounded<McpToolReply>()
         let reply_tx = reply_ch.sink()
         let call_id = "call_acp_${new_uuid_v4()}"
 
         let (dispatched, leftover_tx): (bool, Option<std.sync.Sink<McpToolReply>>) = std.sync.Shared.with_mutex(registry) { mut reg =>
-            let idx_opt: Option<u64> = .None
-            for i in 0u64..reg.slots.len() {
-                if reg.slots[i].bridge_id == bridge_id {
-                    idx_opt = .Some(i)
-                    break
-                }
-            }
-            match idx_opt {
+            match reg.index_by_id.lookup(bridge_id) {
                 .None => (false, .Some(move reply_tx)),
                 .Some(idx) => {
-                    let is_custom: bool = false
-                    let schema_json: str = "{}"
-                    for ti in 0..reg.slots[idx].tools.len() {
-                        if reg.slots[idx].tools[ti].name == tool_name {
-                            is_custom = reg.slots[idx].tools[ti].is_custom
-                            schema_json = reg.slots[idx].tools[ti].parameters_json.clone()
-                            break
-                        }
-                    }
-                    let clean_args = if is_custom {
-                        json_opt_str(std.json.Cursor.new(raw_args), "input") ?? raw_args.clone()
-                    } else {
-                        strip_tool_summary_if_undeclared(raw_args, schema_json)
-                    }
                     let inv = McpToolInvocation {
                         call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        args_json: clean_args,
+                        tool_name: canonical_name.clone(),
+                        args_json: clean_args.clone(),
                         is_custom,
                         reply_tx: move reply_tx,
                     }
@@ -337,9 +490,5 @@ pub fn handle_internal_mcp_request(
         return (200u16, format_mcp_tool_result_json(id_raw, reply.output, reply.is_error))
     }
 
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
-    push_jsonrpc_id(mut out, id_raw)
-    out.push_str(r#","result":{}}"#)
-    (200u16, bytes_to_str_or(out, "{}"))
+    (200u16, format_jsonrpc_error_json(id_raw, -32601i64, "Method not found: ${method}"))
 }

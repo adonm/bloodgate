@@ -2,7 +2,10 @@ namespace bloodgate
 
 pub const SESSION_SNAPSHOT_VERSION: u32 = 1u32
 priv const MAX_SNAPSHOT_DISK_BYTES: u64 = 64 * 1024 * 1024u64
-priv const MAX_SNAPSHOT_BLOBS_BYTES: u64 = 64 * 1024 * 1024u64
+priv const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024u64
+priv const MAX_SNAPSHOT_DECODE_BYTES: u64 = 72 * 1024 * 1024u64
+priv const CACHE_DIR_MODE: u32 = 448u32 // 0o700
+priv const SNAPSHOT_FILE_MODE: u32 = 384u32 // 0o600
 
 pub struct PersistedSession {
     pub conversation_id: str,
@@ -16,18 +19,48 @@ pub struct PersistedSession {
     pub blobs: Vec<(str, Vec<u8>)> = [],
 }
 
+priv struct DiskSessionFile {
+    pub path: str,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+}
+
+priv fn snapshot_proto_opts() -> proto.Options {
+    proto.Options {
+        max_message_bytes: MAX_SNAPSHOT_DECODE_BYTES,
+        max_unknown_bytes: MAX_SNAPSHOT_DECODE_BYTES,
+        discard_unknown: true,
+    }
+}
+
+priv fn pb_varint_len(v: u64) -> u64 {
+    let n: u64 = 1u64
+    let x: u64 = v
+    while x >= 128u64 {
+        x = x >> 7u64
+        n += 1u64
+    }
+    n
+}
+
+priv fn normalize_cache_dir_setting(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let low = std.text.ascii_lower_str(t)
+    if low == "off" || low == "none" { return .None }
+    .Some(t)
+}
+
 /// Resolve the directory used to persist session checkpoints & KV blobs across restarts.
-/// Returns `.None` when explicitly disabled via `BLOODGATE_CACHE_DIR=off|none` or empty override.
+/// Both `--cache-dir` (`cache_dir_override`) and `BLOODGATE_CACHE_DIR` treat the configured
+/// path verbatim as the session cache directory, returning `.None` when set to `""`, `"off"`, or `"none"`.
+/// When neither is configured, defaults to `<XDG cache dir>/bloodgate/sessions` (or `~/.cache/bloodgate/sessions`).
 pub fn resolve_session_cache_dir(cache_dir_override: Option<str>) -> Option<str> needs { std.sys.Env } {
     if cache_dir_override is .Some(dir) {
-        let t = dir.trim()
-        if t.is_empty() || t == "off" || t == "none" { return .None }
-        return .Some(t)
+        return normalize_cache_dir_setting(dir)
     }
     if std.sys.Env.var("BLOODGATE_CACHE_DIR") is .Some(env_dir) {
-        let t = env_dir.trim()
-        if t.is_empty() || t == "off" || t == "none" { return .None }
-        return .Some(std.path.join(t, "sessions"))
+        return normalize_cache_dir_setting(env_dir)
     }
     if std.sys.cache_dir() is .Some(base) {
         if !base.is_empty() {
@@ -45,7 +78,51 @@ priv fn session_snapshot_path(dir: str, cache_key: str) -> str {
     std.path.join(dir, "${hex}.pb.gz")
 }
 
-pub fn encode_persisted_session(snap: PersistedSession) -> Vec<u8> {
+priv fn ensure_private_cache_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let parent = try { std.path.parent(dir)? } catch { _ => "" }
+        if !parent.is_empty() && !(std.sys.Fs.exists(parent) ?? false) {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { _ => return false }
+        }
+        try { std.sys.Fs.create_dir_mode(dir, CACHE_DIR_MODE)? } catch {
+            _ => {
+                if !(std.sys.Fs.exists(dir) ?? false) {
+                    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return false }
+                }
+            },
+        }
+    }
+    // Enforce 0700 even if the directory pre-existed with looser permissions.
+    let _ = try {
+        let fd = std.sys.Fs.open(dir, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        let _ = try { std.sys.set_file_mode(fd, CACHE_DIR_MODE)? } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
+    } catch { _ => () }
+    true
+}
+
+pub fn write_private_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let af = std.sys.AtomicFile.create(path, SNAPSHOT_FILE_MODE)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(bytes)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match write_res {
+        .Ok(()) => {
+            std.sys.AtomicFile.commit(move af)?
+        },
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            fail e
+        },
+    }
+}
+
+priv fn encode_persisted_session_bounded(
+    snap: PersistedSession,
+    max_uncompressed: u64,
+    reject_incomplete: bool,
+) -> Option<Vec<u8>> {
     let w = proto.Writer.new()
     w.uint32(1u32, SESSION_SNAPSHOT_VERSION)
     w.string(2u32, snap.conversation_id)
@@ -58,25 +135,41 @@ pub fn encode_persisted_session(snap: PersistedSession) -> Vec<u8> {
     for i in 0..snap.delivered_call_ids.len() {
         w.string(9u32, snap.delivered_call_ids[i])
     }
-    let total_blob_bytes: u64 = 0u64
+    if w.len() > max_uncompressed {
+        return .None
+    }
+    let bw = proto.Writer.new()
     for i in 0..snap.blobs.len() {
-        let blen = snap.blobs[i].1.len()
-        if total_blob_bytes + blen > MAX_SNAPSHOT_BLOBS_BYTES { break }
-        total_blob_bytes += blen
-        let bw = proto.Writer.new()
+        bw.clear()
         bw.string(1u32, snap.blobs[i].0)
         bw.bytes(2u32, snap.blobs[i].1.view_of())
-        let bb = bw.finish()
-        w.message(10u32, bb.view_of())
+        let entry_len = bw.len()
+        // Outer field 10 wire framing: 1-byte tag (0x52) + varint(entry_len) + entry_len bytes.
+        let framed_len = 1u64 + pb_varint_len(entry_len) + entry_len
+        if w.len() + framed_len > max_uncompressed {
+            if reject_incomplete {
+                return .None
+            }
+            break
+        }
+        w.message(10u32, bw.view_of())
     }
     let raw = w.finish()
-    std.compress.gzip.compress(raw.view_of())
+    let gz = std.compress.gzip.compress(raw.view_of())
+    if gz.len() > MAX_SNAPSHOT_DISK_BYTES && reject_incomplete {
+        return .None
+    }
+    .Some(gz)
+}
+
+pub fn encode_persisted_session(snap: PersistedSession) -> Vec<u8> {
+    encode_persisted_session_bounded(snap, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, false) ?? []
 }
 
 pub fn decode_persisted_session(gz_bytes: [u8]) -> Option<PersistedSession> {
-    let raw = try { std.compress.gzip.decompress(gz_bytes, MAX_SNAPSHOT_DISK_BYTES)? } catch { _ => return .None }
+    let raw = try { std.compress.gzip.decompress(gz_bytes, MAX_SNAPSHOT_DECODE_BYTES)? } catch { _ => return .None }
     let slice = raw.view_of()
-    let r = try { proto.Reader.new(slice, cursor_proto_opts())? } catch { _ => return .None }
+    let r = try { proto.Reader.new(slice, snapshot_proto_opts())? } catch { _ => return .None }
     let version: u32 = 0u32
     let conversation_id: str = ""
     let model_id: str = ""
@@ -134,7 +227,8 @@ pub fn decode_persisted_session(gz_bytes: [u8]) -> Option<PersistedSession> {
     })
 }
 
-/// Atomically persist a session checkpoint and its KV blobs to disk (best-effort, never fails a turn).
+/// Atomically persist a session checkpoint and its KV blobs to disk with `0700` dir / `0600` file permissions.
+/// Best-effort: skips writing if the checkpoint and referenced blobs cannot fit within the snapshot budget.
 pub fn save_session_snapshot(
     cache_dir_override: Option<str>,
     cache_key: str,
@@ -142,12 +236,10 @@ pub fn save_session_snapshot(
 ) needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() || snap.conversation_id.is_empty() || snap.checkpoint.is_empty() { return }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
-    if !(std.sys.Fs.exists(dir) ?? false) {
-        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return }
-    }
+    let .Some(encoded) = encode_persisted_session_bounded(snap, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, true) else { return }
+    if !ensure_private_cache_dir(dir) { return }
     let path = session_snapshot_path(dir, cache_key)
-    let encoded = encode_persisted_session(snap)
-    let _ = try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch { _ => () }
+    let _ = try { write_private_atomic(path, encoded.view_of())? } catch { _ => () }
 }
 
 /// Lazily hydrate a persisted session snapshot if present and within `ttl_ms` of `now_ms`.
@@ -171,7 +263,62 @@ pub fn load_session_snapshot(
     .Some(snap)
 }
 
-test "persisted session snapshot atomic save load and ttl expiration" {
+/// Unlink expired `.pb.gz` and `acp-*.json` session files on disk and enforce a bounded
+/// total byte quota (`max_total_bytes`) by evicting oldest files first (LRU by mtime).
+pub fn prune_expired_disk_sessions(
+    cache_dir_override: Option<str>,
+    now_ms: u64,
+    ttl_ms: u64,
+    max_total_bytes: u64,
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    let surviving: Vec<DiskSessionFile> = []
+    let total_bytes: u64 = 0u64
+
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let is_managed = name.ends_with(".pb.gz") || (name.starts_with("acp-") && name.ends_with(".json"))
+        if !is_managed { continue }
+        let full_path = std.path.join(dir, name)
+        let st = try { std.sys.Fs.lstat(full_path)? } catch { _ => continue }
+        if !(st.kind is std.sys.FileKind.File) { continue }
+        let mtime_ms: u64 = if st.modified.ns > 0i64 {
+            (st.modified.ns / 1_000_000i64).to_u64()
+        } else {
+            0u64
+        }
+        if now_ms > 0u64 && ttl_ms > 0u64 && mtime_ms > 0u64 && now_ms >= mtime_ms && (now_ms - mtime_ms) > ttl_ms {
+            let _ = try { std.sys.Fs.remove(full_path)? } catch { _ => () }
+            continue
+        }
+        total_bytes += st.len
+        surviving.push(DiskSessionFile {
+            path: move full_path,
+            size_bytes: st.len,
+            mtime_ns: st.modified.ns,
+        })
+    }
+
+    if max_total_bytes > 0u64 && total_bytes > max_total_bytes {
+        surviving.sort_by { a, b =>
+            if a.mtime_ns < b.mtime_ns { .Less }
+            else if a.mtime_ns > b.mtime_ns { .Greater }
+            else { .Equal }
+        }
+        for i in 0..surviving.len() {
+            if total_bytes <= max_total_bytes { break }
+            let _ = try { std.sys.Fs.remove(surviving[i].path)? } catch { _ => () }
+            if total_bytes >= surviving[i].size_bytes {
+                total_bytes -= surviving[i].size_bytes
+            } else {
+                total_bytes = 0u64
+            }
+        }
+    }
+}
+
+test "persisted session snapshot atomic save load permissions and ttl expiration" {
     provide { std.sys.Host } {
     let tmp = std.r#test.TempDir.with_prefix("bloodgate-cache-")?
     defer { let _ = try std.r#test.TempDir.close(move tmp) }
@@ -190,6 +337,17 @@ test "persisted session snapshot atomic save load and ttl expiration" {
     }
     save_session_snapshot(.Some(dir.clone()), "ses-key-1", snap)
 
+    // Verify 0700 directory and 0600 snapshot permissions on POSIX hosts.
+    let dir_st = std.sys.Fs.stat(dir)?
+    if dir_st.mode != 0u16 {
+        assert (dir_st.mode & 511u16) == 448u16
+    }
+    let snap_path = session_snapshot_path(dir, "ses-key-1")
+    let file_st = std.sys.Fs.stat(snap_path)?
+    if file_st.mode != 0u16 {
+        assert (file_st.mode & 511u16) == 384u16
+    }
+
     let .Some(loaded) = load_session_snapshot(.Some(dir.clone()), "ses-key-1", 150_000u64, 100_000u64) else {
         assert false
         return
@@ -204,5 +362,63 @@ test "persisted session snapshot atomic save load and ttl expiration" {
 
     // Expired snapshot returns None.
     assert load_session_snapshot(.Some(dir), "ses-key-1", 500_000u64, 100_000u64) is .None
+    }
+}
+
+test "snapshot budget accounts for checkpoint and framing overhead" {
+    let snap = PersistedSession {
+        conversation_id: "conv-budget",
+        checkpoint: std.bytes.of_str("0123456789abcdef0123456789abcdef"),
+        blobs: [
+            ("k1", std.bytes.of_str("aaaaaaaaaaaaaaaaaaaa")),
+            ("k2", std.bytes.of_str("bbbbbbbbbbbbbbbbbbbb")),
+        ],
+    }
+    // Tight budget (~79B for header+checkpoint+k1, ~107B with k2): reject_incomplete returns None.
+    assert encode_persisted_session_bounded(snap.clone(), 90u64, true) is .None
+    // Non-rejecting mode truncates cleanly at 1 blob within 90B budget and remains decodable.
+    let .Some(gz) = encode_persisted_session_bounded(snap, 90u64, false) else {
+        assert false
+        return
+    }
+    let .Some(dec) = decode_persisted_session(gz.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.conversation_id == "conv-budget"
+    assert dec.blobs.len() == 1u64
+
+    // Normalized cache dir setting treats paths verbatim and disables on empty/off/none.
+    assert normalize_cache_dir_setting("/tmp/custom-cache") == .Some("/tmp/custom-cache")
+    assert normalize_cache_dir_setting("off") is .None
+    assert normalize_cache_dir_setting("NONE") is .None
+    assert normalize_cache_dir_setting("   ") is .None
+}
+
+test "prune_expired_disk_sessions enforces ttl and bounded byte quota" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodgate-prune-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let dir = std.path.join(tmp.path(), "sessions")
+    let _ = ensure_private_cache_dir(dir)
+    let f1 = std.path.join(dir, "aaaa.pb.gz")
+    let f2 = std.path.join(dir, "acp-bbbb.json")
+    let keep_other = std.path.join(dir, "notes.txt")
+    write_private_atomic(f1, b"12345678901234567890")?
+    write_private_atomic(f2, b"12345678901234567890")?
+    write_private_atomic(keep_other, b"do-not-delete")?
+
+    // Quota smaller than two 20-byte files evicts at least one managed file, never touches notes.txt.
+    prune_expired_disk_sessions(.Some(dir.clone()), 0u64, 0u64, 25u64)
+    assert std.sys.Fs.exists(keep_other)?
+    let remaining_managed = (if std.sys.Fs.exists(f1)? { 1u64 } else { 0u64 }) + (if std.sys.Fs.exists(f2)? { 1u64 } else { 0u64 })
+    assert remaining_managed == 1u64
+
+    // Far-future now_ms with small ttl_ms expires remaining managed files.
+    prune_expired_disk_sessions(.Some(dir), 9_000_000_000_000u64, 1_000u64, 1_000_000u64)
+    assert !(std.sys.Fs.exists(f1)?)
+    assert !(std.sys.Fs.exists(f2)?)
+    assert std.sys.Fs.exists(keep_other)?
     }
 }

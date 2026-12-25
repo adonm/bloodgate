@@ -114,7 +114,7 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
                     }
                     break
                 }
-                let payload = try { decode_connect_payload(frame)? } catch { _ => break }
+                let payload = try { decode_connect_payload_owned(move frame)? } catch { _ => break }
                 let msg = try { decode_server_message(payload.view_of())? } catch { _ => continue }
                 match msg {
                     .TextDelta { text } => text_out.push_str(text),
@@ -141,7 +141,7 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
     }
 
     BidiRunClient.close(move client)
-    let reply_str = try { text_out.to_str()? } catch { _ => "" }
+    let reply_str = bytes_into_str_or(move text_out, "")
     std.sys.Stdio.eprintln("spike: assistant text = [${reply_str.trim()}]")
     if got_turn_end { 0u8 } else { 1u8 }
 }
@@ -167,7 +167,7 @@ priv fn read_stdin_trimmed() -> str needs { std.sys.Stdio } {
         let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0u64 }
         if n == 0u64 { break }
     }
-    let text = try { buf.to_str()? } catch { _ => "" }
+    let text = bytes_into_str_or(move buf, "")
     text.trim()
 }
 
@@ -353,7 +353,7 @@ priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
             out.push_byte('}')
         }
         out.push_str("]}")
-        let compact = try { out.to_str()? } catch { _ => "{}" }
+        let compact = bytes_into_str_or(move out, "{}")
         let pretty = try { std.json.format_pretty(compact)? } catch { _ => compact }
         write_stdout_line(pretty)
         return 0u8
@@ -441,10 +441,32 @@ priv fn run_cli_usage(cfg: ProxyConfig, json_out: bool) -> u8
             return 1u8
         },
     }
-    let snap = try { fetch_cursor_usage(cfg.api_base, cfg.website_base, token, ids)? } catch {
+    let snap = try {
+        fetch_cursor_usage(cfg.api_base.clone(), cfg.website_base.clone(), token, ids.clone())?
+    } catch {
         e => {
-            std.sys.Stdio.eprintln("bloodgate: failed to fetch usage: ${std.text.show(e)}")
-            return 1u8
+            let is_401 = match e.clone() {
+                .Rpc { code, status, detail, .. } => !is_content_refusal_message(detail) && (status == 401u16 || code == "unauthenticated"),
+                _ => false,
+            }
+            if is_401 {
+                let tok2 = try { auth.resolve_token(true)? } catch {
+                    e2 => {
+                        std.sys.Stdio.eprintln("bloodgate: auth refresh failed: ${std.text.show(e2)}")
+                        std.sys.Stdio.eprintln("Hint: run 'bloodgate login' to sign in.")
+                        return 1u8
+                    },
+                }
+                try { fetch_cursor_usage(cfg.api_base, cfg.website_base, tok2, ids)? } catch {
+                    e2 => {
+                        std.sys.Stdio.eprintln("bloodgate: failed to fetch usage: ${std.text.show(e2)}")
+                        return 1u8
+                    },
+                }
+            } else {
+                std.sys.Stdio.eprintln("bloodgate: failed to fetch usage: ${std.text.show(e)}")
+                return 1u8
+            }
         },
     }
     if json_out {
@@ -650,14 +672,41 @@ Note: Blood pkg/tls is pre-alpha and unaudited. Bind on 127.0.0.1 only.
 """)
 }
 
+priv fn is_value_flag(flag: str) -> bool {
+    flag == "--host"
+        || flag == "--port"
+        || flag == "--api-base"
+        || flag == "--agent-url"
+        || flag == "--auth-file"
+        || flag == "--cache-dir"
+        || flag == "--agy-bin"
+        || flag == "--agy-profile"
+        || flag == "--cursor-acp-bin"
+        || flag == "--grok-bin"
+        || flag == "--acp-workers"
+        || flag == "--acp-idle-secs"
+        || flag == "--acp-timeout-secs"
+        || flag == "--backend"
+        || flag == "-b"
+        || flag == "--backends"
+        || flag == "--config"
+        || flag == "--format"
+        || flag == "--account"
+        || flag == "-a"
+        || flag == "--api-key"
+        || flag == "--dir"
+}
+
 pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env } {
     let cfg = ProxyConfig {}
     let env_host = std.sys.Env.var("BLOODGATE_HOST") ?? (std.sys.Env.var("CURSOR_PROXY_HOST") ?? "")
     if !env_host.trim().is_empty() { cfg.host = env_host.trim() }
     let env_port = std.sys.Env.var("BLOODGATE_PORT") ?? (std.sys.Env.var("CURSOR_PROXY_PORT") ?? "")
     if !env_port.trim().is_empty() {
-        let parsed = try { std.num.parse_u64(env_port.trim())? } catch { _ => 0u64 }
-        if parsed > 0u64 && parsed <= 65_535u64 { cfg.port = parsed.to_u16() }
+        let parsed_opt: Option<u64> = try { Option.Some(std.num.parse_u64(env_port.trim())?) } catch { _ => .None }
+        if parsed_opt is .Some(parsed) {
+            if parsed <= 65_535u64 { cfg.port = parsed.to_u16() }
+        }
     }
     if std.sys.Env.var("CURSOR_API_BASE") is .Some(b) {
         if !b.trim().is_empty() { cfg.api_base = b.trim() }
@@ -725,6 +774,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     let skill_dir_opt: Option<str> = .None
     let account_flag: Option<str> = .None
     let backend_flag: str = "cursor"
+    let backend_explicit: bool = false
     let backends_csv: str = "auto"
     let config_path_opt: Option<str> = .None
     let format_flag: str = "openrouter"
@@ -732,95 +782,128 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
-        if a == "-h" || a == "--help" {
+        // Split `--flag=value` (and `-b=value` / `-a=value`) on the first `=`.
+        let (flag, inline_val): (str, Option<str>) = if a.starts_with("-") {
+            match str_find_opt(a, "=") {
+                .Some(eq) => {
+                    if eq > 1u64 {
+                        (a[0u64..eq].clone(), .Some(a[(eq + 1u64)..a.len()].clone()))
+                    } else {
+                        (a.clone(), .None)
+                    }
+                },
+                .None => (a.clone(), .None),
+            }
+        } else {
+            (a.clone(), .None)
+        }
+
+        if inline_val is .None && (flag == "-h" || flag == "--help") {
             show_help = true
-        } else if a == "-V" || a == "--version" {
+        } else if inline_val is .None && (flag == "-V" || flag == "--version") {
             show_version = true
-        } else if a == "--spike" {
+        } else if inline_val is .None && flag == "--spike" {
             spike = true
-        } else if a == "--json" {
+        } else if inline_val is .None && flag == "--json" {
             json_out = true
-        } else if a == "--no-open" {
+        } else if inline_val is .None && flag == "--no-open" {
             open_browser = false
-        } else if a == "--print" || a == "--dry-run" {
+        } else if inline_val is .None && (flag == "--print" || flag == "--dry-run") {
             dry_run = true
-        } else if a == "--no-gzip" {
+        } else if inline_val is .None && flag == "--no-gzip" {
             cfg.compress_runs = false
-        } else if a == "--no-cursor" {
+        } else if inline_val is .None && flag == "--no-cursor" {
             cfg.cursor_enabled = false
-        } else if a == "--no-antigravity" {
+        } else if inline_val is .None && flag == "--no-antigravity" {
             cfg.antigravity_enabled = false
-        } else if a == "--no-cursor-acp" {
+        } else if inline_val is .None && flag == "--no-cursor-acp" {
             cfg.cursor_acp_enabled = false
-        } else if a == "--no-grok" {
+        } else if inline_val is .None && flag == "--no-grok" {
             cfg.grok_enabled = false
-        } else if a == "--allow-insecure-local" {
+        } else if inline_val is .None && flag == "--allow-insecure-local" {
             cfg.allow_insecure_local = true
-        } else if a == "--host" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.host = args[i].clone()
-        } else if a == "--port" && (i + 1u64) < args.len() {
-            i += 1u64
-            let p = try { std.num.parse_u64(args[i])? } catch { _ => cfg.port.to_u64() }
-            if p <= 65_535u64 { cfg.port = p.to_u16() }
-        } else if a == "--api-base" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.api_base = args[i].clone()
-        } else if a == "--agent-url" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.agent_origin_override = .Some(args[i].clone())
-        } else if a == "--auth-file" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.auth_file_override = .Some(args[i].clone())
-        } else if a == "--cache-dir" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.cache_dir_override = .Some(args[i].clone())
-        } else if a == "--agy-bin" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.agy_bin_override = .Some(args[i].clone())
-        } else if a == "--agy-profile" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.agy_profile_override = .Some(args[i].clone())
-        } else if a == "--cursor-acp-bin" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.cursor_acp_bin_override = .Some(args[i].clone())
-        } else if a == "--grok-bin" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.grok_bin_override = .Some(args[i].clone())
-        } else if a == "--acp-workers" && (i + 1u64) < args.len() {
-            i += 1u64
-            let parsed = try { std.num.parse_u64(args[i].trim())? } catch { _ => 0u64 }
-            if parsed >= 1u64 && parsed <= 64u64 { cfg.acp_workers = parsed }
-        } else if a == "--acp-idle-secs" && (i + 1u64) < args.len() {
-            i += 1u64
-            let parsed = try { std.num.parse_u64(args[i].trim())? } catch { _ => 0u64 }
-            if parsed >= 5u64 && parsed <= 86_400u64 { cfg.acp_idle_ttl_ms = parsed * 1_000u64 }
-        } else if a == "--acp-timeout-secs" && (i + 1u64) < args.len() {
-            i += 1u64
-            let parsed = try { std.num.parse_u64(args[i].trim())? } catch { _ => 0u64 }
-            if parsed >= 15u64 && parsed <= 3_600u64 { cfg.acp_prompt_timeout_ms = parsed * 1_000u64 }
-        } else if (a == "--backend" || a == "-b") && (i + 1u64) < args.len() {
-            i += 1u64
-            backend_flag = std.text.ascii_lower_str(args[i].trim())
-        } else if a == "--backends" && (i + 1u64) < args.len() {
-            i += 1u64
-            backends_csv = args[i].clone()
-        } else if a == "--config" && (i + 1u64) < args.len() {
-            i += 1u64
-            config_path_opt = .Some(args[i].clone())
-        } else if a == "--format" && (i + 1u64) < args.len() {
-            i += 1u64
-            format_flag = std.text.ascii_lower_str(args[i].trim())
-        } else if (a == "--account" || a == "-a") && (i + 1u64) < args.len() {
-            i += 1u64
-            account_flag = .Some(args[i].clone())
-            cfg.account_override = .Some(args[i].clone())
-        } else if a == "--api-key" && (i + 1u64) < args.len() {
-            i += 1u64
-            api_key_opt = .Some(args[i].clone())
-        } else if a == "--dir" && (i + 1u64) < args.len() {
-            i += 1u64
-            skill_dir_opt = .Some(args[i].clone())
+        } else if is_value_flag(flag) {
+            let val: str = match inline_val {
+                .Some(v) => v,
+                .None => {
+                    if (i + 1u64) >= args.len() {
+                        return (cfg, .CliError { message: "missing value for '${flag}'" })
+                    }
+                    i += 1u64
+                    args[i].clone()
+                },
+            }
+            if flag == "--host" {
+                cfg.host = val
+            } else if flag == "--port" {
+                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
+                let .Some(p) = p_opt else {
+                    return (cfg, .CliError { message: "invalid --port value '${val}' (expected integer 0..65535)" })
+                }
+                if p > 65_535u64 {
+                    return (cfg, .CliError { message: "invalid --port value '${val}' (expected integer 0..65535)" })
+                }
+                cfg.port = p.to_u16()
+            } else if flag == "--api-base" {
+                cfg.api_base = val
+            } else if flag == "--agent-url" {
+                cfg.agent_origin_override = .Some(val)
+            } else if flag == "--auth-file" {
+                cfg.auth_file_override = .Some(val)
+            } else if flag == "--cache-dir" {
+                cfg.cache_dir_override = .Some(val)
+            } else if flag == "--agy-bin" {
+                cfg.agy_bin_override = .Some(val)
+            } else if flag == "--agy-profile" {
+                cfg.agy_profile_override = .Some(val)
+            } else if flag == "--cursor-acp-bin" {
+                cfg.cursor_acp_bin_override = .Some(val)
+            } else if flag == "--grok-bin" {
+                cfg.grok_bin_override = .Some(val)
+            } else if flag == "--acp-workers" {
+                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
+                let .Some(parsed) = p_opt else {
+                    return (cfg, .CliError { message: "invalid --acp-workers value '${val}' (expected integer 1..64)" })
+                }
+                if parsed < 1u64 || parsed > 64u64 {
+                    return (cfg, .CliError { message: "invalid --acp-workers value '${val}' (expected integer 1..64)" })
+                }
+                cfg.acp_workers = parsed
+            } else if flag == "--acp-idle-secs" {
+                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
+                let .Some(parsed) = p_opt else {
+                    return (cfg, .CliError { message: "invalid --acp-idle-secs value '${val}' (expected integer 5..86400)" })
+                }
+                if parsed < 5u64 || parsed > 86_400u64 {
+                    return (cfg, .CliError { message: "invalid --acp-idle-secs value '${val}' (expected integer 5..86400)" })
+                }
+                cfg.acp_idle_ttl_ms = parsed * 1_000u64
+            } else if flag == "--acp-timeout-secs" {
+                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
+                let .Some(parsed) = p_opt else {
+                    return (cfg, .CliError { message: "invalid --acp-timeout-secs value '${val}' (expected integer 15..3600)" })
+                }
+                if parsed < 15u64 || parsed > 3_600u64 {
+                    return (cfg, .CliError { message: "invalid --acp-timeout-secs value '${val}' (expected integer 15..3600)" })
+                }
+                cfg.acp_prompt_timeout_ms = parsed * 1_000u64
+            } else if flag == "--backend" || flag == "-b" {
+                backend_flag = std.text.ascii_lower_str(val.trim())
+                backend_explicit = true
+            } else if flag == "--backends" {
+                backends_csv = val
+            } else if flag == "--config" {
+                config_path_opt = .Some(val)
+            } else if flag == "--format" {
+                format_flag = std.text.ascii_lower_str(val.trim())
+            } else if flag == "--account" || flag == "-a" {
+                account_flag = .Some(val.clone())
+                cfg.account_override = .Some(val)
+            } else if flag == "--api-key" {
+                api_key_opt = .Some(val)
+            } else if flag == "--dir" {
+                skill_dir_opt = .Some(val)
+            }
         } else if a.starts_with("-") {
             return (cfg, .CliError { message: "unknown option '$a' (run 'bloodgate --help')" })
         } else {
@@ -857,16 +940,23 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     }
     if cmd == "setup" {
         if pos.len() >= 2u64 && pos[1] == "opencode" {
+            let valid_fmt = match parse_discovery_format(format_flag) {
+                .Ok(f) => f,
+                .Err(msg) => return (cfg, .CliError { message: msg }),
+            }
             return (cfg, .SetupOpencode {
                 backends_spec: backends_csv,
                 config_path: config_path_opt,
-                discovery_format: format_flag,
+                discovery_format: valid_fmt,
                 dry_run,
             })
         }
         return (cfg, .CliError { message: "usage: bloodgate setup opencode [--backends auto|all|cursor,antigravity,...] [--config <path>] [--format openrouter|litellm] [--print]" })
     }
     if cmd == "logout" {
+        if backend_explicit && !(parsed_backend is .Cursor) {
+            return (cfg, .CliError { message: "'logout' only manages Cursor accounts (--backend ${parsed_backend.slug()} uses its own CLI auth)" })
+        }
         let acct: Option<str> = match account_flag {
             .Some(n) => .Some(n),
             .None => if pos.len() >= 2u64 { .Some(pos[1].clone()) } else { .None },
@@ -875,10 +965,16 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     }
     if cmd == "auth" {
         if pos.len() < 2u64 {
+            if backend_explicit && !(parsed_backend is .Cursor) {
+                return (cfg, .CliError { message: "'auth status' only manages Cursor accounts (--backend ${parsed_backend.slug()} uses its own CLI auth)" })
+            }
             return (cfg, .AuthStatus { json: json_out })
         }
         let sub = pos[1]
         if sub == "status" || sub == "list" || sub == "ls" {
+            if backend_explicit && !(parsed_backend is .Cursor) {
+                return (cfg, .CliError { message: "'auth $sub' only manages Cursor accounts (--backend ${parsed_backend.slug()} uses its own CLI auth)" })
+            }
             return (cfg, .AuthStatus { json: json_out })
         }
         if sub == "login" {
@@ -889,6 +985,9 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             return (cfg, .Login { backend: parsed_backend, account: acct, api_key: api_key_opt, open_browser })
         }
         if sub == "logout" || sub == "rm" || sub == "remove" {
+            if backend_explicit && !(parsed_backend is .Cursor) {
+                return (cfg, .CliError { message: "'auth $sub' only manages Cursor accounts (--backend ${parsed_backend.slug()} uses its own CLI auth)" })
+            }
             let acct: Option<str> = match account_flag {
                 .Some(n) => .Some(n),
                 .None => if pos.len() >= 3u64 { .Some(pos[2].clone()) } else { .None },
@@ -896,6 +995,9 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             return (cfg, .Logout { account: acct })
         }
         if sub == "use" || sub == "switch" {
+            if backend_explicit && !(parsed_backend is .Cursor) {
+                return (cfg, .CliError { message: "'auth $sub' only manages Cursor accounts (--backend ${parsed_backend.slug()} uses its own CLI auth)" })
+            }
             let acct = match account_flag {
                 .Some(n) => n,
                 .None => if pos.len() >= 3u64 { pos[2].clone() } else { "" },
@@ -923,7 +1025,7 @@ pub fn main() -> u8 {
         let (cfg, action) = parse_cli(args)
         match action {
             .Version => {
-                write_stdout_line("bloodgate 0.2.2")
+                write_stdout_line("bloodgate 0.2.3")
                 0u8
             },
             .Help => {
@@ -964,10 +1066,80 @@ pub fn main() -> u8 {
                     if bi > 0u64 { ep_buf.push_str(", ") }
                     ep_buf.push_str("/${backends[bi].slug()}/v1")
                 }
-                let eps = try { ep_buf.to_str()? } catch { _ => "/cursor/v1" }
-                std.sys.Stdio.eprintln("bloodgate 0.2.2 listening on http://${cfg.host}:${actual_port} (lazy backends: ${eps})")
+                let eps = bytes_into_str_or(move ep_buf, "/cursor/v1")
+                let display_host = if cfg.host.contains(":") && !(cfg.host.starts_with("[") && cfg.host.ends_with("]")) {
+                    "[${cfg.host}]"
+                } else {
+                    cfg.host.clone()
+                }
+                std.sys.Stdio.eprintln("bloodgate 0.2.3 listening on http://${display_host}:${actual_port} (lazy backends: ${eps})")
+
+                // Open SIGINT/SIGTERM watcher on main thread BEFORE spawning server workers so all
+                // worker threads inherit the blocked signal mask on Linux, and close on the same thread.
+                let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+                    .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+                } catch { _ => .None }
                 let stop = std.sync.Shared.new_atomic<bool>(false)
-                run_proxy_server_on_listener(move listener, cfg, stop)
+                let server_done = std.sync.Shared.new_atomic<bool>(false)
+                let listener_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+                let send_l = listener_ch.try_send(move listener)
+                match move send_l {
+                    .Ok(()) => (),
+                    .Err(se) => {
+                        match move se {
+                            .Full { item } => std.sys.Net.close_quiet(move item),
+                            .Closed { item } => std.sys.Net.close_quiet(move item),
+                        }
+                        match move sig_watcher_opt {
+                            .Some(w) => {
+                                let _ = try { std.sys.Signals.close(move w)? } catch { _ => () }
+                            },
+                            .None => (),
+                        }
+                        std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+                        std.sync.Shared.release_atomic(move server_done)
+                        std.sync.Shared.release_atomic(move stop)
+                        return 1u8
+                    },
+                }
+
+                provide { std.sys.Env.Snapshot } {
+                    scope {
+                        let srv_task = fork {
+                            let st_srv = std.sync.Shared.share(stop)
+                            let done_srv = std.sync.Shared.share(server_done)
+                            let lfd_opt: Option<std.os.Fd> = try { .Some(listener_ch.recv()?) } catch { _ => .None }
+                            match move lfd_opt {
+                                .Some(lfd) => run_proxy_server_on_listener(move lfd, cfg, st_srv),
+                                .None => (),
+                            }
+                            done_srv.with { a => a.store(true, .Release) }
+                            std.sync.Shared.release_atomic(move done_srv)
+                            std.sync.Shared.release_atomic(move st_srv)
+                        }
+                        match move sig_watcher_opt {
+                            .Some(watcher) => {
+                                while !(server_done.with { a => a.load(.Acquire) }) {
+                                    let sig_opt: Option<std.sys.Signal> = try {
+                                        std.sys.Signals.wait(watcher, .Some(200_000_000u64))?
+                                    } catch { _ => .None }
+                                    if sig_opt is .Some(_) {
+                                        std.sys.Stdio.eprintln("bloodgate: received shutdown signal, draining...")
+                                        stop.with { a => a.store(true, .Release) }
+                                        break
+                                    }
+                                }
+                                std.tasks.Task.join_ok(move srv_task)
+                                let _ = try { std.sys.Signals.close(move watcher)? } catch { _ => () }
+                            },
+                            .None => {
+                                std.tasks.Task.join_ok(move srv_task)
+                            },
+                        }
+                    }
+                }
+                std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+                std.sync.Shared.release_atomic(move server_done)
                 std.sync.Shared.release_atomic(move stop)
                 0u8
             },
@@ -1007,5 +1179,24 @@ test "parse cli subcommands for auth, usage, skill, setup, and serve" {
         discovery_format: "litellm",
         dry_run: true,
     }
+
+    // --flag=value syntax, strict numeric validation, missing value, invalid format, and cursor-only subcommands
+    let (c9, a9) = parse_cli(["--host=::1", "--port=0", "--acp-workers=8"])
+    assert a9 == .Serve
+    assert c9.host == "::1"
+    assert c9.port == 0u16
+    assert c9.acp_workers == 8u64
+
+    let (_, e1) = parse_cli(["--port"])
+    assert e1 is .CliError { .. }
+
+    let (_, e2) = parse_cli(["--port", "notanumber"])
+    assert e2 is .CliError { .. }
+
+    let (_, e3) = parse_cli(["setup", "opencode", "--format=bogus"])
+    assert e3 is .CliError { .. }
+
+    let (_, e4) = parse_cli(["logout", "--backend", "grok"])
+    assert e4 is .CliError { .. }
     }
 }

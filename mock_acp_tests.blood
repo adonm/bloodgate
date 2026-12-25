@@ -284,53 +284,81 @@ test "ACP prompt builder budgets history newest-first and preserves latest_user_
     assert reused == "ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE"
 }
 
-priv fn acp_test_http_delete(port: u16, path: str) -> str needs { std.sys.Net } {
+priv fn acp_test_open_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError => return .None }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError => false }
+    if reg_ok {
+        .Some(p)
+    } else {
+        let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError => () }
+        .None
+    }
+}
+
+priv fn acp_test_http_raw(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let fd = try {
         std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
-    } catch { std.sys.IoError => return "" }
+    } catch { _ => return "" }
     defer std.sys.Net.close_quiet(move fd)
-    let req = "DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
-    let _ = try { std.sys.Net.send(fd, req)? } catch { std.sys.IoError => return "" }
+    let _ = try { std.sys.Net.send(fd, raw_req)? } catch { _ => return "" }
+    let poller_opt = acp_test_open_poller(fd)
+    defer {
+        if std.mem.replace(mut poller_opt, .None) is .Some(p) {
+            let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError => () }
+        }
+    }
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     let buf = std.bytes.Bytes.new()
+    let start_ms = acp_monotonic_ms()
+    let total_timeout_ms: u64 = 15_000u64
+    let per_recv_timeout_ms: u64 = 5_000u64
     loop {
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { std.sys.IoError => 0u64 }
+        let now_ms = acp_monotonic_ms()
+        let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+        if elapsed >= total_timeout_ms { break }
+        let rem = total_timeout_ms - elapsed
+        let wait_ms = if rem > per_recv_timeout_ms { per_recv_timeout_ms } else { rem }
+        match std.mem.replace(mut poller_opt, .None) {
+            .Some(p) => {
+                let ready_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Poll.wait(mut p, mut poll_events, .Some(wait_ms * 1_000_000u64))?)
+                } catch { e => .Err(e) }
+                poller_opt = .Some(p)
+                match ready_res {
+                    .Ok(ready) => {
+                        if ready == 0u64 { break }
+                    },
+                    .Err(_) => break,
+                }
+            },
+            .None => (),
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { _ => 0u64 }
         if n == 0u64 { break }
     }
     bytes_to_str_or(buf, "")
 }
 
-priv fn acp_test_http_post_headers(port: u16, path: str, extra_headers: str, body: str) -> str needs { std.sys.Net } {
-    let fd = try {
-        std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
-    } catch { _ => return "" }
-    defer std.sys.Net.close_quiet(move fd)
-    let req = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
-    let _ = try { std.sys.Net.send(fd, req)? } catch { _ => return "" }
-    let buf = std.bytes.Bytes.new()
-    loop {
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { _ => 0u64 }
-        if n == 0u64 { break }
-    }
-    try { buf.to_str()? } catch { _ => "" }
+priv fn acp_test_http_delete(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    acp_test_http_raw(port, "DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
 }
 
-priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net } {
+priv fn acp_test_http_post_headers(port: u16, path: str, extra_headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    acp_test_http_raw(
+        port,
+        "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}",
+    )
+}
+
+priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     acp_test_http_post_headers(port, path, "", body)
 }
 
-priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net } {
-    let fd = try {
-        std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
-    } catch { _ => return "" }
-    defer std.sys.Net.close_quiet(move fd)
-    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
-    let _ = try { std.sys.Net.send(fd, req)? } catch { _ => return "" }
-    let buf = std.bytes.Bytes.new()
-    loop {
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { _ => 0u64 }
-        if n == 0u64 { break }
-    }
-    try { buf.to_str()? } catch { _ => "" }
+priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    acp_test_http_raw(port, "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
 }
 
 priv fn acp_test_http_body(raw: str) -> str {
@@ -1129,6 +1157,738 @@ for line in sys.stdin:
             assert try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
             release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
             release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        }
+    }
+}
+
+test "ACP unit edge cases: permissions, toolSummary stripping, MCP JSON-RPC, usage tracker, UTF-8 stderr, and model routes" {
+    provide { std.sys.Host } {
+    // 1. pick_permission_option_id: never approve on deny, prefer *_once over *_always
+    let allow_only = r#"{"options":[{"optionId":"opt_always","kind":"allow_always","name":"Allow Always"},{"optionId":"opt_once","kind":"allow_once","name":"Allow Once"}]}"#
+    assert pick_permission_option_id(allow_only, false) == ""
+    assert pick_permission_option_id(allow_only, true) == "opt_once"
+    assert pick_permission_option_id(r#"{}"#, false) == ""
+
+    let mixed_opts = r#"{"options":[{"optionId":"r_always","kind":"reject_always","name":"Reject Always"},{"optionId":"r_once","kind":"reject_once","name":"Reject Once"},{"optionId":"a_always","kind":"allow_always","name":"Allow Always"},{"optionId":"a_once","kind":"allow_once","name":"Allow Once"}]}"#
+    assert pick_permission_option_id(mixed_opts, false) == "r_once"
+    assert pick_permission_option_id(mixed_opts, true) == "a_once"
+
+    // 2. should_approve_acp_permission: reject native run_command even with spoofed MCP title
+    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"run_command","title":"mcp_bloodgate_read_file"}}"#)
+    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"run_command","title":"MCP: read_file"}}"#)
+    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"write_file","title":"MCP: write_file"}}"#)
+    assert should_approve_acp_permission(r#"{"toolCall":{"name":"mcp_bloodgate_read_file","title":"Read file"}}"#)
+    assert should_approve_acp_permission(r#"{"toolCall":{"name":"custom_mcp_tool","title":"MCP: custom_mcp_tool"}}"#)
+
+    // 3. strip_tool_summary_if_undeclared: preserve escaped keys without double-escaping and ignore description mentions
+    let schema_desc_only = r#"{"type":"object","description":"Do not pass toolSummary here","properties":{"path":{"type":"string"}}}"#
+    let args_escaped = r#"{"toolSummary":"Reading file","k\"q":1,"k\\s":2,"k\nn":3,"path":"/tmp/a"}"#
+    let stripped = strip_tool_summary_if_undeclared(args_escaped, schema_desc_only)
+    assert !stripped.contains("toolSummary")
+    assert stripped == r#"{"k\"q":1,"k\\s":2,"k\nn":3,"path":"/tmp/a"}"#
+    let schema_decl = r#"{"type":"object","properties":{"toolSummary":{"type":"string"},"path":{"type":"string"}}}"#
+    assert strip_tool_summary_if_undeclared(args_escaped, schema_decl) == args_escaped
+
+    // 4. handle_internal_mcp_request: parse errors, unknown method/bridge/tool, and protocolVersion echo
+    let reg = std.sync.Shared.new_mutex(McpBridgeRegistry.new())
+    defer { std.sync.Shared.release_mutex_with(move reg) { move r => McpBridgeRegistry.release_all(move r) } }
+
+    let (st_bad, body_bad) = handle_internal_mcp_request("b1", "{not valid json", reg)
+    assert st_bad == 400u16
+    assert body_bad.contains("-32700")
+
+    let (st_unk_m, body_unk_m) = handle_internal_mcp_request("b1", r#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#, reg)
+    assert st_unk_m == 200u16
+    assert body_unk_m.contains("-32601")
+
+    let (st_unk_b, body_unk_b) = handle_internal_mcp_request("missing-bridge", r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#, reg)
+    assert st_unk_b == 200u16
+    assert body_unk_b.contains("-32001")
+
+    let (st_init1, body_init1) = handle_internal_mcp_request("b1", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#, reg)
+    assert st_init1 == 200u16
+    assert body_init1.contains(r#""protocolVersion":"2025-03-26""#)
+    let (st_init2, body_init2) = handle_internal_mcp_request("b1", r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#, reg)
+    assert st_init2 == 200u16
+    assert body_init2.contains(r#""protocolVersion":"2024-11-05""#)
+    let (st_init3, body_init3) = handle_internal_mcp_request("b1", r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#, reg)
+    assert st_init3 == 200u16
+    assert body_init3.contains(r#""protocolVersion":"2025-11-25""#)
+
+    let inv_ch = std.sync.Channel.unbounded<McpToolInvocation>()
+    defer { std.sync.Channel.close_drain(move inv_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "test cleanup") } }
+    let inv_tx = inv_ch.sink()
+    std.sync.Shared.with_mutex(reg) { mut r =>
+        r.register("b_known", [ToolSpec {
+            name: "read_file",
+            description: "Read",
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+        }], move inv_tx)
+    }
+    let (st_unk_t, body_unk_t) = handle_internal_mcp_request(
+        "b_known",
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#,
+        reg,
+    )
+    std.sync.Shared.with_mutex(reg) { mut r => r.unregister("b_known") }
+    assert st_unk_t == 200u16
+    assert body_unk_t.contains(r#""isError":true"#)
+    assert body_unk_t.contains("Unknown tool: no_such_tool")
+
+    // 5. AcpUsageTracker & normalize_acp_thought_level edge cases
+    let tr_pres = AcpUsageTracker {}
+    tr_pres.observe_raw(.Some(10_000u64), .Some(2_000u64), .Some(100u64), .Some(7_900u64), .Some(40u64))
+    // Final result.usage without `used` and +1 output token delta must preserve `step_cached` (7900), NOT wipe it to 0!
+    tr_pres.observe_raw(.None, .Some(2_000u64), .Some(101u64), .Some(7_900u64), .Some(40u64))
+    let u_pres = tr_pres.take_step_usage()
+    assert u_pres == TurnUsage {
+        input_tokens: 9_899u64,
+        output_tokens: 101u64,
+        cache_read: 7_900u64,
+        reasoning_tokens: 40u64,
+    }
+
+    let tr_clamp = AcpUsageTracker {}
+    tr_clamp.observe_raw(.Some(50u64), .Some(10u64), .Some(80u64), .Some(5u64), .Some(20u64))
+    let u_clamp = tr_clamp.take_step_usage()
+    assert u_clamp.input_tokens == 0u64
+    assert u_clamp.cache_read == 0u64
+    assert u_clamp.output_tokens == 80u64
+    assert u_clamp.reasoning_tokens == 20u64
+
+    let tr_eq = AcpUsageTracker {}
+    tr_eq.observe_raw(.Some(50u64), .Some(10u64), .Some(50u64), .Some(5u64), .Some(10u64))
+    assert tr_eq.take_step_usage().input_tokens == 0u64
+
+    let tr_snake = AcpUsageTracker {}
+    tr_snake.observe_cursor(
+        .Some(5_000u64),
+        std.json.Cursor.new(r#"{"input_tokens":1200,"output_tokens":300,"cached_read_tokens":3500,"reasoning_tokens":120}"#),
+    )
+    assert tr_snake.take_step_usage() == TurnUsage {
+        input_tokens: 4_700u64,
+        output_tokens: 300u64,
+        cache_read: 3_500u64,
+        reasoning_tokens: 120u64,
+    }
+
+    let tr_snake2 = AcpUsageTracker {}
+    tr_snake2.observe_cursor(
+        .None,
+        std.json.Cursor.new(r#"{"input_tokens":400,"output_tokens":50,"cache_read_tokens":600,"thought_tokens":15}"#),
+    )
+    assert tr_snake2.take_step_usage() == TurnUsage {
+        input_tokens: 1_000u64,
+        output_tokens: 50u64,
+        cache_read: 600u64,
+        reasoning_tokens: 15u64,
+    }
+
+    assert normalize_acp_thought_level("none") == ""
+    assert normalize_acp_thought_level("off") == ""
+    assert normalize_acp_thought_level("disabled") == ""
+    assert normalize_acp_thought_level("extra-high") == "xhigh"
+    assert normalize_acp_thought_level("extra_high") == "xhigh"
+
+    // 6. Multi-byte UTF-8 boundary helpers and AcpChild drain_stderr/stderr_tail (>4096 & >400 bytes)
+    let sample_utf8 = "a🚀b"
+    assert utf8_floor_boundary(sample_utf8, 0u64) == 0u64
+    assert utf8_floor_boundary(sample_utf8, 1u64) == 1u64
+    assert utf8_floor_boundary(sample_utf8, 2u64) == 1u64
+    assert utf8_floor_boundary(sample_utf8, 3u64) == 1u64
+    assert utf8_floor_boundary(sample_utf8, 4u64) == 1u64
+    assert utf8_floor_boundary(sample_utf8, 5u64) == 5u64
+    assert utf8_floor_boundary(sample_utf8, 99u64) == 6u64
+    assert utf8_ceil_boundary(sample_utf8, 2u64) == 5u64
+    assert utf8_ceil_boundary(sample_utf8, 4u64) == 5u64
+    assert utf8_ceil_boundary(sample_utf8, 5u64) == 5u64
+
+    let stderr_cmd = std.sys.command("python3")
+    stderr_cmd.args = ["-c", r#"import sys; sys.stderr.write('x' + '\U0001f680' * 1200 + 'END'); sys.stderr.flush()"#]
+    stderr_cmd.stdout = std.sys.Stream.Capture
+    stderr_cmd.stderr = std.sys.Stream.Capture
+    let stderr_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let stderr_child = std.sys.spawn_io(stderr_cmd, stderr_opts)?
+    let acp_utf8 = AcpChild {
+        backend: .Antigravity,
+        child: stderr_child,
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0u64,
+        stderr_buf: std.bytes.Bytes.new(),
+        next_id: 1u64,
+        session_id: .None,
+        bridge_id: .None,
+        cache_key: .None,
+        cwd: "/tmp",
+        model: "",
+        thought_level: "",
+        fast_mode: false,
+        has_tools: false,
+        tools_hash: 0u64,
+        instructions_hash: 0u64,
+        last_used_ms: 0u64,
+    }
+    defer AcpChild.abort(move acp_utf8)
+    for _ in 0u64..40u64 {
+        acp_utf8.drain_stderr(50_000_000u64)
+        if !acp_utf8.is_alive() {
+            acp_utf8.drain_stderr(50_000_000u64)
+            acp_utf8.drain_stderr(50_000_000u64)
+            break
+        }
+    }
+    let tail = acp_utf8.stderr_tail()
+    assert tail.ends_with("END")
+    assert tail.len() > 380u64 && tail.len() <= 400u64
+    assert tail.contains("🚀")
+
+    // 7. Single-model route parsing
+    assert parse_backend_route("/antigravity/v1/models/gemini-4-neon") == .Some((.Antigravity, "/models/gemini-4-neon"))
+    assert parse_backend_route("/antigravity/models/gemini-4-neon") == .Some((.Antigravity, "/models/gemini-4-neon"))
+    }
+}
+
+test "ACP E2E: SSE reasoning streaming, max_tokens incomplete, parallel tool coalescing + multi-step, images, and MCP port isolation" {
+    provide { http.Client.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-stream-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        let ag_bin = "${dir}/mock_agy_stream.py"
+        let ag_mcp_port_log = "${dir}/ag.mcp_port"
+        let ag_script = r#"#!/usr/bin/env python3
+import sys, os, json, threading, urllib.request, urllib.parse
+d = os.path.dirname(__file__)
+mcp_url = None
+sid_counter = 0
+
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+def mcp_post(payload):
+    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        b = r.read().decode()
+        return r.status, (json.loads(b) if b else None)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgyStream","version":"1.6.4"}}})
+    elif m == "session/new":
+        sid_counter += 1
+        svs = msg.get("params", {}).get("mcpServers", [])
+        if svs:
+            mcp_url = svs[0]["url"]
+            parsed = urllib.parse.urlparse(mcp_url)
+            open(os.path.join(d, "ag.mcp_port"), "w").write(str(parsed.port))
+            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})
+            mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId": f"strm-{os.getpid()}-{sid_counter}",
+            "models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},
+            "configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]
+        }})
+    elif m == "session/set_config_option":
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        prompt_items = msg["params"]["prompt"]
+        ptxt = "\n".join(b.get("text", "") for b in prompt_items if isinstance(b, dict) and b.get("type") == "text")
+        imgs = [b for b in prompt_items if isinstance(b, dict) and b.get("type") == "image"]
+        if "STREAM_THINK" in ptxt:
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking step 1"}}}})
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":[{"type":"text","text":"Hello "},{"type":"text","text":"Streaming!"}]}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        elif "MAX_TOKENS" in ptxt:
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PARTIAL_CUTOFF"}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"max_tokens"}})
+        elif "PARALLEL_TWO_STEP" in ptxt:
+            barrier = threading.Barrier(2)
+            results = {}
+            def call_tool(key, req_id, tname, args):
+                barrier.wait()
+                _, cres = mcp_post({"jsonrpc":"2.0","id":req_id,"method":"tools/call","params":{"name":tname,"arguments":args}})
+                results[key] = cres["result"]["content"][0]["text"]
+            t1 = threading.Thread(target=call_tool, args=("read_file", 10, "read_file", {"path":"/tmp/a.txt"}))
+            t2 = threading.Thread(target=call_tool, args=("glob", 11, "glob", {"pattern":"*.blood"}))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            _, cres3 = mcp_post({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/tmp/out.txt","content":"hi"}}})
+            r3 = cres3["result"]["content"][0]["text"]
+            reply = f"ALL3:{results.get('read_file')}|{results.get('glob')}|{r3}"
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        elif "IMG_CHECK" in ptxt:
+            ok = len(imgs) == 1 and imgs[0].get("mimeType") == "image/png" and imgs[0].get("data", "").startswith("iVBORw0KGgo")
+            reply = f"IMG_OK:{imgs[0]['mimeType']}:{len(imgs[0]['data'])}" if ok else f"IMG_FAIL:{len(imgs)}"
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        else:
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ECHO:" + ptxt}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", ag_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            run_workers: 1u64,
+                            conn_workers: 8u64,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            acp_workers: 4u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // 1. SSE streaming with reasoning chunk + array content blocks
+            let sse_think = acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": true,
+                "prompt_cache_key": "sse-sess",
+                "input": [{"role":"user","content":"STREAM_THINK"}]
+            }"#)
+            assert sse_think.starts_with("HTTP/1.1 200 ")
+            assert sse_think.contains("text/event-stream")
+            assert sse_think.contains("event: response.reasoning_summary_text.delta")
+            assert sse_think.contains("Thinking step 1")
+            assert sse_think.contains("event: response.output_text.delta")
+            assert sse_think.contains("Hello ")
+            assert sse_think.contains("Streaming!")
+            assert sse_think.contains("event: response.completed")
+
+            // 2. stopReason: "max_tokens" -> response.incomplete (SSE + JSON)
+            let sse_inc = acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": true,
+                "prompt_cache_key": "sse-sess",
+                "input": [{"role":"user","content":"MAX_TOKENS"}]
+            }"#)
+            assert sse_inc.starts_with("HTTP/1.1 200 ")
+            assert sse_inc.contains("event: response.incomplete")
+            assert sse_inc.contains(r#""status":"incomplete""#)
+            assert sse_inc.contains("max_output_tokens")
+            assert sse_inc.contains("PARTIAL_CUTOFF")
+
+            let json_inc = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "sse-sess",
+                "input": [{"role":"user","content":"MAX_TOKENS"}]
+            }"#))
+            assert json_inc.contains(r#""status":"incomplete""#)
+            assert json_inc.contains("max_output_tokens")
+            assert json_inc.contains("PARTIAL_CUTOFF")
+
+            // 3. Parallel tool coalescing (2 concurrent MCP calls coalesced into 1 pause) + Step 2 tool call
+            let par_step1 = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "parallel_tool_calls": true,
+                "prompt_cache_key": "par-sess",
+                "tools": [
+                    {"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}},
+                    {"type":"function","name":"glob","description":"Glob","parameters":{"type":"object","properties":{"pattern":{"type":"string"}}}},
+                    {"type":"function","name":"write_file","description":"Write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}
+                ],
+                "input": [{"role":"user","content":"PARALLEL_TWO_STEP"}]
+            }"#))
+            let par_r1 = json_str(std.json.Cursor.new(par_step1), "id", "")
+            let fc1_count: u64 = 0u64
+            let cid_read: str = ""
+            let cid_glob: str = ""
+            if json_opt_field(std.json.Cursor.new(par_step1), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" {
+                        fc1_count += 1u64
+                        let nm = json_str(el, "name", "")
+                        let cid = json_str(el, "call_id", "")
+                        if nm == "read_file" { cid_read = cid }
+                        else if nm == "glob" { cid_glob = cid }
+                    }
+                }
+            }
+            assert fc1_count == 2u64
+            assert cid_read.starts_with("call_acp_")
+            assert cid_glob.starts_with("call_acp_")
+            assert cid_read != cid_glob
+
+            let par_step2 = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"par-sess\",\"previous_response_id\":\"${par_r1}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_read}\",\"output\":\"CONTENT_A\"},{\"type\":\"function_call_output\",\"call_id\":\"${cid_glob}\",\"output\":\"FILES_B\"}]}"
+            ))
+            let par_r2 = json_str(std.json.Cursor.new(par_step2), "id", "")
+            let fc2_count: u64 = 0u64
+            let cid_write: str = ""
+            if json_opt_field(std.json.Cursor.new(par_step2), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" {
+                        fc2_count += 1u64
+                        if json_str(el, "name", "") == "write_file" {
+                            cid_write = json_str(el, "call_id", "")
+                        }
+                    }
+                }
+            }
+            assert fc2_count == 1u64
+            assert cid_write.starts_with("call_acp_")
+
+            let par_step3 = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"par-sess\",\"previous_response_id\":\"${par_r2}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_write}\",\"output\":\"WRITTEN_C\"}]}"
+            ))
+            assert par_step3.contains("ALL3:CONTENT_A|FILES_B|WRITTEN_C")
+
+            // 4. Image input block forwarded as ACP base64 image block
+            let img_resp = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "img-sess",
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        {"type":"input_text","text":"IMG_CHECK"},
+                        {"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+                    ]
+                }]
+            }"#))
+            assert img_resp.contains("IMG_OK:image/png:")
+
+            // 5. /_internal/mcp/ isolation: 404 on public port, 405 GET / 204 DELETE on dedicated MCP port
+            let pub_mcp_post = acp_test_http_post(p, "/_internal/mcp/foo", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            assert pub_mcp_post.starts_with("HTTP/1.1 404 ")
+
+            let mcp_port_str = try { std.sys.Fs.read_text(ag_mcp_port_log)? } catch { _ => "" }
+            let mcp_port_val = try { std.num.parse_u64(mcp_port_str.trim())? } catch { _ => 0u64 }
+            assert mcp_port_val > 0u64 && mcp_port_val <= 65_535u64 && mcp_port_val != p.to_u64()
+            let mcp_port = mcp_port_val.to_u16()
+
+            let mcp_get = acp_test_http_raw(mcp_port, "GET /_internal/mcp/foo HTTP/1.1\r\nHost: 127.0.0.1:${mcp_port}\r\nConnection: close\r\n\r\n")
+            assert mcp_get.starts_with("HTTP/1.1 405 ")
+            let mcp_del = acp_test_http_delete(mcp_port, "/_internal/mcp/foo")
+            assert mcp_del.starts_with("HTTP/1.1 204 ")
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        }
+    }
+}
+
+test "ACP E2E: concurrent dual-attach lease guard, child crash during held-wait, and session/resume failure respawn" {
+    provide { http.Client.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-race-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        let ag_bin = "${dir}/mock_agy_race.py"
+        let resume_log = "${dir}/resume.log"
+        let resume_seed_pidfile = "${dir}/resume_seed.pid"
+        let crash_pidfile = "${dir}/crash.pid"
+        let crash_sidfile = "${dir}/crash.sid"
+        let ag_script = r#"#!/usr/bin/env python3
+import sys, os, json, time, threading, urllib.request
+d = os.path.dirname(__file__)
+mcp_url = None
+sid_counter = 0
+
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+def mcp_post(payload):
+    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        b = r.read().decode()
+        return r.status, (json.loads(b) if b else None)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgyRace","version":"1.6.4"}}})
+    elif m == "session/new":
+        sid_counter += 1
+        svs = msg.get("params", {}).get("mcpServers", [])
+        if svs:
+            mcp_url = svs[0]["url"]
+            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+            mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId": f"race-{os.getpid()}-{sid_counter}",
+            "models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},
+            "configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]
+        }})
+    elif m == "session/resume":
+        rsid = msg["params"]["sessionId"]
+        with open(os.path.join(d, "resume.log"), "a") as f:
+            f.write(rsid + "\n")
+        send({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"Session not found"}})
+    elif m == "session/set_config_option":
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        prompt_items = msg["params"]["prompt"]
+        ptxt = "\n".join(b.get("text", "") for b in prompt_items if isinstance(b, dict) and b.get("type") == "text")
+        if "SLOW_TURN" in ptxt:
+            time.sleep(0.35)
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|SLOW={ptxt}"}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        elif "CRASH_HOLD" in ptxt:
+            open(os.path.join(d, "crash.pid"), "w").write(str(os.getpid()))
+            open(os.path.join(d, "crash.sid"), "w").write(sid)
+            def _killer():
+                time.sleep(0.10)
+                os._exit(1)
+            threading.Thread(target=_killer, daemon=True).start()
+            try:
+                mcp_post({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/crash"}}})
+            except Exception:
+                pass
+            os._exit(1)
+        elif "SEED_FAIL_RESUME" in ptxt:
+            open(os.path.join(d, "resume_seed.pid"), "w").write(str(os.getpid()))
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|SEED_OK"}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+        else:
+            has_hist = "<conversation_history>" in ptxt
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|TXT={ptxt}|HIST={has_hist}"}}}})
+            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", ag_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+        let res_ch_a = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move res_ch_a)
+        let res_tx_a = res_ch_a.sink()
+        defer std.sync.Sink.release(move res_tx_a)
+        let res_ch_b = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move res_ch_b)
+        let res_tx_b = res_ch_b.sink()
+        defer std.sync.Sink.release(move res_tx_b)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            run_workers: 1u64,
+                            conn_workers: 8u64,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            acp_workers: 4u64,
+                            acp_idle_ttl_ms: 500u64,
+                            held_run_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // 1. Truly concurrent dual-attach lease guard: two overlapping POSTs with the SAME prompt_cache_key
+            //    and NO x-opencode-session-id must receive two distinct sessionIds!
+            let seed_body = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "dup_race",
+                "input": [{"role":"user","content":"SEED_RACE"}]
+            }"#))
+            let sid_seed = acp_test_extract_sid(seed_body)
+            assert sid_seed.starts_with("race-")
+
+            let task_a = fork {
+                let body_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                    "model": "gemini-4-neon",
+                    "stream": false,
+                    "prompt_cache_key": "dup_race",
+                    "input": [{"role":"user","content":"SLOW_TURN A"}]
+                }"#))
+                let _ = res_tx_a.try_send(body_a)
+            }
+            let task_b = fork {
+                let body_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                    "model": "gemini-4-neon",
+                    "stream": false,
+                    "prompt_cache_key": "dup_race",
+                    "input": [{"role":"user","content":"SLOW_TURN B"}]
+                }"#))
+                let _ = res_tx_b.try_send(body_b)
+            }
+            std.tasks.Task.join_ok(move task_a)
+            std.tasks.Task.join_ok(move task_b)
+            let race_a = try { res_ch_a.recv()? } catch { _ => "" }
+            let race_b = try { res_ch_b.recv()? } catch { _ => "" }
+            let sid_a = acp_test_extract_sid(race_a)
+            let sid_b = acp_test_extract_sid(race_b)
+            assert sid_a.starts_with("race-")
+            assert sid_b.starts_with("race-")
+            assert sid_a != sid_b
+            assert sid_a == sid_seed || sid_b == sid_seed
+
+            // 2. session/resume JSON-RPC error: forget stale session, fall back to session/new, and complete turn
+            let fr1_body = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "fail_resume_key",
+                "input": [{"role":"user","content":"SEED_FAIL_RESUME"}]
+            }"#))
+            let sid_fr1 = acp_test_extract_sid(fr1_body)
+            assert sid_fr1.starts_with("race-")
+
+            let seed_pid_str = try { std.sys.Fs.read_text(resume_seed_pidfile)? } catch { _ => "" }
+            let seed_pid = try { std.num.parse_u64(seed_pid_str.trim())? } catch { _ => 0u64 }
+            assert seed_pid > 0u64
+            let fr_reaped: bool = false
+            for _ in 0u64..30u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                let alive = try { std.sys.Process.kill(seed_pid, 0i32)?; true } catch { _ => false }
+                if !alive { fr_reaped = true; break }
+            }
+            assert fr_reaped
+
+            let fr2_raw = acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "fail_resume_key",
+                "input": [
+                    {"role":"user","content":"OLD_Q"},
+                    {"role":"assistant","content":"OLD_A"},
+                    {"role":"user","content":"AFTER_FAIL_RESUME"}
+                ]
+            }"#)
+            assert fr2_raw.starts_with("HTTP/1.1 200 ")
+            let fr2_body = acp_test_http_body(fr2_raw)
+            let sid_fr2 = acp_test_extract_sid(fr2_body)
+            assert sid_fr2.starts_with("race-")
+            assert sid_fr2 != sid_fr1
+            assert fr2_body.contains("AFTER_FAIL_RESUME")
+            assert fr2_body.contains("HIST=True")
+            let rlog = try { std.sys.Fs.read_text(resume_log)? } catch { _ => "" }
+            assert rlog.contains(sid_fr1)
+
+            // 3. Child crash/EOF during held-wait: must fail/recover cleanly and quickly (well under 30s held TTL)
+            let crash_t1 = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "parallel_tool_calls": false,
+                "prompt_cache_key": "crash_sess",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"CRASH_HOLD"}]
+            }"#))
+            let crash_r1 = json_str(std.json.Cursor.new(crash_t1), "id", "")
+            let crash_cid: str = ""
+            if json_opt_field(std.json.Cursor.new(crash_t1), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" { crash_cid = json_str(el, "call_id", "") }
+                }
+            }
+            assert crash_cid.starts_with("call_acp_")
+
+            let crash_pid_str = try { std.sys.Fs.read_text(crash_pidfile)? } catch { _ => "" }
+            let crash_pid = try { std.num.parse_u64(crash_pid_str.trim())? } catch { _ => 0u64 }
+            let crash_sid_raw = try { std.sys.Fs.read_text(crash_sidfile)? } catch { _ => "" }
+            let crash_sid = crash_sid_raw.trim().clone()
+            assert crash_pid > 0u64
+            assert crash_sid.starts_with("race-")
+
+            let crash_dead: bool = false
+            for _ in 0u64..20u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+                let alive = try { std.sys.Process.kill(crash_pid, 0i32)?; true } catch { _ => false }
+                if !alive { crash_dead = true; break }
+            }
+            assert crash_dead
+            // Allow held-wait poll loop (5-15ms) to observe EOF while parked
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+
+            let t_crash = acp_monotonic_ms()
+            let crash_follow = acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"crash_sess\",\"previous_response_id\":\"${crash_r1}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${crash_cid}\",\"output\":\"AFTER_CRASH\"}]}"
+            )
+            let crash_elapsed = acp_monotonic_ms() - t_crash
+            assert crash_elapsed < 3_000u64
+            assert !crash_follow.is_empty()
+            assert crash_follow.starts_with("HTTP/1.1 5")
+                || (crash_follow.starts_with("HTTP/1.1 200 ") && !crash_follow.contains(crash_sid))
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)

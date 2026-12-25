@@ -89,22 +89,50 @@ priv fn effort_order_rank(norm: str) -> u64 {
     }
 }
 
-/// Strip HTML markup tags (e.g. Cursor `<span style="...">`) and collapse whitespace.
+priv fn unescape_basic_html_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Strip HTML markup tags (e.g. Cursor `<span style="...">`), preserve unclosed `<`,
+/// unescape basic HTML entities, and collapse whitespace.
 pub fn clean_display_name(raw: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let in_tag: bool = false
-    let prev_space: bool = true
-    for i in 0..raw.len() {
+    let stripped = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
         let b = raw.byte(i)
         if b == '<' {
-            in_tag = true
-            continue
+            let j: u64 = i + 1u64
+            let closed: Option<u64> = .None
+            while j < n {
+                let cb = raw.byte(j)
+                if cb == '>' {
+                    closed = .Some(j)
+                    break
+                }
+                if cb == '<' { break }
+                j += 1u64
+            }
+            if closed is .Some(end_idx) {
+                i = end_idx + 1u64
+                continue
+            }
         }
-        if b == '>' {
-            in_tag = false
-            continue
-        }
-        if in_tag { continue }
+        stripped.push_byte(b)
+        i += 1u64
+    }
+    let text = try { stripped.to_str()? } catch { _ => raw.clone() }
+    let unescaped = unescape_basic_html_entities(text)
+    let out = std.bytes.Bytes.with_capacity(unescaped.len())
+    let prev_space: bool = true
+    for k in 0..unescaped.len() {
+        let b = unescaped.byte(k)
         if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
             if !prev_space {
                 out.push_byte(' ')
@@ -115,8 +143,20 @@ pub fn clean_display_name(raw: str) -> str {
             prev_space = false
         }
     }
-    let s = try { out.to_str()? } catch { _ => raw.clone() }
+    let s = try { out.to_str()? } catch { _ => unescaped }
     s.trim()
+}
+
+priv fn parse_scaled_tier(num_str: str, scale: u64) -> u64 {
+    if num_str.is_empty() { return 0u64 }
+    if str_find_opt(num_str, ".") is .Some(_) {
+        let f_opt: Option<f64> = try { Option.Some(std.num.parse_f64(num_str)?) } catch { std.Malformed => .None }
+        let .Some(f) = f_opt else { return 0u64 }
+        if !std.f64.is_finite(f) || f <= 0.0 { return 0u64 }
+        return std.f64.round(f * scale.to_f64()).to_u64()
+    }
+    let n = try { std.num.parse_u64(num_str)? } catch { _ => 0u64 }
+    n * scale
 }
 
 pub fn parse_context_tier(raw: str) -> u64 {
@@ -124,13 +164,11 @@ pub fn parse_context_tier(raw: str) -> u64 {
     if lower.is_empty() { return 0u64 }
     if lower.ends_with("m") {
         let num_str = lower[0..lower.len() - 1u64]
-        let n = try { std.num.parse_u64(num_str)? } catch { _ => 0u64 }
-        return n * 1_000_000u64
+        return parse_scaled_tier(num_str, 1_000_000u64)
     }
     if lower.ends_with("k") {
         let num_str = lower[0..lower.len() - 1u64]
-        let n = try { std.num.parse_u64(num_str)? } catch { _ => 0u64 }
-        return n * 1_000u64
+        return parse_scaled_tier(num_str, 1_000u64)
     }
     try { std.num.parse_u64(lower)? } catch { _ => 0u64 }
 }
@@ -346,8 +384,8 @@ pub fn parse_available_models_json(raw: str) -> Vec<ModelCatalogEntry> {
                 }
             }
         }
-        let v_base_ctx = derive_variant_base_context(variants.clone())
-        let v_max_ctx = derive_variant_max_context(variants.clone())
+        let v_base_ctx = derive_variant_base_context(variants)
+        let v_max_ctx = derive_variant_max_context(variants)
         let fallback_ctx: u64 = if id == "default" || id == "auto-smart" { 256_000u64 } else { 200_000u64 }
         let context_limit: u64 = if v_base_ctx > 0u64 { v_base_ctx }
             else if proto_ctx > 0u64 { proto_ctx }
@@ -431,13 +469,74 @@ pub fn slice_effort_values(variants: Vec<ModelVariantInfo>) -> Vec<str> {
     out
 }
 
+/// Whether a slice of variants (selected by indices) exposes enabled reasoning choices.
+priv fn variants_support_reasoning_at(variants: Vec<ModelVariantInfo>, idxs: Vec<u64>) -> bool {
+    let publishes_thinking: bool = false
+    for ci in 0..idxs.len() {
+        let params = variants[idxs[ci]].parameters
+        for pi in 0..params.len() {
+            if params[pi].id == "thinking" { publishes_thinking = true }
+        }
+    }
+    if publishes_thinking {
+        for ci in 0..idxs.len() {
+            let params = variants[idxs[ci]].parameters
+            for pi in 0..params.len() {
+                if params[pi].id == "thinking" && is_enabled_reasoning_value(params[pi].value) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    for ci in 0..idxs.len() {
+        if variant_effort_value(variants[idxs[ci]]) is .Some(eff) {
+            if is_enabled_reasoning_value(eff) { return true }
+        }
+    }
+    false
+}
+
+/// Return distinct normalized reasoning effort values in canonical order (`none` -> `max`)
+/// for the selected variant indices without cloning `ModelVariantInfo` structs.
+priv fn slice_effort_values_at(variants: Vec<ModelVariantInfo>, idxs: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for ci in 0..idxs.len() {
+        if variant_effort_value(variants[idxs[ci]]) is .Some(eff) {
+            let norm = normalize_effort_name(eff)
+            if !norm.is_empty() && !out.contains(norm) {
+                out.push(move norm)
+            }
+        }
+    }
+    for i in 1u64..out.len() {
+        let key = out[i].clone()
+        let key_rank = effort_order_rank(key)
+        let j: u64 = i
+        while j > 0u64 && effort_order_rank(out[j - 1u64]) > key_rank {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    out
+}
+
 pub fn model_effort_values(entry: ModelCatalogEntry) -> Vec<str> {
     slice_effort_values(entry.variants)
 }
 
-priv fn find_model(models: Vec<ModelCatalogEntry>, id: str) -> Option<ModelCatalogEntry> {
+/// Non-cloning catalog membership check.
+pub fn has_model(models: Vec<ModelCatalogEntry>, id: str) -> bool {
     for i in 0..models.len() {
-        if models[i].id == id { return .Some(models[i].clone()) }
+        if models[i].id == id { return true }
+    }
+    false
+}
+
+priv fn find_model_index(models: Vec<ModelCatalogEntry>, id: str) -> Option<u64> {
+    for i in 0..models.len() {
+        if models[i].id == id { return .Some(i) }
     }
     .None
 }
@@ -472,38 +571,41 @@ priv fn is_twin_ignoring(v: ModelVariantInfo, target: ModelVariantInfo, ignore_a
     true
 }
 
-priv fn find_tier_default(entry: ModelCatalogEntry, candidates: Vec<ModelVariantInfo>, want_max: bool) -> Option<ModelVariantInfo> {
+priv fn find_tier_default_idx(entry: ModelCatalogEntry, cand_idxs: Vec<u64>, want_max: bool) -> Option<u64> {
     // 1. Declared default inside candidates.
-    for i in 0..candidates.len() {
-        let is_def = if want_max { candidates[i].is_default_max } else { candidates[i].is_default_non_max }
-        if is_def { return .Some(candidates[i].clone()) }
+    for ci in 0..cand_idxs.len() {
+        let vi = cand_idxs[ci]
+        let is_def = if want_max { entry.variants[vi].is_default_max } else { entry.variants[vi].is_default_non_max }
+        if is_def { return .Some(vi) }
     }
     // 2. Find declared default across all model variants, then match speed/context twin inside candidates.
-    let declared: Option<ModelVariantInfo> = .None
+    let declared_idx: Option<u64> = .None
     for i in 0..entry.variants.len() {
         let is_def = if want_max { entry.variants[i].is_default_max } else { entry.variants[i].is_default_non_max }
         if is_def {
-            declared = .Some(entry.variants[i].clone())
+            declared_idx = .Some(i)
             break
         }
     }
-    if declared is .Some(decl) {
-        for i in 0..candidates.len() {
-            if is_twin_ignoring(candidates[i], decl, "fast", "") {
-                return .Some(candidates[i].clone())
+    if declared_idx is .Some(di) {
+        for ci in 0..cand_idxs.len() {
+            let vi = cand_idxs[ci]
+            if is_twin_ignoring(entry.variants[vi], entry.variants[di], "fast", "") {
+                return .Some(vi)
             }
         }
-        for i in 0..candidates.len() {
-            if is_twin_ignoring(candidates[i], decl, "fast", "context") {
-                return .Some(candidates[i].clone())
+        for ci in 0..cand_idxs.len() {
+            let vi = cand_idxs[ci]
+            if is_twin_ignoring(entry.variants[vi], entry.variants[di], "fast", "context") {
+                return .Some(vi)
             }
         }
     }
-    if !candidates.is_empty() { return .Some(candidates[0].clone()) }
+    if !cand_idxs.is_empty() { return .Some(cand_idxs[0]) }
     .None
 }
 
-/// Try to strip a `-<context_tier>` suffix (e.g. `-1m`, `-500k`, `-300k`, `-272k`) from `id`
+/// Try to strip a `-<context_tier>` suffix (e.g. `-1m`, `-1.5m`, `-500k`, `-300k`, `-272k`) from `id`
 /// if the prefix exists in `models`.
 priv fn split_context_suffix(models: Vec<ModelCatalogEntry>, id: str) -> Option<(str, u64)> {
     // Search for the last '-' in `id`.
@@ -519,7 +621,7 @@ priv fn split_context_suffix(models: Vec<ModelCatalogEntry>, id: str) -> Option<
     if !(rhs_lower.ends_with("m") || rhs_lower.ends_with("k")) { return .None }
     let tokens = parse_context_tier(rhs_lower)
     if tokens < 1_000u64 { return .None }
-    if find_model(models, lhs) is .Some(_) {
+    if has_model(models, lhs) {
         return .Some((lhs, tokens))
     }
     .None
@@ -527,7 +629,7 @@ priv fn split_context_suffix(models: Vec<ModelCatalogEntry>, id: str) -> Option<
 
 /// Resolve an incoming OpenAI model ID (unsuffixed = largest/max context tier such as `1m`/`500k`,
 /// plus explicit `<id>-300k`/`<id>-272k`/`<id>-256k`/`<id>-200k`, backwards-compatible `<id>-1m`/`<id>-500k`,
-/// `<id>-fast`, `<id>-<tier>-fast`, optional `cursor/` prefix, and optional `:effort` suffix)
+/// `<id>-fast`, `<id>-<tier>-fast`, optional `cursor/` or `bloodgate-cursor/` prefix, and optional `:effort`/`:<tier>` suffix)
 /// plus explicit `reasoning.effort` into a Cursor wire `(model_id, max_mode, parameters)` selection.
 pub fn resolve_model_selection(
     models: Vec<ModelCatalogEntry>,
@@ -535,26 +637,38 @@ pub fn resolve_model_selection(
     reasoning_effort: Option<str>,
 ) -> ResolvedModelSelection {
     let raw = requested_model.trim()
-    // Strip optional backend prefix (`cursor/gemini-4-neon-1m` -> `gemini-4-neon-1m`).
-    let base_id = if raw.starts_with("cursor/") { raw[7u64..raw.len()].clone() } else { raw.clone() }
+    // Strip optional backend prefix (`bloodgate-cursor/...` or `cursor/...`).
+    let base_id = if raw.starts_with("bloodgate-cursor/") {
+        raw[17u64..raw.len()].clone()
+    } else if raw.starts_with("cursor/") {
+        raw[7u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
     let effort_opt = reasoning_effort.clone()
     let want_fast: bool = false
     let want_context: u64 = 0u64
     let want_max: bool = false
 
-    // 1. Strip optional synthetic `:<effort>` / `:1m` / `:max` suffix if not directly in catalog.
-    if find_model(models, base_id) is .None {
+    // 1. Strip optional synthetic `:<effort>` / `:<context>` (e.g. `:1m`, `:500k`, `:272k`, `:300k`, `:200k`) / `:max` suffix.
+    if !has_model(models, base_id) {
         if str_find_opt(base_id, ":") is .Some(idx) {
             let lhs = base_id[0..idx].clone()
             let rhs = base_id[idx + 1u64..base_id.len()].clone()
             let rhs_lower = std.text.ascii_lower_str(rhs.trim())
-            if rhs_lower == "1m" {
-                base_id = lhs
-                want_context = 1_000_000u64
-                want_max = true
-            } else if rhs_lower == "max" {
+            if rhs_lower == "max" {
                 base_id = lhs
                 want_max = true
+            } else if rhs_lower.ends_with("m") || rhs_lower.ends_with("k") {
+                let parsed_ctx = parse_context_tier(rhs_lower)
+                if parsed_ctx >= 1_000u64 {
+                    base_id = lhs
+                    want_context = parsed_ctx
+                    if parsed_ctx >= 1_000_000u64 { want_max = true }
+                } else if !rhs_lower.is_empty() {
+                    base_id = lhs
+                    if effort_opt is .None { effort_opt = .Some(rhs_lower) }
+                }
             } else if !rhs_lower.is_empty() {
                 base_id = lhs
                 if effort_opt is .None { effort_opt = .Some(rhs_lower) }
@@ -563,9 +677,9 @@ pub fn resolve_model_selection(
     }
 
     // 2. Strip optional `-fast` suffix if the remaining prefix (or its context-stripped prefix) is a known model.
-    if find_model(models, base_id) is .None && base_id.ends_with("-fast") && base_id.len() > 5u64 {
+    if !has_model(models, base_id) && base_id.ends_with("-fast") && base_id.len() > 5u64 {
         let without_fast = base_id[0..base_id.len() - 5u64].clone()
-        if find_model(models, without_fast) is .Some(_) {
+        if has_model(models, without_fast) {
             base_id = without_fast
             want_fast = true
         } else if split_context_suffix(models, without_fast) is .Some((root_id, ctx_tokens)) {
@@ -575,20 +689,21 @@ pub fn resolve_model_selection(
         }
     }
 
-    // 3. Strip optional `-<N>m` / `-<N>k` context suffix (e.g. `-1m`, `-500k`, `-300k`, `-272k`, `-256k`, `-200k`).
-    if find_model(models, base_id) is .None {
+    // 3. Strip optional `-<N>m` / `-<N>k` context suffix (e.g. `-1m`, `-1.5m`, `-500k`, `-300k`, `-272k`, `-256k`, `-200k`).
+    if !has_model(models, base_id) {
         if split_context_suffix(models, base_id) is .Some((root_id, ctx_tokens)) {
             base_id = root_id
             want_context = ctx_tokens
         }
     }
 
-    let .Some(entry) = find_model(models, base_id) else {
+    let .Some(entry_idx) = find_model_index(models, base_id) else {
         let params: Vec<ModelParam> = []
         if effort_opt is .Some(eff) {
-            let e = eff.trim()
-            if !e.is_empty() {
-                params.push(ModelParam { id: "effort", value: e })
+            let norm = normalize_effort_name(eff)
+            if !norm.is_empty() {
+                let wire_eff = if norm == "xhigh" { "extra-high" } else { norm }
+                params.push(ModelParam { id: "effort", value: wire_eff })
             }
         }
         return ResolvedModelSelection {
@@ -598,7 +713,34 @@ pub fn resolve_model_selection(
         }
     }
 
+    let entry = models[entry_idx]
     let must_max = !entry.supports_non_max_mode
+
+    // Variant-less model: wire up `supports_max_mode` and `context_limit_max_mode`.
+    if entry.variants.is_empty() {
+        let has_distinct_max = entry.supports_max_mode && entry.context_limit_max_mode > entry.context_limit
+        let resolved_max = if must_max || want_max {
+            true
+        } else if want_context > 0u64 {
+            if entry.supports_max_mode && entry.context_limit_max_mode > 0u64
+                && want_context == entry.context_limit_max_mode
+                && want_context != entry.context_limit {
+                true
+            } else if want_context == entry.context_limit {
+                false
+            } else {
+                want_context >= 1_000_000u64 || (entry.supports_max_mode && want_context > entry.context_limit)
+            }
+        } else {
+            has_distinct_max
+        }
+        return ResolvedModelSelection {
+            wire_model_id: entry.id.clone(),
+            max_mode: resolved_max,
+            parameters: [],
+        }
+    }
+
     let primary_ctx = primary_context_tier(entry)
     let effective_ctx: u64 = if want_context > 0u64 {
         want_context
@@ -608,36 +750,45 @@ pub fn resolve_model_selection(
         primary_ctx
     }
 
-    // Filter variants to the requested context tier (explicit suffix when requested, else largest/primary tier).
-    let tier_candidates: Vec<ModelVariantInfo> = []
+    // Filter variant indices to the requested context tier (explicit suffix when requested, else largest/primary tier).
+    let tier_idxs: Vec<u64> = []
     if effective_ctx > 0u64 {
         for i in 0..entry.variants.len() {
             let vc = variant_context_tokens(entry.variants[i])
             if vc == effective_ctx || (want_context == 0u64 && vc == 0u64) {
-                tier_candidates.push(entry.variants[i].clone())
+                tier_idxs.push(i)
             }
         }
     } else if want_max || must_max {
         for i in 0..entry.variants.len() {
             if variant_is_max(entry.variants[i]) {
-                tier_candidates.push(entry.variants[i].clone())
+                tier_idxs.push(i)
             }
         }
     } else {
-        tier_candidates = entry.variants.clone()
+        for i in 0..entry.variants.len() {
+            tier_idxs.push(i)
+        }
     }
-    let after_tier = if !tier_candidates.is_empty() { tier_candidates } else { entry.variants.clone() }
+    let after_tier: Vec<u64> = if !tier_idxs.is_empty() {
+        tier_idxs
+    } else {
+        let all: Vec<u64> = []
+        for i in 0..entry.variants.len() { all.push(i) }
+        all
+    }
 
     // Filter by speed (`fast: "true"` vs non-fast). Prefer non-fast unless `-fast` was explicitly requested.
-    let speed_candidates: Vec<ModelVariantInfo> = []
-    for i in 0..after_tier.len() {
-        if variant_is_fast(after_tier[i]) == want_fast {
-            speed_candidates.push(after_tier[i].clone())
+    let speed_idxs: Vec<u64> = []
+    for ci in 0..after_tier.len() {
+        let vi = after_tier[ci]
+        if variant_is_fast(entry.variants[vi]) == want_fast {
+            speed_idxs.push(vi)
         }
     }
     // If `-fast` was requested without an explicit context suffix and the primary tier has no fast variants
     // (e.g. `gpt-5.4-fast` where only `272k` offers fast), pick the highest context tier that offers fast.
-    if want_fast && want_context == 0u64 && speed_candidates.is_empty() {
+    if want_fast && want_context == 0u64 && speed_idxs.is_empty() {
         let best_fast_ctx: u64 = 0u64
         for i in 0..entry.variants.len() {
             if variant_is_fast(entry.variants[i]) {
@@ -647,54 +798,67 @@ pub fn resolve_model_selection(
         }
         for i in 0..entry.variants.len() {
             if variant_is_fast(entry.variants[i]) && variant_context_tokens(entry.variants[i]) == best_fast_ctx {
-                speed_candidates.push(entry.variants[i].clone())
+                speed_idxs.push(i)
             }
         }
     }
-    let scoped = if !speed_candidates.is_empty() { speed_candidates } else { after_tier }
+    let scoped = if !speed_idxs.is_empty() { speed_idxs } else { after_tier }
 
-    let resolved_ctx: u64 = if !scoped.is_empty() { variant_context_tokens(scoped[0]) } else { effective_ctx }
+    // Determine resolved context without letting a `vc == 0` variant mixed into `scoped` zero out
+    // `resolved_ctx` and flip `target_max` to `false`.
+    let resolved_ctx: u64 = 0u64
+    for ci in 0..scoped.len() {
+        let c = variant_context_tokens(entry.variants[scoped[ci]])
+        if c > 0u64 {
+            resolved_ctx = c
+            break
+        }
+    }
+    if resolved_ctx == 0u64 {
+        resolved_ctx = if effective_ctx > 0u64 { effective_ctx } else { entry.context_limit }
+    }
     let target_max = want_max || must_max || (resolved_ctx > 0u64 && resolved_ctx != entry.context_limit)
 
-    let tier_default = find_tier_default(entry, scoped, target_max)
+    let tier_default_idx = find_tier_default_idx(entry, scoped, target_max)
 
     // 1. If reasoning_effort is explicitly requested, match normalized effort and tie-break toward tier_default
     //    (preserves `thinking: "true"` on Claude models that list `thinking: "false"` first).
     if effort_opt is .Some(req_eff) {
         let req_norm = normalize_effort_name(req_eff)
-        let best_opt: Option<ModelVariantInfo> = .None
+        let best_idx: Option<u64> = .None
         let best_score: u64 = 0u64
-        for i in 0..scoped.len() {
-            let v = scoped[i].clone()
-            let v_eff = variant_effort_value(v) ?? ""
+        for ci in 0..scoped.len() {
+            let vi = scoped[ci]
+            let v_eff = variant_effort_value(entry.variants[vi]) ?? ""
             if normalize_effort_name(v_eff) == req_norm {
-                let score: u64 = match tier_default {
-                    .Some(def_v) => count_shared_params(v.parameters, def_v.parameters) + 1u64,
+                let score: u64 = match tier_default_idx {
+                    .Some(di) => count_shared_params(entry.variants[vi].parameters, entry.variants[di].parameters) + 1u64,
                     .None => 1u64,
                 }
-                if best_opt is .None || score > best_score {
-                    best_opt = .Some(v)
+                if best_idx is .None || score > best_score {
+                    best_idx = .Some(vi)
                     best_score = score
                 }
             }
         }
-        if best_opt is .Some(v) {
+        if best_idx is .Some(vi) {
             return ResolvedModelSelection {
-                wire_model_id: entry.id,
-                max_mode: must_max || variant_is_max(v) || (want_context >= 1_000_000u64),
-                parameters: v.parameters,
+                wire_model_id: entry.id.clone(),
+                max_mode: must_max || variant_is_max(entry.variants[vi]) || (want_context >= 1_000_000u64),
+                parameters: entry.variants[vi].parameters.clone(),
             }
         }
         // Handle `effort: "none"` / `"off"` via `thinking: "false"` if model has no explicit `"none"` effort.
         if req_norm == "none" || req_norm == "off" {
-            for i in 0..scoped.len() {
-                let v = scoped[i].clone()
-                for pi in 0..v.parameters.len() {
-                    if v.parameters[pi].id == "thinking" && !is_enabled_reasoning_value(v.parameters[pi].value) {
+            for ci in 0..scoped.len() {
+                let vi = scoped[ci]
+                let params = entry.variants[vi].parameters
+                for pi in 0..params.len() {
+                    if params[pi].id == "thinking" && !is_enabled_reasoning_value(params[pi].value) {
                         return ResolvedModelSelection {
-                            wire_model_id: entry.id,
-                            max_mode: must_max || variant_is_max(v),
-                            parameters: v.parameters,
+                            wire_model_id: entry.id.clone(),
+                            max_mode: must_max || variant_is_max(entry.variants[vi]) || (want_context >= 1_000_000u64),
+                            parameters: entry.variants[vi].parameters.clone(),
                         }
                     }
                 }
@@ -703,16 +867,16 @@ pub fn resolve_model_selection(
     }
 
     // 2. Otherwise pick the tier default.
-    if tier_default is .Some(v) {
+    if tier_default_idx is .Some(vi) {
         return ResolvedModelSelection {
-            wire_model_id: entry.id,
-            max_mode: must_max || variant_is_max(v) || (want_context >= 1_000_000u64),
-            parameters: v.parameters,
+            wire_model_id: entry.id.clone(),
+            max_mode: must_max || variant_is_max(entry.variants[vi]) || (want_context >= 1_000_000u64),
+            parameters: entry.variants[vi].parameters.clone(),
         }
     }
 
     ResolvedModelSelection {
-        wire_model_id: entry.id,
+        wire_model_id: entry.id.clone(),
         max_mode: target_max,
         parameters: [],
     }
@@ -740,22 +904,56 @@ pub fn fetch_cursor_models(api_base: str, token: str, ids: DeviceIds) -> Vec<Mod
 pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedModelEntry> {
     let out: Vec<PublishedModelEntry> = []
     for i in 0..models.len() {
-        let entry = models[i].clone()
+        let entry = models[i]
         if !entry.supports_agent { continue }
 
         if entry.variants.is_empty() {
-            let ctx = if entry.context_limit > 0u64 { entry.context_limit } else { 200_000u64 }
-            let max_out: u64 = if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
-            out.push(PublishedModelEntry {
-                id: entry.id.clone(),
-                base_id: entry.id.clone(),
-                name: entry.display_name.clone(),
-                context_length: ctx,
-                max_output_tokens: max_out,
-                supports_reasoning: entry.supports_thinking,
-                efforts: [],
-                default_effort: .None,
-            })
+            let base_ctx = if entry.context_limit > 0u64 { entry.context_limit } else { 200_000u64 }
+            let has_distinct_max = entry.supports_max_mode && entry.context_limit_max_mode > base_ctx
+            if has_distinct_max {
+                let max_ctx = entry.context_limit_max_mode
+                let max_out_hi: u64 = if max_ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+                out.push(PublishedModelEntry {
+                    id: entry.id.clone(),
+                    base_id: entry.id.clone(),
+                    name: entry.display_name.clone(),
+                    context_length: max_ctx,
+                    max_output_tokens: max_out_hi,
+                    supports_reasoning: entry.supports_thinking,
+                    efforts: [],
+                    default_effort: .None,
+                })
+                if entry.supports_non_max_mode {
+                    let max_out_lo: u64 = if base_ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+                    out.push(PublishedModelEntry {
+                        id: "${entry.id}-${context_tier_suffix(base_ctx)}",
+                        base_id: entry.id.clone(),
+                        name: "${entry.display_name} ${context_tier_label(base_ctx)}",
+                        context_length: base_ctx,
+                        max_output_tokens: max_out_lo,
+                        supports_reasoning: entry.supports_thinking,
+                        efforts: [],
+                        default_effort: .None,
+                    })
+                }
+            } else {
+                let ctx = if entry.supports_max_mode && !entry.supports_non_max_mode && entry.context_limit_max_mode > 0u64 {
+                    entry.context_limit_max_mode
+                } else {
+                    base_ctx
+                }
+                let max_out: u64 = if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+                out.push(PublishedModelEntry {
+                    id: entry.id.clone(),
+                    base_id: entry.id.clone(),
+                    name: entry.display_name.clone(),
+                    context_length: ctx,
+                    max_output_tokens: max_out,
+                    supports_reasoning: entry.supports_thinking,
+                    efforts: [],
+                    default_effort: .None,
+                })
+            }
             continue
         }
 
@@ -767,29 +965,23 @@ pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedMo
         for ti in 0..tier_tokens_list.len() {
             let tier_tok = tier_tokens_list[ti]
             let is_primary = ti == 0u64
-            let tier_variants: Vec<ModelVariantInfo> = []
-            if tier_tok == 0u64 {
-                tier_variants = entry.variants.clone()
-            } else {
-                for vi in 0..entry.variants.len() {
-                    let v = entry.variants[vi].clone()
-                    let vc = variant_context_tokens(v)
-                    if vc == tier_tok || (is_primary && vc == 0u64) {
-                        tier_variants.push(v)
-                    }
-                }
-            }
-            if tier_variants.is_empty() { continue }
-
-            let slow_vars: Vec<ModelVariantInfo> = []
-            let fast_vars: Vec<ModelVariantInfo> = []
-            for vi in 0..tier_variants.len() {
-                if variant_is_fast(tier_variants[vi]) {
-                    fast_vars.push(tier_variants[vi].clone())
+            let slow_idxs: Vec<u64> = []
+            let fast_idxs: Vec<u64> = []
+            for vi in 0..entry.variants.len() {
+                let include = if tier_tok == 0u64 {
+                    true
                 } else {
-                    slow_vars.push(tier_variants[vi].clone())
+                    let vc = variant_context_tokens(entry.variants[vi])
+                    vc == tier_tok || (is_primary && vc == 0u64)
+                }
+                if !include { continue }
+                if variant_is_fast(entry.variants[vi]) {
+                    fast_idxs.push(vi)
+                } else {
+                    slow_idxs.push(vi)
                 }
             }
+            if slow_idxs.is_empty() && fast_idxs.is_empty() { continue }
 
             let tier_ctx: u64 = if tier_tok == 0u64 { entry.context_limit } else { tier_tok }
             let tier_is_max: bool = !entry.supports_non_max_mode
@@ -799,17 +991,17 @@ pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedMo
             let max_out: u64 = if tier_ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
 
             // Emit non-fast group first (if present), then `-fast` group (if present).
-            if !slow_vars.is_empty() {
-                let efforts = slice_effort_values(slow_vars)
-                let def_v = find_tier_default(entry, slow_vars, tier_is_max)
-                let def_eff: Option<str> = match def_v {
-                    .Some(dv) => match variant_effort_value(dv) {
+            if !slow_idxs.is_empty() {
+                let efforts = slice_effort_values_at(entry.variants, slow_idxs)
+                let def_idx = find_tier_default_idx(entry, slow_idxs, tier_is_max)
+                let def_eff: Option<str> = match def_idx {
+                    .Some(di) => match variant_effort_value(entry.variants[di]) {
                         .Some(e) => .Some(normalize_effort_name(e)),
                         .None => .None,
                     },
                     .None => .None,
                 }
-                let reasoning = entry.supports_thinking || variants_support_reasoning(slow_vars)
+                let reasoning = entry.supports_thinking || variants_support_reasoning_at(entry.variants, slow_idxs)
                 out.push(PublishedModelEntry {
                     id: "${entry.id}${tier_suffix}",
                     base_id: entry.id.clone(),
@@ -821,17 +1013,17 @@ pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedMo
                     default_effort: def_eff,
                 })
             }
-            if !fast_vars.is_empty() {
-                let efforts = slice_effort_values(fast_vars)
-                let def_v = find_tier_default(entry, fast_vars, tier_is_max)
-                let def_eff: Option<str> = match def_v {
-                    .Some(dv) => match variant_effort_value(dv) {
+            if !fast_idxs.is_empty() {
+                let efforts = slice_effort_values_at(entry.variants, fast_idxs)
+                let def_idx = find_tier_default_idx(entry, fast_idxs, tier_is_max)
+                let def_eff: Option<str> = match def_idx {
+                    .Some(di) => match variant_effort_value(entry.variants[di]) {
                         .Some(e) => .Some(normalize_effort_name(e)),
                         .None => .None,
                     },
                     .None => .None,
                 }
-                let reasoning = entry.supports_thinking || variants_support_reasoning(fast_vars)
+                let reasoning = entry.supports_thinking || variants_support_reasoning_at(entry.variants, fast_idxs)
                 out.push(PublishedModelEntry {
                     id: "${entry.id}${tier_suffix}-fast",
                     base_id: entry.id.clone(),
@@ -881,7 +1073,16 @@ priv fn push_standard_model_json(mut out: std.bytes.Bytes, m: PublishedModelEntr
             if ei > 0u64 { out.push_byte(',') }
             std.json.push_str(mut out, m.efforts[ei])
         }
-        out.push_str(r#"]}"#)
+        out.push_byte(']')
+        if m.default_effort is .Some(de) {
+            out.push_str(r#","default_effort":"#)
+            std.json.push_str(mut out, de)
+        }
+        out.push_byte('}')
+    } else if m.default_effort is .Some(de) {
+        out.push_str(r#","reasoning":{"default_effort":"#)
+        std.json.push_str(mut out, de)
+        out.push_byte('}')
     }
     out.push_str(r#","pricing":{"prompt":"0","completion":"0","input_cache_read":"0","input_cache_write":"0"}}"#)
 }
@@ -901,7 +1102,7 @@ pub fn format_openai_models_json_with_extra(
     out.push_str(r#"{"object":"list","data":["#)
     for i in 0..published.len() {
         if i > 0u64 { out.push_byte(',') }
-        push_standard_model_json(mut out, published[i].clone(), created_s)
+        push_standard_model_json(mut out, published[i], created_s)
     }
     out.push_str(r#"]}"#)
     try { out.to_str()? } catch { _ => r#"{"object":"list","data":[]}"# }
@@ -925,7 +1126,7 @@ pub fn format_litellm_model_info_json_with_extra(
     out.push_str(r#"{"data":["#)
     for i in 0..published.len() {
         if i > 0u64 { out.push_byte(',') }
-        let m = published[i].clone()
+        let m = published[i]
         out.push_str(r#"{"model_name":"#)
         std.json.push_str(mut out, m.id)
         out.push_str(r#","litellm_params":{"model":"#)
@@ -1207,11 +1408,49 @@ test "parse available models auto-detects 300k/500k/1m/fast tiers and resolves s
     assert list_json.contains(r#""id":"gemini-4-neon-300k""#)
     assert list_json.contains(r#""context_length":300000"#)
     assert list_json.contains(r#""context_length":1000000"#)
-    assert list_json.contains(r#""reasoning":{"supported_efforts":["low","high"]}"#)
+    assert list_json.contains(r#""reasoning":{"supported_efforts":["low","high"],"default_effort":"high"}"#)
     assert list_json.contains(r#""id":"grok-4.7-256k""#)
 
-    let litellm_json = format_litellm_model_info_json(models)
+    let litellm_json = format_litellm_model_info_json(models.clone())
     assert litellm_json.contains(r#""model_name":"gemini-4-neon-300k""#)
     assert litellm_json.contains(r#""reasoning_effort_levels":["low","high"]"#)
     assert litellm_json.contains(r#""default_reasoning_effort":"high""#)
+
+    // Prefix stripping (`bloodgate-cursor/`), `:context` suffixes, fractional tiers, catalog miss xhigh mapping.
+    let prefixed = resolve_model_selection(models.clone(), "bloodgate-cursor/gemini-4-neon:300k", .None)
+    assert prefixed.wire_model_id == "gemini-4-neon"
+    assert !prefixed.max_mode
+    assert prefixed.parameters[0].value == "300k"
+
+    let miss_xhigh = resolve_model_selection(models, "unknown-model", .Some("xhigh"))
+    assert miss_xhigh.wire_model_id == "unknown-model"
+    assert miss_xhigh.parameters.len() == 1u64
+    assert miss_xhigh.parameters[0].value == "extra-high"
+
+    assert parse_context_tier("1.5m") == 1_500_000u64
+    assert parse_context_tier("2.5m") == 2_500_000u64
+    assert clean_display_name("Model A < 2.0 &amp; &lt;fast&gt; &#39;ok&#39;") == "Model A < 2.0 & <fast> 'ok'"
+    assert clean_display_name("Gemini <span style=\"x\">Neon</span>") == "Gemini Neon"
+
+    // Variant-less model with supports_max_mode + context_limit_max_mode publishes both tiers and resolves max_mode.
+    let vless: Vec<ModelCatalogEntry> = [
+        ModelCatalogEntry {
+            id: "vless-pro",
+            display_name: "Vless Pro",
+            supports_thinking: true,
+            supports_agent: true,
+            supports_max_mode: true,
+            supports_non_max_mode: true,
+            context_limit: 200_000u64,
+            context_limit_max_mode: 1_000_000u64,
+            variants: [],
+        },
+    ]
+    let vpub = build_published_models(vless.clone())
+    assert vpub.len() == 2u64
+    assert vpub[0].id == "vless-pro" && vpub[0].context_length == 1_000_000u64
+    assert vpub[1].id == "vless-pro-200k" && vpub[1].context_length == 200_000u64
+    assert resolve_model_selection(vless.clone(), "vless-pro", .None).max_mode
+    assert !resolve_model_selection(vless.clone(), "vless-pro-200k", .None).max_mode
+    assert resolve_model_selection(vless, "vless-pro:1m", .None).max_mode
 }

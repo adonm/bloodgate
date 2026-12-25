@@ -5,10 +5,63 @@ pub enum TransportError {
     BadUrl { detail: str },
     Tls { detail: str },
     Connect { detail: str },
-    Rpc { code: str, status: u16, detail: str },
+    Rpc {
+        code: str,
+        status: u16,
+        detail: str,
+        cursor_error: Option<u64> = .None,
+        retry_after_ms: Option<u64> = .None,
+    },
     H2 { detail: str },
     Framing { detail: str },
     Closed,
+}
+
+/// Parse `retry-after-ms` (ms) or `retry-after` (delta seconds, integer or decimal) into milliseconds.
+pub fn parse_retry_after_ms(retry_after_ms_hdr: Option<str>, retry_after_hdr: Option<str>) -> Option<u64> {
+    if retry_after_ms_hdr is .Some(raw_ms) {
+        let trimmed = raw_ms.trim()
+        if !trimmed.is_empty() {
+            let ms_opt: Option<u64> = try { Option.Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+            if ms_opt is .Some(ms) {
+                return .Some(ms)
+            }
+        }
+    }
+    if retry_after_hdr is .Some(raw_s) {
+        let trimmed = raw_s.trim()
+        if !trimmed.is_empty() {
+            let secs_opt: Option<u64> = try { Option.Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+            if secs_opt is .Some(secs) {
+                let cap_secs = std.u64.MAX / 1_000u64
+                let safe_secs = std.num.min<u64>(secs, cap_secs)
+                return .Some(safe_secs * 1_000u64)
+            }
+            let f_opt: Option<f64> = try { Option.Some(std.num.parse_f64(trimmed)?) } catch { std.Malformed => .None }
+            if f_opt is .Some(secs_f) {
+                if std.f64.is_finite(secs_f) && secs_f >= 0.0 {
+                    let capped = std.f64.min(secs_f, 86_400.0)
+                    return .Some(std.f64.round(capped * 1_000.0).to_u64())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Classify a `TransportError` into an `HttpErrorResponse`, forwarding `cursor_error` and
+/// `retry_after_ms` on Connect `.Rpc` failures.
+pub fn classify_transport_rpc_error(err: TransportError) -> HttpErrorResponse {
+    match err {
+        .Rpc { code, detail, cursor_error, retry_after_ms, .. } => {
+            let out = classify_connect_error(code, detail, cursor_error)
+            if retry_after_ms is .Some(ms) {
+                out.retry_after_ms = .Some(ms)
+            }
+            out
+        },
+        other => classify_transport_error(other),
+    }
 }
 
 /// Validate a Cursor agent Run origin: must be `https://*.cursor.sh` (or explicit local override).
@@ -51,16 +104,13 @@ pub fn unary_connect_json(
     let base = if api_base.ends_with("/") { api_base[0u64..(api_base.len() - 1u64)].clone() } else { api_base.clone() }
     let proc_path = if procedure.starts_with("/") { procedure.clone() } else { "/${procedure}" }
     let url = "${base}${proc_path}"
+    let headers = try { build_unary_headers(token, ids)? } catch {
+        e => fail .Connect { detail: "invalid unary headers: ${std.text.show(e)}" },
+    }
     let req = try {
-        http.ClientRequest.post(url)
-            .with_header("content-type", "application/json")?
-            .with_header("authorization", "Bearer $token")?
-            .with_header("connect-protocol-version", CONNECT_PROTOCOL_VERSION)?
-            .with_header("x-cursor-client-type", "cli")?
-            .with_header("x-cursor-client-version", CURSOR_CLIENT_VERSION)?
-            .with_header("x-cursor-checksum", create_cursor_checksum_header(wall_epoch_ms(), ids))?
-            .with_header("x-ghost-mode", "true")?
-            .with_header("x-request-id", new_uuid_v4())?
+        let r = http.ClientRequest.post(url)
+        r.headers = move headers
+        r.with_header("content-type", "application/json")?
             .with_text_body(body_json)
             .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
     } catch {
@@ -69,14 +119,21 @@ pub fn unary_connect_json(
     let resp = try { http.Client.execute(req)? } catch {
         e => fail .Connect { detail: "unary RPC network error: ${std.text.show(e)}" },
     }
+    let retry_after_ms = parse_retry_after_ms(resp.header("retry-after-ms"), resp.header("retry-after"))
     let text = try { std.text.from_utf8(resp.body)? } catch {
         _ => fail .Connect { detail: "unary response is not valid UTF-8" },
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         let cur = std.json.Cursor.new(text)
-        let code = try { cur.opt_str("code")? ?? "unknown" } catch { _ => "unknown" }
-        let msg = try { cur.opt_str("message")? ?? text.clone() } catch { _ => text.clone() }
-        fail .Rpc { code, status: resp.status, detail: msg }
+        let parsed = parse_connect_error_json(cur)
+        let msg = if parsed.message.is_empty() { text.clone() } else { parsed.message }
+        fail .Rpc {
+            code: parsed.code,
+            status: resp.status,
+            detail: msg,
+            cursor_error: parsed.cursor_error,
+            retry_after_ms,
+        }
     }
     text
 }
@@ -213,6 +270,8 @@ pub fn H2ConnPool.release_all(move pool: H2ConnPool)
     }
 }
 
+pub const MAX_NON200_ERROR_BODY_BYTES: u64 = 65_536u64
+
 /// Full-duplex bidirectional HTTP/2 Connect-RPC stream over `http.H2Socket` (`H2Config.streaming()`).
 /// Note: Blood `pkg/tls` is pre-alpha and unaudited; ALPN `h2` over TLS 1.3 is used for HTTPS
 /// and h2c prior-knowledge is supported for local loopback mock servers in tests.
@@ -222,9 +281,15 @@ pub struct BidiRunClient {
     priv origin: str = "",
     priv frames: FrameBuffer,
     priv pending_events: Vec<BidiEvent> = [],
+    priv pending_head: u64 = 0u64,
     priv unreleased_bytes: u64 = 0u64,
+    priv has_pending_write: bool = false,
+    priv saw_end_stream_frame: bool = false,
+    priv raw_error_body: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub compress: bool = true,
     pub response_status: u16 = 0u16,
+    pub retry_after_ms: Option<u64> = .None,
+    pub trailer_error: Option<EndStreamError> = .None,
     pub remote_closed: bool = false,
     pub saw_goaway: bool = false,
     pub reused_conn: bool = false,
@@ -239,15 +304,95 @@ pub enum BidiEvent {
     Reset { code: u32 },
 }
 
-priv fn parse_h2_status(headers: Vec<http.H2Field>) -> u16 {
+priv fn parse_h2_header_str(headers: Vec<http.H2Field>, target_lower: str) -> Option<str> {
     for i in 0..headers.len() {
         let name = try { std.text.from_utf8_slice(headers[i].name.view_of())? } catch { _ => continue }
-        if name == ":status" {
+        if std.text.ascii_lower_str(name) == target_lower {
             let val = try { std.text.from_utf8_slice(headers[i].value.view_of())? } catch { _ => continue }
-            return try { std.num.parse_u64(val)?.to_u16() } catch { _ => 0u16 }
+            return .Some(val)
         }
     }
+    .None
+}
+
+priv fn parse_h2_status(headers: Vec<http.H2Field>) -> u16 {
+    if parse_h2_header_str(headers, ":status") is .Some(val) {
+        return try { std.num.parse_u64(val)?.to_u16() } catch { _ => 0u16 }
+    }
     0u16
+}
+
+priv fn parse_h2_retry_after_ms(headers: Vec<http.H2Field>) -> Option<u64> {
+    parse_retry_after_ms(
+        parse_h2_header_str(headers, "retry-after-ms"),
+        parse_h2_header_str(headers, "retry-after"),
+    )
+}
+
+priv fn grpc_status_to_connect_code(code: u64) -> str {
+    match code {
+        1u64 => "canceled",
+        2u64 => "unknown",
+        3u64 => "invalid_argument",
+        4u64 => "deadline_exceeded",
+        5u64 => "not_found",
+        6u64 => "already_exists",
+        7u64 => "permission_denied",
+        8u64 => "resource_exhausted",
+        9u64 => "failed_precondition",
+        10u64 => "aborted",
+        11u64 => "out_of_range",
+        12u64 => "unimplemented",
+        13u64 => "internal",
+        14u64 => "unavailable",
+        15u64 => "data_loss",
+        16u64 => "unauthenticated",
+        _ => "unknown",
+    }
+}
+
+priv fn percent_decode_grpc_message(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi = std.enc.hex_nibble(raw.byte(i + 1u64))
+            let lo = std.enc.hex_nibble(raw.byte(i + 2u64))
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push_byte((h << 4) | l)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_grpc_error_trailers(fields: Vec<http.H2Field>) -> Option<EndStreamError> {
+    let .Some(status_raw) = parse_h2_header_str(fields, "grpc-status") else { return .None }
+    let code_num_opt: Option<u64> = try { Option.Some(std.num.parse_u64(status_raw.trim())?) } catch { _ => .None }
+    let .Some(code_num) = code_num_opt else { return .None }
+    if code_num == 0u64 { return .None }
+    let code = grpc_status_to_connect_code(code_num)
+    let raw_msg = parse_h2_header_str(fields, "grpc-message") ?? ""
+    let message = percent_decode_grpc_message(raw_msg)
+    .Some(EndStreamError { code, message })
+}
+
+priv fn make_synthetic_end_stream_frame(err: EndStreamError) -> ConnectFrame {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"error":{"code":"#)
+    std.json.push_str(mut out, err.code)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, err.message)
+    out.push_str(r#"}}"#)
+    ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.Bytes.into_vec(move out) }
 }
 
 priv fn open_stream_on_socket(
@@ -313,10 +458,10 @@ pub fn BidiRunClient.open_with_cache(
     let scheme: str = if is_http { "http" } else { "https" }
     let default_port: u16 = if is_http { 80u16 } else { 443u16 }
     let authority: str = if url.port == default_port { url.host } else { "${url.host}:${url.port}" }
-    let deadline = http.read_deadline(std.sys.Clock.now(), connect_timeout_ms)
 
     match move pooled_socket {
         .Some(reused_sock) => {
+            let pooled_deadline = http.read_deadline(std.sys.Clock.now(), connect_timeout_ms)
             let reused_res: Option<BidiRunClient> = try {
                 .Some(open_stream_on_socket(
                     move reused_sock,
@@ -326,7 +471,7 @@ pub fn BidiRunClient.open_with_cache(
                     token,
                     ids,
                     compress,
-                    deadline,
+                    pooled_deadline,
                     true,
                 )?)
             } catch { _ => .None }
@@ -359,10 +504,12 @@ pub fn BidiRunClient.open_with_cache(
         initial_stream_window: http.H2_STREAM_WINDOW,
         connection_window: http.H2_CONNECTION_WINDOW,
     }
-    let socket = try { http.H2Socket.connect(url, policy, roots, cfg, deadline)? } catch {
+    // Give the fresh dial its own full connect timeout budget instead of sharing any elapsed pooled deadline.
+    let fresh_deadline = http.read_deadline(std.sys.Clock.now(), connect_timeout_ms)
+    let socket = try { http.H2Socket.connect(url, policy, roots, cfg, fresh_deadline)? } catch {
         e => fail .Connect { detail: "H2 connect to $origin failed: ${std.text.show(e)}" },
     }
-    open_stream_on_socket(move socket, origin, scheme, authority, token, ids, compress, deadline, false)?
+    open_stream_on_socket(move socket, origin, scheme, authority, token, ids, compress, fresh_deadline, false)?
 }
 
 /// Open a full-duplex HTTP/2 Connect-RPC stream to `<origin>/agent.v1.AgentService/Run`.
@@ -379,53 +526,139 @@ pub fn BidiRunClient.open(
     BidiRunClient.open_with_cache(origin, token, ids, compress, allow_insecure_local, connect_timeout_ms, .None, .None)?
 }
 
-priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) -> Option<BidiEvent>
+priv fn is_non200_status(c: BidiRunClient) -> bool {
+    c.response_status != 0u16 && c.response_status != 200u16
+}
+
+priv fn append_raw_error_body(mut c: BidiRunClient, chunk: [u8]) {
+    if chunk.len == 0u64 { return }
+    let cur_len = c.raw_error_body.len()
+    if cur_len >= MAX_NON200_ERROR_BODY_BYTES { return }
+    let take = std.num.min<u64>(chunk.len, MAX_NON200_ERROR_BODY_BYTES - cur_len)
+    c.raw_error_body.push_bytes(chunk[0u64..take])
+}
+
+priv fn drain_frames_into_pending(mut c: BidiRunClient) fails { TransportError } {
+    if is_non200_status(c) { return }
+    loop {
+        let maybe = try { c.frames.next_frame()? } catch {
+            e => fail .Framing { detail: std.text.show(e) },
+        }
+        match maybe {
+            .Some(frame) => {
+                if frame.is_end_stream() { c.saw_end_stream_frame = true }
+                c.pending_events.push(.Frame(move frame))
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn pop_pending_event(mut c: BidiRunClient) -> Option<BidiEvent> {
+    if c.pending_head >= c.pending_events.len() {
+        if !c.pending_events.is_empty() {
+            c.pending_events.clear()
+            c.pending_head = 0u64
+        }
+        return .None
+    }
+    let ev = try { std.Vec.replace(mut c.pending_events, c.pending_head, .Timeout)? } catch {
+        std.NotFound => return .None,
+    }
+    c.pending_head += 1u64
+    if c.pending_head >= c.pending_events.len() {
+        c.pending_events.clear()
+        c.pending_head = 0u64
+    }
+    .Some(ev)
+}
+
+priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent)
     fails { TransportError } {
     match ev {
         .Headers { stream, headers, end_stream } => {
-            if stream != c.stream_id { return .None }
+            if stream != c.stream_id { return }
             c.response_status = parse_h2_status(headers)
-            if end_stream { c.remote_closed = true }
-            .Some(.Headers { status: c.response_status })
+            if parse_h2_retry_after_ms(headers) is .Some(ms) {
+                c.retry_after_ms = .Some(ms)
+            }
+            let trailer_err: Option<EndStreamError> = if end_stream {
+                let te = parse_grpc_error_trailers(headers)
+                c.trailer_error = te.clone()
+                c.remote_closed = true
+                te
+            } else { .None }
+            c.pending_events.push(.Headers { status: c.response_status })
+            if end_stream {
+                if !is_non200_status(c) && !c.saw_end_stream_frame {
+                    if trailer_err is .Some(terr) {
+                        c.saw_end_stream_frame = true
+                        c.pending_events.push(.Frame(make_synthetic_end_stream_frame(terr)))
+                    }
+                }
+                c.pending_events.push(.EndOfStream)
+            }
         },
         .Data { stream, bytes, end_stream } => {
-            if stream != c.stream_id { return .None }
+            if stream != c.stream_id { return }
             let n = bytes.len()
             if n > 0u64 {
-                c.frames.push(bytes.view_of())
+                if is_non200_status(c) {
+                    append_raw_error_body(mut c, bytes.view_of())
+                } else {
+                    c.frames.push(bytes.view_of())
+                }
                 if !end_stream {
                     c.unreleased_bytes += n
                     if c.unreleased_bytes >= 32_768u64 {
                         let rel = c.unreleased_bytes
                         c.unreleased_bytes = 0u64
                         let _ = try { c.socket.release_stream_capacity(stream, rel)? } catch { _ => () }
+                        c.has_pending_write = true
                     }
                 }
             }
-            if end_stream { c.remote_closed = true }
-            let maybe = try { c.frames.next_frame()? } catch {
-                e => fail .Framing { detail: std.text.show(e) },
+            if !is_non200_status(c) {
+                drain_frames_into_pending(mut c)?
             }
-            if maybe is .Some(frame) { return .Some(.Frame(frame)) }
-            if end_stream { return .Some(.EndOfStream) }
-            .None
+            if end_stream {
+                c.remote_closed = true
+                c.pending_events.push(.EndOfStream)
+            }
         },
-        .Trailers { stream, .. } => {
-            if stream != c.stream_id { return .None }
+        .Trailers { stream, trailers } => {
+            if stream != c.stream_id { return }
+            if !is_non200_status(c) {
+                drain_frames_into_pending(mut c)?
+            }
+            if parse_h2_retry_after_ms(trailers) is .Some(ms) {
+                c.retry_after_ms = .Some(ms)
+            }
+            if parse_grpc_error_trailers(trailers) is .Some(terr) {
+                c.trailer_error = .Some(terr.clone())
+                if !c.saw_end_stream_frame {
+                    c.saw_end_stream_frame = true
+                    c.pending_events.push(.Frame(make_synthetic_end_stream_frame(terr)))
+                }
+            }
             c.remote_closed = true
-            .Some(.EndOfStream)
+            c.pending_events.push(.EndOfStream)
         },
         .Reset { stream, code } => {
-            if stream != c.stream_id { return .None }
+            if stream != c.stream_id { return }
+            if !is_non200_status(c) {
+                let _ = try { drain_frames_into_pending(mut c)? } catch { _ => () }
+            }
             c.remote_closed = true
-            .Some(.Reset { code })
+            c.pending_events.push(.Reset { code })
         },
         .GoAway { .. } => {
             c.saw_goaway = true
-            if c.remote_closed { return .Some(.EndOfStream) }
-            .None
+            if c.remote_closed {
+                c.pending_events.push(.EndOfStream)
+            }
         },
-        .Informational { .. } => .None,
+        .Informational { .. } => (),
     }
 }
 
@@ -436,14 +669,18 @@ pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_m
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { TransportError } {
     if c.remote_closed { fail .Closed }
-    let framed = encode_run_frame(payload, c.compress)
+    let framed = try { try_encode_run_frame(payload, c.compress)? } catch {
+        e => fail .Framing { detail: std.text.show(e) },
+    }
     let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     try { c.socket.send_data(c.stream_id, framed.view_of(), false)? } catch {
         e => fail .H2 { detail: "send_data failed: ${std.text.show(e)}" },
     }
+    c.has_pending_write = true
     try { c.socket.flush(deadline)? } catch {
         e => fail .Connect { detail: "flush failed: ${std.text.show(e)}" },
     }
+    c.has_pending_write = c.socket.queued_out(c.stream_id) > 0u64
     // While bytes remain flow-control queued, read peer SETTINGS/WINDOW_UPDATE and flush under the
     // full upload deadline (never under poll_event's short 40-250ms read timeout!).
     while c.socket.queued_out(c.stream_id) > 0u64 && !c.remote_closed {
@@ -455,15 +692,20 @@ pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_m
         match step {
             .Timeout => fail .Connect { detail: "upload timed out waiting for HTTP/2 flow-control window" },
             .Eof => {
+                if !is_non200_status(c) {
+                    drain_frames_into_pending(mut c)?
+                }
                 c.remote_closed = true
                 c.pending_events.push(.EndOfStream)
                 break
             },
-            .Progress => continue,
+            .Progress => {
+                c.has_pending_write = true
+                continue
+            },
             .Event(ev) => {
-                if handle_h2_stream_event(mut c, ev)? is .Some(be) {
-                    c.pending_events.push(be)
-                }
+                c.has_pending_write = true
+                handle_h2_stream_event(mut c, ev)?
             },
         }
     }
@@ -473,6 +715,7 @@ pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_m
         try { c.socket.flush(deadline)? } catch {
             e => fail .Connect { detail: "post-window flush failed: ${std.text.show(e)}" },
         }
+        c.has_pending_write = false
     }
 }
 
@@ -481,35 +724,95 @@ pub fn BidiRunClient.finish_send(mut c: BidiRunClient, timeout_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     let _ = try { c.socket.send_data(c.stream_id, b"", true)? } catch { _ => () }
-    let _ = try { c.socket.flush(deadline)? } catch { _ => () }
+    c.has_pending_write = true
+    let flushed = try { c.socket.flush(deadline)?; true } catch { _ => false }
+    if flushed { c.has_pending_write = false }
+}
+
+/// Drain and return the HTTP/2 DATA body on a non-200 response (up to 64 KiB within `timeout_ms`).
+pub fn read_non200_error_body(mut c: BidiRunClient, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    while !c.remote_closed && c.raw_error_body.len() < MAX_NON200_ERROR_BODY_BYTES {
+        if c.has_pending_write || c.socket.queued_out(c.stream_id) > 0u64 {
+            let flushed = try { c.socket.flush(deadline)?; true } catch { _ => false }
+            if flushed { c.has_pending_write = false } else { break }
+        }
+        let step_opt: Option<http.H2Poll> = try { Option.Some(c.socket.poll_stream(deadline)?) } catch { _ => .None }
+        let .Some(step) = step_opt else { break }
+        match step {
+            .Timeout => break,
+            .Eof => {
+                c.remote_closed = true
+                break
+            },
+            .Progress => {
+                c.has_pending_write = true
+                continue
+            },
+            .Event(ev) => {
+                c.has_pending_write = true
+                match ev {
+                    .Data { stream, bytes, end_stream } => {
+                        if stream != c.stream_id { continue }
+                        append_raw_error_body(mut c, bytes.view_of())
+                        if end_stream {
+                            c.remote_closed = true
+                            break
+                        }
+                    },
+                    .Trailers { stream, trailers } => {
+                        if stream != c.stream_id { continue }
+                        if parse_h2_retry_after_ms(trailers) is .Some(ms) {
+                            c.retry_after_ms = .Some(ms)
+                        }
+                        if parse_grpc_error_trailers(trailers) is .Some(terr) {
+                            c.trailer_error = .Some(terr)
+                        }
+                        c.remote_closed = true
+                        break
+                    },
+                    .Reset { stream, .. } => {
+                        if stream != c.stream_id { continue }
+                        c.remote_closed = true
+                        break
+                    },
+                    .GoAway { .. } => {
+                        c.saw_goaway = true
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    std.text.from_utf8_lossy(c.raw_error_body.view_of())
 }
 
 /// Poll for the next Connect frame or lifecycle event within `wait_ms`.
 pub fn BidiRunClient.poll_event(mut c: BidiRunClient, wait_ms: u64) -> BidiEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { TransportError } {
-    // First drain any events buffered while draining a large upload, or already-buffered frames.
-    if !c.pending_events.is_empty() {
-        let first = c.pending_events[0].clone()
-        let rest: Vec<BidiEvent> = []
-        for i in 1u64..c.pending_events.len() {
-            rest.push(c.pending_events[i].clone())
+    // First drain any complete buffered Connect frames if no pending events are queued yet,
+    // ensuring buffered frames are never dropped behind `.EndOfStream`.
+    if pop_pending_event(mut c) is .Some(ev) {
+        return ev
+    }
+    if !is_non200_status(c) {
+        drain_frames_into_pending(mut c)?
+        if pop_pending_event(mut c) is .Some(ev) {
+            return ev
         }
-        c.pending_events = rest
-        return first
     }
-    let buffered = try { c.frames.next_frame()? } catch {
-        e => fail .Framing { detail: std.text.show(e) },
-    }
-    if buffered is .Some(frame) { return .Frame(frame) }
     if c.remote_closed { return .EndOfStream }
 
-    // Always flush any pending control frames (SETTINGS ACK, WINDOW_UPDATE) with a generous write
-    // deadline before entering a short-timeout read poll so a brief poll_event(40..250) can never
-    // abort the H2 socket mid-write.
-    let flush_deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
-    try { c.socket.flush(flush_deadline)? } catch {
-        e => fail .Connect { detail: "pre-poll flush failed: ${std.text.show(e)}" },
+    // Flush pending outbound control/data frames (SETTINGS ACK, WINDOW_UPDATE) with a generous
+    // write deadline only when outbound bytes may be pending, avoiding redundant flushes on idle polls.
+    if c.has_pending_write || c.socket.queued_out(c.stream_id) > 0u64 {
+        let flush_deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+        try { c.socket.flush(flush_deadline)? } catch {
+            e => fail .Connect { detail: "pre-poll flush failed: ${std.text.show(e)}" },
+        }
+        c.has_pending_write = false
     }
 
     let deadline = http.read_deadline(std.sys.Clock.now(), wait_ms)
@@ -522,12 +825,21 @@ pub fn BidiRunClient.poll_event(mut c: BidiRunClient, wait_ms: u64) -> BidiEvent
         match step {
             .Timeout => return .Timeout,
             .Eof => {
+                if !is_non200_status(c) {
+                    drain_frames_into_pending(mut c)?
+                }
                 c.remote_closed = true
-                return .EndOfStream
+                c.pending_events.push(.EndOfStream)
+                return pop_pending_event(mut c) ?? .EndOfStream
             },
-            .Progress => continue,
+            .Progress => {
+                c.has_pending_write = true
+                continue
+            },
             .Event(ev) => {
-                if handle_h2_stream_event(mut c, ev)? is .Some(be) {
+                c.has_pending_write = true
+                handle_h2_stream_event(mut c, ev)?
+                if pop_pending_event(mut c) is .Some(be) {
                     return be
                 }
                 continue
@@ -578,4 +890,31 @@ test "normalize agent origin validation" {
     assert normalize_agent_origin("https://agentn.eu.api5.cursor.sh/foo") == .Some("https://agentn.eu.api5.cursor.sh")
     assert normalize_agent_origin("http://agentn.us.api5.cursor.sh") is .None
     assert normalize_agent_origin("https://evil.example.com") is .None
+}
+
+test "parse retry-after headers and grpc trailers" {
+    assert parse_retry_after_ms(.Some("1500"), .Some("10")) == .Some(1_500u64)
+    assert parse_retry_after_ms(.None, .Some("3")) == .Some(3_000u64)
+    assert parse_retry_after_ms(.None, .Some("1.5")) == .Some(1_500u64)
+    assert parse_retry_after_ms(.None, .Some("invalid")) is .None
+
+    let trailers: Vec<http.H2Field> = [
+        http.H2Field.new("grpc-status", "8"),
+        http.H2Field.new("grpc-message", "rate%20limit%20exceeded"),
+    ]
+    let .Some(err) = parse_grpc_error_trailers(trailers) else { assert false; return }
+    assert err.code == "resource_exhausted"
+    assert err.message == "rate limit exceeded"
+
+    let rpc_err = TransportError.Rpc {
+        code: "resource_exhausted",
+        status: 429u16,
+        detail: "slow down",
+        cursor_error: .Some(9u64),
+        retry_after_ms: .Some(2_500u64),
+    }
+    let http_err = classify_transport_rpc_error(rpc_err)
+    assert http_err.status == 429u16
+    assert http_err.should_retry
+    assert http_err.retry_after_ms == .Some(2_500u64)
 }
