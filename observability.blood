@@ -71,6 +71,278 @@ pub struct HealthRuntimeStats {
     pub mcp_bridges: u64 = 0u64,
 }
 
+/// Validate a caller-supplied `x-request-id` header value (printable ASCII, no CR/LF, <= 128 bytes).
+pub fn sanitize_request_id(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 128u64 { return .None }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 { return .None }
+    }
+    .Some(t.clone())
+}
+
+/// Preserve a valid client `x-request-id` header or mint a fresh `req_<uuid>` correlation ID.
+pub fn resolve_request_id(headers: Vec<(str, str)>) -> str needs { std.sys.Random } {
+    for i in 0u64..headers.len() {
+        if headers[i].0 == "x-request-id" {
+            if sanitize_request_id(headers[i].1) is .Some(valid) {
+                return valid
+            }
+        }
+    }
+    "req_${new_uuid_v4()}"
+}
+
+@derive(Eq, Show)
+pub struct DoctorCheck {
+    pub name: str,
+    pub status: str, // "ok" | "warn" | "error" | "info"
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct DoctorReport {
+    pub version: str,
+    pub daemon_url: str,
+    pub daemon_running: bool,
+    pub ready_backends: u64,
+    pub checks: Vec<DoctorCheck>,
+}
+
+priv fn probe_daemon_health(host: str, port: u16) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let connect_host = if host == "0.0.0.0" || host == "::" || host.is_empty() { "127.0.0.1" } else { host.clone() }
+    let addr = if connect_host.contains(":") && !(connect_host.starts_with("[") && connect_host.ends_with("]")) {
+        "[${connect_host}]:${port}"
+    } else {
+        "${connect_host}:${port}"
+    }
+    let sock = try { std.sys.SocketAddr.parse(addr)? } catch { std.Malformed => return .None }
+    let fd = try { std.sys.Net.connect(sock, .Some(std.os.Timespec { sec: 1i64, nsec: 500_000_000i64 }))? } catch { std.sys.IoError => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET /health HTTP/1.1\r\nHost: ${addr}\r\nConnection: close\r\n\r\n"
+    let sent = try { std.sys.Net.send(fd, req)?; true } catch { std.sys.IoError => false }
+    if !sent { return .None }
+    let buf = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.with_capacity(4_096u64)
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while std.sys.Clock.now() < deadline && buf.len() < 32_768u64 {
+        tmp.clear()
+        let n = try { std.sys.Net.recv_upto(fd, mut tmp, 4_096u64)? } catch { std.sys.IoError => 0u64 }
+        if n == 0u64 { break }
+        buf.push_bytes(tmp.view_of())
+    }
+    let raw = bytes_into_str_or(move buf, "")
+    let sep = try { Option.Some(raw.find("\r\n\r\n")?) } catch { std.NotFound => .None }
+    let .Some(idx) = sep else { return .None }
+    let head = raw[0u64..idx]
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    .Some(raw[(idx + 4u64)..raw.len()].trim().clone())
+}
+
+priv fn probe_cli_version(bin: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.args = ["--version"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError => return "unknown",
+        std.sys.Nonzero => return "unknown",
+    }
+    let out = res.stdout.trim()
+    let text = if out.is_empty() { res.stderr.trim() } else { out }
+    let lines = text.lines()
+    if lines.is_empty() { return "unknown" }
+    let first = lines[0].trim()
+    if first.len() > 80u64 { first[0u64..80u64].clone() } else { first.clone() }
+}
+
+pub fn run_doctor_checks(cfg: ProxyConfig) -> DoctorReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let checks: Vec<DoctorCheck> = []
+    let ready: u64 = 0u64
+    let display_host = if cfg.host.contains(":") && !(cfg.host.starts_with("[") && cfg.host.ends_with("]")) {
+        "[${cfg.host}]"
+    } else {
+        cfg.host.clone()
+    }
+    let daemon_url = "http://${display_host}:${cfg.port}"
+
+    // 1. Daemon reachability (/health)
+    let daemon_running: bool = match probe_daemon_health(cfg.host, cfg.port) {
+        .Some(body) => {
+            let cur = std.json.Cursor.new(body)
+            let ver = json_str(cur, "version", "unknown")
+            checks.push(DoctorCheck {
+                name: "daemon",
+                status: "ok",
+                detail: "reachable at ${daemon_url}/health (v${ver})",
+            })
+            true
+        },
+        .None => {
+            checks.push(DoctorCheck {
+                name: "daemon",
+                status: "info",
+                detail: "not running on ${daemon_url} (start with 'bloodgate')",
+            })
+            false
+        },
+    }
+
+    // 2. Cursor native auth store & expiry
+    let store_path = match cfg.auth_file_override {
+        .Some(p) => p.clone(),
+        .None => bloodgate_auth_file_path(),
+    }
+    if !cfg.cursor_enabled {
+        checks.push(DoctorCheck { name: "backend.cursor", status: "info", detail: "disabled (--no-cursor)" })
+    } else {
+        let loaded_opt: Option<LoadedCredential> = try {
+            Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?)
+        } catch { _ => .None }
+        match loaded_opt {
+            .Some(loaded) => {
+                let acct = loaded.account ?? "default"
+                let now_ms = wall_epoch_ms()
+                let status_detail: (str, str) = match loaded.cred {
+                    .OAuth { access, expires_ms, .. } => {
+                        let exp = if expires_ms > 0u64 { expires_ms } else { decode_jwt_expiry_ms(access) ?? 0u64 }
+                        if exp > 0u64 && now_ms >= exp {
+                            ("warn", "account '${acct}' (${loaded.source}) access token expired; will refresh on next call")
+                        } else if exp > 0u64 && (exp - now_ms) < 3_600_000u64 {
+                            let mins = (exp - now_ms) / 60_000u64
+                            ("ok", "account '${acct}' (${loaded.source}) valid (~${mins}m remaining, auto-refresh enabled)")
+                        } else {
+                            ("ok", "account '${acct}' (${loaded.source}) ready")
+                        }
+                    },
+                    .ApiKey { .. } => ("ok", "account '${acct}' (${loaded.source}) API key configured"),
+                    .AccessToken { .. } => ("ok", "account '${acct}' (${loaded.source}) access token configured"),
+                }
+                ready += 1u64
+                checks.push(DoctorCheck { name: "backend.cursor", status: status_detail.0, detail: status_detail.1 })
+            },
+            .None => {
+                checks.push(DoctorCheck {
+                    name: "backend.cursor",
+                    status: "warn",
+                    detail: "no credentials in ${store_path} (run 'bloodgate login')",
+                })
+            },
+        }
+    }
+
+    // 3. ACP backends (antigravity, cursor-acp, grok)
+    let acp_backends: Vec<BackendKind> = [.Antigravity, .CursorAcp, .Grok]
+    for bi in 0u64..acp_backends.len() {
+        let b = acp_backends[bi]
+        let cname = "backend.${b.slug()}"
+        if !backend_is_enabled(b, cfg) {
+            checks.push(DoctorCheck { name: cname, status: "info", detail: "disabled" })
+            continue
+        }
+        match resolve_acp_bin(b, cfg) {
+            .Some(bin) => {
+                let ver = probe_cli_version(bin)
+                ready += 1u64
+                checks.push(DoctorCheck { name: cname, status: "ok", detail: "${bin} (${ver})" })
+            },
+            .None => {
+                checks.push(DoctorCheck { name: cname, status: "warn", detail: "CLI binary not found on PATH" })
+            },
+        }
+    }
+
+    // 4. Antigravity isolated --gemini-dir OAuth token & settings check
+    if cfg.antigravity_enabled && cfg.agy_profile_override.is_none() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.is_empty() {
+            let src_tok = "${home}/.gemini/antigravity-cli/antigravity-oauth-token"
+            let rel_dir = match std.sys.Env.var("BLOODGATE_AGY_GEMINI_DIR") {
+                .Some(v) => if v.trim().is_empty() { ".cache/bloodgate/agy-gemini" } else { v.trim().clone() },
+                .None => ".cache/bloodgate/agy-gemini",
+            }
+            let full_gemini = if rel_dir.starts_with("/") { rel_dir } else { std.path.join(home, rel_dir) }
+            let iso_tok = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "antigravity-oauth-token")
+            let iso_settings = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "settings.json")
+            if fs_exists_quiet(iso_tok) && fs_exists_quiet(iso_settings) {
+                checks.push(DoctorCheck { name: "agy.isolated_dir", status: "ok", detail: "${full_gemini} (settings + oauth token linked)" })
+            } else if fs_exists_quiet(src_tok) {
+                checks.push(DoctorCheck { name: "agy.isolated_dir", status: "info", detail: "source oauth token present; isolated dir ${full_gemini} initializes lazily on first request" })
+            } else {
+                checks.push(DoctorCheck { name: "agy.isolated_dir", status: "warn", detail: "no oauth token at ${src_tok} (run 'bloodgate login --backend antigravity')" })
+            }
+        }
+    }
+
+    // 5. Session cache directory
+    match resolve_session_cache_dir(cfg.cache_dir_override) {
+        .Some(dir) => {
+            if fs_is_dir_quiet(dir) {
+                checks.push(DoctorCheck { name: "cache.sessions", status: "ok", detail: "${dir} (present)" })
+            } else {
+                checks.push(DoctorCheck { name: "cache.sessions", status: "info", detail: "${dir} (created on first persisted session)" })
+            }
+        },
+        .None => {
+            checks.push(DoctorCheck { name: "cache.sessions", status: "info", detail: "disabled (in-memory only)" })
+        },
+    }
+
+    DoctorReport {
+        version: BLOODGATE_VERSION,
+        daemon_url,
+        daemon_running,
+        ready_backends: ready,
+        checks,
+    }
+}
+
+pub fn format_doctor_text(rep: DoctorReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodgate doctor (v${rep.version})\n")
+    for i in 0u64..rep.checks.len() {
+        let c = rep.checks[i]
+        let badge = match c.status {
+            "ok" => "[OK]  ",
+            "warn" => "[WARN]",
+            "error" => "[ERR] ",
+            _ => "[INFO]",
+        }
+        out.push_str("  ${badge} ${c.name}: ${c.detail}\n")
+    }
+    out.push_str("Ready backends: ${rep.ready_backends}\n")
+    bytes_into_str_or(move out, "")
+}
+
+pub fn format_doctor_json(rep: DoctorReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"version":"#)
+    std.json.push_str(mut out, rep.version)
+    out.push_str(r#","daemon_url":"#)
+    std.json.push_str(mut out, rep.daemon_url)
+    out.push_str(r#","daemon_running":"#)
+    out.push_str(if rep.daemon_running { "true" } else { "false" })
+    out.push_str(r#","ready_backends":"#)
+    out.push_u64(rep.ready_backends)
+    out.push_str(r#","checks":["#)
+    for i in 0u64..rep.checks.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(r#"{"name":"#)
+        std.json.push_str(mut out, rep.checks[i].name)
+        out.push_str(r#","status":"#)
+        std.json.push_str(mut out, rep.checks[i].status)
+        out.push_str(r#","detail":"#)
+        std.json.push_str(mut out, rep.checks[i].detail)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_into_str_or(move out, "{}")
+}
+
 test "version, log level parsing, and health runtime stats json" {
     provide { std.sys.Host } {
         assert BLOODGATE_VERSION == "0.2.4"
@@ -104,5 +376,39 @@ test "version, log level parsing, and health runtime stats json" {
         assert body.contains("\"held_runs\":1")
         assert body.contains("\"acp_idle_children\":2")
         assert body.contains("\"mcp_bridges\":1")
+
+        // Request-ID sanitization & resolution
+        assert sanitize_request_id("  trace-abc_123  ") == .Some("trace-abc_123")
+        assert sanitize_request_id("bad\r\nid") is .None
+        assert sanitize_request_id("has space") is .None
+        assert sanitize_request_id("") is .None
+        let passthrough = resolve_request_id([("x-request-id", "client-req-99")])
+        assert passthrough == "client-req-99"
+        let minted = resolve_request_id([("content-type", "application/json")])
+        assert minted.starts_with("req_")
+
+        // Doctor CLI parsing & report formatting
+        let (_, doc_act) = parse_cli(["doctor", "--json"])
+        assert doc_act == .Doctor { json: true }
+        let doc_cfg = ProxyConfig {
+            host: "127.0.0.1",
+            port: 1u16,
+            auth_file_override: .Some("/tmp/nonexistent-bloodgate-doctor-auth.json"),
+            cache_dir_override: .Some("off"),
+            cursor_enabled: true,
+            antigravity_enabled: false,
+            cursor_acp_enabled: false,
+            grok_enabled: false,
+        }
+        let rep = run_doctor_checks(doc_cfg)
+        assert rep.version == BLOODGATE_VERSION
+        assert !rep.daemon_running
+        assert rep.checks.len() >= 3u64
+        let txt = format_doctor_text(rep)
+        assert txt.contains("bloodgate doctor")
+        assert txt.contains("backend.cursor")
+        let j = format_doctor_json(rep)
+        assert j.contains("\"daemon_running\":false")
+        assert j.contains("\"checks\":[")
     }
 }

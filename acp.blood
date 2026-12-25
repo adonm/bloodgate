@@ -582,12 +582,19 @@ priv fn run_live_acp_attempt(
     let can_retry_warm: bool = allow_warm && used_warm_child
 
     let acp_res: Result<AcpChild, str> = match move checked_out {
-        .Some(c) => .Ok(move c),
-        .None => AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir),
+        .Some(c) => {
+            log_event(.Debug, "acp", "${backend.slug()} checked out warm child (has_session=${c.session_id.is_some()}, closeable=${c.supports_session_close})")
+            .Ok(move c)
+        },
+        .None => {
+            log_event(.Debug, "acp", "${backend.slug()} spawning fresh ACP child (${cli_bin})")
+            AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir)
+        },
     }
     let acp = match move acp_res {
         .Ok(c) => move c,
         .Err(err_msg) => {
+            log_event(.Warn, "acp", "${backend.slug()} spawn/init failed: ${err_msg}")
             let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
             return .Done
         },
@@ -1087,6 +1094,7 @@ priv fn run_live_acp_attempt(
                 let now_p = acp_monotonic_ms()
                 if now_p >= counters.last_activity_ms && (now_p - counters.last_activity_ms) >= prompt_timeout_ms {
                     let msg = acp.with_stderr_context("${backend.display_name()} ACP stream timed out")
+                    log_event(.Warn, "acp", "${backend.slug()} stream timed out after ${prompt_timeout_ms}ms")
                     let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
                     break
                 }
@@ -1095,9 +1103,11 @@ priv fn run_live_acp_attempt(
             .Eof => {
                 let msg = acp.with_stderr_context("${backend.display_name()} ACP process exited during prompt")
                 if can_retry_warm && !counters.emitted_output && classify_acp_error(backend, msg).should_retry {
+                    log_event(.Warn, "acp", "${backend.slug()} warm child exited before output; retrying fresh")
                     should_retry_fresh = true
                     break
                 }
+                log_event(.Warn, "acp", "${backend.slug()} child EOF during prompt: ${msg}")
                 let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
                 break
             },
@@ -1273,7 +1283,7 @@ pub fn execute_acp_responses_turn(
     handles: view ProxyHandles,
     on_event: |ResponsesEvent| -> bool,
 ) -> Result<str, HttpErrorResponse>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let now_ms = wall_epoch_ms()
     let created_s: u64 = now_ms / 1_000u64
     let response_id = "resp_${new_uuid_v4()}"

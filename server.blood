@@ -414,17 +414,23 @@ priv fn send_json_response(
     json_body: str,
     extra_headers: Vec<(str, str)>,
     keep_alive: bool,
+    req_id: str = "",
 ) -> bool needs { std.sys.Net } {
     let body_bytes = std.bytes.of_str(json_body)
-    let out = std.bytes.Bytes.with_capacity(256u64 + body_bytes.len())
+    let out = std.bytes.Bytes.with_capacity(288u64 + body_bytes.len())
     out.push_str("HTTP/1.1 ")
     out.push_u64(status.to_u64())
     out.push_byte(' ')
     out.push_str(reason_phrase(status))
     out.push_str("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
     out.push_u64(body_bytes.len())
-    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nConnection: ")
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\nConnection: ")
     out.push_str(if keep_alive { "keep-alive\r\n" } else { "close\r\n" })
+    if !req_id.is_empty() {
+        out.push_str("X-Request-Id: ")
+        out.push_str(req_id)
+        out.push_str("\r\n")
+    }
     for i in 0..extra_headers.len() {
         out.push_str(extra_headers[i].0)
         out.push_str(": ")
@@ -436,24 +442,26 @@ priv fn send_json_response(
     try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
 }
 
-priv fn send_error_response(fd: std.os.Fd, err: HttpErrorResponse, keep_alive: bool) -> bool needs { std.sys.Net } {
+priv fn send_error_response(fd: std.os.Fd, err: HttpErrorResponse, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
     let headers: Vec<(str, str)> = [
         ("x-should-retry", if err.should_retry { "true" } else { "false" }),
     ]
     if err.retry_after_ms is .Some(ms) {
         headers.push(("retry-after-ms", "${ms}"))
     }
-    send_json_response(fd, err.status, encode_openai_error_json(err), headers, keep_alive)
+    send_json_response(fd, err.status, encode_openai_error_json(err), headers, keep_alive, req_id)
 }
 
-priv fn send_cors_preflight(fd: std.os.Fd, keep_alive: bool) -> bool needs { std.sys.Net } {
+priv fn send_cors_preflight(fd: std.os.Fd, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
     let conn = if keep_alive { "keep-alive" } else { "close" }
-    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id, x-opencode-session, x-session-affinity, x-session-id\r\nContent-Length: 0\r\nConnection: ${conn}\r\n\r\n"
+    let rid_line = if req_id.is_empty() { "" } else { "X-Request-Id: ${req_id}\r\n" }
+    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id, x-opencode-session, x-session-affinity, x-session-id, x-request-id\r\nAccess-Control-Expose-Headers: x-request-id\r\n${rid_line}Content-Length: 0\r\nConnection: ${conn}\r\n\r\n"
     try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
 }
 
-priv fn send_sse_headers(fd: std.os.Fd) -> bool needs { std.sys.Net } {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+priv fn send_sse_headers(fd: std.os.Fd, req_id: str = "") -> bool needs { std.sys.Net } {
+    let rid_line = if req_id.is_empty() { "" } else { "X-Request-Id: ${req_id}\r\n" }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\n${rid_line}Connection: close\r\n\r\n"
     try { std.sys.Net.send(fd, head)?; true } catch { _ => false }
 }
 
@@ -537,7 +545,7 @@ priv fn execute_turn_for_backend(
     handles: view ProxyHandles,
     on_event: |ResponsesEvent| -> bool,
 ) -> Result<str, HttpErrorResponse>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     if backend is .Cursor {
         let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
         if !cfg.cursor_enabled {
@@ -594,7 +602,7 @@ priv fn run_ws_turn_worker(
     handles: view ProxyHandles,
     cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
     tx: view std.sync.Sink<WsTurnMsg>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let turn_res = execute_turn_for_backend(backend, req, handles) { ev =>
         if (cancel_flag.with { a => a.load(.Acquire) }) {
             false
@@ -1069,23 +1077,24 @@ priv fn dispatch_http_request(
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     let ka = req.keep_alive
-    log_event(.Debug, "http", "${std.text.show(req.method)} ${req.path}")
+    let req_id = resolve_request_id(req.headers)
+    log_event(.Debug, "http", "[${req_id}] ${std.text.show(req.method)} ${req.path}")
     if req.method is .Options {
-        return send_cors_preflight(fd, ka) && ka
+        return send_cors_preflight(fd, ka, req_id) && ka
     }
 
     // Security: ONLY serve `/_internal/mcp/` on the public listener when the dedicated loopback MCP
     // listener failed to bind (`allow_public_mcp == true`); otherwise reject with 404.
     if req.path.starts_with("/_internal/mcp/") {
         if !allow_public_mcp {
-            log_event(.Warn, "http", "rejected public request to internal MCP route ${req.path}")
+            log_event(.Warn, "http", "[${req_id}] rejected public request to internal MCP route ${req.path}")
             return send_error_response(fd, HttpErrorResponse {
                 status: 404u16,
                 should_retry: false,
                 error_type: "invalid_request_error",
                 error_code: "not_found",
                 message: "Not found",
-            }, ka) && ka
+            }, ka, req_id) && ka
         }
         if req.method is .Post {
             let bridge_id = req.path[15u64..req.path.len()]
@@ -1139,7 +1148,7 @@ priv fn dispatch_http_request(
             mcp_bridges,
         }
         let body = build_health_json(cfg, BLOODGATE_VERSION, bind_host, bound_port, .Some(runtime_stats))
-        return send_json_response(fd, 200u16, body, [], ka) && ka
+        return send_json_response(fd, 200u16, body, [], ka, req_id) && ka
     }
 
     // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
@@ -1151,7 +1160,7 @@ priv fn dispatch_http_request(
             error_type: "invalid_request_error",
             error_code: "not_found",
             message: "Unknown endpoint '${req.path}'. Use a per-backend base URL such as /cursor/v1, /antigravity/v1, /cursor-acp/v1, or /grok/v1 (run 'bloodgate setup opencode' to configure).",
-        }, ka) && ka
+        }, ka, req_id) && ka
     }
 
     // WebSocket upgrade on `/<backend>/v1/responses`
@@ -1492,7 +1501,7 @@ priv fn dispatch_http_request(
             let sent_head: bool = false
             let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
                 if !sent_head {
-                    if !send_sse_headers(fd) { return false }
+                    if !send_sse_headers(fd, req_id) { return false }
                     sent_head = true
                 }
                 let frame = format_sse_event(ev)
@@ -1501,8 +1510,9 @@ priv fn dispatch_http_request(
             match turn_res {
                 .Ok(_) => (),
                 .Err(err) => {
+                    log_event(.Warn, "http", "[${req_id}] ${backend.slug()} stream failed status=${err.status} code=${err.error_code}")
                     if !sent_head {
-                        let _ = send_error_response(fd, err, false)
+                        let _ = send_error_response(fd, err, false, req_id)
                     }
                 },
             }
@@ -1512,8 +1522,11 @@ priv fn dispatch_http_request(
 
         let turn_res = execute_turn_for_backend(backend, parsed, handles) { _ => true }
         return match turn_res {
-            .Ok(resp_json) => send_json_response(fd, 200u16, resp_json, [], ka) && ka,
-            .Err(err) => send_error_response(fd, err, ka) && ka,
+            .Ok(resp_json) => send_json_response(fd, 200u16, resp_json, [], ka, req_id) && ka,
+            .Err(err) => {
+                log_event(.Warn, "http", "[${req_id}] ${backend.slug()} turn failed status=${err.status} code=${err.error_code}")
+                send_error_response(fd, err, ka, req_id) && ka
+            },
         }
     }
 
@@ -1885,9 +1898,15 @@ pub fn run_proxy_server_on_listener(
                         let expired_acp = std.sync.Shared.with_mutex(acp_idle_shared) { mut pool =>
                             pool.take_expired(mono_now, acp_idle_ttl_ms)
                         }
+                        if !expired_acp.is_empty() {
+                            log_event(.Info, "reaper", "reaping ${expired_acp.len()} expired idle ACP child(ren)")
+                        }
                         abort_acp_children(move expired_acp)
                         let expired_held = std.sync.Shared.with_mutex(held_shared) { mut pool =>
                             pool.take_expired(wall_epoch_ms(), held_ttl_ms)
+                        }
+                        if !expired_held.is_empty() {
+                            log_event(.Info, "reaper", "reaping ${expired_held.len()} expired held run(s)")
                         }
                         abort_held_runs(move expired_held, "held run expired")
                     }
