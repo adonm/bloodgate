@@ -71,6 +71,146 @@ pub struct HealthRuntimeStats {
     pub mcp_bridges: u64 = 0u64,
 }
 
+@derive(Copy, Eq, Show)
+pub struct TtftHistogram {
+    pub le_50: u64 = 0u64,
+    pub le_150: u64 = 0u64,
+    pub le_500: u64 = 0u64,
+    pub le_2000: u64 = 0u64,
+    pub le_10000: u64 = 0u64,
+    pub count: u64 = 0u64,
+    pub sum_ms: u64 = 0u64,
+}
+
+pub fn TtftHistogram.observe(mut h: TtftHistogram, ms: u64) {
+    if ms <= 50u64 { h.le_50 += 1u64 }
+    if ms <= 150u64 { h.le_150 += 1u64 }
+    if ms <= 500u64 { h.le_500 += 1u64 }
+    if ms <= 2_000u64 { h.le_2000 += 1u64 }
+    if ms <= 10_000u64 { h.le_10000 += 1u64 }
+    h.count += 1u64
+    h.sum_ms += ms
+}
+
+pub struct GatewayMetrics {
+    pub requests_total: Map<str, u64>,
+    pub ttft_by_backend: Map<str, TtftHistogram>,
+    pub account_failovers_total: u64 = 0u64,
+}
+
+pub fn GatewayMetrics.new() -> GatewayMetrics {
+    GatewayMetrics {
+        requests_total: Map.new(),
+        ttft_by_backend: Map.new(),
+        account_failovers_total: 0u64,
+    }
+}
+
+pub fn GatewayMetrics.record_request(mut m: GatewayMetrics, backend_slug: str, status: u16) {
+    let status_cls = if status >= 200u16 && status < 300u16 {
+        "2xx"
+    } else if status == 429u16 {
+        "429"
+    } else if status >= 400u16 && status < 500u16 {
+        "4xx"
+    } else {
+        "5xx"
+    }
+    let key = "${backend_slug}|${status_cls}"
+    let cur = m.requests_total.lookup(key) ?? 0u64
+    m.requests_total.insert(key, cur + 1u64)
+}
+
+pub fn GatewayMetrics.record_ttft(mut m: GatewayMetrics, backend_slug: str, ttft_ms: u64) {
+    let h = m.ttft_by_backend.lookup(backend_slug) ?? TtftHistogram {}
+    h.observe(ttft_ms)
+    m.ttft_by_backend.insert(backend_slug.clone(), h)
+}
+
+/// Format live gateway runtime & request metrics in Prometheus text exposition format (v0.0.4).
+pub fn format_prometheus_metrics(
+    stats: HealthRuntimeStats,
+    metrics: GatewayMetrics,
+    cooling_accounts: u64,
+    uptime_secs: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2_048u64)
+    out.push_str("# HELP bloodgate_info Bloodgate build metadata.\n# TYPE bloodgate_info gauge\n")
+    out.push_str("bloodgate_info{version=\"${BLOODGATE_VERSION}\"} 1\n")
+    out.push_str("# HELP bloodgate_uptime_seconds Process uptime in seconds.\n# TYPE bloodgate_uptime_seconds gauge\n")
+    out.push_str("bloodgate_uptime_seconds ")
+    out.push_u64(uptime_secs)
+    out.push_byte('\n')
+
+    out.push_str("# HELP bloodgate_requests_total Total Responses turns served by backend and status class.\n# TYPE bloodgate_requests_total counter\n")
+    let rkeys = metrics.requests_total.keys()
+    rkeys.sort()
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        let v = metrics.requests_total.lookup(k) ?? 0u64
+        if str_find_opt(k, "|") is .Some(sep) {
+            let b = k[0u64..sep]
+            let s = k[(sep + 1u64)..k.len()]
+            out.push_str("bloodgate_requests_total{backend=\"${b}\",status=\"${s}\"} ")
+            out.push_u64(v)
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("# HELP bloodgate_ttft_milliseconds Time to first event per backend in milliseconds.\n# TYPE bloodgate_ttft_milliseconds histogram\n")
+    let tkeys = metrics.ttft_by_backend.keys()
+    tkeys.sort()
+    for i in 0u64..tkeys.len() {
+        let b = tkeys[i]
+        if metrics.ttft_by_backend.lookup(b) is .Some(h) {
+            out.push_str("bloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"50\"} ")
+            out.push_u64(h.le_50)
+            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"150\"} ")
+            out.push_u64(h.le_150)
+            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"500\"} ")
+            out.push_u64(h.le_500)
+            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"2000\"} ")
+            out.push_u64(h.le_2000)
+            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"10000\"} ")
+            out.push_u64(h.le_10000)
+            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"+Inf\"} ")
+            out.push_u64(h.count)
+            out.push_str("\nbloodgate_ttft_milliseconds_sum{backend=\"${b}\"} ")
+            out.push_u64(h.sum_ms)
+            out.push_str("\nbloodgate_ttft_milliseconds_count{backend=\"${b}\"} ")
+            out.push_u64(h.count)
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("# HELP bloodgate_conversations Active in-memory Cursor conversations.\n# TYPE bloodgate_conversations gauge\nbloodgate_conversations ")
+    out.push_u64(stats.conversations)
+    out.push_str("\n# HELP bloodgate_responses Cached Responses records.\n# TYPE bloodgate_responses gauge\nbloodgate_responses ")
+    out.push_u64(stats.responses)
+    out.push_str("\n# HELP bloodgate_responses_bytes Cached Responses JSON and checkpoint bytes.\n# TYPE bloodgate_responses_bytes gauge\nbloodgate_responses_bytes ")
+    out.push_u64(stats.responses_bytes)
+    out.push_str("\n# HELP bloodgate_blob_conversations Conversations holding KV blobs.\n# TYPE bloodgate_blob_conversations gauge\nbloodgate_blob_conversations ")
+    out.push_u64(stats.blob_conversations)
+    out.push_str("\n# HELP bloodgate_blobs_bytes Total KV blob bytes in RAM.\n# TYPE bloodgate_blobs_bytes gauge\nbloodgate_blobs_bytes ")
+    out.push_u64(stats.blobs_bytes)
+    out.push_str("\n# HELP bloodgate_held_runs Currently suspended live tool-call runs.\n# TYPE bloodgate_held_runs gauge\nbloodgate_held_runs ")
+    out.push_u64(stats.held_runs)
+    out.push_str("\n# HELP bloodgate_acp_idle_children Warm idle ACP subprocesses pooled in RAM.\n# TYPE bloodgate_acp_idle_children gauge\nbloodgate_acp_idle_children ")
+    out.push_u64(stats.acp_idle_children)
+    out.push_str("\n# HELP bloodgate_acp_saved_sessions Saved ACP session mappings.\n# TYPE bloodgate_acp_saved_sessions gauge\nbloodgate_acp_saved_sessions ")
+    out.push_u64(stats.acp_saved_sessions)
+    out.push_str("\n# HELP bloodgate_acp_active_sessions Active leased ACP sessions.\n# TYPE bloodgate_acp_active_sessions gauge\nbloodgate_acp_active_sessions ")
+    out.push_u64(stats.acp_active_sessions)
+    out.push_str("\n# HELP bloodgate_mcp_bridges Active loopback MCP tool bridges.\n# TYPE bloodgate_mcp_bridges gauge\nbloodgate_mcp_bridges ")
+    out.push_u64(stats.mcp_bridges)
+    out.push_str("\n# HELP bloodgate_account_pool_cooling Cursor pool accounts currently in quota cooldown.\n# TYPE bloodgate_account_pool_cooling gauge\nbloodgate_account_pool_cooling ")
+    out.push_u64(cooling_accounts)
+    out.push_str("\n# HELP bloodgate_account_pool_failovers_total Total pre-output multi-account quota failovers.\n# TYPE bloodgate_account_pool_failovers_total counter\nbloodgate_account_pool_failovers_total ")
+    out.push_u64(metrics.account_failovers_total)
+    out.push_byte('\n')
+    bytes_into_str_or(move out, "")
+}
+
 /// Validate a caller-supplied `x-request-id` header value (printable ASCII, no CR/LF, <= 128 bytes).
 pub fn sanitize_request_id(raw: str) -> Option<str> {
     let t = raw.trim()

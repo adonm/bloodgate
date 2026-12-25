@@ -253,11 +253,14 @@ bloodgate skill install --dir ~/.agents/skills
 | `bloodgate setup opencode [OPTIONS]` | Add/update per-backend providers in `opencode.jsonc` (`--backends`, `--config`, `--format`, `--print`) |
 | `bloodgate login [--account NAME] [--no-open]` | Browser OAuth PKCE sign-in to Cursor |
 | `bloodgate login [--account NAME] --api-key <KEY\|->` | Save a Cursor API key (`-` reads from stdin) |
+| `bloodgate login --import-cursor [--account NAME] [--vscdb PATH]` | Import Cursor Desktop OAuth tokens natively from `state.vscdb` |
 | `bloodgate login --backend <antigravity\|cursor-acp\|grok>` | Official CLI sign-in (`agy acp --login`, `cursor-agent login`, `grok login`) |
 | `bloodgate auth status [--json]` | Show active Cursor credential source and saved accounts |
 | `bloodgate auth use <NAME>` | Switch active Cursor account (running daemon hot-reloads automatically) |
 | `bloodgate auth logout [<NAME>]` | Remove a saved Cursor account (defaults to active) |
 | `bloodgate usage [--backend NAME] [--json]` | Fetch live quota / allowance for `cursor`, `antigravity`, `cursor-acp`, or `grok` |
+| `bloodgate doctor [--json]` | Check daemon `/health`, CLI versions, auth expiry, isolated `--gemini-dir`, and cache dir |
+| `bloodgate bench [--requests N] [--json]` | Run reproducible in-process mock benchmark (`p50`/`p99`, `req/s`, cold start, RSS) |
 | `bloodgate skill install [--dir PATH]` | Install the `bloodgate` agent skill (`SKILL.md`) |
 | `bloodgate --spike [--backend NAME]` | Run live backend smoke test (`cursor`, `antigravity`, `cursor-acp`, `grok`) and exit |
 
@@ -277,6 +280,7 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Daemon status, version, active `backends`, per-backend `endpoints` map, and live `runtime` pool/cache stats (zero spawns) |
+| `GET` | `/metrics` | Prometheus text exposition (`bloodgate_requests_total`, `bloodgate_ttft_milliseconds` histogram, pool/cache gauges, quota failovers) |
 | `GET` | `/<backend>/v1/models` | OpenAI / OpenRouter discovery catalog (`context_length`, `top_provider`, `architecture`, `reasoning.supported_efforts`, `default_effort`, `pricing`) |
 | `GET` | `/<backend>/v1/models/<id>` | Retrieve a single published model object by ID |
 | `GET` | `/<backend>/v1/model/info` | LiteLLM model metadata catalog (`max_input_tokens`, `max_output_tokens`, `reasoning_effort_levels`) |
@@ -295,14 +299,18 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `--host <ADDR>` | `BLOODGATE_HOST` | `127.0.0.1` | Bind address (IPv4/IPv6; keep on loopback) |
 | `--port <PORT>` | `BLOODGATE_PORT` | `8787` | Bind port |
 | — | `BLOODGATE_LOG` | `warn` | Structured stderr log level (`off`, `error`, `warn`, `info`, `debug`) |
-| `--account <NAME>` | `BLOODGATE_ACCOUNT` | *(active)* | Named Cursor account in `auth.json` |
+| `--account <NAME>` | `BLOODGATE_ACCOUNT` | *(active)* | Named Cursor account in `auth.json` (pins single account) |
+| `--account-routing <STRATEGY>` | `BLOODGATE_ACCOUNT_ROUTING` | `sticky` | Multi-account Cursor pool strategy (`sticky`, `round-robin`, `fill-first`) with windowed quota cooldown failover & WS `1012` |
+| `--config-file <PATH>` | `BLOODGATE_CONFIG_FILE` | `~/.config/bloodgate/config.json` | Optional declarative JSON config (supports `custom_acp_backends` registry for any ACP CLI) |
 | `--auth-file <PATH>` | `BLOODGATE_AUTH_FILE` | `~/.config/bloodgate/auth.json` | Cursor credential store override |
-| `--cache-dir <PATH>` | `BLOODGATE_CACHE_DIR` | `~/.cache/bloodgate/sessions` | Private (`0600`) atomic `.pb.gz` session cache directory |
+| `--cache-dir <PATH>` | `BLOODGATE_CACHE_DIR` | `~/.cache/bloodgate/sessions` | Private (`0600`) atomic `.pb.gz` & cross-restart ACP `acp-resp-*.json` session cache directory |
 | — | `BLOODGATE_RUN_WORKERS` | `24` | Live Cursor Run worker pool size (`4..256`) |
 | — | `BLOODGATE_CONN_WORKERS` | `64` | Inbound HTTP/SSE/WS worker pool size (`4..512`; internal MCP callbacks use a separate dedicated pool) |
 | `--acp-workers <N>` | `BLOODGATE_ACP_WORKERS` | `16` | Shared ACP worker pool size (`1..64`) |
+| `--acp-max-idle <N>` | `BLOODGATE_ACP_MAX_IDLE` | `6` | Max warm idle ACP children per backend (`0..32`, with `session/close` recycling when advertised) |
 | `--acp-idle-secs <SECS>` | `BLOODGATE_ACP_IDLE_SECS` | `300` | Idle timeout before reaping warm ACP child processes |
-| `--acp-timeout-secs <SECS>` | `BLOODGATE_ACP_TIMEOUT_SECS` | `300` | Idle timeout per ACP prompt stream (`15..3600`) |
+| `--acp-ttft-timeout-secs <SECS>` | `BLOODGATE_ACP_TTFT_TIMEOUT_SECS` | `60` | First-event (TTFT) timeout per ACP turn before failing fast / retrying fresh (`5..3600`) |
+| `--acp-timeout-secs <SECS>` | `BLOODGATE_ACP_TIMEOUT_SECS` | `300` | Mid-stream idle timeout per ACP prompt stream (`15..3600`) |
 | `--api-base <URL>` | `CURSOR_API_BASE` | `https://api2.cursor.sh` | Cursor API base URL |
 | `--agent-url <URL>` | — | *(via `GetServerConfig`)* | Override Cursor agent Run origin |
 | `--no-gzip` | — | *(gzip on)* | Disable gzip compression on Cursor Run frames |
@@ -311,6 +319,19 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `--cursor-acp-bin <PATH>` | `BLOODGATE_CURSOR_ACP_BIN` | *(auto-detected `cursor-agent`)* | Override Cursor Agent CLI path |
 | `--grok-bin <PATH>` | `BLOODGATE_GROK_BIN` | *(auto-detected `grok`)* | Override Grok Build CLI path |
 | `--no-cursor` / `--no-antigravity` / `--no-cursor-acp` / `--no-grok` | `BLOODGATE_NO_<BACKEND>` | `false` | Disable individual backends |
+
+## Benchmarks
+
+Reproducible in-process zero-latency mock benchmark (`bloodgate bench --requests 100`, Linux x86\_64, Blood `0.0.23`):
+
+- **Cold start:** `~2.6 ms` to first `/health` 200 OK
+- **RSS:** `~13 MB` in-process (gateway + mock HTTP/2 upstream)
+
+| Workload | p50 (ms) | p99 (ms) | req/s |
+|---|---:|---:|---:|
+| `GET /health` (keep-alive) | `0.02` | `0.04` | `~34,000` |
+| `POST /cursor/v1/responses` (JSON, pooled H2) | `0.22` | `2.48` | `~2,700` |
+| `POST /cursor/v1/responses` (chunked SSE, pooled H2) | `0.39` | `2.15` | `~1,900` |
 
 ## License
 

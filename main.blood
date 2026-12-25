@@ -12,6 +12,7 @@ pub enum CliAction {
     AuthUse { account: str },
     Usage { backend: BackendKind, json: bool },
     Doctor { json: bool },
+    Bench { requests: u64, json: bool },
     SetupOpencode { backends_spec: str, config_path: Option<str>, discovery_format: str, dry_run: bool },
     SkillInstall { dir: Option<str> },
     CliError { message: str },
@@ -659,6 +660,7 @@ Commands:
   bloodgate auth logout [<NAME>]          Alias for 'bloodgate logout'
   bloodgate usage [--json]                Fetch live allowance (--backend cursor|antigravity|cursor-acp|grok)
   bloodgate doctor [--json]               Check daemon health, CLI versions, auth expiry, and isolated profile status
+  bloodgate bench [--requests N] [--json] Run reproducible in-process mock gateway benchmark (p50/p99, req/s, RSS)
   bloodgate skill install [--dir DIR]     Install the bloodgate agent skill (SKILL.md)
 
 Options:
@@ -701,6 +703,7 @@ Options:
 
 Endpoints (when serving — per-backend, lazy-loaded on first request):
   GET    /health                        Health check + active backends, endpoints & live runtime stats
+  GET    /metrics                       Prometheus metrics (requests, TTFT histogram, pools, cache, failovers)
   GET    /<backend>/v1/models           OpenAI / OpenRouter model catalog for <backend>
   GET    /<backend>/v1/models/<id>      Retrieve a single published model object by ID
   GET    /<backend>/v1/model/info       LiteLLM model metadata catalog for <backend>
@@ -746,6 +749,7 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--account-routing"
         || flag == "--vscdb"
         || flag == "--api-key"
+        || flag == "--requests"
         || flag == "--dir"
 }
 
@@ -855,6 +859,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     let vscdb_path_opt: Option<str> = .None
     let dry_run: bool = false
     let api_key_opt: Option<str> = .None
+    let bench_requests: u64 = 100u64
     let skill_dir_opt: Option<str> = .None
     let account_flag: Option<str> = .None
     let backend_flag: str = "cursor"
@@ -1015,6 +1020,15 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
                 vscdb_path_opt = .Some(val)
             } else if flag == "--api-key" {
                 api_key_opt = .Some(val)
+            } else if flag == "--requests" {
+                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
+                let .Some(parsed) = p_opt else {
+                    return (cfg, .CliError { message: "invalid --requests value '${val}' (expected integer 1..5000)" })
+                }
+                if parsed < 1u64 || parsed > 5_000u64 {
+                    return (cfg, .CliError { message: "invalid --requests value '${val}' (expected integer 1..5000)" })
+                }
+                bench_requests = parsed
             } else if flag == "--dir" {
                 skill_dir_opt = .Some(val)
             }
@@ -1047,6 +1061,9 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     }
     if cmd == "doctor" {
         return (cfg, .Doctor { json: json_out })
+    }
+    if cmd == "bench" {
+        return (cfg, .Bench { requests: bench_requests, json: json_out })
     }
     if cmd == "login" {
         let acct = match account_flag {
@@ -1173,6 +1190,15 @@ pub fn main() -> u8 {
                     write_stdout_raw(format_doctor_text(rep))
                 }
                 if rep.ready_backends > 0u64 { 0u8 } else { 1u8 }
+            },
+            .Bench { requests, json } => {
+                let sum = provide { std.sys.Env.Snapshot } { run_gateway_benchmark(requests) }
+                if json {
+                    write_stdout_line(format_bench_json(sum))
+                } else {
+                    write_stdout_raw(format_bench_text(sum))
+                }
+                0u8
             },
             .SetupOpencode { backends_spec, config_path, discovery_format, dry_run } => {
                 run_cli_setup_opencode(cfg, backends_spec, config_path, discovery_format, dry_run)

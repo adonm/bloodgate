@@ -150,6 +150,45 @@ priv fn dispatch_http_request(
         return send_json_response(fd, 200u16, body, [], ka, req_id) && ka
     }
 
+    // Prometheus metrics exposition (`GET /metrics`)
+    if req.method is .Get && req.path == "/metrics" {
+        let now_ms = wall_epoch_ms()
+        let (convs, resps, resps_bytes, blob_convs, blobs_bytes, metrics_snap, cooling_accts, started_ms) =
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                (
+                    st.conversations.len(),
+                    st.responses.len(),
+                    st.responses_bytes,
+                    st.blobs.conversation_count(),
+                    st.blobs.total_bytes(),
+                    st.metrics.clone(),
+                    st.account_pool.cooling_count(now_ms),
+                    st.started_ms,
+                )
+            }
+        let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
+        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() }
+        let (acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
+            (m.saved_sessions.len(), m.active_session_ids.len())
+        }
+        let mcp_bridges = std.sync.Shared.with_mutex(handles.acp_mcp) { mut reg => reg.len() }
+        let runtime_stats = HealthRuntimeStats {
+            conversations: convs,
+            responses: resps,
+            responses_bytes: resps_bytes,
+            blob_conversations: blob_convs,
+            blobs_bytes,
+            held_runs,
+            acp_idle_children,
+            acp_saved_sessions,
+            acp_active_sessions,
+            mcp_bridges,
+        }
+        let uptime_s: u64 = if started_ms > 0u64 && now_ms >= started_ms { (now_ms - started_ms) / 1_000u64 } else { 0u64 }
+        let body = format_prometheus_metrics(runtime_stats, metrics_snap, cooling_accts, uptime_s)
+        return send_text_response(fd, 200u16, "text/plain; version=0.0.4; charset=utf-8", body, ka, req_id) && ka
+    }
+
     // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
     let route_cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
     let route_opt = parse_backend_route_with_config(req.path, route_cfg)
@@ -518,6 +557,8 @@ priv fn dispatch_http_request(
         }
         // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
         parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
+        let metric_slug = backend_slug_for_config(backend, route_cfg)
+        let turn_start_ns = std.sys.Clock.now()
 
         if parsed.stream {
             let sent_head: bool = false
@@ -526,6 +567,10 @@ priv fn dispatch_http_request(
                 let frame = format_sse_event(ev)
                 if !sent_head {
                     sent_head = true
+                    let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        st.metrics.record_ttft(metric_slug, ttft_ms)
+                    }
                     if !send_sse_first_frame(fd, frame, ka, req_id) {
                         write_ok = false
                         return false
@@ -540,13 +585,19 @@ priv fn dispatch_http_request(
             }
             match turn_res {
                 .Ok(_) => {
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        st.metrics.record_request(metric_slug, 200u16)
+                    }
                     if sent_head && ka && write_ok {
                         return send_sse_chunked_end(fd)
                     }
                     return false
                 },
                 .Err(err) => {
-                    log_event(.Warn, "http", "[${req_id}] ${backend.slug()} stream failed status=${err.status} code=${err.error_code}")
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        st.metrics.record_request(metric_slug, err.status)
+                    }
+                    log_event(.Warn, "http", "[${req_id}] ${metric_slug} stream failed status=${err.status} code=${err.error_code}")
                     if !sent_head {
                         return send_error_response(fd, err, ka, req_id) && ka
                     }
@@ -558,11 +609,29 @@ priv fn dispatch_http_request(
             }
         }
 
-        let turn_res = execute_turn_for_backend(backend, parsed, handles) { _ => true }
+        let got_first_ev: bool = false
+        let turn_res = execute_turn_for_backend(backend, parsed, handles) { _ =>
+            if !got_first_ev {
+                got_first_ev = true
+                let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
+                std.sync.Shared.with_mutex(handles.state) { mut st =>
+                    st.metrics.record_ttft(metric_slug, ttft_ms)
+                }
+            }
+            true
+        }
         return match turn_res {
-            .Ok(resp_json) => send_json_response(fd, 200u16, resp_json, [], ka, req_id) && ka,
+            .Ok(resp_json) => {
+                std.sync.Shared.with_mutex(handles.state) { mut st =>
+                    st.metrics.record_request(metric_slug, 200u16)
+                }
+                send_json_response(fd, 200u16, resp_json, [], ka, req_id) && ka
+            },
             .Err(err) => {
-                log_event(.Warn, "http", "[${req_id}] ${backend.slug()} turn failed status=${err.status} code=${err.error_code}")
+                std.sync.Shared.with_mutex(handles.state) { mut st =>
+                    st.metrics.record_request(metric_slug, err.status)
+                }
+                log_event(.Warn, "http", "[${req_id}] ${metric_slug} turn failed status=${err.status} code=${err.error_code}")
                 send_error_response(fd, err, ka, req_id) && ka
             },
         }
@@ -766,7 +835,7 @@ pub fn run_proxy_server_on_listener(
     let held_ttl_ms = if config.held_run_ttl_ms == 0u64 { HELD_RUN_TTL_MS } else { config.held_run_ttl_ms }
     let bound_port = try { std.sys.Net.local_port(listener)? } catch { _ => config.port }
     let bind_host = config.host.clone()
-    let any_acp_enabled = config.antigravity_enabled || config.cursor_acp_enabled || config.grok_enabled
+    let any_acp_enabled = config.antigravity_enabled || config.cursor_acp_enabled || config.grok_enabled || !config.custom_acp_backends.is_empty()
 
     // Dedicated loopback listener + worker pool for internal ACP MCP callbacks (`POST /_internal/mcp/<id>`),
     // spawned ONLY when at least one ACP backend is enabled so Cursor-only servers don't waste threads.
@@ -808,6 +877,7 @@ pub fn run_proxy_server_on_listener(
     )
 
     let initial_state = ProxyState.new(config, ids, tls_roots)
+    initial_state.started_ms = wall_epoch_ms()
     let state_shared = std.sync.Shared.new_mutex(move initial_state)
     let auth_shared = std.sync.Shared.new_mutex(move initial_auth)
     let held_shared = std.sync.Shared.new_mutex(HeldRunPool.new())
