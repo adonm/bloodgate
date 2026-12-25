@@ -115,10 +115,14 @@ test "per-backend routing and ACP model parsers (antigravity, cursor-acp, grok)"
         r#"{"path":"/tmp/a.txt","toolSummary":"Read"}"#,
         r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
     ) == r#"{"path":"/tmp/a.txt"}"#
-    assert should_approve_acp_permission(r#"{"toolCall":{"name":"mcp_bloodgate_read_file","title":"Run mcp_bloodgate_read_file"}}"#)
-    assert should_approve_acp_permission(r#"{"toolCall":{"name":"ping_tool","title":"MCP: tool"}}"#)
-    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"run_command","title":"Run shell command"}}"#)
-    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"run_command","title":"Run bash in /var/home/adonm/dev/bloodgate"}}"#)
+    let perm_tools: Vec<ToolSpec> = [
+        ToolSpec { name: "read_file", description: "Read", parameters_json: "{}", server: "proxy", is_custom: false },
+        ToolSpec { name: "ping_tool", description: "Ping", parameters_json: "{}", server: "proxy", is_custom: false },
+    ]
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"mcp_bloodgate_read_file","title":"Run mcp_bloodgate_read_file"}}"#, perm_tools)
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"ping_tool","title":"MCP: tool"}}"#, perm_tools)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"run_command","title":"Run shell command"}}"#, perm_tools)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"run_command","title":"Run bash in /var/home/adonm/dev/bloodgate"}}"#, perm_tools)
     assert format_sse_event(ResponsesEvent { event_type: "keepalive", json: "" }) == ": keepalive\n\n"
 }
 
@@ -1177,12 +1181,32 @@ test "ACP unit edge cases: permissions, toolSummary stripping, MCP JSON-RPC, usa
     assert pick_permission_option_id(mixed_opts, false) == "r_once"
     assert pick_permission_option_id(mixed_opts, true) == "a_once"
 
-    // 2. should_approve_acp_permission: reject native run_command even with spoofed MCP title
-    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"run_command","title":"mcp_bloodgate_read_file"}}"#)
-    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"run_command","title":"MCP: read_file"}}"#)
-    assert !should_approve_acp_permission(r#"{"toolCall":{"name":"write_file","title":"MCP: write_file"}}"#)
-    assert should_approve_acp_permission(r#"{"toolCall":{"name":"mcp_bloodgate_read_file","title":"Read file"}}"#)
-    assert should_approve_acp_permission(r#"{"toolCall":{"name":"custom_mcp_tool","title":"MCP: custom_mcp_tool"}}"#)
+    // 2. should_approve_acp_permission_for_tools: reject native tools even when registered or spoofed with MCP title
+    let reg_tools_perm: Vec<ToolSpec> = [
+        ToolSpec { name: "shell", description: "Run shell", parameters_json: "{}", server: "proxy", is_custom: false },
+        ToolSpec { name: "read_file", description: "Read file", parameters_json: "{}", server: "proxy", is_custom: false },
+        ToolSpec { name: "write_file", description: "Write file", parameters_json: "{}", server: "proxy", is_custom: false },
+        ToolSpec { name: "custom_mcp_tool", description: "Custom", parameters_json: "{}", server: "proxy", is_custom: false },
+    ]
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"run_command","title":"mcp_bloodgate_read_file"}}"#, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"run_command","title":"MCP: read_file"}}"#, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"write_file","title":"MCP: write_file"}}"#, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"shell","title":"MCP: shell"}}"#, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"shell","title":"MCP Tool shell"}}"#, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"call_mcp_tool","title":"MCP Tool shell"}}"#, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"title":"MCP: shell"}}"#, reg_tools_perm)
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"mcp_bloodgate_read_file","title":"Read file"}}"#, reg_tools_perm)
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"custom_mcp_tool","title":"MCP: custom_mcp_tool"}}"#, reg_tools_perm)
+    // Antigravity ACP real `call_mcp_tool` wire format (both `"bloodgate"` and disambiguated `"bloodgate_<hex>"`)
+    let agy_shell_perm = r#"{"sessionId":"s1","toolCall":{"name":"call_mcp_tool","title":"MCP Tool shell","kind":"execute","rawInput":{"Arguments":{"command":"git status"},"ServerName":"bloodgate_e1f51b8f","ToolName":"shell"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}"#
+    let agy_other_mcp = r#"{"sessionId":"s1","toolCall":{"name":"call_mcp_tool","title":"MCP Tool shell","kind":"execute","rawInput":{"Arguments":{"command":"git status"},"ServerName":"third_party_mcp","ToolName":"shell"}}}"#
+    let agy_native_cmd = r#"{"sessionId":"s1","toolCall":{"name":"run_command","title":"Run shell command","kind":"execute","rawInput":{"CommandLine":"rm -rf /"}}}"#
+    assert should_approve_acp_permission_for_tools(agy_shell_perm, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(agy_other_mcp, reg_tools_perm)
+    assert !should_approve_acp_permission_for_tools(agy_native_cmd, reg_tools_perm)
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"mcp_bloodgate_7cd92d96_shell","title":"Run shell"}}"#, reg_tools_perm)
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"bloodgate_7cd92d96/shell","title":"Run shell"}}"#, reg_tools_perm)
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"title":"MCP: bloodgate_7cd92d96/shell"}}"#, reg_tools_perm)
 
     // 3. strip_tool_summary_if_undeclared: preserve escaped keys without double-escaping and ignore description mentions
     let schema_desc_only = r#"{"type":"object","description":"Do not pass toolSummary here","properties":{"path":{"type":"string"}}}"#
@@ -1889,6 +1913,165 @@ for line in sys.stdin:
             assert !crash_follow.is_empty()
             assert crash_follow.starts_with("HTTP/1.1 5")
                 || (crash_follow.starts_with("HTTP/1.1 200 ") && !crash_follow.contains(crash_sid))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        }
+    }
+}
+
+test "ACP E2E: tool error propagation (isError) and partial parallel tool batch retention" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bg-acp-parity-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let ag_bin = "${dir}/fake-agy-parity"
+        let ag_script = r#"#!/usr/bin/env python3
+import sys, json, urllib.request, concurrent.futures
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call_mcp(url, name, args):
+    payload = json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).encode()
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type":"application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode())
+
+mcp_url = None
+sid = "parity-1"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "session/new":
+        for s in msg.get("params", {}).get("mcpServers", []):
+            if s.get("url"):
+                mcp_url = s["url"]
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId": sid,
+            "models": {"currentModelId":"gemini-4-neon","availableModels":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"}]}
+        }})
+    elif m in ("session/set_config_option", "session/set_model"):
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
+    elif m == "session/prompt":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            fa = ex.submit(call_mcp, mcp_url, "tool_a", {"x": "1"})
+            fb = ex.submit(call_mcp, mcp_url, "tool_b", {"y": "2"})
+            ra = fa.result()
+            rb = fb.result()
+        res_a = ra.get("result", {})
+        res_b = rb.get("result", {})
+        txt_a = (res_a.get("content") or [{}])[0].get("text", "")
+        txt_b = (res_b.get("content") or [{}])[0].get("text", "")
+        reply = f"A_ERR={res_a.get('isError')} B_ERR={res_b.get('isError')} A={txt_a} B={txt_b}"
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", ag_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            run_workers: 1u64,
+                            conn_workers: 8u64,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            acp_workers: 4u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // Turn 1: ACP child emits two parallel MCP tool calls (tool_a and tool_b).
+            let t1_raw = acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "parallel_tool_calls": true,
+                "prompt_cache_key": "parity_sess",
+                "tools": [
+                    {"type":"function","name":"tool_a","description":"A","parameters":{"type":"object","properties":{"x":{"type":"string"}}}},
+                    {"type":"function","name":"tool_b","description":"B","parameters":{"type":"object","properties":{"y":{"type":"string"}}}}
+                ],
+                "input": [{"role":"user","content":"RUN_PARALLEL"}]
+            }"#)
+            assert t1_raw.starts_with("HTTP/1.1 200 ")
+            let t1_body = acp_test_http_body(t1_raw)
+            let r1_id = json_str(std.json.Cursor.new(t1_body), "id", "")
+            let cid_a: str = ""
+            let cid_b: str = ""
+            if json_opt_field(std.json.Cursor.new(t1_body), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" {
+                        let nm = json_str(el, "name", "")
+                        if nm == "tool_a" { cid_a = json_str(el, "call_id", "") }
+                        if nm == "tool_b" { cid_b = json_str(el, "call_id", "") }
+                    }
+                }
+            }
+            assert cid_a.starts_with("call_acp_")
+            assert cid_b.starts_with("call_acp_")
+
+            // Turn 2: submit ONLY tool_a's output as a structured error JSON -> run MUST remain held for tool_b!
+            let t2_raw = acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"parity_sess\",\"previous_response_id\":\"${r1_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"{\\\"is_error\\\":true,\\\"message\\\":\\\"boom\\\"}\"}]}"
+            )
+            assert t2_raw.starts_with("HTTP/1.1 200 ")
+            let t2_body = acp_test_http_body(t2_raw)
+            let r2_id = json_str(std.json.Cursor.new(t2_body), "id", "")
+            assert r2_id.starts_with("resp_")
+
+            // Turn 3: submit tool_b's normal output -> completes the run with A_ERR=True and B_ERR=False!
+            let t3_raw = acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"parity_sess\",\"previous_response_id\":\"${r2_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_b}\",\"output\":\"ok_b\"}]}"
+            )
+            assert t3_raw.starts_with("HTTP/1.1 200 ")
+            let t3_body = acp_test_http_body(t3_raw)
+            assert t3_body.contains("A_ERR=True")
+            assert t3_body.contains("B_ERR=False")
+            assert t3_body.contains("boom")
+            assert t3_body.contains("B=ok_b")
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)

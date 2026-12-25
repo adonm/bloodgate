@@ -9,6 +9,11 @@ priv const WS_IDLE_PING_MS: u64 = 30_000u64
 priv const WS_IDLE_CLOSE_MS: u64 = 300_000u64
 priv const USAGE_CACHE_TTL_MS: u64 = 15_000u64
 priv const MAX_ACCEPTS_PER_WAKE: u64 = 64u64
+priv const SHUTDOWN_POLL_SLICE_MS: u64 = 100u64
+
+priv fn is_stop_requested(stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stop.with { a => a.load(.Acquire) }
+}
 
 priv struct HttpInboundRequest {
     pub method: http.Method,
@@ -155,6 +160,7 @@ priv enum RecvStep {
     Bytes(u64),
     Eof,
     Timeout,
+    Shutdown,
     Error,
 }
 
@@ -165,19 +171,44 @@ priv fn recv_with_poller(
     mut rx: std.bytes.Bytes,
     max_bytes: u64,
     timeout_ms: u64,
-) -> RecvStep needs { std.sys.Net, std.sys.Poll } {
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> RecvStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_stop_requested(stop) { return .Shutdown }
     match std.mem.replace(mut poller_opt, .None) {
         .Some(p) => {
-            let ready_res: Result<u64, std.sys.IoError> = try {
-                .Ok(std.sys.Poll.wait(mut p, mut poll_events, .Some(timeout_ms * 1_000_000u64))?)
-            } catch { e => .Err(e) }
-            poller_opt = .Some(p)
-            match ready_res {
-                .Ok(ready) => {
-                    if ready == 0u64 { return .Timeout }
-                },
-                .Err(_) => return .Error,
+            let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + timeout_ms
+            let step_res: Option<RecvStep> = .None
+            loop {
+                if is_stop_requested(stop) {
+                    step_res = .Some(.Shutdown)
+                    break
+                }
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                if timeout_ms > 0u64 && now_ms >= deadline_ms {
+                    step_res = .Some(.Timeout)
+                    break
+                }
+                let rem_ms = if now_ms < deadline_ms { deadline_ms - now_ms } else { 0u64 }
+                let slice_ms = if rem_ms > SHUTDOWN_POLL_SLICE_MS { SHUTDOWN_POLL_SLICE_MS } else { rem_ms }
+                let ready_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Poll.wait(mut p, mut poll_events, .Some(slice_ms * 1_000_000u64))?)
+                } catch { e => .Err(e) }
+                match ready_res {
+                    .Ok(ready) => {
+                        if ready > 0u64 { break }
+                        if timeout_ms == 0u64 {
+                            step_res = .Some(.Timeout)
+                            break
+                        }
+                    },
+                    .Err(_) => {
+                        step_res = .Some(.Error)
+                        break
+                    },
+                }
             }
+            poller_opt = .Some(p)
+            if step_res is .Some(st) { return st }
         },
         .None => (),
     }
@@ -210,8 +241,9 @@ priv fn read_http_request(
     mut poll_events: Vec<std.sys.PollEvent>,
     mut rx: std.bytes.Bytes,
     first_byte_timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> ReadHttpResult
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     // 1. Read until `\r\n\r\n` with incremental scan offset and bounded read timeout.
     let header_end: u64 = 0u64
     let header_scan_pos: u64 = 0u64
@@ -233,10 +265,11 @@ priv fn read_http_request(
         let wait_ms = if is_first_read { first_byte_timeout_ms } else { HTTP_READ_TIMEOUT_MS }
         let started_empty = rx.is_empty()
         is_first_read = false
-        match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 16_384u64, wait_ms) {
+        match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 16_384u64, wait_ms, stop) {
             .Bytes(_) => (),
             .Eof => return if started_empty { .Eof } else { .Error { status: 400u16, code: "truncated_request", message: "Connection closed before HTTP headers completed" } },
             .Timeout => return .Timeout,
+            .Shutdown => return .Eof,
             .Error => return .Eof,
         }
     }
@@ -305,9 +338,10 @@ priv fn read_http_request(
                             message: "Chunked request body exceeds maximum size",
                         }
                     }
-                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, HTTP_READ_TIMEOUT_MS) {
+                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, HTTP_READ_TIMEOUT_MS, stop) {
                         .Bytes(_) => (),
                         .Timeout => return .Timeout,
+                        .Shutdown => return .Eof,
                         .Eof => return .Error { status: 400u16, code: "truncated_body", message: "Connection closed before chunked body completed" },
                         .Error => return .Eof,
                     }
@@ -319,9 +353,10 @@ priv fn read_http_request(
         while rx.len() < need_total {
             let rem = need_total - rx.len()
             let want = if rem > 65_536u64 { 65_536u64 } else { rem }
-            match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, want, HTTP_READ_TIMEOUT_MS) {
+            match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, want, HTTP_READ_TIMEOUT_MS, stop) {
                 .Bytes(_) => (),
                 .Timeout => return .Timeout,
+                .Shutdown => return .Eof,
                 .Eof => return .Error { status: 400u16, code: "truncated_body", message: "Connection closed before request body completed" },
                 .Error => return .Eof,
             }
@@ -581,7 +616,8 @@ priv fn handle_ws_responses(
     mut poll_events: Vec<std.sys.PollEvent>,
     backend: BackendKind,
     handles: view ProxyHandles,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.tasks.Tasks } {
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     let upgrade_ok: bool = match header_value(req.headers, "upgrade") {
         .Some(u) => std.text.ascii_lower_str(u.trim()).contains("websocket"),
         .None => false,
@@ -629,9 +665,13 @@ priv fn handle_ws_responses(
     let last_activity_ms: u64 = std.sys.Clock.now() / 1_000_000u64
 
     loop {
+        if is_stop_requested(stop) {
+            let _ = send_ws_close(fd, 1001u16)
+            break
+        }
         match http.ws_decode_frame(ws_buf.view_of(), MAX_WS_FRAME_BYTES) {
             .Incomplete => {
-                match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 32_768u64, WS_IDLE_PING_MS) {
+                match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 32_768u64, WS_IDLE_PING_MS, stop) {
                     .Bytes(_) => {
                         last_activity_ms = std.sys.Clock.now() / 1_000_000u64
                         awaiting_pong = false
@@ -644,6 +684,10 @@ priv fn handle_ws_responses(
                         }
                         awaiting_pong = true
                         if !send_ws_frame(fd, http.WS_OPCODE_PING, b"") { break }
+                    },
+                    .Shutdown => {
+                        let _ = send_ws_close(fd, 1001u16)
+                        break
                     },
                     .Eof => break,
                     .Error => break,
@@ -764,6 +808,12 @@ priv fn handle_ws_responses(
                             let turn_done: bool = false
                             let need_more_ws: bool = false
                             while !turn_done && !ws_closed {
+                                if is_stop_requested(stop) {
+                                    cancel_flag.with { a => a.store(true, .Release) }
+                                    let _ = send_ws_close(fd, 1001u16)
+                                    ws_closed = true
+                                    break
+                                }
                                 // 1. Drain all queued outbound turn events first.
                                 loop {
                                     match turn_ev_ch.try_recv() {
@@ -801,12 +851,18 @@ priv fn handle_ws_responses(
                                 let has_client_data: bool = if !ws_buf.is_empty() && !need_more_ws {
                                     true
                                 } else if poller_opt is .Some(_) {
-                                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 16_384u64, 20u64) {
+                                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 16_384u64, 20u64, stop) {
                                         .Bytes(_) => {
                                             need_more_ws = false
                                             true
                                         },
                                         .Timeout => false,
+                                        .Shutdown => {
+                                            cancel_flag.with { a => a.store(true, .Release) }
+                                            let _ = send_ws_close(fd, 1001u16)
+                                            ws_closed = true
+                                            false
+                                        },
                                         .Eof => {
                                             cancel_flag.with { a => a.store(true, .Release) }
                                             ws_closed = true
@@ -1010,8 +1066,10 @@ priv fn dispatch_http_request(
     mut poll_events: Vec<std.sys.PollEvent>,
     handles: view ProxyHandles,
     allow_public_mcp: bool,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.tasks.Tasks } {
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     let ka = req.keep_alive
+    log_event(.Debug, "http", "${std.text.show(req.method)} ${req.path}")
     if req.method is .Options {
         return send_cors_preflight(fd, ka) && ka
     }
@@ -1020,6 +1078,7 @@ priv fn dispatch_http_request(
     // listener failed to bind (`allow_public_mcp == true`); otherwise reject with 404.
     if req.path.starts_with("/_internal/mcp/") {
         if !allow_public_mcp {
+            log_event(.Warn, "http", "rejected public request to internal MCP route ${req.path}")
             return send_error_response(fd, HttpErrorResponse {
                 status: 404u16,
                 should_retry: false,
@@ -1049,13 +1108,37 @@ priv fn dispatch_http_request(
         return send_empty_response(fd, 405u16, false) && false
     }
 
-    // Health check + per-backend endpoint directory (zero-spawn, lazy!)
+    // Health check + per-backend endpoint directory + live runtime stats (zero-spawn, lazy!)
     if req.method is .Get && (req.path == "/health" || req.path == "/") {
-        let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
-        let (bind_host, bound_port) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
-            (m.bind_host.clone(), m.actual_port)
+        let (cfg, convs, resps, resps_bytes, blob_convs, blobs_bytes) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+            (
+                st.config.clone(),
+                st.conversations.len(),
+                st.responses.len(),
+                st.responses_bytes,
+                st.blobs.conversation_count(),
+                st.blobs.total_bytes(),
+            )
         }
-        let body = build_health_json(cfg, "0.2.3", bind_host, bound_port)
+        let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
+        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() }
+        let (bind_host, bound_port, acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
+            (m.bind_host.clone(), m.actual_port, m.saved_sessions.len(), m.active_session_ids.len())
+        }
+        let mcp_bridges = std.sync.Shared.with_mutex(handles.acp_mcp) { mut reg => reg.len() }
+        let runtime_stats = HealthRuntimeStats {
+            conversations: convs,
+            responses: resps,
+            responses_bytes: resps_bytes,
+            blob_conversations: blob_convs,
+            blobs_bytes,
+            held_runs,
+            acp_idle_children,
+            acp_saved_sessions,
+            acp_active_sessions,
+            mcp_bridges,
+        }
+        let body = build_health_json(cfg, BLOODGATE_VERSION, bind_host, bound_port, .Some(runtime_stats))
         return send_json_response(fd, 200u16, body, [], ka) && ka
     }
 
@@ -1073,7 +1156,7 @@ priv fn dispatch_http_request(
 
     // WebSocket upgrade on `/<backend>/v1/responses`
     if req.upgrade && sub == "/responses" {
-        handle_ws_responses(fd, req, leftover, mut poller_opt, mut poll_events, backend, handles)
+        handle_ws_responses(fd, req, leftover, mut poller_opt, mut poll_events, backend, handles, stop)
         return false
     }
 
@@ -1461,7 +1544,8 @@ priv fn handle_client_connection(
     move fd: std.os.Fd,
     handles: view ProxyHandles,
     allow_public_mcp: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.tasks.Tasks } {
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
 
     // Open and register ONE poller (if available) and reuse one poll_events Vec for the connection lifetime.
@@ -1476,8 +1560,9 @@ priv fn handle_client_connection(
     let requests_served: u64 = 0u64
 
     loop {
+        if is_stop_requested(stop) { return }
         let timeout_ms = if requests_served == 0u64 { HTTP_READ_TIMEOUT_MS } else { HTTP_KEEPALIVE_IDLE_MS }
-        match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, timeout_ms) {
+        match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, timeout_ms, stop) {
             .Ok(req) => {
                 rx.consume(req.consumed)
                 let leftover: Vec<u8> = if req.upgrade && !rx.is_empty() {
@@ -1489,7 +1574,7 @@ priv fn handle_client_connection(
                     []
                 }
                 requests_served += 1u64
-                let keep_open = dispatch_http_request(fd, req, leftover, mut poller_opt, mut poll_events, handles, allow_public_mcp)
+                let keep_open = dispatch_http_request(fd, req, leftover, mut poller_opt, mut poll_events, handles, allow_public_mcp, stop)
                 if !keep_open || requests_served >= 256u64 { return }
             },
             .Error { status, code, message } => {
@@ -1511,7 +1596,8 @@ priv fn handle_client_connection(
 priv fn handle_mcp_connection(
     move fd: std.os.Fd,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     defer std.sys.Net.close_quiet(move fd)
 
     // Reuse one Poller + rx buffer + poll_events with HTTP/1.1 keep-alive across MCP JSON-RPC requests.
@@ -1526,8 +1612,9 @@ priv fn handle_mcp_connection(
     let requests_served: u64 = 0u64
 
     loop {
+        if is_stop_requested(stop) { return }
         let timeout_ms = if requests_served == 0u64 { HTTP_READ_TIMEOUT_MS } else { HTTP_KEEPALIVE_IDLE_MS }
-        match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, timeout_ms) {
+        match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, timeout_ms, stop) {
             .Ok(req) => {
                 rx.consume(req.consumed)
                 requests_served += 1u64
@@ -1572,10 +1659,11 @@ priv fn handle_mcp_connection(
 priv fn mcp_conn_worker_loop(
     conn_rx: view std.sync.Channel<std.os.Fd>,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     loop {
         let fd = try { conn_rx.recv()? } catch { _ => break }
-        handle_mcp_connection(move fd, acp_mcp)
+        handle_mcp_connection(move fd, acp_mcp, stop)
     }
 }
 
@@ -1583,10 +1671,11 @@ priv fn conn_worker_loop(
     conn_rx: view std.sync.Channel<std.os.Fd>,
     handles: view ProxyHandles,
     allow_public_mcp: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.tasks.Tasks } {
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     loop {
         let fd = try { conn_rx.recv()? } catch { _ => break }
-        handle_client_connection(move fd, handles, allow_public_mcp)
+        handle_client_connection(move fd, handles, allow_public_mcp, stop)
     }
 }
 
@@ -1617,7 +1706,7 @@ pub fn run_proxy_server_on_listener(
     move listener: std.os.Fd,
     config: ProxyConfig,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let ids = derive_device_ids()
     let run_workers = if config.run_workers == 0u64 { 4u64 } else { config.run_workers }
     let conn_workers = if config.conn_workers == 0u64 { 64u64 } else { config.conn_workers }
@@ -1743,7 +1832,9 @@ pub fn run_proxy_server_on_listener(
                     acp_mcp: std.sync.Shared.share(acp_mcp_shared),
                     acp_spawn_tx: std.sync.Sink.share(acp_spawn_tx),
                 }
-                conn_worker_loop(conn_ch, h_ref, allow_public_mcp)
+                let stop_ref = std.sync.Shared.share(stop)
+                conn_worker_loop(conn_ch, h_ref, allow_public_mcp, stop_ref)
+                std.sync.Shared.release_atomic(move stop_ref)
                 ProxyHandles.release(move h_ref)
             }
             Vec.push_linear(mut cw_tasks, move t)
@@ -1754,11 +1845,15 @@ pub fn run_proxy_server_on_listener(
         for _ in 0u64..mcp_conn_workers {
             let t = fork {
                 let mcp_ref = std.sync.Shared.share(acp_mcp_shared)
-                mcp_conn_worker_loop(mcp_conn_ch, mcp_ref)
+                let stop_ref = std.sync.Shared.share(stop)
+                mcp_conn_worker_loop(mcp_conn_ch, mcp_ref, stop_ref)
+                std.sync.Shared.release_atomic(move stop_ref)
                 std.sync.Shared.release_mutex_with(move mcp_ref) { move reg => McpBridgeRegistry.release_all(move reg) }
             }
             Vec.push_linear(mut mcp_cw_tasks, move t)
         }
+
+        log_event(.Info, "server", "started v${BLOODGATE_VERSION} on ${bind_host}:${bound_port} (mcp_port=${mcp_port}, conn_workers=${conn_workers}, run_workers=${run_workers}, acp_workers=${acp_workers})")
 
         // Accept loop with 100ms poll timeout + non-blocking accept drain + periodic idle reaping.
         let last_reap_ms: u64 = std.sys.Clock.now() / 1_000_000u64
@@ -1787,12 +1882,14 @@ pub fn run_proxy_server_on_listener(
                     let mono_now = std.sys.Clock.now() / 1_000_000u64
                     if mono_now >= last_reap_ms + reap_interval_ms {
                         last_reap_ms = mono_now
-                        let _ = std.sync.Shared.with_mutex(acp_idle_shared) { mut pool =>
-                            pool.reap_expired(mono_now, acp_idle_ttl_ms)
+                        let expired_acp = std.sync.Shared.with_mutex(acp_idle_shared) { mut pool =>
+                            pool.take_expired(mono_now, acp_idle_ttl_ms)
                         }
-                        let _ = std.sync.Shared.with_mutex(held_shared) { mut pool =>
-                            pool.reap_expired(wall_epoch_ms(), held_ttl_ms)
+                        abort_acp_children(move expired_acp)
+                        let expired_held = std.sync.Shared.with_mutex(held_shared) { mut pool =>
+                            pool.take_expired(wall_epoch_ms(), held_ttl_ms)
                         }
+                        abort_held_runs(move expired_held, "held run expired")
                     }
                     if ready == 0u64 { continue }
                     let accept_pub: bool = false
@@ -1811,9 +1908,14 @@ pub fn run_proxy_server_on_listener(
                             } catch { e => .Err(e) }
                             match move cfd_res {
                                 .Ok(cfd) => {
+                                    // Reset O_NONBLOCK on accepted sockets (BSD/macOS inherit listener flags).
+                                    if pub_nonblock {
+                                        let _ = try { std.sys.Net.set_nonblocking(cfd, false)? } catch { std.sys.IoError => () }
+                                    }
                                     if conn_tx.try_send(move cfd) is .Err(se) {
                                         match move se {
                                             .Full { item } => {
+                                                log_event(.Warn, "server", "public connection queue full; returning 503")
                                                 send_overloaded_503(item)
                                                 std.sys.Net.close_quiet(move item)
                                             },
@@ -1833,9 +1935,14 @@ pub fn run_proxy_server_on_listener(
                             } catch { e => .Err(e) }
                             match move cfd_res {
                                 .Ok(cfd) => {
+                                    // Reset O_NONBLOCK on accepted sockets (BSD/macOS inherit listener flags).
+                                    if mcp_nonblock {
+                                        let _ = try { std.sys.Net.set_nonblocking(cfd, false)? } catch { std.sys.IoError => () }
+                                    }
                                     if mcp_conn_tx.try_send(move cfd) is .Err(se) {
                                         match move se {
                                             .Full { item } => {
+                                                log_event(.Warn, "server", "internal MCP connection queue full; returning 503")
                                                 send_overloaded_503(item)
                                                 std.sys.Net.close_quiet(move item)
                                             },
@@ -1858,6 +1965,7 @@ pub fn run_proxy_server_on_listener(
                             if conn_tx.try_send(move cfd) is .Err(se) {
                                 match move se {
                                     .Full { item } => {
+                                        log_event(.Warn, "server", "public connection queue full; returning 503")
                                         send_overloaded_503(item)
                                         std.sys.Net.close_quiet(move item)
                                     },
@@ -1871,15 +1979,17 @@ pub fn run_proxy_server_on_listener(
             },
         }
 
-        // Clean shutdown: close connection queues, abort all held Runs, close Run queues,
+        // Clean shutdown: close connection queues, abort all held Runs outside mutex, close Run queues,
         // join all request/run workers, then flush & join the background disk-persistence worker!
+        log_event(.Info, "server", "draining workers and flushing disk cache")
         std.sync.Sink.close(conn_tx)
         std.sync.Channel.close(conn_ch)
         std.sync.Sink.close(mcp_conn_tx)
         std.sync.Channel.close(mcp_conn_ch)
-        std.sync.Shared.with_mutex(held_shared) { mut pool =>
-            let _ = pool.reap_expired(std.u64.MAX, 0u64)
+        let all_held = std.sync.Shared.with_mutex(held_shared) { mut pool =>
+            pool.take_expired(std.u64.MAX, 0u64)
         }
+        abort_held_runs(move all_held, "proxy shutdown")
         std.sync.Sink.close(spawn_tx)
         std.sync.Channel.close(spawn_ch)
         std.sync.Sink.close(acp_spawn_tx)
@@ -1893,6 +2003,7 @@ pub fn run_proxy_server_on_listener(
         // Close persist channel AFTER all client/run workers finish so every queued snapshot drains to disk.
         std.sync.Sink.close(persist_tx)
         std.tasks.Task.join_ok(move persist_task)
+        log_event(.Info, "server", "shutdown complete")
     }
     }
 

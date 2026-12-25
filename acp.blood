@@ -179,7 +179,7 @@ priv fn process_acp_stdout_line(
     registered_tools: Vec<ToolSpec>,
     ev_tx: view std.sync.Sink<RunStepEvent>,
     mut counters: AcpPromptCounters,
-) -> AcpLineAction needs { std.sys.Clock } {
+) -> AcpLineAction needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     if line.is_empty() || !line.starts_with("{") { return .Continue }
     counters.last_activity_ms = acp_monotonic_ms()
     let cur = std.json.Cursor.new(line)
@@ -228,6 +228,11 @@ priv fn process_acp_stdout_line(
                 .None => "{}",
             }
             let appr = should_approve_acp_permission_for_tools(params_str, registered_tools)
+            if !appr {
+                log_event(.Warn, "acp", "denied permission request on ${acp.backend.slug()}: ${params_str}")
+            } else {
+                log_event(.Debug, "acp", "approved MCP permission request on ${acp.backend.slug()}")
+            }
             send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, appr))
         }
         return .Continue
@@ -562,7 +567,7 @@ priv fn run_live_acp_attempt(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-) -> AcpAttemptOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> AcpAttemptOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let cwd = if req.workspace_dir.trim().is_empty() { "/tmp" } else { req.workspace_dir.trim().clone() }
     let checked_out: Option<AcpChild> = if allow_warm {
         let (matched, expired_evicted) = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
@@ -929,7 +934,9 @@ priv fn run_live_acp_attempt(
                                     break
                                 },
                                 .Continue { response_id: _, outputs } => {
-                                    Vec.drain_with(move batch) { move inv =>
+                                    let cur_batch = std.mem.replace(mut batch, Vec.new_linear())
+                                    let remaining_pending: Vec<PendingToolCall> = []
+                                    Vec.drain_with(move cur_batch) { move inv =>
                                         let matched: Option<str> = for oi in 0..outputs.len() {
                                             if outputs[oi].call_id == inv.call_id {
                                                 break .Some(outputs[oi].output.clone())
@@ -938,10 +945,31 @@ priv fn run_live_acp_attempt(
                                             .None
                                         }
                                         match matched {
-                                            .Some(out_s) => McpToolInvocation.reply_and_release(move inv, out_s, false),
-                                            .None => McpToolInvocation.reply_and_release(move inv, "No output submitted for tool call", true),
+                                            .Some(out_s) => {
+                                                let is_err = is_tool_error_output(out_s)
+                                                McpToolInvocation.reply_and_release(move inv, out_s, is_err)
+                                            },
+                                            .None => {
+                                                remaining_pending.push(PendingToolCall {
+                                                    call_id: inv.call_id.clone(),
+                                                    name: inv.tool_name.clone(),
+                                                    args_json: inv.args_json.clone(),
+                                                    is_custom: inv.is_custom,
+                                                    exec_id: 0u32,
+                                                    exec_id_str: inv.call_id.clone(),
+                                                    reply_kind: .Mcp,
+                                                })
+                                                Vec.push_linear(mut batch, move inv)
+                                            },
                                         }
                                     }
+                                    if !batch.is_empty() {
+                                        hold_start = acp_monotonic_ms()
+                                        counters.last_activity_ms = hold_start
+                                        let _ = ev_tx.try_send(.StepPaused { pending: remaining_pending, usage: TurnUsage {}, checkpoint: [] })
+                                        continue
+                                    }
+                                    abort_all_pending_invocations(move batch, "completed")
                                     resumed = true
                                     counters.last_activity_ms = acp_monotonic_ms()
                                     break
@@ -958,6 +986,15 @@ priv fn run_live_acp_attempt(
                             let held_for = if now_hold >= hold_start { now_hold - hold_start } else { 0u64 }
                             if held_for >= hold_ttl {
                                 abort_all_pending_invocations(move batch, "held run TTL expired")
+                                let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
+                                log_event(.Warn, "acp", "${backend.slug()} held run timed out after ${held_for}ms waiting for tool output")
+                                let _ = ev_tx.try_send(.Failed(HttpErrorResponse {
+                                    status: 504u16,
+                                    should_retry: true,
+                                    error_type: "timeout_error",
+                                    error_code: "held_run_timeout",
+                                    message: "Held ${backend.display_name()} ACP Run timed out waiting for tool output",
+                                }))
                                 resumed = false
                                 break
                             }
@@ -975,12 +1012,14 @@ priv fn run_live_acp_attempt(
                                 .Eof => {
                                     abort_all_pending_invocations(move batch, "ACP child exited while held")
                                     let msg = acp.with_stderr_context("${backend.display_name()} ACP process exited while waiting for tool output")
+                                    log_event(.Warn, "acp", msg)
                                     let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
                                     resumed = false
                                     break
                                 },
                                 .Error(err) => {
                                     abort_all_pending_invocations(move batch, "ACP child error while held")
+                                    log_event(.Warn, "acp", "${backend.slug()} ACP error while held: ${err}")
                                     let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err)))
                                     resumed = false
                                     break
@@ -1120,7 +1159,7 @@ pub fn run_live_acp_worker(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let SpawnAcpRunRequest { backend, req, response_id: _, conversation_id: _, cursor_token, cmd_rx, ev_tx } = move spawn
     let cfg = std.sync.Shared.with_mutex(state_shared) { mut st => st.config.clone() }
     let (bind_host, actual_port, mcp_port) = std.sync.Shared.with_mutex(acp_meta) { mut m =>
@@ -1200,7 +1239,7 @@ pub fn acp_worker_loop(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     loop {
         let req = try { spawn_rx.recv()? } catch { std.sync.ChannelClosed => break }
         run_live_acp_worker(move req, state_shared, acp_meta, acp_idle, acp_mcp)
@@ -1232,7 +1271,8 @@ pub fn execute_acp_responses_turn(
             message: "${backend.display_name()} backend is disabled or its CLI is not installed",
         })
     }
-    let _ = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.reap_expired(now_ms, ttl_ms) }
+    let expired_held = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }
+    abort_held_runs(move expired_held, "held run expired")
 
     let read_only = !req.store && req.tools.is_empty() && req.tool_outputs.is_empty()
 

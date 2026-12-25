@@ -81,8 +81,8 @@ priv fn prepare_isolated_agy_gemini_dir() -> Option<str>
     let cur_settings = try { std.sys.Fs.read_text(settings_path)? } catch { _ => "" }
     if cur_settings.trim() != ACP_ISOLATED_AGY_SETTINGS_JSON {
         let _ = try {
-            std.sys.Fs.write_atomic(settings_path, std.bytes.of_str(ACP_ISOLATED_AGY_SETTINGS_JSON).view_of())?
-        } catch { _ => () }
+            write_private_atomic(settings_path, std.bytes.of_str(ACP_ISOLATED_AGY_SETTINGS_JSON).view_of())?
+        } catch { std.sys.IoError => () }
     }
 
     // Symlink the user's OAuth token into the isolated dir so `bloodgate login --backend antigravity`
@@ -98,7 +98,7 @@ priv fn prepare_isolated_agy_gemini_dir() -> Option<str>
         } catch { _ => () }
     }
 
-    .Some(rel_dir)
+    .Some(full_gemini)
 }
 
 priv fn resolve_valid_acp_cwd(cwd: str) -> str needs { std.sys.Fs } {
@@ -435,7 +435,7 @@ pub fn AcpChild.spawn_and_init(
         instructions_hash: 0u64,
         last_used_ms: acp_monotonic_ms(),
     }
-    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodgate","title":"bloodgate","version":"0.2.3"}}}"#
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodgate\",\"title\":\"bloodgate\",\"version\":\"${BLOODGATE_VERSION}\"}}}"
     if !acp.send_line(init_req) {
         let msg = acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI")
         AcpChild.abort(move acp)
@@ -712,13 +712,19 @@ pub fn resolve_cached_isolated_agy_dir(
     let cached = std.sync.Shared.with_mutex(acp_meta) { mut st =>
         st.isolated_agy_dir_cache.clone()
     }
-    if cached.is_some() { return cached }
-    let prepared = prepare_isolated_agy_gemini_dir()
-    if prepared is .Some(rel_dir) {
-        std.sync.Shared.with_mutex(acp_meta) { mut st =>
-            st.isolated_agy_dir_cache = .Some(rel_dir.clone())
+    if cached is .Some(full_gemini) {
+        let dst_tok = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "antigravity-oauth-token")
+        if fs_exists_quiet(dst_tok) {
+            return .Some(full_gemini)
         }
-        return .Some(rel_dir)
+        // Re-check OAuth symlink when token was not yet present (e.g. post-startup `bloodgate login`).
+    }
+    let prepared = prepare_isolated_agy_gemini_dir()
+    if prepared is .Some(full_gemini) {
+        std.sync.Shared.with_mutex(acp_meta) { mut st =>
+            st.isolated_agy_dir_cache = .Some(full_gemini.clone())
+        }
+        return .Some(full_gemini)
     }
     .None
 }

@@ -171,10 +171,14 @@ pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Opt
     }
 }
 
+priv fn response_record_bytes(rec: ResponseRecord) -> u64 {
+    rec.checkpoint.len() + rec.response_json.len()
+}
+
 pub fn ProxyState.insert_response(mut st: ProxyState, rid: str, rec: ResponseRecord) {
-    let add_bytes = rec.checkpoint.len()
+    let add_bytes = response_record_bytes(rec)
     if st.responses.remove(rid) is .Some(prev) {
-        let prev_bytes = prev.checkpoint.len()
+        let prev_bytes = response_record_bytes(prev)
         if st.responses_bytes >= prev_bytes {
             st.responses_bytes -= prev_bytes
         } else {
@@ -188,7 +192,7 @@ pub fn ProxyState.insert_response(mut st: ProxyState, rid: str, rec: ResponseRec
 pub fn ProxyState.remove_response(mut st: ProxyState, rid: str) -> Option<ResponseRecord> {
     let removed = st.responses.remove(rid)
     if removed is .Some(prev) {
-        let prev_bytes = prev.checkpoint.len()
+        let prev_bytes = response_record_bytes(prev)
         if st.responses_bytes >= prev_bytes {
             st.responses_bytes -= prev_bytes
         } else {
@@ -426,23 +430,29 @@ pub fn HeldRunPool.evict_oldest_if_over(mut pool: HeldRunPool, max_held: u64) ->
     evicted
 }
 
-/// Reap expired held Runs whose `now_ms - last_active_ms > ttl_ms`.
-pub fn HeldRunPool.reap_expired(mut pool: HeldRunPool, now_ms: u64, ttl_ms: u64) -> u64 {
-    if pool.entries.is_empty() { return 0u64 }
+/// Abort and release a batch of held Runs outside the `HeldRunPool` mutex.
+pub fn abort_held_runs(move entries: Vec<HeldRunEntry>, reason: str) {
+    Vec.drain_with(move entries) { move e =>
+        HeldRunEntry.abort_and_release(move e, reason)
+    }
+}
+
+/// Remove expired held Runs whose `now_ms - last_active_ms > ttl_ms` so callers can abort outside the mutex.
+pub fn HeldRunPool.take_expired(mut pool: HeldRunPool, now_ms: u64, ttl_ms: u64) -> Vec<HeldRunEntry> {
+    if pool.entries.is_empty() { return Vec.new_linear() }
     let old = std.mem.replace(mut pool.entries, Vec.new_linear())
     let kept: Vec<HeldRunEntry> = Vec.new_linear()
-    let reaped: u64 = 0u64
+    let expired_out: Vec<HeldRunEntry> = Vec.new_linear()
     Vec.drain_with(move old) { move e =>
         let expired = now_ms >= e.last_active_ms && (now_ms - e.last_active_ms) > ttl_ms
         if expired {
-            HeldRunEntry.abort_and_release(move e, "held run expired")
-            reaped += 1u64
+            Vec.push_linear(mut expired_out, move e)
         } else {
             Vec.push_linear(mut kept, move e)
         }
     }
     replace_entries(mut pool, move kept)
-    reaped
+    move expired_out
 }
 
 /// Check out a held Run matching `response_id` scoped to `backend`.
@@ -1328,7 +1338,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
 
 /// Detect unambiguous structured JSON tool error outputs (`{"is_error":true}`, `{"isError":true}`,
 /// or `{"error":<non-empty string | object | true>}`) while keeping normal text outputs `is_error = false`.
-priv fn is_tool_error_output(output: str) -> bool {
+pub fn is_tool_error_output(output: str) -> bool {
     let trimmed = output.trim()
     if !trimmed.starts_with("{") { return false }
     let cur = std.json.Cursor.new(trimmed)
@@ -2210,6 +2220,7 @@ priv fn hydrate_session_if_missing(
         rec.updated_ms = if snap.updated_ms > 0u64 { snap.updated_ms } else { now_ms }
         rec.explicitly_stored = snap.explicitly_stored
         rec.last_history_len = snap.last_history_len
+        rec.history_fingerprint = snap.history_fingerprint
         for i in 0..snap.delivered_call_ids.len() {
             let _ = rec.delivered_call_ids.insert(snap.delivered_call_ids[i].clone())
         }
@@ -2257,6 +2268,7 @@ priv fn persist_conversation_snapshot(
             updated_ms: rec.updated_ms,
             explicitly_stored: rec.explicitly_stored,
             last_history_len: rec.last_history_len,
+            history_fingerprint: rec.history_fingerprint,
             last_response_id: rec.last_response_id.clone(),
             checkpoint: rec.checkpoint.clone(),
             delivered_call_ids: delivered,
@@ -2839,7 +2851,8 @@ pub fn execute_responses_turn(
         (st.config.held_run_ttl_ms, st.config.run_workers, exp_stored)
     }
     let max_held: u64 = if run_workers > 4u64 { run_workers - 4u64 } else if run_workers > 1u64 { run_workers - 1u64 } else { 1u64 }
-    let _ = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.reap_expired(now_ms, ttl_ms) }
+    let expired_held = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }
+    abort_held_runs(move expired_held, "held run expired")
 
     let read_only = !req.store && existing_explicitly_stored && req.tools.is_empty() && req.tool_outputs.is_empty()
 
@@ -2987,8 +3000,9 @@ test "held run pool insert checkout and expire" {
         },
         .None => assert false,
     }
-    let reaped = pool.reap_expired(1_000_000u64, 10_000u64)
-    assert reaped == 1u64
+    let expired = pool.take_expired(1_000_000u64, 10_000u64)
+    assert expired.len() == 1u64
+    abort_held_runs(move expired, "held run expired")
     HeldRunPool.release_all(move pool)
 }
 
@@ -3124,4 +3138,70 @@ test "backend isolation, tool error detection, and history fingerprint divergenc
     let fp2 = compute_history_fingerprint(h2, 2u64)
     assert fp1 != 0u64
     assert fp1 != fp2
+}
+
+test "response_json byte accounting caps RAM on ACP backends and take_expired reaps outside lock" {
+    let st = ProxyState.new(ProxyConfig {}, DeviceIds {
+        machine_id: "m",
+        mac_machine_id: .Some("mm"),
+    })
+    let big_chunk = std.bytes.Bytes.with_capacity(2 * 1024 * 1024u64)
+    for _ in 0u64..(2 * 1024u64) {
+        big_chunk.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    }
+    let big_json = bytes_into_str_or(move big_chunk, "")
+    assert big_json.len() == 2 * 1024 * 1024u64
+
+    // Insert 20 ACP responses (empty checkpoint, 2 MB response_json each -> 40 MB > 32 MB cap).
+    for i in 0u64..20u64 {
+        st.insert_response("resp_acp_${i}", ResponseRecord {
+            backend: .Antigravity,
+            response_id: "resp_acp_${i}",
+            conversation_id: "conv_acp",
+            checkpoint: [],
+            response_json: big_json.clone(),
+            created_ms: 1_000u64 + i,
+        })
+    }
+    assert st.responses_bytes == 20u64 * (2 * 1024 * 1024u64)
+    st.prune(2_000u64, "conv_acp")
+    assert st.responses_bytes <= MAX_RESPONSE_CHECKPOINT_BYTES
+    assert st.responses.len() <= 16u64
+    // Oldest entries must have been evicted first; newest survives.
+    assert !st.responses.contains("resp_acp_0")
+    assert st.responses.contains("resp_acp_19")
+
+    // Verify remove_response decrements response_json bytes accurately.
+    let before = st.responses_bytes
+    assert st.remove_response("resp_acp_19").is_some()
+    assert st.responses_bytes + (2 * 1024 * 1024u64) == before
+
+    // Verify HeldRunPool.take_expired + abort_held_runs outside lock.
+    let pool = HeldRunPool.new()
+    let c1 = std.sync.Channel.unbounded<RunCommand>()
+    let s1 = c1.sink()
+    let e1 = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Antigravity,
+        held_id: "h_exp",
+        response_id: "resp_exp",
+        conversation_id: "conv_exp",
+        prompt_cache_key: .None,
+        pending_call_ids: ["call_exp"],
+        created_ms: 1_000u64,
+        last_active_ms: 1_000u64,
+        cmd_tx: move s1,
+        ev_rx: move e1,
+    })
+    let expired = pool.take_expired(20_000u64, 5_000u64)
+    assert expired.len() == 1u64
+    assert pool.len() == 0u64
+    abort_held_runs(move expired, "expired outside lock")
+    // Verify Abort command was delivered to worker channel.
+    match c1.try_recv() {
+        .Ok(.Abort { reason }) => assert reason == "expired outside lock",
+        _ => assert false,
+    }
+    std.sync.Channel.release(move c1)
+    HeldRunPool.release_all(move pool)
 }

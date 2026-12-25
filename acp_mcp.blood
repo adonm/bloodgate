@@ -63,57 +63,150 @@ priv fn is_known_native_acp_tool(name: str) -> bool {
         || lower == "browser_subagent"
 }
 
-/// Approve permission requests ONLY for our loopback `bloodgate` MCP tools; reject native mutating tools
-/// so ACP agents never edit files or run shell commands behind OpenCode's back.
-pub fn should_approve_acp_permission(params_json: str) -> bool {
-    let cur = std.json.Cursor.new(params_json)
-    let .Some(tc) = json_opt_field(cur, "toolCall") else { return false }
-    let name = json_str(tc, "name", "")
-    if name.starts_with(ACP_MCP_TOOL_PREFIX) || name.starts_with("bloodgate_") { return true }
-    if is_known_native_acp_tool(name) { return false }
-    let title = json_str(tc, "title", "")
-    if title.starts_with("MCP:") {
-        return true
+priv fn is_ascii_hex_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Match `"bloodgate"` or Antigravity's disambiguated `"bloodgate_<hex>"` server names.
+priv fn is_bloodgate_mcp_server_name(srv: str) -> bool {
+    let trimmed = srv.trim()
+    if trimmed == ACP_MCP_SERVER_NAME { return true }
+    if trimmed.starts_with("bloodgate_") && trimmed.len() > 10u64 {
+        let suffix = trimmed[10u64..trimmed.len()]
+        if is_ascii_hex_str(suffix) { return true }
     }
     false
 }
 
-/// Verify permission requests against the session's registered MCP tools (handles both prefixed
-/// `mcp_bloodgate_<name>` and unprefixed `<name>` when explicitly flagged as `MCP:` in the title).
+/// Strip `"mcp_bloodgate_"`, `"mcp_bloodgate_<hex>_"`, `"bloodgate/"`, `"bloodgate_<hex>/"`,
+/// or `"bloodgate_"` prefixes to recover the canonical registered tool name.
+priv fn strip_bloodgate_tool_prefix(raw: str) -> Option<str> {
+    if raw.starts_with(ACP_MCP_TOOL_PREFIX) {
+        let rest = raw[ACP_MCP_TOOL_PREFIX.len()..raw.len()]
+        if str_find_opt(rest, "_") is .Some(u) {
+            if u >= 4u64 && u <= 16u64 && is_ascii_hex_str(rest[0u64..u]) && (u + 1u64) < rest.len() {
+                return .Some(rest[(u + 1u64)..rest.len()].clone())
+            }
+        }
+        return .Some(rest.clone())
+    }
+    if raw.starts_with("bloodgate/") && raw.len() > 10u64 {
+        return .Some(raw[10u64..raw.len()].clone())
+    }
+    if raw.starts_with("bloodgate_") && raw.len() > 10u64 {
+        let rest = raw[10u64..raw.len()]
+        if str_find_opt(rest, "/") is .Some(sl) {
+            if is_ascii_hex_str(rest[0u64..sl]) && (sl + 1u64) < rest.len() {
+                return .Some(rest[(sl + 1u64)..rest.len()].clone())
+            }
+        }
+        if str_find_opt(rest, "_") is .Some(u) {
+            if u >= 4u64 && u <= 16u64 && is_ascii_hex_str(rest[0u64..u]) && (u + 1u64) < rest.len() {
+                return .Some(rest[(u + 1u64)..rest.len()].clone())
+            }
+        }
+        return .Some(rest.clone())
+    }
+    .None
+}
+
+priv fn extract_mcp_server_and_tool(tc: std.json.Cursor) -> (str, str) {
+    let srv: str = ""
+    let tname: str = ""
+    if json_opt_field(tc, "rawInput") is .Some(ri) {
+        if json_kind(ri) is .Object {
+            srv = json_str(ri, "ServerName", "")
+            if srv.is_empty() { srv = json_str(ri, "serverName", "") }
+            if srv.is_empty() { srv = json_str(ri, "server_name", "") }
+            tname = json_str(ri, "ToolName", "")
+            if tname.is_empty() { tname = json_str(ri, "toolName", "") }
+            if tname.is_empty() { tname = json_str(ri, "tool_name", "") }
+        }
+    }
+    if srv.is_empty() {
+        if json_opt_field(tc, "args") is .Some(ac) {
+            if json_kind(ac) is .Object {
+                srv = json_str(ac, "ServerName", "")
+                if srv.is_empty() { srv = json_str(ac, "serverName", "") }
+                if srv.is_empty() { srv = json_str(ac, "server_name", "") }
+                if tname.is_empty() { tname = json_str(ac, "ToolName", "") }
+                if tname.is_empty() { tname = json_str(ac, "toolName", "") }
+                if tname.is_empty() { tname = json_str(ac, "tool_name", "") }
+            }
+        }
+    }
+    (srv, tname)
+}
+
+priv fn matches_registered_tool(candidate: str, registered_tools: Vec<ToolSpec>) -> bool {
+    if candidate.is_empty() { return false }
+    let stripped_opt = strip_bloodgate_tool_prefix(candidate)
+    for i in 0u64..registered_tools.len() {
+        let tn = registered_tools[i].name
+        if tn == candidate { return true }
+        if stripped_opt is .Some(st) {
+            if tn == st { return true }
+        }
+    }
+    false
+}
+
+/// Verify permission requests against the session's registered MCP tools (handles Antigravity's
+/// `call_mcp_tool` + `rawInput.ServerName="bloodgate[_<hex>]"`/`ToolName`, prefixed
+/// `mcp_bloodgate[_<hex>]_<name>`, and `MCP:` / `MCP Tool ` titles).
+/// Never approves known native ACP tools (`shell`, `run_command`, `write_file`, etc.) or bare
+/// `call_mcp_tool` requests without explicit bloodgate server/prefix proof.
 pub fn should_approve_acp_permission_for_tools(params_json: str, registered_tools: Vec<ToolSpec>) -> bool {
     if registered_tools.is_empty() { return false }
     let cur = std.json.Cursor.new(params_json)
     let .Some(tc) = json_opt_field(cur, "toolCall") else { return false }
     let name = json_str(tc, "name", "")
-    if name.starts_with(ACP_MCP_TOOL_PREFIX) || name.starts_with("bloodgate_") {
-        let stripped: str = if name.starts_with(ACP_MCP_TOOL_PREFIX) {
-            name[ACP_MCP_TOOL_PREFIX.len()..name.len()].clone()
-        } else {
-            name[10u64..name.len()].clone()
-        }
-        for i in 0u64..registered_tools.len() {
-            if registered_tools[i].name == stripped || registered_tools[i].name == name {
-                return true
-            }
-        }
-        return false
+
+    // 1. Structured Antigravity ACP `call_mcp_tool` payload (`rawInput` / `args` with `ServerName` + `ToolName`).
+    let (mcp_srv, mcp_tool) = extract_mcp_server_and_tool(tc)
+    if !mcp_srv.is_empty() {
+        if !is_bloodgate_mcp_server_name(mcp_srv) { return false }
+        return matches_registered_tool(mcp_tool, registered_tools)
     }
+
+    // 2. Direct bloodgate-prefixed `toolCall.name` (with optional `<hex>` disambiguator).
+    if strip_bloodgate_tool_prefix(name) is .Some(stripped) {
+        return matches_registered_tool(stripped, registered_tools) || matches_registered_tool(name, registered_tools)
+    }
+
+    // 3. Explicit MCP title prefix (`MCP: ...` or `MCP Tool ...`) for Cursor ACP / Grok / generic ACP CLIs.
+    //    `call_mcp_tool` without `ServerName` is never approved here; bare native tool names require
+    //    explicit bloodgate server/prefix proof in `name` or `title`.
     let title = json_str(tc, "title", "")
-    if title.starts_with("MCP:") {
+    let is_mcp_title = title.starts_with("MCP:") || title.starts_with("MCP Tool ")
+    if is_mcp_title {
         if !name.is_empty() {
-            for i in 0u64..registered_tools.len() {
-                if registered_tools[i].name == name { return true }
+            if name == "call_mcp_tool" || is_known_native_acp_tool(name) {
+                return false
             }
-            return false
+            return matches_registered_tool(name, registered_tools)
         }
-        for i in 0u64..registered_tools.len() {
-            let tname = registered_tools[i].name
-            if !tname.is_empty()
-                && (title == "MCP: ${tname}"
-                    || title == "MCP: ${ACP_MCP_SERVER_NAME}/${tname}"
-                    || title == "MCP: ${ACP_MCP_TOOL_PREFIX}${tname}") {
-                return true
-            }
+        let rest: str = if title.starts_with("MCP Tool ") {
+            title[9u64..title.len()].trim().clone()
+        } else {
+            title[4u64..title.len()].trim().clone()
+        }
+        let token: str = match str_find_opt(rest, " ") {
+            .Some(sp) => rest[0u64..sp].clone(),
+            .None => rest.clone(),
+        }
+        if strip_bloodgate_tool_prefix(token) is .Some(stripped) {
+            return matches_registered_tool(stripped, registered_tools)
+        }
+        if !is_known_native_acp_tool(token) && matches_registered_tool(token, registered_tools) {
+            return true
         }
     }
     false
@@ -240,6 +333,10 @@ pub fn McpBridgeRegistry.unregister(mut reg: McpBridgeRegistry, bridge_id: str) 
     }
 }
 
+pub fn McpBridgeRegistry.len(reg: McpBridgeRegistry) -> u64 {
+    reg.slots.len()
+}
+
 pub fn McpBridgeRegistry.release_all(move reg: McpBridgeRegistry) {
     let McpBridgeRegistry { slots, index_by_id: _ } = move reg
     Vec.drain_with(move slots) { move s => McpBridgeSlot.release(move s) }
@@ -360,7 +457,9 @@ pub fn handle_internal_mcp_request(
         push_jsonrpc_id(mut out, id_raw)
         out.push_str(r#","result":{"protocolVersion":"#)
         std.json.push_str(mut out, proto_ver)
-        out.push_str(r#","capabilities":{"tools":{}},"serverInfo":{"name":"bloodgate","version":"0.2.3"}}}"#)
+        out.push_str(r#","capabilities":{"tools":{}},"serverInfo":{"name":"bloodgate","version":"#)
+        std.json.push_str(mut out, BLOODGATE_VERSION)
+        out.push_str(r#"}}}"#)
         return (200u16, bytes_into_str_or(move out, "{}"))
     }
 
@@ -398,10 +497,9 @@ pub fn handle_internal_mcp_request(
             },
             .None => "{}",
         }
-        let lookup_name: str = if tool_name.starts_with(ACP_MCP_TOOL_PREFIX) {
-            tool_name[ACP_MCP_TOOL_PREFIX.len()..tool_name.len()].clone()
-        } else {
-            tool_name.clone()
+        let lookup_name: str = match strip_bloodgate_tool_prefix(tool_name) {
+            .Some(s) => s,
+            .None => tool_name.clone(),
         }
 
         // Look up slot and tool metadata under lock, then normalize JSON arguments OUTSIDE the lock.

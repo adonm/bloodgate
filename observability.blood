@@ -1,0 +1,108 @@
+namespace bloodgate
+
+/// Single source of truth for the `bloodgate` binary, MCP/ACP handshake, and `/health` version string.
+pub const BLOODGATE_VERSION: str = "0.2.4"
+
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+pub fn log_level_rank(lvl: LogLevel) -> u8 {
+    match lvl {
+        .Off => 0u8,
+        .Error => 1u8,
+        .Warn => 2u8,
+        .Info => 3u8,
+        .Debug => 4u8,
+    }
+}
+
+pub fn parse_log_level(raw: str) -> LogLevel {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "off" || lower == "none" || lower == "0" { return .Off }
+    if lower == "error" || lower == "err" { return .Error }
+    if lower == "warn" || lower == "warning" { return .Warn }
+    if lower == "info" { return .Info }
+    if lower == "debug" || lower == "trace" { return .Debug }
+    .Warn
+}
+
+pub fn configured_log_level() -> LogLevel needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODGATE_LOG") {
+        .Some(v) => {
+            if v.trim().is_empty() { .Warn } else { parse_log_level(v) }
+        },
+        .None => .Warn,
+    }
+}
+
+/// Emit a structured stderr log line when `level` is at or above `BLOODGATE_LOG` (default: `warn`).
+pub fn log_event(level: LogLevel, component: str, message: str) needs { std.sys.Env, std.sys.Stdio } {
+    let min_rank = log_level_rank(configured_log_level())
+    let msg_rank = log_level_rank(level)
+    if min_rank == 0u8 || msg_rank == 0u8 || msg_rank > min_rank { return }
+    let tag: str = match level {
+        .Error => "ERROR",
+        .Warn => "WARN",
+        .Info => "INFO",
+        .Debug => "DEBUG",
+        .Off => return,
+    }
+    std.sys.Stdio.eprintln("bloodgate [${tag}] ${component}: ${message}")
+}
+
+/// Live runtime pool & cache counters reported by `GET /health`.
+@derive(Eq, Show)
+pub struct HealthRuntimeStats {
+    pub conversations: u64 = 0u64,
+    pub responses: u64 = 0u64,
+    pub responses_bytes: u64 = 0u64,
+    pub blob_conversations: u64 = 0u64,
+    pub blobs_bytes: u64 = 0u64,
+    pub held_runs: u64 = 0u64,
+    pub acp_idle_children: u64 = 0u64,
+    pub acp_saved_sessions: u64 = 0u64,
+    pub acp_active_sessions: u64 = 0u64,
+    pub mcp_bridges: u64 = 0u64,
+}
+
+test "version, log level parsing, and health runtime stats json" {
+    provide { std.sys.Host } {
+        assert BLOODGATE_VERSION == "0.2.4"
+        assert parse_log_level("off") == .Off
+        assert parse_log_level("ERROR") == .Error
+        assert parse_log_level("warning") == .Warn
+        assert parse_log_level("info") == .Info
+        assert parse_log_level("DEBUG") == .Debug
+        assert parse_log_level("unknown") == .Warn
+
+        let cfg = ProxyConfig {
+            antigravity_enabled: false,
+            cursor_acp_enabled: false,
+            grok_enabled: false,
+        }
+        let body = build_health_json(cfg, BLOODGATE_VERSION, "127.0.0.1", 8787u16, .Some(HealthRuntimeStats {
+            conversations: 3u64,
+            responses: 5u64,
+            responses_bytes: 12_345u64,
+            blob_conversations: 2u64,
+            blobs_bytes: 67_890u64,
+            held_runs: 1u64,
+            acp_idle_children: 2u64,
+            acp_saved_sessions: 4u64,
+            acp_active_sessions: 1u64,
+            mcp_bridges: 1u64,
+        }))
+        assert body.contains("\"version\":\"${BLOODGATE_VERSION}\"")
+        assert body.contains("\"runtime\":{")
+        assert body.contains("\"responses_bytes\":12345")
+        assert body.contains("\"held_runs\":1")
+        assert body.contains("\"acp_idle_children\":2")
+        assert body.contains("\"mcp_bridges\":1")
+    }
+}

@@ -222,10 +222,13 @@ priv fn test_recv_bounded(
     if now_ms >= deadline_ms { return .None }
     let rem_ms = deadline_ms - now_ms
     let wait_ms = if rem_ms < TEST_SOCK_READ_STEP_MS { rem_ms } else { TEST_SOCK_READ_STEP_MS }
-    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, max_bytes, wait_ms) {
+    let never_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move never_stop)
+    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, max_bytes, wait_ms, never_stop) {
         .Bytes(n) => .Some(n),
         .Eof => .Some(0u64),
         .Timeout => .None,
+        .Shutdown => .None,
         .Error => .None,
     }
 }
@@ -360,7 +363,7 @@ priv fn run_proxy_for_test(
     mock_port: u16,
     auth_path: str,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
     let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
     let cfg = ProxyConfig {
@@ -995,7 +998,7 @@ priv fn run_proxy_with_cache_dir(
     auth_path: str,
     cache_dir: str,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
     let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
     let cfg = ProxyConfig {
@@ -1288,7 +1291,7 @@ priv fn run_proxy_with_agy_for_test(
     ag_bin: str,
     auth_path: str,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
     let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
     let cfg = ProxyConfig {
@@ -1707,7 +1710,9 @@ priv fn run_ws_unmasked_rejection_client(proxy_port: u16) -> (str, bool, u64, bo
             close_code = pl[0].to_u64() * 256u64 + pl[1].to_u64()
         }
     }
-    let closed_after = match recv_with_poller(ws_fd, mut poller_opt, mut poll_events, mut rx, 1024u64, 2_000u64) {
+    let never_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move never_stop)
+    let closed_after = match recv_with_poller(ws_fd, mut poller_opt, mut poll_events, mut rx, 1024u64, 2_000u64, never_stop) {
         .Eof => true,
         .Error => true,
         _ => false,
@@ -1779,7 +1784,7 @@ priv fn run_proxy_cross_backend_for_test(
     auth_path: str,
     ag_bin: str,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch { _ => { let _ = port_tx.try_send(0u16); return } }
     let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
     let cfg = ProxyConfig {
@@ -2086,6 +2091,113 @@ test "e2e history_fingerprint detects same-length in-place history edit and re-s
             assert !cids[0].is_empty()
             assert cids[1] == cids[0]
             assert cids[2] != cids[1]
+        }
+        }
+    }
+}
+
+test "e2e graceful shutdown drains idle keepalive HTTP and idle WebSocket clients under 2s" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-shutdown-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, 1u16, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+            assert proxy_port > 0u16
+
+            // 1. Open an HTTP/1.1 keep-alive connection, read `/health` (checking version + runtime stats),
+            //    and deliberately keep the TCP socket open so the worker blocks in keep-alive read.
+            let ka_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: proxy_port }, .None)?)
+            } catch { _ => .None }
+            let health_text: str = ""
+            let ws_hs_ok: bool = false
+            let ws_rx = std.bytes.Bytes.new()
+            if ka_opt is .Some(ka_fd) {
+                let _ = try { std.sys.Net.send(ka_fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")? } catch { std.sys.IoError => () }
+                let ka_poller = open_fd_poller(ka_fd)
+                let ka_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+                let ka_rx = std.bytes.Bytes.new()
+                let ka_deadline = (std.sys.Clock.now() / 1_000_000u64) + 5_000u64
+                while !utf8_slice_or(ka_rx.view_of(), "").contains("\"runtime\":{") {
+                    match test_recv_bounded(ka_fd, mut ka_poller, mut ka_evs, mut ka_rx, 8_192u64, ka_deadline) {
+                        .Some(n) if n > 0u64 => (),
+                        _ => break,
+                    }
+                }
+                if std.mem.replace(mut ka_poller, .None) is .Some(p) {
+                    let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError => () }
+                }
+                health_text = bytes_into_str_or(move ka_rx, "")
+            }
+
+            // 2. Open an idle WebSocket connection and leave it open (previously blocked 30-300s on shutdown!).
+            let ws_conn: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: proxy_port }, .None)?)
+            } catch { _ => .None }
+            let ws_poller: Option<std.sys.Poller> = .None
+            let ws_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            if ws_conn is .Some(wfd) {
+                let _ = try { std.sys.Net.send(wfd, "GET /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")? } catch { std.sys.IoError => () }
+                ws_poller = open_fd_poller(wfd)
+                let ws_deadline = (std.sys.Clock.now() / 1_000_000u64) + 5_000u64
+                let hs_end: u64 = 0u64
+                while hs_end == 0u64 {
+                    if find_header_end_from(ws_rx.view_of(), 0u64) is .Some(e) {
+                        hs_end = e
+                        break
+                    }
+                    match test_recv_bounded(wfd, mut ws_poller, mut ws_evs, mut ws_rx, 4_096u64, ws_deadline) {
+                        .Some(n) if n > 0u64 => (),
+                        _ => break,
+                    }
+                }
+                if hs_end > 0u64 && utf8_slice_or(ws_rx.view_range(0u64, hs_end), "").contains("101 Switching Protocols") {
+                    ws_hs_ok = true
+                    ws_rx.consume(hs_end)
+                }
+            }
+
+            // 3. Trigger graceful shutdown while both keep-alive HTTP and idle WS sockets remain open!
+            let t0 = std.sys.Clock.now() / 1_000_000u64
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move proxy_task)
+            let elapsed_ms = (std.sys.Clock.now() / 1_000_000u64) - t0
+
+            // 4. Idle WS client must have received a Going Away (1001) Close frame.
+            let got_going_away: bool = false
+            if ws_conn is .Some(wfd) {
+                let close_deadline = (std.sys.Clock.now() / 1_000_000u64) + 2_000u64
+                if test_ws_read_frame(wfd, mut ws_poller, mut ws_evs, mut ws_rx, close_deadline) is .Some((op, pl)) {
+                    if op == http.WS_OPCODE_CLOSE && pl.len() >= 2u64 {
+                        let code = pl[0].to_u64() * 256u64 + pl[1].to_u64()
+                        got_going_away = (code == 1001u64)
+                    }
+                }
+            }
+            if std.mem.replace(mut ws_poller, .None) is .Some(p) {
+                let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError => () }
+            }
+            if move ws_conn is .Some(wfd) { std.sys.Net.close_quiet(move wfd) }
+            if move ka_opt is .Some(kfd) { std.sys.Net.close_quiet(move kfd) }
+
+            assert health_text.contains("200 OK")
+            assert health_text.contains("\"version\":\"${BLOODGATE_VERSION}\"")
+            assert health_text.contains("\"runtime\":{")
+            assert ws_hs_ok
+            assert elapsed_ms < 2_000u64
+            assert got_going_away
         }
         }
     }
