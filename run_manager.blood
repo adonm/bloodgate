@@ -20,6 +20,7 @@ pub struct ProxyConfig {
     pub agent_origin_override: Option<str> = .None,
     pub auth_file_override: Option<str> = .None,
     pub account_override: Option<str> = .None,
+    pub account_routing: AccountRoutingStrategy = .Sticky,
     pub cache_dir_override: Option<str> = .None,
     pub allow_insecure_local: bool = false,
     pub compress_runs: bool = true,
@@ -151,6 +152,7 @@ pub struct ProxyState {
     pub responses: Map<str, ResponseRecord>,
     pub responses_bytes: u64 = 0u64,
     pub usage_cache: Map<str, (u64, str)>,
+    pub account_pool: AccountPoolState,
 }
 
 pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Option<tls.TrustStore> = .None) -> ProxyState {
@@ -169,6 +171,7 @@ pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Opt
         responses: Map.new(),
         responses_bytes: 0u64,
         usage_cache: Map.new(),
+        account_pool: AccountPoolState.new(config.account_routing),
     }
 }
 
@@ -348,6 +351,7 @@ pub linear struct HeldRunEntry {
     pub conversation_id: str,
     pub prompt_cache_key: Option<str>,
     pub pending_call_ids: Vec<str>,
+    pub account_name: Option<str> = .None,
     pub created_ms: u64,
     pub last_active_ms: u64,
     pub cmd_tx: std.sync.Sink<RunCommand>,
@@ -753,6 +757,56 @@ pub fn resolve_proxy_token(
         try { auth.resolve_token(force_refresh)? } catch {
             e => fail classify_auth_error(e),
         }
+    }
+}
+
+pub fn resolve_proxy_token_for_account(
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
+    account_name: Option<str>,
+    force_refresh: bool,
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
+    fails { HttpErrorResponse } {
+    match account_name {
+        .Some(acct) => std.sync.Shared.with_mutex(auth_shared) { mut auth =>
+            try { auth.resolve_token_for_account(acct, force_refresh)? } catch {
+                e => fail classify_auth_error(e),
+            }
+        },
+        .None => resolve_proxy_token(auth_shared, force_refresh)?,
+    }
+}
+
+/// Select an eligible Cursor pool account when >1 account exists in bloodgate's credential store.
+/// Returns `.None` when using single-account / pinned `--account` / fallback auth (zero overhead).
+pub fn select_cursor_pool_account(
+    handles: view ProxyHandles,
+    session_key: Option<str>,
+    exclude: Vec<str>,
+    now_ms: u64,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let (accounts, active_def) = std.sync.Shared.with_mutex(handles.auth) { mut auth =>
+        auth.list_pool_accounts()
+    }
+    if accounts.len() <= 1u64 { return .None }
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.account_pool.pick_account(accounts, active_def, session_key, exclude, now_ms)
+    }
+}
+
+/// True when the Cursor account pool has at least one non-cooling account distinct from `failed_account`
+/// (or at least one non-cooling account when `failed_account` is empty).
+pub fn has_healthy_cursor_pool_alternative(
+    handles: view ProxyHandles,
+    failed_account: str,
+    now_ms: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let (accounts, _active) = std.sync.Shared.with_mutex(handles.auth) { mut auth =>
+        auth.list_pool_accounts()
+    }
+    if accounts.len() <= 1u64 { return false }
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.account_pool.has_healthy_alternative(accounts, failed_account, now_ms)
     }
 }
 
@@ -2303,9 +2357,11 @@ priv fn spawn_fresh_run_entry(
     max_held: u64,
     read_only: bool,
     force_refresh_token: bool,
+    exclude_accounts: Vec<str> = [],
 ) -> Result<HeldRunEntry, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let token = try { resolve_proxy_token(handles.auth, force_refresh_token)? } catch { e => return .Err(e) }
+    let selected_account = select_cursor_pool_account(handles, req.prompt_cache_key, exclude_accounts, now_ms)
+    let token = try { resolve_proxy_token_for_account(handles.auth, selected_account, force_refresh_token)? } catch { e => return .Err(e) }
     let origin = try { resolve_proxy_agent_origin(handles.state, handles.auth, token)? } catch { e => return .Err(e) }
     let sel = resolve_proxy_model_selection_with_handles(handles, token, req.model, req.reasoning_effort)
 
@@ -2483,6 +2539,7 @@ priv fn spawn_fresh_run_entry(
         conversation_id: conv_id,
         prompt_cache_key: req.prompt_cache_key.clone(),
         pending_call_ids: [],
+        account_name: selected_account,
         created_ms: now_ms,
         last_active_ms: now_ms,
         cmd_tx: move cmd_tx,
@@ -2521,6 +2578,8 @@ pub fn drive_responses_stream(
     let client_alive: bool = true
     let retried_auth: bool = false
     let retried_transport: bool = false
+    let tried_accounts: Vec<str> = []
+    let quota_failovers: u64 = 0u64
 
     loop {
         let step_ev: RunStepEvent = match active_entry.ev_rx.recv_timeout(SSE_KEEPALIVE_INTERVAL_NS) {
@@ -2551,6 +2610,33 @@ pub fn drive_responses_stream(
         }
         match step_ev {
             .Failed(err) => {
+                if is_quota_or_rate_limit_error(err) {
+                    if active_entry.account_name is .Some(failed_acct) {
+                        let fail_now = wall_epoch_ms()
+                        let cd = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                            st.account_pool.record_quota_failure(failed_acct, fail_now, err.retry_after_ms, err.error_code)
+                        }
+                        let wait_s = if cd.next_recover_ms > fail_now { (cd.next_recover_ms - fail_now) / 1_000u64 } else { 0u64 }
+                        log_event(.Warn, "account_pool", "account '${failed_acct}' hit quota/429 (cooldown ${wait_s}s, level=${cd.backoff_level})")
+                        if !tried_accounts.contains(failed_acct) {
+                            tried_accounts.push(failed_acct.clone())
+                        }
+                        if !emitted_start && opts.is_fresh_cursor_run && quota_failovers < 4u64 {
+                            if select_cursor_pool_account(handles, req.prompt_cache_key, tried_accounts, fail_now) is .Some(next_acct) {
+                                quota_failovers += 1u64
+                                log_event(.Info, "account_pool", "failing over pre-output from '${failed_acct}' to '${next_acct}'")
+                                HeldRunEntry.release_finished(move active_entry)
+                                match spawn_fresh_run_entry(req, handles, response_id, fail_now, opts.ttl_ms, opts.max_held, opts.read_only, false, tried_accounts) {
+                                    .Ok(next_entry) => {
+                                        active_entry = move next_entry
+                                        continue
+                                    },
+                                    .Err(err2) => return .Err(err2),
+                                }
+                            }
+                        }
+                    }
+                }
                 if !emitted_start && opts.is_fresh_cursor_run {
                     if !retried_auth && is_pre_output_retryable_auth(err) {
                         retried_auth = true
@@ -2719,6 +2805,12 @@ pub fn drive_responses_stream(
                 }
                 let final_json = builder.build_response_object_json("incomplete", .None)
                 let conv_id = active_entry.conversation_id.clone()
+                let ok_acct = active_entry.account_name.clone()
+                if ok_acct is .Some(acct) {
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        st.account_pool.record_success(acct)
+                    }
+                }
                 HeldRunEntry.release_finished(move active_entry)
 
                 if !opts.read_only {
@@ -2771,6 +2863,12 @@ pub fn drive_responses_stream(
                 for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
 
                 let conv_id = active_entry.conversation_id.clone()
+                let ok_acct = active_entry.account_name.clone()
+                if ok_acct is .Some(acct) {
+                    std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        st.account_pool.record_success(acct)
+                    }
+                }
                 HeldRunEntry.release_finished(move active_entry)
 
                 if !opts.read_only {

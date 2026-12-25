@@ -797,6 +797,7 @@ pub struct AuthState {
     pub last_stat_check_ms: u64 = 0u64,
     pub has_stat_checked: bool = false,
     pub stat_check_interval_ms: u64 = AUTH_STAT_CHECK_INTERVAL_MS,
+    pub account_tokens: Map<str, (str, Option<u64>)>,
 }
 
 pub fn AuthState.new(api_base: str, auth_file: Option<str>, account: Option<str>) -> AuthState {
@@ -804,7 +805,55 @@ pub fn AuthState.new(api_base: str, auth_file: Option<str>, account: Option<str>
         api_base: api_base.clone(),
         auth_file: auth_file.clone(),
         account: account.clone(),
+        account_tokens: Map.new(),
     }
+}
+
+/// List all Cursor accounts available in bloodgate's credential store for multi-account pooling.
+/// Returns `([], .None)` when a single account is explicitly pinned (`--account`) or only fallback/env auth is used.
+pub fn AuthState.list_pool_accounts(state: AuthState) -> (Vec<str>, Option<str>)
+    needs { std.sys.Env, std.sys.Fs } {
+    if resolved_account_override(state.account).is_some() {
+        return ([], .None)
+    }
+    let path = match state.auth_file {
+        .Some(p) => p.clone(),
+        .None => bloodgate_auth_file_path(),
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return ([], .None)
+    }
+    let store = load_bloodgate_auth_store(path)
+    let names = store.accounts.keys()
+    names.sort()
+    (names, store.active)
+}
+
+/// Resolve a valid Bearer JWT for a specific named account in bloodgate's store, caching per-account
+/// tokens independently so multi-account round-robin / failover avoids re-reading disk or clobbering tokens.
+pub fn AuthState.resolve_token_for_account(
+    mut state: AuthState,
+    account_name: str,
+    force_refresh: bool,
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
+    fails { AuthError } {
+    let now_ms = wall_epoch_ms()
+    if !force_refresh {
+        if state.account_tokens.lookup(account_name) is .Some((tok, exp_opt)) {
+            let expiring = match exp_opt {
+                .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, TOKEN_EXPIRY_THRESHOLD_MS),
+                .None => false,
+            }
+            if !expiring && !tok.is_empty() {
+                return tok
+            }
+        }
+    }
+    let sub_state = AuthState.new(state.api_base, state.auth_file, .Some(account_name.clone()))
+    let token = sub_state.resolve_token(force_refresh)?
+    state.account_tokens.insert(account_name.clone(), (token.clone(), sub_state.cached_access_exp_ms))
+    token
 }
 
 pub fn AuthState.apply_loaded(mut state: AuthState, move loaded: LoadedCredential) {

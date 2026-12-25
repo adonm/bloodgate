@@ -1,0 +1,431 @@
+namespace bloodgate
+
+// Multi-account pool routing (sticky, round-robin, fill-first), windowed quota cooldown ladder,
+// and Cursor Desktop `state.vscdb` credential import.
+
+priv const ACCOUNT_SESSION_TTL_MS: u64 = 3_600_000u64 // 1 hour
+priv const ACCOUNT_SESSION_MAX_ENTRIES: u64 = 512u64
+priv const MIN_RETRY_AFTER_MS: u64 = 1_000u64
+priv const MAX_RETRY_AFTER_MS: u64 = 3_600_000u64
+
+@derive(Copy, Eq, Show)
+pub enum AccountRoutingStrategy {
+    Sticky,
+    RoundRobin,
+    FillFirst,
+}
+
+pub fn AccountRoutingStrategy.slug(s: AccountRoutingStrategy) -> str {
+    match s {
+        .Sticky => "sticky",
+        .RoundRobin => "round-robin",
+        .FillFirst => "fill-first",
+    }
+}
+
+pub fn parse_account_routing_strategy(raw: str) -> Option<AccountRoutingStrategy> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "sticky" || low == "session" { return .Some(.Sticky) }
+    if low == "round-robin" || low == "round_robin" || low == "rr" { return .Some(.RoundRobin) }
+    if low == "fill-first" || low == "fill_first" || low == "ff" { return .Some(.FillFirst) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct AccountCooldown {
+    pub next_recover_ms: u64 = 0u64,
+    pub backoff_level: u32 = 0u32,
+    pub last_reason: str = "",
+}
+
+/// Compute the cooldown duration for a backoff level on the ladder:
+/// 30s -> 60s -> 120s -> 300s -> 600s -> 1800s (capped at 30 minutes).
+pub fn quota_backoff_duration_ms(level: u32) -> u64 {
+    match level {
+        0u32 => 30_000u64,
+        1u32 => 60_000u64,
+        2u32 => 120_000u64,
+        3u32 => 300_000u64,
+        4u32 => 600_000u64,
+        _ => 1_800_000u64,
+    }
+}
+
+/// Windowed quota cooldown step (inspired by CLIProxyAPI):
+/// - If an explicit `retry_after_ms` is supplied, honor it (clamped to 1s..1h) without losing an already-longer window.
+/// - If a previous cooldown window is still open (`next_recover_ms > now_ms`), reuse that window
+///   and do NOT escalate `backoff_level`, so concurrent in-flight 429 bursts advance the ladder at most once.
+pub fn compute_next_account_cooldown(
+    prev: AccountCooldown,
+    now_ms: u64,
+    retry_after_ms: Option<u64>,
+    reason: str,
+) -> AccountCooldown {
+    if retry_after_ms is .Some(ra) {
+        if ra > 0u64 {
+            let clamped = if ra < MIN_RETRY_AFTER_MS {
+                MIN_RETRY_AFTER_MS
+            } else if ra > MAX_RETRY_AFTER_MS {
+                MAX_RETRY_AFTER_MS
+            } else {
+                ra
+            }
+            let target = now_ms + clamped
+            let next_recover = if prev.next_recover_ms > target { prev.next_recover_ms } else { target }
+            return AccountCooldown {
+                next_recover_ms: next_recover,
+                backoff_level: prev.backoff_level,
+                last_reason: reason.clone(),
+            }
+        }
+    }
+    if prev.next_recover_ms > now_ms {
+        return AccountCooldown {
+            next_recover_ms: prev.next_recover_ms,
+            backoff_level: prev.backoff_level,
+            last_reason: reason.clone(),
+        }
+    }
+    let dur = quota_backoff_duration_ms(prev.backoff_level)
+    let next_level = if prev.backoff_level < 5u32 { prev.backoff_level + 1u32 } else { 5u32 }
+    AccountCooldown {
+        next_recover_ms: now_ms + dur,
+        backoff_level: next_level,
+        last_reason: reason.clone(),
+    }
+}
+
+pub fn is_quota_or_rate_limit_error(err: HttpErrorResponse) -> bool {
+    if err.status == 429u16 { return true }
+    let low_code = std.text.ascii_lower_str(err.error_code)
+    let low_msg = std.text.ascii_lower_str(err.message)
+    low_code.contains("rate_limit")
+        || low_code.contains("quota")
+        || low_code.contains("resource_exhausted")
+        || low_msg.contains("usage_limit_reached")
+        || low_msg.contains("quota exceeded")
+}
+
+pub struct AccountPoolState {
+    pub strategy: AccountRoutingStrategy = .Sticky,
+    pub cooldowns: Map<str, AccountCooldown>,
+    pub session_bindings: Map<str, (str, u64)>,
+    pub rr_last_account: Option<str> = .None,
+}
+
+pub fn AccountPoolState.new(strategy: AccountRoutingStrategy = .Sticky) -> AccountPoolState {
+    AccountPoolState {
+        strategy,
+        cooldowns: Map.new(),
+        session_bindings: Map.new(),
+        rr_last_account: .None,
+    }
+}
+
+pub fn AccountPoolState.is_cooling(pool: AccountPoolState, account: str, now_ms: u64) -> bool {
+    match pool.cooldowns.get_view(account) {
+        .Some(cd) => cd.next_recover_ms > now_ms,
+        .None => false,
+    }
+}
+
+pub fn AccountPoolState.cooling_count(pool: AccountPoolState, now_ms: u64) -> u64 {
+    let keys = pool.cooldowns.keys_view()
+    let count: u64 = 0u64
+    for i in 0u64..keys.len {
+        if pool.cooldowns.get_view(keys[i]) is .Some(cd) {
+            if cd.next_recover_ms > now_ms { count += 1u64 }
+        }
+    }
+    count
+}
+
+pub fn AccountPoolState.record_quota_failure(
+    mut pool: AccountPoolState,
+    account: str,
+    now_ms: u64,
+    retry_after_ms: Option<u64>,
+    reason: str,
+) -> AccountCooldown {
+    let prev = pool.cooldowns.lookup(account) ?? AccountCooldown {}
+    let next = compute_next_account_cooldown(prev, now_ms, retry_after_ms, reason)
+    pool.cooldowns.insert(account.clone(), next.clone())
+    next
+}
+
+pub fn AccountPoolState.record_success(mut pool: AccountPoolState, account: str) {
+    let _ = pool.cooldowns.remove(account)
+}
+
+priv fn AccountPoolState.bind_session(mut pool: AccountPoolState, session_key: str, account: str, now_ms: u64) {
+    if session_key.is_empty() { return }
+    pool.session_bindings.insert(session_key.clone(), (account.clone(), now_ms))
+    if pool.session_bindings.len() > ACCOUNT_SESSION_MAX_ENTRIES {
+        let keys = pool.session_bindings.keys_view()
+        let victim: Option<str> = .None
+        let oldest: u64 = std.u64.MAX
+        for i in 0u64..keys.len {
+            let k = keys[i]
+            if k == session_key { continue }
+            if pool.session_bindings.get_view(k) is .Some(entry) {
+                if victim is .None || entry.1 < oldest {
+                    victim = .Some(k.clone())
+                    oldest = entry.1
+                }
+            }
+        }
+        if victim is .Some(v) {
+            let _ = pool.session_bindings.remove(v)
+        }
+    }
+}
+
+/// Select the next eligible account from `available_accounts` according to `pool.strategy`.
+/// Skips accounts in `exclude` and accounts currently in an active quota cooldown window.
+pub fn AccountPoolState.pick_account(
+    mut pool: AccountPoolState,
+    available_accounts: Vec<str>,
+    active_default: Option<str>,
+    session_key: Option<str>,
+    exclude: Vec<str>,
+    now_ms: u64,
+) -> Option<str> {
+    if available_accounts.is_empty() { return .None }
+    let sorted = available_accounts.clone()
+    sorted.sort()
+
+    let eligible: Vec<str> = []
+    for i in 0u64..sorted.len() {
+        let name = sorted[i]
+        if exclude.contains(name) { continue }
+        if pool.is_cooling(name, now_ms) { continue }
+        eligible.push(name.clone())
+    }
+    if eligible.is_empty() { return .None }
+
+    match pool.strategy {
+        .Sticky => {
+            if session_key is .Some(sk) {
+                if !sk.is_empty() {
+                    if pool.session_bindings.lookup(sk) is .Some((bound, ts)) {
+                        let fresh = now_ms >= ts && (now_ms - ts) < ACCOUNT_SESSION_TTL_MS
+                        if fresh && eligible.contains(bound) {
+                            pool.bind_session(sk, bound, now_ms)
+                            return .Some(bound)
+                        }
+                    }
+                }
+            }
+            let picked: str = match active_default {
+                .Some(def) => if eligible.contains(def) { def.clone() } else { eligible[0].clone() },
+                .None => eligible[0].clone(),
+            }
+            if session_key is .Some(sk) {
+                pool.bind_session(sk, picked, now_ms)
+            }
+            .Some(picked)
+        },
+        .FillFirst => {
+            match active_default {
+                .Some(def) => if eligible.contains(def) { .Some(def.clone()) } else { .Some(eligible[0].clone()) },
+                .None => .Some(eligible[0].clone()),
+            }
+        },
+        .RoundRobin => {
+            // Rotate from identity of previous pick (not numeric index) to prevent starvation when
+            // candidate subsets shrink during transient exclusions or cooldowns.
+            let picked: str = match pool.rr_last_account {
+                .Some(prev) => {
+                    let chosen: Option<str> = .None
+                    for i in 0u64..eligible.len() {
+                        if eligible[i] > prev {
+                            chosen = .Some(eligible[i].clone())
+                            break
+                        }
+                    }
+                    chosen ?? eligible[0].clone()
+                },
+                .None => eligible[0].clone(),
+            }
+            pool.rr_last_account = .Some(picked.clone())
+            .Some(picked)
+        },
+    }
+}
+
+pub fn AccountPoolState.has_healthy_alternative(
+    pool: AccountPoolState,
+    available_accounts: Vec<str>,
+    failed_account: str,
+    now_ms: u64,
+) -> bool {
+    for i in 0u64..available_accounts.len() {
+        let name = available_accounts[i]
+        if name == failed_account { continue }
+        if !pool.is_cooling(name, now_ms) { return true }
+    }
+    false
+}
+
+/// Candidate locations for Cursor Desktop's `state.vscdb` SQLite database.
+pub fn default_cursor_vscdb_paths() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("BLOODGATE_CURSOR_VSCDB") is .Some(ov) {
+        let t = ov.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            out.push(std.path.join(t, "Cursor/User/globalStorage/state.vscdb"))
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        out.push("${home}/.config/Cursor/User/globalStorage/state.vscdb")
+        out.push("${home}/Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+    }
+    out
+}
+
+/// Read Cursor Desktop `state.vscdb` natively via `bsqlite` and return `(StoredCredential, cached_email)`.
+pub fn import_cursor_desktop_credential(vscdb_override: Option<str>) -> Result<(StoredCredential, Option<str>, str), str>
+    needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = match vscdb_override {
+        .Some(p) => {
+            let t = p.trim()
+            if t.is_empty() { default_cursor_vscdb_paths() } else { [t.clone()] }
+        },
+        .None => default_cursor_vscdb_paths(),
+    }
+    let chosen: Option<str> = .None
+    for i in 0u64..candidates.len() {
+        if fs_exists_quiet(candidates[i]) {
+            chosen = .Some(candidates[i].clone())
+            break
+        }
+    }
+    let .Some(db_path) = chosen else {
+        return .Err("Cursor Desktop state.vscdb not found (checked ~/.config/Cursor/User/globalStorage/state.vscdb and ~/Library/Application Support/Cursor/...; pass --vscdb <path>)")
+    }
+    let db = try { bsqlite.Database.open(db_path)? } catch {
+        e => return .Err("failed to open Cursor state.vscdb at ${db_path}: ${std.text.show(e)}"),
+    }
+    defer bsqlite.Database.close(move db)
+
+    let rows = try {
+        db.query("SELECT key, value FROM ItemTable WHERE key IN ('cursorAuth/accessToken', 'cursorAuth/refreshToken', 'cursorAuth/cachedEmail')")?
+    } catch {
+        e => return .Err("failed to query ItemTable in ${db_path}: ${std.text.show(e)}"),
+    }
+
+    let access: str = ""
+    let refresh: str = ""
+    let email_opt: Option<str> = .None
+    for r in 0u64..rows.len() {
+        let key_str = match rows.cell(r, 0u64) {
+            .Some(.Text(bytes)) => utf8_slice_or(bytes.view_of(), ""),
+            _ => "",
+        }
+        let val_str = match rows.cell(r, 1u64) {
+            .Some(.Text(bytes)) => utf8_slice_or(bytes.view_of(), "").trim().clone(),
+            _ => "",
+        }
+        if key_str == "cursorAuth/accessToken" && !val_str.is_empty() {
+            access = val_str
+        } else if key_str == "cursorAuth/refreshToken" && !val_str.is_empty() {
+            refresh = val_str
+        } else if key_str == "cursorAuth/cachedEmail" && !val_str.is_empty() {
+            email_opt = .Some(val_str)
+        }
+    }
+    if access.is_empty() {
+        return .Err("no cursorAuth/accessToken found in ${db_path} (sign in to Cursor Desktop first)")
+    }
+    let eff_refresh = if refresh.is_empty() { access.clone() } else { refresh }
+    let exp = decode_jwt_expiry_ms(access) ?? 0u64
+    let cred = StoredCredential.OAuth {
+        access,
+        refresh: eff_refresh,
+        expires_ms: exp,
+    }
+    .Ok((cred, email_opt, db_path))
+}
+
+test "account pool routing strategies, windowed quota cooldowns, and cursor state.vscdb import" {
+    provide { std.sys.Host } {
+        assert parse_account_routing_strategy("sticky") == .Some(.Sticky)
+        assert parse_account_routing_strategy("round-robin") == .Some(.RoundRobin)
+        assert parse_account_routing_strategy("fill-first") == .Some(.FillFirst)
+        assert parse_account_routing_strategy("bogus") is .None
+
+        // Windowed quota backoff ladder: concurrent 429s within an open window must NOT escalate level.
+        let now: u64 = 1_000_000u64
+        let pool = AccountPoolState.new(.Sticky)
+        let cd1 = pool.record_quota_failure("acct_a", now, .None, "rate_limit")
+        assert cd1.next_recover_ms == now + 30_000u64
+        assert cd1.backoff_level == 1u32
+        let cd2 = pool.record_quota_failure("acct_a", now + 5_000u64, .None, "rate_limit")
+        assert cd2.next_recover_ms == now + 30_000u64
+        assert cd2.backoff_level == 1u32
+        // After window expires, next 429 escalates to level 2 (60s).
+        let cd3 = pool.record_quota_failure("acct_a", now + 35_000u64, .None, "rate_limit")
+        assert cd3.next_recover_ms == now + 35_000u64 + 60_000u64
+        assert cd3.backoff_level == 2u32
+        // Explicit Retry-After honored without shrinking existing window.
+        let cd4 = pool.record_quota_failure("acct_b", now, .Some(45_000u64), "429")
+        assert cd4.next_recover_ms == now + 45_000u64
+
+        // Sticky routing binds session and fails over when bound account cools down.
+        let accts: Vec<str> = ["acct_a", "acct_b", "acct_c"]
+        let p_sticky = AccountPoolState.new(.Sticky)
+        assert p_sticky.pick_account(accts, .Some("acct_b"), .Some("sess_1"), [], now) == .Some("acct_b")
+        // Even if default changes, sess_1 stays pinned to acct_b.
+        assert p_sticky.pick_account(accts, .Some("acct_a"), .Some("sess_1"), [], now + 1_000u64) == .Some("acct_b")
+        // Cool down acct_b -> sess_1 fails over to acct_a.
+        let _ = p_sticky.record_quota_failure("acct_b", now + 2_000u64, .None, "429")
+        assert p_sticky.has_healthy_alternative(accts, "acct_b", now + 2_000u64)
+        assert p_sticky.pick_account(accts, .Some("acct_a"), .Some("sess_1"), [], now + 2_000u64) == .Some("acct_a")
+        p_sticky.record_success("acct_b")
+        assert !p_sticky.is_cooling("acct_b", now + 3_000u64)
+
+        // RoundRobin rotates deterministically by previous identity across exclusions.
+        let p_rr = AccountPoolState.new(.RoundRobin)
+        assert p_rr.pick_account(accts, .None, .None, [], now) == .Some("acct_a")
+        assert p_rr.pick_account(accts, .None, .None, [], now) == .Some("acct_b")
+        assert p_rr.pick_account(accts, .None, .None, [], now) == .Some("acct_c")
+        assert p_rr.pick_account(accts, .None, .None, [], now) == .Some("acct_a")
+        // Exclude acct_b -> skips cleanly to acct_c without starving.
+        assert p_rr.pick_account(accts, .None, .None, ["acct_b"], now) == .Some("acct_c")
+
+        // FillFirst always picks active default when healthy, otherwise first sorted healthy account.
+        let p_ff = AccountPoolState.new(.FillFirst)
+        assert p_ff.pick_account(accts, .Some("acct_b"), .None, [], now) == .Some("acct_b")
+        let _ = p_ff.record_quota_failure("acct_b", now, .None, "429")
+        assert p_ff.pick_account(accts, .Some("acct_b"), .None, [], now + 1_000u64) == .Some("acct_a")
+
+        // Cursor Desktop state.vscdb native bsqlite import test
+        let tmp = std.r#test.TempDir.with_prefix("bg-vscdb-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db_path = std.path.join(tmp.path(), "state.vscdb")
+        let payload_b64 = std.enc.base64_str(r#"{"sub":"auth0|desktop_u1","exp":4100000000}"#, std.enc.Base64.UrlNoPad)
+        let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.${payload_b64}.sig"
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            db.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")?
+            db.exec("INSERT INTO ItemTable (key, value) VALUES ('cursorAuth/accessToken', '${fake_jwt}')")?
+            db.exec("INSERT INTO ItemTable (key, value) VALUES ('cursorAuth/refreshToken', 'ref_tok_123')")?
+            db.exec("INSERT INTO ItemTable (key, value) VALUES ('cursorAuth/cachedEmail', 'dev@example.com')")?
+        }
+
+        let imported = import_cursor_desktop_credential(.Some(db_path))
+        match imported {
+            .Ok((cred, email_opt, _)) => {
+                assert email_opt == .Some("dev@example.com")
+                assert cred == .OAuth { access: fake_jwt, refresh: "ref_tok_123", expires_ms: 4_100_000_000_000u64 }
+            },
+            .Err(msg) => assert false,
+        }
+    }
+}

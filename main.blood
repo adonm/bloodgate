@@ -6,7 +6,7 @@ pub enum CliAction {
     Spike { backend: BackendKind },
     Help,
     Version,
-    Login { backend: BackendKind, account: str, api_key: Option<str>, open_browser: bool },
+    Login { backend: BackendKind, account: str, api_key: Option<str>, open_browser: bool, import_cursor: bool, vscdb_path: Option<str> },
     Logout { account: Option<str> },
     AuthStatus { json: bool },
     AuthUse { account: str },
@@ -184,6 +184,8 @@ priv fn run_cli_login(
     account: str,
     api_key_opt: Option<str>,
     open_browser: bool,
+    import_cursor: bool,
+    vscdb_path: Option<str>,
 ) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     if !is_valid_account_name(account) {
@@ -191,6 +193,30 @@ priv fn run_cli_login(
         return 1u8
     }
     let store_path = target_store_path(cfg)
+
+    if import_cursor {
+        let (cred, email_opt, db_path) = match import_cursor_desktop_credential(vscdb_path) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodgate: --import-cursor failed: $msg")
+                return 1u8
+            },
+        }
+        let _ = try { save_account_credential(store_path, account, cred, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodgate: failed to save imported credentials: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        let email_note = match email_opt {
+            .Some(em) => " (${em})",
+            .None => "",
+        }
+        write_stdout_line("Imported Cursor Desktop credentials${email_note} from ${db_path}")
+        write_stdout_line("Saved account '$account' (active) to $store_path")
+        write_stdout_line("Next: run 'bloodgate usage' to verify allowance, or 'bloodgate' to start the gateway.")
+        return 0u8
+    }
 
     if api_key_opt is .Some(raw_key) {
         let key = if raw_key == "-" { read_stdin_trimmed() } else { raw_key.trim() }
@@ -644,6 +670,9 @@ Options:
   --format <FMT>          Discovery format for 'setup opencode' (openrouter | litellm)
   --print, --dry-run      Print merged opencode.jsonc without writing
   --account <NAME>        Named Cursor account in ~/.config/bloodgate/auth.json (or BLOODGATE_ACCOUNT)
+  --account-routing <S>   Multi-account Cursor routing: sticky | round-robin | fill-first (default: sticky, or BLOODGATE_ACCOUNT_ROUTING)
+  --import-cursor         Import Cursor Desktop token from state.vscdb during 'bloodgate login'
+  --vscdb <PATH>          Explicit Cursor state.vscdb path for '--import-cursor' (or BLOODGATE_CURSOR_VSCDB)
   --auth-file <PATH>      Override Cursor credential store path (or BLOODGATE_AUTH_FILE)
   --cache-dir <PATH>      Override session cache dir (default: ~/.cache/bloodgate/sessions, or BLOODGATE_CACHE_DIR)
   --agy-bin <PATH>        Override Antigravity CLI path (or BLOODGATE_AGY_BIN)
@@ -710,6 +739,8 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--format"
         || flag == "--account"
         || flag == "-a"
+        || flag == "--account-routing"
+        || flag == "--vscdb"
         || flag == "--api-key"
         || flag == "--dir"
 }
@@ -730,6 +761,11 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     }
     if std.sys.Env.var("BLOODGATE_ACCOUNT") is .Some(a) {
         if !a.trim().is_empty() { cfg.account_override = .Some(a.trim()) }
+    }
+    if std.sys.Env.var("BLOODGATE_ACCOUNT_ROUTING") is .Some(s) {
+        if parse_account_routing_strategy(s) is .Some(strat) {
+            cfg.account_routing = strat
+        }
     }
     if std.sys.Env.var("BLOODGATE_RUN_WORKERS") is .Some(w) {
         let parsed = try { std.num.parse_u64(w.trim())? } catch { _ => 0u64 }
@@ -792,6 +828,8 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     let show_version: bool = false
     let json_out: bool = false
     let open_browser: bool = true
+    let import_cursor: bool = false
+    let vscdb_path_opt: Option<str> = .None
     let dry_run: bool = false
     let api_key_opt: Option<str> = .None
     let skill_dir_opt: Option<str> = .None
@@ -831,6 +869,8 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             json_out = true
         } else if inline_val is .None && flag == "--no-open" {
             open_browser = false
+        } else if inline_val is .None && flag == "--import-cursor" {
+            import_cursor = true
         } else if inline_val is .None && (flag == "--print" || flag == "--dry-run") {
             dry_run = true
         } else if inline_val is .None && flag == "--no-gzip" {
@@ -931,6 +971,13 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             } else if flag == "--account" || flag == "-a" {
                 account_flag = .Some(val.clone())
                 cfg.account_override = .Some(val)
+            } else if flag == "--account-routing" {
+                let .Some(strat) = parse_account_routing_strategy(val) else {
+                    return (cfg, .CliError { message: "invalid --account-routing '${val}' (expected: sticky | round-robin | fill-first)" })
+                }
+                cfg.account_routing = strat
+            } else if flag == "--vscdb" {
+                vscdb_path_opt = .Some(val)
             } else if flag == "--api-key" {
                 api_key_opt = .Some(val)
             } else if flag == "--dir" {
@@ -971,7 +1018,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             .Some(n) => n,
             .None => if pos.len() >= 2u64 { pos[1].clone() } else { "default" },
         }
-        return (cfg, .Login { backend: parsed_backend, account: acct, api_key: api_key_opt, open_browser })
+        return (cfg, .Login { backend: parsed_backend, account: acct, api_key: api_key_opt, open_browser, import_cursor, vscdb_path: vscdb_path_opt })
     }
     if cmd == "setup" {
         if pos.len() >= 2u64 && pos[1] == "opencode" {
@@ -1017,7 +1064,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
                 .Some(n) => n,
                 .None => if pos.len() >= 3u64 { pos[2].clone() } else { "default" },
             }
-            return (cfg, .Login { backend: parsed_backend, account: acct, api_key: api_key_opt, open_browser })
+            return (cfg, .Login { backend: parsed_backend, account: acct, api_key: api_key_opt, open_browser, import_cursor, vscdb_path: vscdb_path_opt })
         }
         if sub == "logout" || sub == "rm" || sub == "remove" {
             if backend_explicit && !(parsed_backend is .Cursor) {
@@ -1072,9 +1119,9 @@ pub fn main() -> u8 {
                 2u8
             },
             .Spike { backend } => if backend is .Cursor { run_live_spike(cfg) } else { run_acp_spike(backend, cfg) },
-            .Login { backend, account, api_key, open_browser } => {
+            .Login { backend, account, api_key, open_browser, import_cursor, vscdb_path } => {
                 if backend is .Cursor {
-                    run_cli_login(cfg, account, api_key, open_browser)
+                    run_cli_login(cfg, account, api_key, open_browser, import_cursor, vscdb_path)
                 } else {
                     run_acp_cli_login(backend, cfg)
                 }
@@ -1197,8 +1244,14 @@ test "parse cli subcommands for auth, usage, skill, setup, and serve" {
     assert a1 == .Serve
 
     let (c2, a2) = parse_cli(["login", "--account", "florian", "--no-open"])
-    assert a2 == .Login { backend: .Cursor, account: "florian", api_key: .None, open_browser: false }
+    assert a2 == .Login { backend: .Cursor, account: "florian", api_key: .None, open_browser: false, import_cursor: false, vscdb_path: .None }
     assert c2.account_override == .Some("florian")
+
+    let (_, a_imp) = parse_cli(["login", "--import-cursor", "--vscdb", "/tmp/state.vscdb", "--account", "desk"])
+    assert a_imp == .Login { backend: .Cursor, account: "desk", api_key: .None, open_browser: true, import_cursor: true, vscdb_path: .Some("/tmp/state.vscdb") }
+    let (c_rr, a_rr) = parse_cli(["--account-routing", "round-robin"])
+    assert a_rr == .Serve
+    assert c_rr.account_routing == .RoundRobin
 
     let (_, a3) = parse_cli(["auth", "use", "work"])
     assert a3 == .AuthUse { account: "work" }
