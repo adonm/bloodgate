@@ -459,10 +459,73 @@ priv fn send_cors_preflight(fd: std.os.Fd, keep_alive: bool, req_id: str = "") -
     try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
 }
 
-priv fn send_sse_headers(fd: std.os.Fd, req_id: str = "") -> bool needs { std.sys.Net } {
-    let rid_line = if req_id.is_empty() { "" } else { "X-Request-Id: ${req_id}\r\n" }
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\n${rid_line}Connection: close\r\n\r\n"
-    try { std.sys.Net.send(fd, head)?; true } catch { _ => false }
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        let nib = (x & 0xFu64).to_u8()
+        let ch: u8 = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+        digits.push(ch)
+        x = x >> 4u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_sse_headers_into(mut out: std.bytes.Bytes, chunked_keep_alive: bool, req_id: str) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\n")
+    if !req_id.is_empty() {
+        out.push_str("X-Request-Id: ")
+        out.push_str(req_id)
+        out.push_str("\r\n")
+    }
+    if chunked_keep_alive {
+        out.push_str("Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        out.push_str("Connection: close\r\n\r\n")
+    }
+}
+
+priv fn push_chunked_bytes_into(mut out: std.bytes.Bytes, payload: [u8]) {
+    if payload.len == 0u64 { return }
+    push_u64_hex(mut out, payload.len)
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+priv fn send_sse_first_frame(fd: std.os.Fd, frame: str, chunked_keep_alive: bool, req_id: str) -> bool needs { std.sys.Net } {
+    let payload = std.bytes.of_str(frame)
+    let out = std.bytes.Bytes.with_capacity(320u64 + payload.len())
+    push_sse_headers_into(mut out, chunked_keep_alive, req_id)
+    if chunked_keep_alive {
+        push_chunked_bytes_into(mut out, payload.view_of())
+    } else {
+        out.push_bytes(payload.view_of())
+    }
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+}
+
+priv fn send_sse_next_frame(fd: std.os.Fd, frame: str, chunked_keep_alive: bool) -> bool needs { std.sys.Net } {
+    if !chunked_keep_alive {
+        return try { std.sys.Net.send(fd, frame)?; true } catch { _ => false }
+    }
+    let payload = std.bytes.of_str(frame)
+    if payload.is_empty() { return true }
+    let out = std.bytes.Bytes.with_capacity(24u64 + payload.len())
+    push_chunked_bytes_into(mut out, payload.view_of())
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+}
+
+priv fn send_sse_chunked_end(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, "0\r\n\r\n")?; true } catch { _ => false }
 }
 
 // ── WebSocket Responses Channel (`responses_websockets=2026-02-06`) ──
@@ -1527,25 +1590,41 @@ priv fn dispatch_http_request(
 
         if parsed.stream {
             let sent_head: bool = false
+            let write_ok: bool = true
             let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
-                if !sent_head {
-                    if !send_sse_headers(fd, req_id) { return false }
-                    sent_head = true
-                }
                 let frame = format_sse_event(ev)
-                try { std.sys.Net.send(fd, frame)?; true } catch { _ => false }
+                if !sent_head {
+                    sent_head = true
+                    if !send_sse_first_frame(fd, frame, ka, req_id) {
+                        write_ok = false
+                        return false
+                    }
+                    return true
+                }
+                if !send_sse_next_frame(fd, frame, ka) {
+                    write_ok = false
+                    return false
+                }
+                true
             }
             match turn_res {
-                .Ok(_) => (),
+                .Ok(_) => {
+                    if sent_head && ka && write_ok {
+                        return send_sse_chunked_end(fd)
+                    }
+                    return false
+                },
                 .Err(err) => {
                     log_event(.Warn, "http", "[${req_id}] ${backend.slug()} stream failed status=${err.status} code=${err.error_code}")
                     if !sent_head {
-                        let _ = send_error_response(fd, err, false, req_id)
+                        return send_error_response(fd, err, ka, req_id) && ka
                     }
+                    if ka && write_ok {
+                        let _ = send_sse_chunked_end(fd)
+                    }
+                    return false
                 },
             }
-            // SSE responses send `Connection: close`.
-            return false
         }
 
         let turn_res = execute_turn_for_backend(backend, parsed, handles) { _ => true }

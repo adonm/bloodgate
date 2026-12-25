@@ -1078,7 +1078,14 @@ priv fn run_live_acp_attempt(
         }
 
         // 3. Poll next ACP JSON-RPC line from stdout with short initial slices for low MCP dispatch latency.
+        //    Split first-event (TTFT) budget from mid-stream idle timeout so wedged warm children fail fast & retry.
         let prompt_timeout_ms = if cfg.acp_prompt_timeout_ms == 0u64 { ACP_PROMPT_IDLE_TIMEOUT_MS } else { cfg.acp_prompt_timeout_ms }
+        let raw_ttft_ms = if cfg.acp_ttft_timeout_ms == 0u64 { ACP_TTFT_TIMEOUT_MS } else { cfg.acp_ttft_timeout_ms }
+        let effective_timeout_ms = if !counters.emitted_output {
+            if raw_ttft_ms < prompt_timeout_ms { raw_ttft_ms } else { prompt_timeout_ms }
+        } else {
+            prompt_timeout_ms
+        }
         let poll_ms: u64 = if !has_tools {
             50u64
         } else if idle_polls < 4u64 {
@@ -1092,9 +1099,15 @@ priv fn run_live_acp_attempt(
             .Timeout => {
                 idle_polls += 1u64
                 let now_p = acp_monotonic_ms()
-                if now_p >= counters.last_activity_ms && (now_p - counters.last_activity_ms) >= prompt_timeout_ms {
-                    let msg = acp.with_stderr_context("${backend.display_name()} ACP stream timed out")
-                    log_event(.Warn, "acp", "${backend.slug()} stream timed out after ${prompt_timeout_ms}ms")
+                if now_p >= counters.last_activity_ms && (now_p - counters.last_activity_ms) >= effective_timeout_ms {
+                    if !counters.emitted_output && can_retry_warm {
+                        log_event(.Warn, "acp", "${backend.slug()} warm child exceeded TTFT timeout (${effective_timeout_ms}ms); retrying fresh")
+                        should_retry_fresh = true
+                        break
+                    }
+                    let kind_label = if counters.emitted_output { "stream" } else { "TTFT" }
+                    let msg = acp.with_stderr_context("${backend.display_name()} ACP ${kind_label} timed out after ${effective_timeout_ms}ms")
+                    log_event(.Warn, "acp", "${backend.slug()} ${kind_label} timed out after ${effective_timeout_ms}ms")
                     let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
                     break
                 }

@@ -2212,3 +2212,135 @@ for line in sys.stdin:
     }
     }
 }
+
+test "P1c: --acp-ttft-timeout-secs flag and chunked HTTP/1.1 keep-alive SSE connection reuse" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        let (c_ttft, a_ttft) = parse_cli(["--acp-ttft-timeout-secs", "25"])
+        assert a_ttft == .Serve
+        assert c_ttft.acp_ttft_timeout_ms == 25_000u64
+
+        // E2E: two sequential SSE streaming requests over a SINGLE keep-alive TCP connection!
+        let tmp = std.r#test.TempDir.with_prefix("bg-sse-ka-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let ag_bin = "${dir}/mock_agy_sse.py"
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sse_s1","configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}), flush=True)
+    elif m == "session/close" or m == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        sid = req.get("params", {}).get("sessionId", "")
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"STREAM_OK"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(script))?
+        let chmod_c = std.sys.command("chmod")
+        chmod_c.args = ["+x", ag_bin.clone()]
+        let _ = try { let _ = std.sys.Process.run(chmod_c)?; () } catch { std.sys.IoError => (), std.sys.Nonzero => () }
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            agy_profile_override: .Some("user"),
+                            acp_workers: 2u64,
+                            acp_max_idle_per_backend: 2u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // Open ONE TCP socket and issue TWO SSE streaming turns back-to-back with Connection: keep-alive!
+            let sock = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: p }
+            let resp1_str: str = ""
+            let resp2_str: str = ""
+            let _ = try {
+                let fd = std.sys.Net.connect(sock, .None)?
+                defer std.sys.Net.close_quiet(move fd)
+
+                let body1 = r#"{"model":"gemini-4-neon","stream":true,"input":"turn1"}"#
+                let req1 = "POST /antigravity/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Request-Id: ka-sse-1\r\nConnection: keep-alive\r\nContent-Length: ${body1.len()}\r\n\r\n${body1}"
+                std.sys.Net.send(fd, req1)?
+                let resp1_buf = std.bytes.Bytes.new()
+                let tmp_rx = std.bytes.Bytes.with_capacity(4_096u64)
+                for _ in 0u64..200u64 {
+                    tmp_rx.clear()
+                    let n = std.sys.Net.recv_upto(fd, mut tmp_rx, 4_096u64)?
+                    if n == 0u64 { break }
+                    resp1_buf.push_bytes(tmp_rx.view_of())
+                    resp1_str = utf8_slice_or(resp1_buf.view_of(), "")
+                    if resp1_str.ends_with("0\r\n\r\n") { break }
+                }
+
+                // Send second SSE turn on the SAME socket!
+                let body2 = r#"{"model":"gemini-4-neon","stream":true,"input":"turn2"}"#
+                let req2 = "POST /antigravity/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Request-Id: ka-sse-2\r\nConnection: close\r\nContent-Length: ${body2.len()}\r\n\r\n${body2}"
+                std.sys.Net.send(fd, req2)?
+                let resp2_buf = std.bytes.Bytes.new()
+                loop {
+                    tmp_rx.clear()
+                    let n = std.sys.Net.recv_upto(fd, mut tmp_rx, 4_096u64)?
+                    if n == 0u64 { break }
+                    resp2_buf.push_bytes(tmp_rx.view_of())
+                }
+                resp2_str = bytes_into_str_or(move resp2_buf, "")
+            } catch { std.sys.IoError => () }
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+
+            assert resp1_str.starts_with("HTTP/1.1 200 OK")
+            assert resp1_str.contains("Transfer-Encoding: chunked")
+            assert resp1_str.contains("Connection: keep-alive")
+            assert resp1_str.contains("X-Request-Id: ka-sse-1")
+            assert resp1_str.contains("STREAM_OK")
+            assert resp2_str.starts_with("HTTP/1.1 200 OK")
+            assert resp2_str.contains("Connection: close")
+            assert resp2_str.contains("X-Request-Id: ka-sse-2")
+            assert resp2_str.contains("STREAM_OK")
+        }
+        }
+    }
+    }
+}
