@@ -571,7 +571,7 @@ priv fn run_live_acp_attempt(
     let cwd = if req.workspace_dir.trim().is_empty() { "/tmp" } else { req.workspace_dir.trim().clone() }
     let checked_out: Option<AcpChild> = if allow_warm {
         let (matched, expired_evicted) = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
-            pool.checkout_with_evicted(backend, req.prompt_cache_key, cwd, acp_monotonic_ms(), cfg.acp_idle_ttl_ms)
+            pool.checkout_with_evicted(backend, req.prompt_cache_key, cwd, acp_monotonic_ms(), cfg.acp_idle_ttl_ms, cfg.acp_max_idle_per_backend)
         }
         abort_acp_children(move expired_evicted)
         move matched
@@ -652,6 +652,12 @@ priv fn run_live_acp_attempt(
             .None => "",
         }
     } else {
+        // If recycling a warm child that previously held another session, close it cleanly when supported.
+        if acp.session_id.is_some() && acp.supports_session_close {
+            if !acp.try_close_session() {
+                log_event(.Debug, "acp", "${backend.slug()} session/close failed on recycled child; continuing with fresh session")
+            }
+        }
         // Attempt warm `session/resume` for Antigravity when we have a saved sessionId for this `(cache_key, cwd)`
         // and the session wasn't invalidated by changed tools or instructions.
         if (backend is .Antigravity) && !warm_config_mismatch {
@@ -1137,13 +1143,26 @@ priv fn run_live_acp_attempt(
     }
     std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "turn ended") }
 
-    if clean_finish && !concurrent_collision && acp.cache_key.is_some() && acp.is_alive() {
-        let evicted_opt = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
-            pool.checkin_evicting(move acp, acp_monotonic_ms())
-        }
-        match move evicted_opt {
-            .Some(ev) => AcpChild.abort(move ev),
-            .None => (),
+    if clean_finish && acp.is_alive() && cfg.acp_max_idle_per_backend > 0u64 {
+        if !concurrent_collision && acp.cache_key.is_some() {
+            let evicted_opt = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
+                pool.checkin_evicting(move acp, acp_monotonic_ms(), cfg.acp_max_idle_per_backend)
+            }
+            match move evicted_opt {
+                .Some(ev) => AcpChild.abort(move ev),
+                .None => (),
+            }
+        } else if acp.supports_session_close && acp.try_close_session() && acp.is_alive() {
+            // Recycle stateless / collided warm child as an unbound idle process via `session/close`.
+            let evicted_opt = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
+                pool.checkin_evicting(move acp, acp_monotonic_ms(), cfg.acp_max_idle_per_backend)
+            }
+            match move evicted_opt {
+                .Some(ev) => AcpChild.abort(move ev),
+                .None => (),
+            }
+        } else {
+            AcpChild.abort(move acp)
         }
     } else {
         AcpChild.abort(move acp)

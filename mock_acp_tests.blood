@@ -2079,3 +2079,136 @@ for line in sys.stdin:
         }
     }
 }
+
+test "ACP P0a: session/close capability parsing, --acp-max-idle CLI flag, and stateless warm child recycling" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        assert parse_acp_init_supports_session_close(r#"{"agentCapabilities":{"sessionCapabilities":{"close":{}}}}"#)
+        assert parse_acp_init_supports_session_close(r#"{"capabilities":{"sessionCapabilities":{"close":true}}}"#)
+        assert !parse_acp_init_supports_session_close(r#"{"agentCapabilities":{"sessionCapabilities":{"close":null}}}"#)
+        assert !parse_acp_init_supports_session_close(r#"{"agentCapabilities":{}}"#)
+        let close_req = encode_acp_session_close_json(9u64, "sess_42")
+        assert close_req.contains("\"method\":\"session/close\"")
+        assert close_req.contains("\"sessionId\":\"sess_42\"")
+
+        let (c_idle, act_idle) = parse_cli(["--acp-max-idle", "2"])
+        assert act_idle is .Serve
+        assert c_idle.acp_max_idle_per_backend == 2u64
+        let (c_zero, act_zero) = parse_cli(["--acp-max-idle=0"])
+        assert act_zero is .Serve
+        assert c_zero.acp_max_idle_per_backend == 0u64
+        let (_, act_bad) = parse_cli(["--acp-max-idle", "99"])
+        assert act_bad is .CliError { .. }
+
+        // E2E: mock ACP binary advertises sessionCapabilities.close and tracks spawn PIDs + session/close count.
+        let dir = "/tmp/bloodgate_acp_close_${new_uuid_v4()}"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        let log_path = "${dir}/events.log"
+        let ag_bin = "${dir}/mock_agy_close.py"
+        let script = "#!/usr/bin/env python3\nimport json, os, sys\nlog_path = \"${log_path}\"\n"
+        script.push(r#"def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}:{msg}\n")
+log("spawn")
+seq = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}), flush=True)
+    elif m == "session/new":
+        seq += 1
+        sid = f"s_{os.getpid()}_{seq}"
+        log(f"new:{sid}")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid,"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}), flush=True)
+    elif m == "session/close":
+        log(f"close:{req.get('params',{}).get('sessionId','')}")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        sid = req.get("params", {}).get("sessionId", "")
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"PID={os.getpid()} SID={sid}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#)
+        let _ = try { std.sys.Fs.write(ag_bin, std.bytes.of_str(script))? } catch { std.sys.IoError => () }
+        let chmod_c = std.sys.command("chmod")
+        chmod_c.args = ["+x", ag_bin.clone()]
+        let _ = try { let _ = std.sys.Process.run(chmod_c)?; () } catch { std.sys.IoError => (), std.sys.Nonzero => () }
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            agy_profile_override: .Some("user"),
+                            acp_workers: 2u64,
+                            acp_max_idle_per_backend: 1u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // Two stateless requests (no prompt_cache_key): first closes session & recycles child, second reuses same PID!
+            let r1 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"input":"one"}"#)
+            assert r1.starts_with("HTTP/1.1 200 ")
+            let r2 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"input":"two"}"#)
+            assert r2.starts_with("HTTP/1.1 200 ")
+
+            // Two distinct stateful sessions with acp_max_idle_per_backend=1 -> 2nd recycles the LRU child via session/close!
+            let r3 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"prompt_cache_key":"sess_x","input":"three"}"#)
+            assert r3.starts_with("HTTP/1.1 200 ")
+            let r4 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"prompt_cache_key":"sess_y","input":"four"}"#)
+            assert r4.starts_with("HTTP/1.1 200 ")
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+
+            let ev_log = try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
+            let spawn_count: u64 = 0u64
+            let close_count: u64 = 0u64
+            let lines = ev_log.lines()
+            for li in 0u64..lines.len() {
+                if lines[li].ends_with(":spawn") { spawn_count += 1u64 }
+                if lines[li].contains(":close:") { close_count += 1u64 }
+            }
+            assert spawn_count == 1u64
+            assert close_count >= 3u64
+            let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError => () }
+        }
+        }
+    }
+    }
+}

@@ -34,6 +34,7 @@ pub linear struct AcpChild {
     pub has_tools: bool,
     pub tools_hash: u64,
     pub instructions_hash: u64,
+    pub supports_session_close: bool = false,
     pub last_used_ms: u64,
 }
 
@@ -433,6 +434,7 @@ pub fn AcpChild.spawn_and_init(
         has_tools: false,
         tools_hash: 0u64,
         instructions_hash: 0u64,
+        supports_session_close: false,
         last_used_ms: acp_monotonic_ms(),
     }
     let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodgate\",\"title\":\"bloodgate\",\"version\":\"${BLOODGATE_VERSION}\"}}}"
@@ -442,7 +444,9 @@ pub fn AcpChild.spawn_and_init(
         return .Err(msg)
     }
     match acp_wait_for_response(mut acp, 1u64, ACP_INIT_TIMEOUT_MS) {
-        .Ok(_) => (),
+        .Ok(init_res_json) => {
+            acp.supports_session_close = parse_acp_init_supports_session_close(init_res_json)
+        },
         .Err(err) => {
             AcpChild.abort(move acp)
             return .Err(err)
@@ -469,6 +473,39 @@ pub fn AcpChild.spawn_and_init(
     }
 
     .Ok(move acp)
+}
+
+/// Close an active ACP session on a warm child that advertises `session/close`,
+/// resetting its session binding so the subprocess can be recycled cleanly.
+pub fn AcpChild.try_close_session(mut acp: AcpChild) -> bool needs { std.sys.Clock } {
+    if !acp.supports_session_close { return false }
+    let .Some(sid) = acp.session_id else { return true }
+    if sid.is_empty() {
+        acp.session_id = .None
+        acp.bridge_id = .None
+        acp.cache_key = .None
+        return true
+    }
+    let close_id = acp.next_id
+    acp.next_id += 1u64
+    if !acp.send_line(encode_acp_session_close_json(close_id, sid)) {
+        return false
+    }
+    match acp_wait_for_response(mut acp, close_id, 3_000u64) {
+        .Ok(_) => {
+            acp.session_id = .None
+            acp.bridge_id = .None
+            acp.cache_key = .None
+            acp.model = ""
+            acp.thought_level = ""
+            acp.fast_mode = false
+            acp.has_tools = false
+            acp.tools_hash = 0u64
+            acp.instructions_hash = 0u64
+            true
+        },
+        .Err(_) => false,
+    }
 }
 
 /// Bounded multi-backend pool of warm, already-initialized ACP child processes.
@@ -533,6 +570,7 @@ pub fn AcpIdlePool.checkout_with_evicted(
     cwd: str,
     now_ms: u64,
     idle_ttl_ms: u64,
+    max_idle_per_backend: u64 = ACP_MAX_IDLE_PER_BACKEND,
 ) -> (Option<AcpChild>, Vec<AcpChild>) {
     let old = std.mem.replace(mut pool.items, Vec.new_linear())
     let kept: Vec<AcpChild> = Vec.new_linear()
@@ -556,17 +594,31 @@ pub fn AcpIdlePool.checkout_with_evicted(
             }
         }
     }
-    // 2. If no exact `(cache_key, cwd)` match, only reuse an unbound warm idle child (e.g. from model
-    //    discovery) for the same backend AND matching `cwd`; never steal another session's bound child.
+    // 2. If no exact `(cache_key, cwd)` match, prefer an unbound warm idle child (e.g. from model
+    //    discovery or `session/close` recycling) for the same `(backend, cwd)`.
+    // 3. Otherwise, only when this backend's idle pool is already at capacity (`count_same >= max_idle_per_backend`),
+    //    recycle the LRU bound child that advertises `session/close` (same `backend` and `cwd`)
+    //    instead of spawning a brand-new subprocess only to evict that LRU child on checkin.
     if matched.is_none() {
         let take_idx: Option<u64> = .None
+        let count_same: u64 = 0u64
+        let lru_closeable_idx: Option<u64> = .None
+        let lru_closeable_ts: u64 = std.u64.MAX
         for i in 0u64..kept.len() {
-            if kept[i].backend == backend
-                && kept[i].session_id.is_none()
-                && kept[i].cache_key.is_none()
-                && kept[i].cwd == cwd {
-                take_idx = .Some(i)
+            if kept[i].backend == backend {
+                count_same += 1u64
+                if kept[i].cwd == cwd {
+                    if kept[i].session_id.is_none() && kept[i].cache_key.is_none() {
+                        take_idx = .Some(i)
+                    } else if kept[i].supports_session_close && kept[i].last_used_ms < lru_closeable_ts {
+                        lru_closeable_ts = kept[i].last_used_ms
+                        lru_closeable_idx = .Some(i)
+                    }
+                }
             }
+        }
+        if take_idx.is_none() && max_idle_per_backend > 0u64 && count_same >= max_idle_per_backend {
+            take_idx = lru_closeable_idx
         }
         if take_idx is .Some(ti) {
             let kept2: Vec<AcpChild> = Vec.new_linear()
@@ -597,15 +649,21 @@ pub fn AcpIdlePool.checkout(
     cwd: str,
     now_ms: u64,
     idle_ttl_ms: u64,
+    max_idle_per_backend: u64 = ACP_MAX_IDLE_PER_BACKEND,
 ) -> Option<AcpChild> needs { std.sys.Process } {
-    let (matched, evicted) = pool.checkout_with_evicted(backend, cache_key, cwd, now_ms, idle_ttl_ms)
+    let (matched, evicted) = pool.checkout_with_evicted(backend, cache_key, cwd, now_ms, idle_ttl_ms, max_idle_per_backend)
     abort_acp_children(move evicted)
     move matched
 }
 
 /// Check in a warm ACP child, returning any evicted (or dead) child so the caller can abort outside the mutex.
-pub fn AcpIdlePool.checkin_evicting(mut pool: AcpIdlePool, move acp: AcpChild, now_ms: u64) -> Option<AcpChild> {
-    if !acp.is_alive() {
+pub fn AcpIdlePool.checkin_evicting(
+    mut pool: AcpIdlePool,
+    move acp: AcpChild,
+    now_ms: u64,
+    max_idle_per_backend: u64 = ACP_MAX_IDLE_PER_BACKEND,
+) -> Option<AcpChild> {
+    if max_idle_per_backend == 0u64 || !acp.is_alive() {
         return .Some(move acp)
     }
     let target_backend = acp.backend
@@ -624,7 +682,7 @@ pub fn AcpIdlePool.checkin_evicting(mut pool: AcpIdlePool, move acp: AcpChild, n
         }
     }
     let evicted: Option<AcpChild> = .None
-    if count_same >= ACP_MAX_IDLE_PER_BACKEND {
+    if count_same >= max_idle_per_backend {
         if oldest_idx is .Some(oi) {
             let removed_opt: Option<AcpChild> = try {
                 Option.Some(pool.items.swap_remove(oi)?)
@@ -645,8 +703,13 @@ pub fn AcpIdlePool.checkin_evicting(mut pool: AcpIdlePool, move acp: AcpChild, n
     move evicted
 }
 
-pub fn AcpIdlePool.checkin(mut pool: AcpIdlePool, move acp: AcpChild, now_ms: u64) needs { std.sys.Process } {
-    match pool.checkin_evicting(move acp, now_ms) {
+pub fn AcpIdlePool.checkin(
+    mut pool: AcpIdlePool,
+    move acp: AcpChild,
+    now_ms: u64,
+    max_idle_per_backend: u64 = ACP_MAX_IDLE_PER_BACKEND,
+) needs { std.sys.Process } {
+    match pool.checkin_evicting(move acp, now_ms, max_idle_per_backend) {
         .Some(ev) => AcpChild.abort(move ev),
         .None => (),
     }
@@ -1016,7 +1079,7 @@ pub fn resolve_acp_backend_models(
 
     let mono_now = acp_monotonic_ms()
     let (checked_out, expired_evicted) = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
-        pool.checkout_with_evicted(backend, .None, "/tmp", mono_now, cfg.acp_idle_ttl_ms)
+        pool.checkout_with_evicted(backend, .None, "/tmp", mono_now, cfg.acp_idle_ttl_ms, cfg.acp_max_idle_per_backend)
     }
     abort_acp_children(move expired_evicted)
 
@@ -1035,6 +1098,9 @@ pub fn resolve_acp_backend_models(
         .Err(emsg) => return .Err(classify_acp_error(backend, emsg)),
     }
 
+    if acp.session_id.is_some() && acp.supports_session_close {
+        let _ = acp.try_close_session()
+    }
     let req_id = acp.next_id
     acp.next_id += 1u64
     let new_req = "{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}"
@@ -1051,9 +1117,14 @@ pub fn resolve_acp_backend_models(
         },
     }
     let (parsed, wire_map) = parse_acp_models(backend, res_json)
+    let disc_sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
+    if !disc_sid.is_empty() && acp.supports_session_close {
+        acp.session_id = .Some(disc_sid)
+        let _ = acp.try_close_session()
+    }
     if acp.is_alive() {
         let evicted_opt = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
-            pool.checkin_evicting(move acp, acp_monotonic_ms())
+            pool.checkin_evicting(move acp, acp_monotonic_ms(), cfg.acp_max_idle_per_backend)
         }
         match move evicted_opt {
             .Some(ev) => AcpChild.abort(move ev),
