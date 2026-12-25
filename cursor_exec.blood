@@ -1,0 +1,434 @@
+namespace bloodgate
+
+// ── Tool Name / Argument Mapping ──
+
+priv fn find_declared_tool(tools: Vec<ToolSpec>, preferred: [str]) -> Option<ToolSpec> {
+    for pi in 0..preferred.len {
+        let want = preferred[pi]
+        for ti in 0..tools.len() {
+            if tools[ti].name == want { return .Some(tools[ti].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn schema_has_prop(parameters_json: str, prop: str) -> bool {
+    let cur = std.json.Cursor.new(parameters_json)
+    match try { cur.opt_field("properties")? } catch { _ => .None } {
+        .Some(props) => {
+            let found = try { props.opt_field(prop)? } catch { _ => .None }
+            found is .Some(_)
+        },
+        .None => false,
+    }
+}
+
+priv fn tool_file_path_key(tool_opt: Option<ToolSpec>) -> str {
+    match tool_opt {
+        .Some(t) => {
+            if schema_has_prop(t.parameters_json, "filePath") && !schema_has_prop(t.parameters_json, "path") {
+                "filePath"
+            } else {
+                "path"
+            }
+        },
+        .None => "path",
+    }
+}
+
+priv fn tool_shell_cwd_key(tool_opt: Option<ToolSpec>) -> str {
+    match tool_opt {
+        .Some(t) => {
+            if schema_has_prop(t.parameters_json, "workdir") { "workdir" }
+            else if schema_has_prop(t.parameters_json, "working_directory") { "working_directory" }
+            else { "cwd" }
+        },
+        .None => "workdir",
+    }
+}
+
+priv fn shell_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    bytes_into_str_or(move out, "''")
+}
+
+priv fn make_json_obj_1(k1: str, v1: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    std.json.push_str(mut b, k1)
+    b.push_byte(':')
+    std.json.push_str(mut b, v1)
+    b.push_byte('}')
+    bytes_into_str_or(move b, "{}")
+}
+
+priv fn make_json_obj_2(p1: (str, str), p2: (str, str)) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    std.json.push_str(mut b, p1.0)
+    b.push_byte(':')
+    std.json.push_str(mut b, p1.1)
+    b.push_byte(',')
+    std.json.push_str(mut b, p2.0)
+    b.push_byte(':')
+    std.json.push_str(mut b, p2.1)
+    b.push_byte('}')
+    bytes_into_str_or(move b, "{}")
+}
+
+pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -> Option<PendingToolCall> {
+    let ExecRequest { id, exec_id, kind } = move exec
+    match move kind {
+        .McpCall { tool_name, args_json, tool_call_id, .. } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            let is_custom: bool = match find_declared_tool(tools, [tool_name.clone()]) {
+                .Some(t) => t.is_custom,
+                .None => false,
+            }
+            .Some(PendingToolCall {
+                call_id: cid,
+                name: tool_name,
+                args_json,
+                is_custom,
+                exec_id: id,
+                exec_id_str: exec_id,
+                reply_kind: .Mcp,
+            })
+        },
+        .Shell { command, cwd, timeout, tool_call_id, streaming } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            let tool_opt = find_declared_tool(tools, ["shell", "bash", "Shell", "run_terminal_cmd"])
+            let name = match tool_opt.clone() {
+                .Some(t) => t.name,
+                .None => "shell",
+            }
+            let cwd_key = tool_shell_cwd_key(tool_opt)
+            let b = std.bytes.Bytes.new()
+            b.push_str(r#"{"command":"#)
+            std.json.push_str(mut b, command)
+            if !cwd.is_empty() {
+                b.push_byte(',')
+                std.json.push_str(mut b, cwd_key)
+                b.push_byte(':')
+                std.json.push_str(mut b, cwd)
+            }
+            if timeout > 0u32 {
+                b.push_str(r#","timeout":"#)
+                b.push_u64(timeout.to_u64())
+            }
+            b.push_byte('}')
+            let args = try { b.to_str()? } catch { _ => make_json_obj_1("command", command) }
+            .Some(PendingToolCall {
+                call_id: cid,
+                name,
+                args_json: args,
+                is_custom: false,
+                exec_id: id,
+                exec_id_str: exec_id,
+                reply_kind: .Shell { command, cwd, streaming },
+            })
+        },
+        .Read { path, offset, limit, tool_call_id } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            let tool_opt = find_declared_tool(tools, ["read", "Read", "read_file"])
+            let name = match tool_opt.clone() {
+                .Some(t) => t.name,
+                .None => "read",
+            }
+            let path_key = tool_file_path_key(tool_opt)
+            let b = std.bytes.Bytes.new()
+            b.push_byte('{')
+            std.json.push_str(mut b, path_key)
+            b.push_byte(':')
+            std.json.push_str(mut b, path)
+            if offset > 0i32 {
+                b.push_str(r#","offset":"#)
+                b.push_i64(offset.to_i64())
+            }
+            if limit > 0u32 {
+                b.push_str(r#","limit":"#)
+                b.push_u64(limit.to_u64())
+            }
+            b.push_byte('}')
+            let args = try { b.to_str()? } catch { _ => make_json_obj_1(path_key, path) }
+            .Some(PendingToolCall {
+                call_id: cid,
+                name,
+                args_json: args,
+                is_custom: false,
+                exec_id: id,
+                exec_id_str: exec_id,
+                reply_kind: .Read { path },
+            })
+        },
+        .Write { path, content, tool_call_id } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            let tool_opt = find_declared_tool(tools, ["write", "Write", "write_file"])
+            let name = match tool_opt.clone() {
+                .Some(t) => t.name,
+                .None => "write",
+            }
+            let path_key = tool_file_path_key(tool_opt)
+            .Some(PendingToolCall {
+                call_id: cid,
+                name,
+                args_json: make_json_obj_2((path_key, path.clone()), ("content", content)),
+                is_custom: false,
+                exec_id: id,
+                exec_id_str: exec_id,
+                reply_kind: .Write { path },
+            })
+        },
+        .Delete { path, tool_call_id } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            match find_declared_tool(tools, ["delete", "Delete", "delete_file"]) {
+                .Some(t) => {
+                    let path_key = tool_file_path_key(.Some(t.clone()))
+                    .Some(PendingToolCall {
+                        call_id: cid,
+                        name: t.name,
+                        args_json: make_json_obj_1(path_key, path),
+                        is_custom: false,
+                        exec_id: id,
+                        exec_id_str: exec_id,
+                        reply_kind: .Delete { path },
+                    })
+                },
+                .None => {
+                    // OpenCode has no built-in delete tool; emulate via shell `rm -f -- <path>`.
+                    let shell_name = match find_declared_tool(tools, ["shell", "bash", "Shell"]) {
+                        .Some(t) => t.name,
+                        .None => "shell",
+                    }
+                    let cmd = if path.is_empty() { "true" } else { "rm -f -- ${shell_single_quote(path)}" }
+                    .Some(PendingToolCall {
+                        call_id: cid,
+                        name: shell_name,
+                        args_json: make_json_obj_1("command", cmd),
+                        is_custom: false,
+                        exec_id: id,
+                        exec_id_str: exec_id,
+                        reply_kind: .Delete { path },
+                    })
+                },
+            }
+        },
+        .Grep { pattern, path, glob, output_mode, case_insensitive, tool_call_id } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            let pat_trimmed = pattern.trim()
+            if pat_trimmed.is_empty() {
+                // Cursor's native Grep arrives with an empty pattern + glob (or empty glob) when the
+                // model is listing/finding files. OpenCode's `grep` rejects empty patterns and loops,
+                // so remap to `glob` (matching cursor-opencode-provider) and reply in files_with_matches mode.
+                let glob_pat = if !glob.trim().is_empty() { glob.trim() } else { "**/*" }
+                let tool_opt = find_declared_tool(tools, ["glob", "Glob", "find"])
+                let name = match tool_opt {
+                    .Some(t) => t.name,
+                    .None => "glob",
+                }
+                let args = if path.is_empty() {
+                    make_json_obj_1("pattern", glob_pat)
+                } else {
+                    make_json_obj_2(("pattern", glob_pat), ("path", path.clone()))
+                }
+                return .Some(PendingToolCall {
+                    call_id: cid,
+                    name,
+                    args_json: args,
+                    is_custom: false,
+                    exec_id: id,
+                    exec_id_str: exec_id,
+                    reply_kind: .Grep { pattern, path, files_mode: true },
+                })
+            }
+            let name = match find_declared_tool(tools, ["grep", "Grep"]) {
+                .Some(t) => t.name,
+                .None => "grep",
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str(r#"{"pattern":"#)
+            std.json.push_str(mut b, pattern)
+            if !path.is_empty() {
+                b.push_str(r#","path":"#)
+                std.json.push_str(mut b, path)
+            }
+            if !glob.is_empty() {
+                b.push_str(r#","include":"#)
+                std.json.push_str(mut b, glob)
+            }
+            if case_insensitive {
+                b.push_str(r#","case_insensitive":true"#)
+            }
+            b.push_byte('}')
+            let args = bytes_into_str_or(move b, make_json_obj_1("pattern", pattern))
+            let files_mode = output_mode == "files_with_matches"
+            .Some(PendingToolCall {
+                call_id: cid,
+                name,
+                args_json: args,
+                is_custom: false,
+                exec_id: id,
+                exec_id_str: exec_id,
+                reply_kind: .Grep { pattern, path, files_mode },
+            })
+        },
+        .Ls { path, tool_call_id } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            // OpenCode V2 lists directories natively via `read`; fall back to `glob` with pattern "*"
+            // (never bare `{ path }` on `glob`, which fails schema validation).
+            let tool_opt = find_declared_tool(tools, ["ls", "list", "read", "Read", "glob", "Glob"])
+            let name = match tool_opt.clone() {
+                .Some(t) => t.name,
+                .None => "read",
+            }
+            let args = if name == "glob" || name == "Glob" {
+                if path.is_empty() { make_json_obj_1("pattern", "*") } else { make_json_obj_2(("pattern", "*"), ("path", path.clone())) }
+            } else if name == "read" || name == "Read" {
+                let path_key = tool_file_path_key(tool_opt)
+                make_json_obj_1(path_key, path)
+            } else {
+                make_json_obj_1("path", path)
+            }
+            .Some(PendingToolCall {
+                call_id: cid,
+                name,
+                args_json: args,
+                is_custom: false,
+                exec_id: id,
+                exec_id_str: exec_id,
+                reply_kind: .Ls { path },
+            })
+        },
+        .Subagent { subagent_type, prompt, tool_call_id } => {
+            let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
+            let name = match find_declared_tool(tools, ["task", "subagent", "Task"]) {
+                .Some(t) => t.name,
+                .None => "subagent",
+            }
+            .Some(PendingToolCall {
+                call_id: cid,
+                name,
+                args_json: make_json_obj_2(("subagent_type", subagent_type), ("prompt", prompt)),
+                is_custom: false,
+                exec_id: id,
+                exec_id_str: exec_id,
+                reply_kind: .Subagent,
+            })
+        },
+        _ => .None,
+    }
+}
+
+/// Detect unambiguous structured JSON tool error outputs (`{"is_error":true}`, `{"isError":true}`,
+/// or `{"error":<non-empty string | object | true>}`) while keeping normal text outputs `is_error = false`.
+pub fn is_tool_error_output(output: str) -> bool {
+    let trimmed = output.trim()
+    if !trimmed.starts_with("{") { return false }
+    let cur = std.json.Cursor.new(trimmed)
+    if !(json_kind(cur) is .Object) { return false }
+    if json_opt_bool(cur, "is_error") == .Some(true) || json_opt_bool(cur, "isError") == .Some(true) {
+        return true
+    }
+    if json_opt_field(cur, "error") is .Some(ec) {
+        match json_kind(ec) {
+            .Str => {
+                if json_as_str(ec) is .Some(s) {
+                    return !s.trim().is_empty()
+                }
+            },
+            .Object => return true,
+            .Bool => {
+                let b: bool = try { ec.as_bool()? } catch { std.json.Bad => false }
+                return b
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn send_exec_result_frames(
+    mut client: BidiRunClient,
+    call: PendingToolCall,
+    output: str,
+    is_error: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+  fails { TransportError } {
+    match call.reply_kind {
+        .Mcp => {
+            let msg = encode_mcp_exec_result(call.exec_id, call.exec_id_str, output, is_error)
+            client.send_message(msg.view_of(), 10_000u64)?
+            let sc = encode_exec_stream_close(call.exec_id)
+            client.send_message(sc.view_of(), 10_000u64)?
+        },
+        .Shell { command, cwd, streaming } => {
+            if streaming {
+                let frames = encode_shell_stream_results(call.exec_id, call.exec_id_str, cwd, output, is_error)
+                for i in 0..frames.len() {
+                    client.send_message(frames[i].view_of(), 10_000u64)?
+                }
+            } else {
+                let msg = encode_shell_exec_result(ShellExecReply { exec_id: call.exec_id, exec_id_str: call.exec_id_str.clone(), command: command.clone(), cwd: cwd.clone(), output: output.clone(), is_error })
+                client.send_message(msg.view_of(), 10_000u64)?
+                let sc = encode_exec_stream_close(call.exec_id)
+                client.send_message(sc.view_of(), 10_000u64)?
+            }
+        },
+        .Read { path } => {
+            let msg = encode_read_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
+            client.send_message(msg.view_of(), 10_000u64)?
+            let sc = encode_exec_stream_close(call.exec_id)
+            client.send_message(sc.view_of(), 10_000u64)?
+        },
+        .Write { path } => {
+            let msg = encode_write_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
+            client.send_message(msg.view_of(), 10_000u64)?
+            let sc = encode_exec_stream_close(call.exec_id)
+            client.send_message(sc.view_of(), 10_000u64)?
+        },
+        .Delete { path } => {
+            let msg = encode_delete_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
+            client.send_message(msg.view_of(), 10_000u64)?
+            let sc = encode_exec_stream_close(call.exec_id)
+            client.send_message(sc.view_of(), 10_000u64)?
+        },
+        .Grep { pattern, path, files_mode } => {
+            let msg = encode_grep_exec_result(GrepExecReply { exec_id: call.exec_id, exec_id_str: call.exec_id_str.clone(), pattern: pattern.clone(), path: path.clone(), output: output.clone(), files_mode, is_error })
+            client.send_message(msg.view_of(), 10_000u64)?
+            let sc = encode_exec_stream_close(call.exec_id)
+            client.send_message(sc.view_of(), 10_000u64)?
+        },
+        .Ls { path } => {
+            let msg = encode_ls_exec_result(call.exec_id, call.exec_id_str, path, output, is_error)
+            client.send_message(msg.view_of(), 10_000u64)?
+            let sc = encode_exec_stream_close(call.exec_id)
+            client.send_message(sc.view_of(), 10_000u64)?
+        },
+        .Subagent => {
+            let msg = encode_subagent_exec_result(call.exec_id, call.exec_id_str, output, is_error)
+            client.send_message(msg.view_of(), 10_000u64)?
+            let sc = encode_exec_stream_close(call.exec_id)
+            client.send_message(sc.view_of(), 10_000u64)?
+        },
+    }
+}
+
+priv fn find_output_for_call_opt(outputs: Vec<SubmittedToolOutput>, call_id: str) -> Option<str> {
+    let n = outputs.len()
+    for i in 0..n {
+        let idx = n - 1u64 - i
+        if outputs[idx].call_id == call_id { return .Some(outputs[idx].output.clone()) }
+    }
+    .None
+}
+

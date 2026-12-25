@@ -1,0 +1,533 @@
+namespace bloodgate
+
+// ── WebSocket Responses Channel (`responses_websockets=2026-02-06`) ──
+
+priv fn send_ws_frame(fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let encoded = http.ws_encode_frame(true, opcode, payload, .None)
+    try { std.sys.Net.send(fd, encoded.view_of())?; true } catch { _ => false }
+}
+
+priv fn send_ws_close(fd: std.os.Fd, code: u16) -> bool needs { std.sys.Net } {
+    let payload = std.bytes.Bytes.with_capacity(2u64)
+    payload.push_u16_be(code)
+    send_ws_frame(fd, http.WS_OPCODE_CLOSE, payload.view_of())
+}
+
+priv fn send_ws_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    let b = std.bytes.of_str(text)
+    send_ws_frame(fd, http.WS_OPCODE_TEXT, b.view_of())
+}
+
+priv fn send_ws_error(fd: std.os.Fd, err: HttpErrorResponse) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"type":"error","status":"#)
+    out.push_u64(err.status.to_u64())
+    out.push_str(r#","should_retry":"#)
+    out.push_str(if err.should_retry { "true" } else { "false" })
+    out.push_str(r#","code":"#)
+    std.json.push_str(mut out, err.error_code)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, err.message)
+    out.push_str(r#","param":null,"error":{"type":"#)
+    std.json.push_str(mut out, err.error_type)
+    out.push_str(r#","code":"#)
+    std.json.push_str(mut out, err.error_code)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, err.message)
+    out.push_str(r#","param":null}}"#)
+    send_ws_text(fd, bytes_into_str_or(move out, r#"{"type":"error","param":null}"#))
+}
+
+priv enum WsTurnMsg {
+    Event(ResponsesEvent),
+    Done,
+    Failed(HttpErrorResponse),
+}
+
+priv fn handle_ws_interrupt_event(
+    fd: std.os.Fd,
+    ev_type: str,
+    cur: std.json.Cursor,
+    backend: BackendKind,
+    handles: view ProxyHandles,
+) -> bool needs { std.sys.Net } {
+    if json_opt_str(cur, "response_id") is .Some(rid) {
+        let found = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+            pool.checkout_by_response_for_backend(backend, rid)
+        }
+        match move found {
+            .Some(e) => HeldRunEntry.abort_and_release(move e, "interrupted via websocket"),
+            .None => (),
+        }
+        if ev_type == "response.interrupt" {
+            let ack = std.bytes.Bytes.new()
+            ack.push_str(r#"{"type":"response.interrupt.accepted","response_id":"#)
+            std.json.push_str(mut ack, rid)
+            ack.push_byte('}')
+            return send_ws_text(fd, bytes_into_str_or(move ack, r#"{"type":"response.interrupt.accepted"}"#))
+        }
+        true
+    } else if ev_type == "response.interrupt" {
+        send_ws_text(fd, r#"{"type":"response.interrupt.accepted","response_id":null}"#)
+    } else {
+        true
+    }
+}
+
+priv fn execute_turn_for_backend(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    handles: view ProxyHandles,
+    on_event: |ResponsesEvent| -> bool,
+) -> Result<str, HttpErrorResponse>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    if backend is .Cursor {
+        let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+        if !cfg.cursor_enabled {
+            return .Err(HttpErrorResponse {
+                status: 503u16,
+                should_retry: false,
+                error_type: "server_error",
+                error_code: "cursor_disabled",
+                message: "Cursor native backend is disabled",
+            })
+        }
+        return execute_responses_turn(req, handles, on_event)
+    }
+    execute_acp_responses_turn(backend, req, handles, on_event)
+}
+
+/// Resolve the authoritative per-session isolation key for HTTP and WebSocket `/responses` requests.
+///
+/// OpenCode V2 intentionally puts the parent/root session ID (`parentID ?? fork.sessionID ?? id`) in
+/// `prompt_cache_key`, `x-session-affinity`, `x-session-id`, and `x-opencode-session` for prefix-cache
+/// sharing across subagents, while sending each session/subagent's own unique ID in `x-opencode-session-id`.
+/// Always preferring `x-opencode-session-id` ensures parallel subagents and their parent never collide on
+/// the same ACP conversation or Cursor sticky checkpoint.
+pub fn resolve_session_cache_key(
+    headers: Vec<(str, str)>,
+    body_prompt_cache_key: Option<str>,
+) -> Option<str> {
+    if header_value(headers, "x-opencode-session-id") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if body_prompt_cache_key is .Some(pck) {
+        let trimmed = pck.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if header_value(headers, "x-opencode-session") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if header_value(headers, "x-session-affinity") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    if header_value(headers, "x-session-id") is .Some(sid) {
+        let trimmed = sid.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    .None
+}
+
+priv fn run_ws_turn_worker(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    handles: view ProxyHandles,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    tx: view std.sync.Sink<WsTurnMsg>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let turn_res = execute_turn_for_backend(backend, req, handles) { ev =>
+        if (cancel_flag.with { a => a.load(.Acquire) }) {
+            false
+        } else {
+            tx.try_send(.Event(ev.clone())) is .Ok(())
+        }
+    }
+    match turn_res {
+        .Ok(_) => { let _ = tx.try_send(.Done) },
+        .Err(err) => { let _ = tx.try_send(.Failed(err)) },
+    }
+}
+
+priv fn handle_ws_responses(
+    fd: std.os.Fd,
+    req: HttpInboundRequest,
+    leftover: Vec<u8>,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    backend: BackendKind,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    let upgrade_ok: bool = match header_value(req.headers, "upgrade") {
+        .Some(u) => std.text.ascii_lower_str(u.trim()).contains("websocket"),
+        .None => false,
+    }
+    if !upgrade_ok {
+        let _ = send_error_response(fd, bad_request_error("invalid_websocket_upgrade", "Expected Upgrade: websocket header"), false)
+        return
+    }
+    let version_ok: bool = match header_value(req.headers, "sec-websocket-version") {
+        .Some(v) => v.trim() == "13",
+        .None => false,
+    }
+    if !version_ok {
+        let _ = send_error_response(fd, bad_request_error("unsupported_websocket_version", "Expected Sec-WebSocket-Version: 13"), false)
+        return
+    }
+    let .Some(ws_key) = header_value(req.headers, "sec-websocket-key") else {
+        let _ = send_error_response(fd, bad_request_error("missing_websocket_key", "Missing Sec-WebSocket-Key header"), false)
+        return
+    }
+    let accept = http.websocket_accept_key(ws_key)
+    let hs = std.bytes.Bytes.new()
+    hs.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    hs.push_str(accept)
+    hs.push_str("\r\nOpenAI-Beta: responses_websockets=2026-02-06\r\n")
+    if header_value(req.headers, "sec-websocket-protocol") is .Some(proto_hdr) {
+        let first_proto = proto_hdr.split(",")[0].trim()
+        if !first_proto.is_empty() {
+            hs.push_str("Sec-WebSocket-Protocol: ")
+            hs.push_str(first_proto)
+            hs.push_str("\r\n")
+        }
+    }
+    hs.push_str("\r\n")
+    let ok = try { std.sys.Net.send(fd, hs.view_of())?; true } catch { _ => false }
+    if !ok { return }
+
+    let ws_buf = std.bytes.Bytes.with_capacity(leftover.len() + 4096u64)
+    if !leftover.is_empty() {
+        ws_buf.push_bytes(leftover.view_of())
+    }
+    let frag_buf = std.bytes.Bytes.new()
+    let in_fragment: bool = false
+    let awaiting_pong: bool = false
+    let last_activity_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+
+    loop {
+        if is_stop_requested(stop) {
+            let _ = send_ws_close(fd, 1001u16)
+            break
+        }
+        match http.ws_decode_frame(ws_buf.view_of(), MAX_WS_FRAME_BYTES) {
+            .Incomplete => {
+                match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 32_768u64, WS_IDLE_PING_MS, stop) {
+                    .Bytes(_) => {
+                        last_activity_ms = std.sys.Clock.now() / 1_000_000u64
+                        awaiting_pong = false
+                    },
+                    .Timeout => {
+                        let now_mono = std.sys.Clock.now() / 1_000_000u64
+                        if awaiting_pong || (now_mono >= last_activity_ms && (now_mono - last_activity_ms) >= WS_IDLE_CLOSE_MS) {
+                            let _ = send_ws_close(fd, 1000u16)
+                            break
+                        }
+                        awaiting_pong = true
+                        if !send_ws_frame(fd, http.WS_OPCODE_PING, b"") { break }
+                    },
+                    .Shutdown => {
+                        let _ = send_ws_close(fd, 1001u16)
+                        break
+                    },
+                    .Eof => break,
+                    .Error => break,
+                }
+            },
+            .TooLarge { .. } => {
+                let _ = send_ws_close(fd, 1009u16)
+                break
+            },
+            .Malformed => {
+                let _ = send_ws_close(fd, 1002u16)
+                break
+            },
+            .Frame { frame, consumed } => {
+                // Compact consumed prefix in-place without reallocating ws_buf.
+                ws_buf.consume(consumed)
+                last_activity_ms = std.sys.Clock.now() / 1_000_000u64
+                awaiting_pong = false
+
+                // RFC 6455 §5.1: all frames sent from client to server MUST be masked.
+                if !frame.masked {
+                    let _ = send_ws_close(fd, 1002u16)
+                    break
+                }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    if !send_ws_frame(fd, http.WS_OPCODE_PONG, frame.payload.view_of()) { break }
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let _ = send_ws_close(fd, 1000u16)
+                    break
+                }
+                if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        if in_fragment {
+                            let _ = send_ws_close(fd, 1002u16)
+                            break
+                        }
+                        frag_buf.clear()
+                    } else if !in_fragment {
+                        let _ = send_ws_close(fd, 1002u16)
+                        break
+                    }
+                    if frame.payload.len() > MAX_WS_FRAME_BYTES || frag_buf.len() > MAX_WS_FRAME_BYTES - frame.payload.len() {
+                        let _ = send_ws_close(fd, 1009u16)
+                        break
+                    }
+                    frag_buf.push_bytes(frame.payload.view_of())
+                    if !frame.fin {
+                        in_fragment = true
+                        continue
+                    }
+                    in_fragment = false
+                    let msg_str = bytes_to_str_or(frag_buf, "")
+                    frag_buf.clear()
+                    if msg_str.trim().is_empty() { continue }
+
+                    let cur = std.json.Cursor.new(msg_str)
+                    let ev_type = try { cur.opt_str("type")? ?? "response.create" } catch { _ => "" }
+                    if ev_type == "response.create" {
+                        // Support both `{ type: "response.create", model, input, ... }` and nested `{ type: "response.create", response: { ... } }`.
+                        let payload_str: str = match try { cur.opt_field("response")? } catch { _ => .None } {
+                            .Some(rc) => {
+                                let raw_s = try { rc.raw()? } catch { _ => b"" }
+                                utf8_slice_or(raw_s, msg_str)
+                            },
+                            .None => msg_str.clone(),
+                        }
+                        let parsed = try { parse_responses_request(payload_str)? } catch {
+                            e => {
+                                if !send_ws_error(fd, bad_request_error("invalid_request", e.message)) { break }
+                                continue
+                            },
+                        }
+                        parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
+                        parsed.stream = true
+
+                        // Run the turn on a scoped worker task so the WS loop remains live for
+                        // `response.interrupt` / `response.cancel` / `PING` / `CLOSE` mid-stream!
+                        let ws_req = parsed.clone()
+                        let turn_ev_ch = std.sync.Channel.unbounded<WsTurnMsg>()
+                        let turn_ev_tx = turn_ev_ch.sink()
+                        let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+                        let ws_closed: bool = false
+                        let h_state = handles.state
+                        let h_auth = handles.auth
+                        let h_held = handles.held
+                        let h_spawn = handles.spawn_tx
+                        let h_persist = handles.persist_tx
+                        let h_cat = handles.catalog_lock
+                        let h_acp_meta = handles.acp_meta
+                        let h_acp_idle = handles.acp_idle
+                        let h_acp_mcp = handles.acp_mcp
+                        let h_acp_spawn = handles.acp_spawn_tx
+                        scope {
+                            let turn_task = fork {
+                                let h_ref = ProxyHandles {
+                                    state: std.sync.Shared.share(h_state),
+                                    auth: std.sync.Shared.share(h_auth),
+                                    held: std.sync.Shared.share(h_held),
+                                    spawn_tx: std.sync.Sink.share(h_spawn),
+                                    persist_tx: std.sync.Sink.share(h_persist),
+                                    catalog_lock: std.sync.Shared.share(h_cat),
+                                    acp_meta: std.sync.Shared.share(h_acp_meta),
+                                    acp_idle: std.sync.Shared.share(h_acp_idle),
+                                    acp_mcp: std.sync.Shared.share(h_acp_mcp),
+                                    acp_spawn_tx: std.sync.Sink.share(h_acp_spawn),
+                                }
+                                let c_ref = std.sync.Shared.share(cancel_flag)
+                                let tx_ref = std.sync.Sink.share(turn_ev_tx)
+                                run_ws_turn_worker(backend, ws_req, h_ref, c_ref, tx_ref)
+                                std.sync.Sink.release(move tx_ref)
+                                std.sync.Shared.release_atomic(move c_ref)
+                                ProxyHandles.release(move h_ref)
+                            }
+
+                            let turn_done: bool = false
+                            let need_more_ws: bool = false
+                            while !turn_done && !ws_closed {
+                                if is_stop_requested(stop) {
+                                    cancel_flag.with { a => a.store(true, .Release) }
+                                    let _ = send_ws_close(fd, 1001u16)
+                                    ws_closed = true
+                                    break
+                                }
+                                // 1. Drain all queued outbound turn events first.
+                                loop {
+                                    match turn_ev_ch.try_recv() {
+                                        .Ok(.Event(ev)) => {
+                                            let send_ok = if ev.event_type == "keepalive" && ev.json.is_empty() {
+                                                send_ws_frame(fd, http.WS_OPCODE_PING, b"")
+                                            } else {
+                                                send_ws_text(fd, ev.json)
+                                            }
+                                            if !send_ok {
+                                                cancel_flag.with { a => a.store(true, .Release) }
+                                                ws_closed = true
+                                                break
+                                            }
+                                        },
+                                        .Ok(.Done) => {
+                                            turn_done = true
+                                            break
+                                        },
+                                        .Ok(.Failed(err)) => {
+                                            if backend is .Cursor && is_quota_or_rate_limit_error(err) && has_healthy_cursor_pool_alternative(handles, "", wall_epoch_ms()) {
+                                                log_event(.Warn, "ws", "mid-session Cursor quota/429 with healthy alternative account; closing WS with 1012 Service Restart for failover reconnect")
+                                                let _ = send_ws_close(fd, 1012u16)
+                                                ws_closed = true
+                                            } else if !send_ws_error(fd, err) {
+                                                ws_closed = true
+                                            }
+                                            turn_done = true
+                                            break
+                                        },
+                                        .Err(.Closed) => {
+                                            turn_done = true
+                                            break
+                                        },
+                                        .Err(.Empty) => break,
+                                    }
+                                }
+                                if turn_done || ws_closed { break }
+
+                                // 2. Briefly poll client WS socket (20ms) for live interrupt / ping / close.
+                                let has_client_data: bool = if !ws_buf.is_empty() && !need_more_ws {
+                                    true
+                                } else if poller_opt is .Some(_) {
+                                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 16_384u64, 20u64, stop) {
+                                        .Bytes(_) => {
+                                            need_more_ws = false
+                                            true
+                                        },
+                                        .Timeout => false,
+                                        .Shutdown => {
+                                            cancel_flag.with { a => a.store(true, .Release) }
+                                            let _ = send_ws_close(fd, 1001u16)
+                                            ws_closed = true
+                                            false
+                                        },
+                                        .Eof => {
+                                            cancel_flag.with { a => a.store(true, .Release) }
+                                            ws_closed = true
+                                            false
+                                        },
+                                        .Error => {
+                                            cancel_flag.with { a => a.store(true, .Release) }
+                                            ws_closed = true
+                                            false
+                                        },
+                                    }
+                                } else {
+                                    // No poller available: block briefly on turn_ev_ch instead of blocking on fd.
+                                    match turn_ev_ch.recv_timeout(20_000_000u64) {
+                                        .Ok(.Event(ev)) => {
+                                            let send_ok = if ev.event_type == "keepalive" && ev.json.is_empty() {
+                                                send_ws_frame(fd, http.WS_OPCODE_PING, b"")
+                                            } else {
+                                                send_ws_text(fd, ev.json)
+                                            }
+                                            if !send_ok {
+                                                cancel_flag.with { a => a.store(true, .Release) }
+                                                ws_closed = true
+                                            }
+                                        },
+                                        .Ok(.Done) => { turn_done = true },
+                                        .Ok(.Failed(err)) => {
+                                            if !send_ws_error(fd, err) { ws_closed = true }
+                                            turn_done = true
+                                        },
+                                        .Err(.Closed) => { turn_done = true },
+                                        .Err(.Timeout) => (),
+                                    }
+                                    false
+                                }
+
+                                if has_client_data && !ws_closed {
+                                    loop {
+                                        match http.ws_decode_frame(ws_buf.view_of(), MAX_WS_FRAME_BYTES) {
+                                            .Incomplete => {
+                                                need_more_ws = true
+                                                break
+                                            },
+                                            .TooLarge { .. } => {
+                                                cancel_flag.with { a => a.store(true, .Release) }
+                                                let _ = send_ws_close(fd, 1009u16)
+                                                ws_closed = true
+                                                break
+                                            },
+                                            .Malformed => {
+                                                cancel_flag.with { a => a.store(true, .Release) }
+                                                let _ = send_ws_close(fd, 1002u16)
+                                                ws_closed = true
+                                                break
+                                            },
+                                            .Frame { frame: cf, consumed: c_len } => {
+                                                ws_buf.consume(c_len)
+                                                last_activity_ms = std.sys.Clock.now() / 1_000_000u64
+                                                if !cf.masked {
+                                                    cancel_flag.with { a => a.store(true, .Release) }
+                                                    let _ = send_ws_close(fd, 1002u16)
+                                                    ws_closed = true
+                                                    break
+                                                }
+                                                if cf.opcode == http.WS_OPCODE_PING {
+                                                    if !send_ws_frame(fd, http.WS_OPCODE_PONG, cf.payload.view_of()) {
+                                                        cancel_flag.with { a => a.store(true, .Release) }
+                                                        ws_closed = true
+                                                        break
+                                                    }
+                                                } else if cf.opcode == http.WS_OPCODE_PONG {
+                                                    awaiting_pong = false
+                                                } else if cf.opcode == http.WS_OPCODE_CLOSE {
+                                                    cancel_flag.with { a => a.store(true, .Release) }
+                                                    let _ = send_ws_close(fd, 1000u16)
+                                                    ws_closed = true
+                                                    break
+                                                } else if cf.opcode == http.WS_OPCODE_TEXT && cf.fin {
+                                                    let c_txt = utf8_slice_or(cf.payload.view_of(), "")
+                                                    let c_cur = std.json.Cursor.new(c_txt)
+                                                    let c_ev = try { c_cur.opt_str("type")? ?? "" } catch { _ => "" }
+                                                    if c_ev == "response.interrupt" || c_ev == "response.cancel" {
+                                                        cancel_flag.with { a => a.store(true, .Release) }
+                                                        if !handle_ws_interrupt_event(fd, c_ev, c_cur, backend, handles) {
+                                                            ws_closed = true
+                                                            break
+                                                        }
+                                                    } else if !c_ev.is_empty() {
+                                                        let _ = send_ws_error(fd, bad_request_error("turn_in_progress", "A response is already streaming on this WebSocket connection"))
+                                                    }
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                            std.tasks.Task.join_ok(move turn_task)
+                        }
+                        std.sync.Sink.release(move turn_ev_tx)
+                        std.sync.Channel.close(turn_ev_ch)
+                        std.sync.Channel.release(move turn_ev_ch)
+                        std.sync.Shared.release_atomic(move cancel_flag)
+                        if ws_closed { break }
+                    } else if ev_type == "response.interrupt" || ev_type == "response.cancel" {
+                        if !handle_ws_interrupt_event(fd, ev_type, cur, backend, handles) { break }
+                    } else {
+                        if !send_ws_error(fd, bad_request_error("unsupported_event", "Unsupported WebSocket event type: $ev_type")) {
+                            break
+                        }
+                    }
+                } else {
+                    let _ = send_ws_close(fd, 1002u16)
+                    break
+                }
+            },
+        }
+    }
+}
+

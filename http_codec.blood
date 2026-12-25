@@ -1,0 +1,564 @@
+namespace bloodgate
+
+priv const MAX_HEADER_BYTES: u64 = 65_536u64
+priv const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024u64
+priv const MAX_WS_FRAME_BYTES: u64 = 16 * 1024 * 1024u64
+priv const HTTP_READ_TIMEOUT_MS: u64 = 30_000u64
+priv const HTTP_KEEPALIVE_IDLE_MS: u64 = 5_000u64
+priv const WS_IDLE_PING_MS: u64 = 30_000u64
+priv const WS_IDLE_CLOSE_MS: u64 = 300_000u64
+priv const USAGE_CACHE_TTL_MS: u64 = 15_000u64
+priv const MAX_ACCEPTS_PER_WAKE: u64 = 64u64
+priv const SHUTDOWN_POLL_SLICE_MS: u64 = 100u64
+
+priv fn is_stop_requested(stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stop.with { a => a.load(.Acquire) }
+}
+
+priv struct HttpInboundRequest {
+    pub method: http.Method,
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub upgrade: bool,
+    pub keep_alive: bool,
+    pub consumed: u64,
+}
+
+priv enum ReadHttpResult {
+    Ok(HttpInboundRequest),
+    Eof,
+    Timeout,
+    Error { status: u16, code: str, message: str },
+}
+
+priv fn find_header_end_from(buf: [u8], start: u64) -> Option<u64> {
+    if buf.len < 4u64 || start + 4u64 > buf.len { return .None }
+    for i in start..(buf.len - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    find_header_end_from(buf, 0u64)
+}
+
+priv fn parse_headers_from_span(raw: [u8], span: std.bytes.Span) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let off: u64 = span.off.to_u64()
+    let len: u64 = span.len.to_u64()
+    if off + len > raw.len { return out }
+    let text = try { std.text.from_utf8_slice(raw[off..(off + len)])? } catch { _ => return out }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon: Option<u64> = try { Option.Some(line.find(":")?) } catch { _ => .None }
+        let .Some(idx) = colon else { continue }
+        let name = std.text.ascii_lower_str(line[0..idx].trim())
+        let val = line[(idx + 1u64)..line.len()].trim()
+        out.push((name, val))
+    }
+    out
+}
+
+priv fn header_value(headers: Vec<(str, str)>, lower_name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if headers[i].0 == lower_name { return .Some(headers[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn find_crlf(buf: [u8], start: u64) -> Option<u64> {
+    if buf.len < start + 2u64 { return .None }
+    for i in start..(buf.len - 1u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    let semi: Option<u64> = try { Option.Some(trimmed.find(";")?) } catch { _ => .None }
+    let hex = match semi {
+        .Some(idx) => trimmed[0..idx].trim(),
+        .None => trimmed,
+    }
+    if hex.is_empty() || hex.len() > 64u64 { return .None }
+    let max_shift: u64 = std.u64.MAX >> 4u64
+    let acc: u64 = 0u64
+    let sig_digits: u64 = 0u64
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10u8).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10u8).to_u64() }
+            else { return .None }
+        if acc != 0u64 || d != 0u64 {
+            sig_digits += 1u64
+            if sig_digits > 16u64 { return .None }
+        }
+        if acc > max_shift { return .None }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+@derive(Copy)
+priv enum ChunkStep {
+    NeedMore,
+    Done { consumed: u64 },
+    Invalid,
+    TooLarge,
+}
+
+/// Incremental O(N) HTTP/1.1 chunked body decoder that advances `scan_pos` without re-parsing prior chunks.
+priv struct ChunkedDecoder {
+    pub scan_pos: u64,
+    pub out: std.bytes.Bytes,
+}
+
+priv fn ChunkedDecoder.new(start: u64) -> ChunkedDecoder {
+    ChunkedDecoder { scan_pos: start, out: std.bytes.Bytes.new() }
+}
+
+priv fn ChunkedDecoder.advance(mut dec: ChunkedDecoder, rx: [u8]) -> ChunkStep {
+    loop {
+        let .Some(line_end) = find_crlf(rx, dec.scan_pos) else { return .NeedMore }
+        let line = try { std.text.from_utf8_slice(rx[dec.scan_pos..line_end])? } catch { _ => return .Invalid }
+        let .Some(chunk_len) = parse_hex_u64(line) else { return .Invalid }
+        let data_start = line_end + 2u64
+        if chunk_len == 0u64 {
+            // Expect final CRLF (or trailer lines ending with CRLFCRLF).
+            if rx.len < data_start + 2u64 { return .NeedMore }
+            if rx[data_start] == '\r' && rx[data_start + 1u64] == '\n' {
+                return .Done { consumed: data_start + 2u64 }
+            }
+            if find_header_end(rx[data_start..rx.len]) is .Some(rel_end) {
+                return .Done { consumed: data_start + rel_end }
+            }
+            return .NeedMore
+        }
+        // Check size bounds BEFORE computing `data_start + chunk_len` to prevent integer overflow.
+        if chunk_len > MAX_BODY_BYTES || dec.out.len() > MAX_BODY_BYTES - chunk_len {
+            return .TooLarge
+        }
+        let data_end = data_start + chunk_len
+        if rx.len < data_end + 2u64 { return .NeedMore }
+        // RFC 9112 §7.1: each chunk-data MUST be terminated by CRLF.
+        if rx[data_end] != '\r' || rx[data_end + 1u64] != '\n' { return .Invalid }
+        dec.out.push_bytes(rx[data_start..data_end])
+        dec.scan_pos = data_end + 2u64
+    }
+}
+
+@derive(Copy)
+priv enum RecvStep {
+    Bytes(u64),
+    Eof,
+    Timeout,
+    Shutdown,
+    Error,
+}
+
+priv fn recv_with_poller(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> RecvStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_stop_requested(stop) { return .Shutdown }
+    match std.mem.replace(mut poller_opt, .None) {
+        .Some(p) => {
+            let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + timeout_ms
+            let step_res: Option<RecvStep> = .None
+            loop {
+                if is_stop_requested(stop) {
+                    step_res = .Some(.Shutdown)
+                    break
+                }
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                if timeout_ms > 0u64 && now_ms >= deadline_ms {
+                    step_res = .Some(.Timeout)
+                    break
+                }
+                let rem_ms = if now_ms < deadline_ms { deadline_ms - now_ms } else { 0u64 }
+                let slice_ms = if rem_ms > SHUTDOWN_POLL_SLICE_MS { SHUTDOWN_POLL_SLICE_MS } else { rem_ms }
+                let ready_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Poll.wait(mut p, mut poll_events, .Some(slice_ms * 1_000_000u64))?)
+                } catch { e => .Err(e) }
+                match ready_res {
+                    .Ok(ready) => {
+                        if ready > 0u64 { break }
+                        if timeout_ms == 0u64 {
+                            step_res = .Some(.Timeout)
+                            break
+                        }
+                    },
+                    .Err(_) => {
+                        step_res = .Some(.Error)
+                        break
+                    },
+                }
+            }
+            poller_opt = .Some(p)
+            if step_res is .Some(st) { return st }
+        },
+        .None => (),
+    }
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut rx, max_bytes)?
+        if n == 0u64 { .Eof } else { .Bytes(n) }
+    } catch { std.sys.IoError => .Error }
+}
+
+priv fn wants_keep_alive(headers: Vec<(str, str)>, http_minor: u8) -> bool {
+    let saw_close: bool = false
+    let saw_keep_alive: bool = false
+    for i in 0..headers.len() {
+        if headers[i].0 != "connection" { continue }
+        let parts = std.text.ascii_lower_str(headers[i].1).split(",")
+        for pi in 0..parts.len() {
+            let tok = parts[pi].trim()
+            if tok == "close" { saw_close = true }
+            if tok == "keep-alive" { saw_keep_alive = true }
+        }
+    }
+    if saw_close { return false }
+    if http_minor == 0u8 { return saw_keep_alive }
+    true
+}
+
+priv fn read_http_request(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    first_byte_timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> ReadHttpResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // 1. Read until `\r\n\r\n` with incremental scan offset and bounded read timeout.
+    let header_end: u64 = 0u64
+    let header_scan_pos: u64 = 0u64
+    let is_first_read: bool = rx.is_empty()
+    loop {
+        let scan_from = if header_scan_pos >= 3u64 { header_scan_pos - 3u64 } else { 0u64 }
+        if find_header_end_from(rx.view_of(), scan_from) is .Some(end) {
+            header_end = end
+            break
+        }
+        header_scan_pos = rx.len()
+        if rx.len() >= MAX_HEADER_BYTES {
+            return .Error {
+                status: 431u16,
+                code: "request_header_fields_too_large",
+                message: "Request headers exceed maximum size",
+            }
+        }
+        let wait_ms = if is_first_read { first_byte_timeout_ms } else { HTTP_READ_TIMEOUT_MS }
+        let started_empty = rx.is_empty()
+        is_first_read = false
+        match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 16_384u64, wait_ms, stop) {
+            .Bytes(_) => (),
+            .Eof => return if started_empty { .Eof } else { .Error { status: 400u16, code: "truncated_request", message: "Connection closed before HTTP headers completed" } },
+            .Timeout => return .Timeout,
+            .Shutdown => return .Eof,
+            .Error => return .Eof,
+        }
+    }
+
+    let head = try { http.parse_head(rx.view_of(), header_end)? } catch {
+        http.Rejected { status, .. } => {
+            return .Error {
+                status,
+                code: "invalid_http_request",
+                message: "Malformed or rejected HTTP/1.1 request (${status})",
+            }
+        },
+    }
+    let target_off: u64 = head.target.off.to_u64()
+    let target_slice = rx.view_range(target_off, target_off + head.path_len.to_u64())
+    let path = try { std.text.from_utf8_slice(target_slice)? } catch {
+        std.Malformed => return .Error {
+            status: 400u16,
+            code: "invalid_request_target",
+            message: "Request target is not valid UTF-8",
+        },
+    }
+    let headers = parse_headers_from_span(rx.view_of(), head.headers)
+    let keep_alive = !head.upgrade && wants_keep_alive(headers, head.minor)
+
+    if !head.chunked && head.content_length > MAX_BODY_BYTES {
+        return .Error {
+            status: 413u16,
+            code: "payload_too_large",
+            message: "Request body exceeds maximum size",
+        }
+    }
+
+    // Answer `Expect: 100-continue` before blocking for the body (RFC 9110 §10.1.1).
+    if head.expect_continue && (head.chunked || head.content_length > 0u64) {
+        let cont_ok = try { std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")?; true } catch { _ => false }
+        if !cont_ok { return .Eof }
+    }
+
+    let body: Vec<u8> = []
+    let consumed: u64 = header_end
+    if head.chunked {
+        let dec = ChunkedDecoder.new(header_end)
+        loop {
+            match dec.advance(rx.view_of()) {
+                .Done { consumed: c_end } => {
+                    body = std.bytes.Bytes.into_vec(move dec.out)
+                    consumed = c_end
+                    break
+                },
+                .TooLarge => return .Error {
+                    status: 413u16,
+                    code: "payload_too_large",
+                    message: "Chunked request body exceeds maximum size",
+                },
+                .Invalid => return .Error {
+                    status: 400u16,
+                    code: "invalid_chunked_encoding",
+                    message: "Malformed chunked transfer encoding",
+                },
+                .NeedMore => {
+                    if rx.len() >= header_end + MAX_BODY_BYTES + 65_536u64 {
+                        return .Error {
+                            status: 413u16,
+                            code: "payload_too_large",
+                            message: "Chunked request body exceeds maximum size",
+                        }
+                    }
+                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, HTTP_READ_TIMEOUT_MS, stop) {
+                        .Bytes(_) => (),
+                        .Timeout => return .Timeout,
+                        .Shutdown => return .Eof,
+                        .Eof => return .Error { status: 400u16, code: "truncated_body", message: "Connection closed before chunked body completed" },
+                        .Error => return .Eof,
+                    }
+                },
+            }
+        }
+    } else if head.content_length > 0u64 {
+        let need_total = header_end + head.content_length
+        while rx.len() < need_total {
+            let rem = need_total - rx.len()
+            let want = if rem > 65_536u64 { 65_536u64 } else { rem }
+            match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, want, HTTP_READ_TIMEOUT_MS, stop) {
+                .Bytes(_) => (),
+                .Timeout => return .Timeout,
+                .Shutdown => return .Eof,
+                .Eof => return .Error { status: 400u16, code: "truncated_body", message: "Connection closed before request body completed" },
+                .Error => return .Eof,
+            }
+        }
+        let body_slice = rx.view_range(header_end, need_total)
+        let bb = std.bytes.Bytes.with_capacity(body_slice.len)
+        bb.push_bytes(body_slice)
+        body = std.bytes.Bytes.into_vec(move bb)
+        consumed = need_total
+    }
+
+    .Ok(HttpInboundRequest {
+        method: head.method,
+        path,
+        headers,
+        body,
+        upgrade: head.upgrade,
+        keep_alive,
+        consumed,
+    })
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        100u16 => "Continue",
+        101u16 => "Switching Protocols",
+        200u16 => "OK",
+        202u16 => "Accepted",
+        204u16 => "No Content",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        409u16 => "Conflict",
+        413u16 => "Content Too Large",
+        414u16 => "URI Too Long",
+        417u16 => "Expectation Failed",
+        429u16 => "Too Many Requests",
+        431u16 => "Request Header Fields Too Large",
+        499u16 => "Client Closed Request",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        505u16 => "HTTP Version Not Supported",
+        _ => "Error",
+    }
+}
+
+priv fn send_json_response(
+    fd: std.os.Fd,
+    status: u16,
+    json_body: str,
+    extra_headers: Vec<(str, str)>,
+    keep_alive: bool,
+    req_id: str = "",
+) -> bool needs { std.sys.Net } {
+    let body_bytes = std.bytes.of_str(json_body)
+    let out = std.bytes.Bytes.with_capacity(288u64 + body_bytes.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(status))
+    out.push_str("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body_bytes.len())
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\nConnection: ")
+    out.push_str(if keep_alive { "keep-alive\r\n" } else { "close\r\n" })
+    if !req_id.is_empty() {
+        out.push_str("X-Request-Id: ")
+        out.push_str(req_id)
+        out.push_str("\r\n")
+    }
+    for i in 0..extra_headers.len() {
+        out.push_str(extra_headers[i].0)
+        out.push_str(": ")
+        out.push_str(extra_headers[i].1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body_bytes.view_of())
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+}
+
+priv fn send_error_response(fd: std.os.Fd, err: HttpErrorResponse, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
+    let headers: Vec<(str, str)> = [
+        ("x-should-retry", if err.should_retry { "true" } else { "false" }),
+    ]
+    if err.retry_after_ms is .Some(ms) {
+        headers.push(("retry-after-ms", "${ms}"))
+    }
+    send_json_response(fd, err.status, encode_openai_error_json(err), headers, keep_alive, req_id)
+}
+
+priv fn send_cors_preflight(fd: std.os.Fd, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
+    let conn = if keep_alive { "keep-alive" } else { "close" }
+    let rid_line = if req_id.is_empty() { "" } else { "X-Request-Id: ${req_id}\r\n" }
+    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id, x-opencode-session, x-session-affinity, x-session-id, x-request-id\r\nAccess-Control-Expose-Headers: x-request-id\r\n${rid_line}Content-Length: 0\r\nConnection: ${conn}\r\n\r\n"
+    try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        let nib = (x & 0xFu64).to_u8()
+        let ch: u8 = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+        digits.push(ch)
+        x = x >> 4u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_sse_headers_into(mut out: std.bytes.Bytes, chunked_keep_alive: bool, req_id: str) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\n")
+    if !req_id.is_empty() {
+        out.push_str("X-Request-Id: ")
+        out.push_str(req_id)
+        out.push_str("\r\n")
+    }
+    if chunked_keep_alive {
+        out.push_str("Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        out.push_str("Connection: close\r\n\r\n")
+    }
+}
+
+priv fn push_chunked_bytes_into(mut out: std.bytes.Bytes, payload: [u8]) {
+    if payload.len == 0u64 { return }
+    push_u64_hex(mut out, payload.len)
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+priv fn send_sse_first_frame(fd: std.os.Fd, frame: str, chunked_keep_alive: bool, req_id: str) -> bool needs { std.sys.Net } {
+    let payload = std.bytes.of_str(frame)
+    let out = std.bytes.Bytes.with_capacity(320u64 + payload.len())
+    push_sse_headers_into(mut out, chunked_keep_alive, req_id)
+    if chunked_keep_alive {
+        push_chunked_bytes_into(mut out, payload.view_of())
+    } else {
+        out.push_bytes(payload.view_of())
+    }
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+}
+
+priv fn send_sse_next_frame(fd: std.os.Fd, frame: str, chunked_keep_alive: bool) -> bool needs { std.sys.Net } {
+    if !chunked_keep_alive {
+        return try { std.sys.Net.send(fd, frame)?; true } catch { _ => false }
+    }
+    let payload = std.bytes.of_str(frame)
+    if payload.is_empty() { return true }
+    let out = std.bytes.Bytes.with_capacity(24u64 + payload.len())
+    push_chunked_bytes_into(mut out, payload.view_of())
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+}
+
+priv fn send_sse_chunked_end(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, "0\r\n\r\n")?; true } catch { _ => false }
+}
+
+
+priv fn send_empty_response(fd: std.os.Fd, status: u16, keep_alive: bool) -> bool needs { std.sys.Net } {
+    let conn = if keep_alive { "keep-alive" } else { "close" }
+    let resp = "HTTP/1.1 ${status} ${reason_phrase(status)}\r\nContent-Length: 0\r\nConnection: ${conn}\r\n\r\n"
+    try { std.sys.Net.send(fd, resp)?; true } catch { _ => false }
+}
+
+priv fn send_overloaded_503(fd: std.os.Fd) needs { std.sys.Net } {
+    let body = r#"{"error":{"type":"server_error","code":"server_overloaded","message":"Proxy worker pool saturated"}}"#
+    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nRetry-After: 1\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = try { std.sys.Net.send(fd, resp)?; () } catch { _ => () }
+}
+
+
+test "http/1.1 framing hex overflow, chunked CRLF, and keep-alive semantics" {
+    assert parse_hex_u64("1a") == .Some(26u64)
+    assert parse_hex_u64("ffffffffffffffff") == .Some(std.u64.MAX)
+    assert parse_hex_u64("10000000000000000") is .None
+    assert parse_hex_u64("ffffffffffffffff0") is .None
+
+    // Missing CRLF after chunk payload must be rejected as Invalid (RFC 9112 §7.1)
+    let bad_chunk = ChunkedDecoder.new(0u64)
+    assert bad_chunk.advance(b"4\r\nTESTXX0\r\n\r\n") is .Invalid
+
+    // Oversized chunk size must return TooLarge without integer overflow
+    let huge_chunk = ChunkedDecoder.new(0u64)
+    assert huge_chunk.advance(b"ffffffffffffffff\r\n") is .TooLarge
+
+    // Multi-header Connection and HTTP/1.0 default-close
+    assert !wants_keep_alive([("connection", "keep-alive"), ("connection", "close")], 1u8)
+    assert !wants_keep_alive([], 0u8)
+    assert wants_keep_alive([("connection", "Keep-Alive")], 0u8)
+    assert wants_keep_alive([], 1u8)
+}

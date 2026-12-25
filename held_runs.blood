@@ -1,0 +1,779 @@
+namespace bloodgate
+
+pub const HELD_RUN_TTL_MS: u64 = 900_000u64       // 15 minutes
+pub const EXEC_HEARTBEAT_INTERVAL_MS: u64 = 3_000u64
+pub const RUN_READ_IDLE_TIMEOUT_MS: u64 = 120_000u64
+pub const AGENT_ORIGIN_TTL_MS: u64 = 1_800_000u64 // 30 minutes
+pub const DISK_PRUNE_INTERVAL_MS: u64 = 300_000u64 // 5 minutes
+pub const MAX_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024u64
+pub const MAX_CONVERSATIONS: u64 = 64u64
+pub const MAX_RESPONSES: u64 = 256u64
+pub const RESPONSE_TTL_MS: u64 = 7_200_000u64     // 2 hours
+pub const MAX_RESPONSE_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024u64
+
+@derive(Eq, Show)
+pub struct ProxyConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 8787u16,
+    pub api_base: str = CURSOR_API_BASE,
+    pub website_base: str = CURSOR_WEBSITE_BASE,
+    pub agent_origin_override: Option<str> = .None,
+    pub auth_file_override: Option<str> = .None,
+    pub account_override: Option<str> = .None,
+    pub account_routing: AccountRoutingStrategy = .Sticky,
+    pub cache_dir_override: Option<str> = .None,
+    pub allow_insecure_local: bool = false,
+    pub compress_runs: bool = true,
+    pub held_run_ttl_ms: u64 = HELD_RUN_TTL_MS,
+    pub run_workers: u64 = 24u64,
+    pub conn_workers: u64 = 64u64,
+    pub cursor_enabled: bool = true,
+    pub antigravity_enabled: bool = true,
+    pub cursor_acp_enabled: bool = true,
+    pub grok_enabled: bool = true,
+    pub agy_bin_override: Option<str> = .None,
+    pub agy_profile_override: Option<str> = .None,
+    pub cursor_acp_bin_override: Option<str> = .None,
+    pub grok_bin_override: Option<str> = .None,
+    pub acp_workers: u64 = 16u64,
+    pub acp_max_idle_per_backend: u64 = ACP_MAX_IDLE_PER_BACKEND,
+    pub acp_idle_ttl_ms: u64 = ACP_DEFAULT_IDLE_TTL_MS,
+    pub acp_ttft_timeout_ms: u64 = ACP_TTFT_TIMEOUT_MS,
+    pub acp_prompt_timeout_ms: u64 = ACP_PROMPT_IDLE_TIMEOUT_MS,
+    pub custom_acp_backends: Vec<AcpBackendSpec> = [],
+}
+
+@derive(Eq, Show)
+pub enum ExecReplyKind {
+    Mcp,
+    Shell { command: str, cwd: str, streaming: bool },
+    Read { path: str },
+    Write { path: str },
+    Delete { path: str },
+    Grep { pattern: str, path: str, files_mode: bool },
+    Ls { path: str },
+    Subagent,
+}
+
+@derive(Eq, Show)
+pub struct PendingToolCall {
+    pub call_id: str,
+    pub name: str,
+    pub args_json: str,
+    pub is_custom: bool,
+    pub exec_id: u32,
+    pub exec_id_str: str,
+    pub reply_kind: ExecReplyKind,
+}
+
+@derive(Eq, Show)
+pub enum RunCommand {
+    Continue { response_id: str, outputs: Vec<SubmittedToolOutput> },
+    Abort { reason: str },
+}
+
+@derive(Eq, Show)
+pub enum RunStepEvent {
+    ThinkingDelta { text: str },
+    TextDelta { text: str },
+    ToolCall(PendingToolCall),
+    StepPaused { pending: Vec<PendingToolCall>, usage: TurnUsage, checkpoint: Vec<u8> },
+    TurnDone { usage: TurnUsage, checkpoint: Vec<u8> },
+    TurnIncomplete { reason: str, usage: TurnUsage, checkpoint: Vec<u8> },
+    Failed(HttpErrorResponse),
+}
+
+pub struct ConversationRecord {
+    pub conversation_id: str,
+    pub checkpoint: Vec<u8> = [],
+    pub last_response_id: str = "",
+    pub model_id: str = "",
+    pub updated_ms: u64 = 0u64,
+    pub explicitly_stored: bool = false,
+    pub last_history_len: u64 = 0u64,
+    pub history_fingerprint: u64 = 0u64,
+    pub delivered_call_ids: Set<str>,
+}
+
+pub fn ConversationRecord.new(conversation_id: str) -> ConversationRecord {
+    ConversationRecord {
+        conversation_id: conversation_id.clone(),
+        delivered_call_ids: Set.new(),
+    }
+}
+
+pub struct ResponseRecord {
+    pub backend: BackendKind = .Cursor,
+    pub response_id: str,
+    pub conversation_id: str,
+    pub prompt_cache_key: Option<str> = .None,
+    pub checkpoint: Vec<u8> = [],
+    pub pending_call_ids: Vec<str> = [],
+    pub held_run_id: Option<str> = .None,
+    pub response_json: str = "",
+    pub read_only: bool = false,
+    pub created_ms: u64 = 0u64,
+}
+
+/// Cached pre-serialized Cursor model catalog payloads (invalidated on catalog refresh).
+pub struct ModelCatalogCache {
+    pub published: Vec<PublishedModelEntry> = [],
+    pub models_json: str = "",
+    pub model_info_json: str = "",
+    pub fetched_at_ms: u64 = 0u64,
+}
+
+pub fn ModelCatalogCache.new() -> ModelCatalogCache {
+    ModelCatalogCache {}
+}
+
+pub fn ModelCatalogCache.is_fresh(c: ModelCatalogCache, now_ms: u64) -> bool {
+    !c.models_json.is_empty() && now_ms >= c.fetched_at_ms && (now_ms - c.fetched_at_ms) < MODEL_CATALOG_TTL_MS
+}
+
+/// Async background disk persistence job for session snapshots.
+pub struct PersistJob {
+    pub cache_dir: Option<str>,
+    pub cache_key: str,
+    pub snap: PersistedSession,
+    pub now_ms: u64,
+}
+
+/// Discardable shared proxy state (models, agent origin, cached TLS roots, KV blobs, conversations, responses).
+pub struct ProxyState {
+    pub config: ProxyConfig,
+    pub device_ids: DeviceIds,
+    pub agent_origin: Option<str> = .None,
+    pub agent_origin_fetched_ms: u64 = 0u64,
+    pub tls_roots: Option<tls.TrustStore> = .None,
+    pub catalog: ModelCatalog,
+    pub catalog_cache: ModelCatalogCache,
+    pub blobs: BlobStore,
+    pub conversations: Map<str, ConversationRecord>,
+    pub cache_key_to_conv: Map<str, str>,
+    pub responses: Map<str, ResponseRecord>,
+    pub responses_bytes: u64 = 0u64,
+    pub usage_cache: Map<str, (u64, str)>,
+    pub account_pool: AccountPoolState,
+}
+
+pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Option<tls.TrustStore> = .None) -> ProxyState {
+    let agent_origin = config.agent_origin_override.clone()
+    ProxyState {
+        config: config.clone(),
+        device_ids: device_ids.clone(),
+        agent_origin,
+        agent_origin_fetched_ms: 0u64,
+        tls_roots: tls_roots.clone(),
+        catalog: ModelCatalog.new(),
+        catalog_cache: ModelCatalogCache.new(),
+        blobs: BlobStore.new(),
+        conversations: Map.new(),
+        cache_key_to_conv: Map.new(),
+        responses: Map.new(),
+        responses_bytes: 0u64,
+        usage_cache: Map.new(),
+        account_pool: AccountPoolState.new(config.account_routing),
+    }
+}
+
+priv fn response_record_bytes(rec: ResponseRecord) -> u64 {
+    rec.checkpoint.len() + rec.response_json.len()
+}
+
+pub fn ProxyState.insert_response(mut st: ProxyState, rid: str, rec: ResponseRecord) {
+    let add_bytes = response_record_bytes(rec)
+    if st.responses.remove(rid) is .Some(prev) {
+        let prev_bytes = response_record_bytes(prev)
+        if st.responses_bytes >= prev_bytes {
+            st.responses_bytes -= prev_bytes
+        } else {
+            st.responses_bytes = 0u64
+        }
+    }
+    st.responses_bytes += add_bytes
+    st.responses.insert(rid.clone(), rec.clone())
+}
+
+pub fn ProxyState.remove_response(mut st: ProxyState, rid: str) -> Option<ResponseRecord> {
+    let removed = st.responses.remove(rid)
+    if removed is .Some(prev) {
+        let prev_bytes = response_record_bytes(prev)
+        if st.responses_bytes >= prev_bytes {
+            st.responses_bytes -= prev_bytes
+        } else {
+            st.responses_bytes = 0u64
+        }
+        return .Some(prev)
+    }
+    .None
+}
+
+/// Compute a 64-bit SHA-256 prefix fingerprint over `history[0..prefix_len]` to detect
+/// same-length in-place edits or rewinds before resuming a cached checkpoint.
+priv fn compute_history_fingerprint(history: Vec<HistoryEntry>, prefix_len: u64) -> u64 {
+    let n = std.num.min<u64>(prefix_len, history.len())
+    if n == 0u64 { return 0u64 }
+    let h = std.crypto.Sha256.new()
+    for i in 0..n {
+        h.update(std.bytes.of_str(history[i].role).view_of())
+        h.update(b"\x00")
+        h.update(std.bytes.of_str(history[i].content).view_of())
+        h.update(b"\x1f")
+    }
+    let digest: [u8; 32] = h.finish()
+    let v: u64 = digest[0].to_u64()
+        | (digest[1].to_u64() << 8u64)
+        | (digest[2].to_u64() << 16u64)
+        | (digest[3].to_u64() << 24u64)
+        | (digest[4].to_u64() << 32u64)
+        | (digest[5].to_u64() << 40u64)
+        | (digest[6].to_u64() << 48u64)
+        | (digest[7].to_u64() << 56u64)
+    if v == 0u64 { 1u64 } else { v }
+}
+
+priv fn remove_conversation_data(mut st: ProxyState, conv_id: str) {
+    let _ = st.conversations.remove(conv_id)
+    st.blobs.clear_conversation(conv_id)
+    let ckeys = st.cache_key_to_conv.keys_view()
+    let drop_keys: Vec<str> = []
+    for i in 0..ckeys.len {
+        let k = ckeys[i]
+        if st.cache_key_to_conv.lookup(k) is .Some(v) {
+            if v == conv_id { drop_keys.push(k.clone()) }
+        }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = st.cache_key_to_conv.remove(drop_keys[i])
+    }
+}
+
+priv fn conv_referenced_by_other_cache_key(st: ProxyState, conv_id: str, ignore_key: str) -> bool {
+    let ckeys = st.cache_key_to_conv.keys_view()
+    for i in 0..ckeys.len {
+        let k = ckeys[i]
+        if k == ignore_key { continue }
+        if st.cache_key_to_conv.lookup(k) is .Some(v) {
+            if v == conv_id { return true }
+        }
+    }
+    false
+}
+
+/// Enforce memory caps & TTLs across blobs, conversations, cache-key mappings, and responses.
+pub fn ProxyState.prune(mut st: ProxyState, now_ms: u64, protected_conv_id: str) {
+    // 1. Evict expired & over-budget KV blob buckets and sync conversation map.
+    let evicted_blobs = st.blobs.evict(
+        now_ms,
+        CONVERSATION_TTL_MS,
+        MAX_BLOB_STORE_BYTES,
+        MAX_BLOB_CONVERSATIONS,
+        protected_conv_id,
+    )
+    for i in 0..evicted_blobs.len() {
+        remove_conversation_data(mut st, evicted_blobs[i])
+    }
+
+    // 2. Drop expired conversations (24h TTL) and cap conversation count (LRU).
+    if now_ms > 0u64 {
+        let cids = st.conversations.keys_view()
+        let expired: Vec<str> = []
+        for i in 0..cids.len {
+            let cid = cids[i]
+            if cid == protected_conv_id { continue }
+            if st.conversations.get_view(cid) is .Some(rec) {
+                if rec.updated_ms > 0u64 && now_ms >= rec.updated_ms && (now_ms - rec.updated_ms) > CONVERSATION_TTL_MS {
+                    expired.push(cid.clone())
+                }
+            }
+        }
+        for i in 0..expired.len() {
+            remove_conversation_data(mut st, expired[i])
+        }
+    }
+    while st.conversations.len() > MAX_CONVERSATIONS {
+        let cids = st.conversations.keys_view()
+        let victim: Option<str> = .None
+        let victim_ts: u64 = std.u64.MAX
+        for i in 0..cids.len {
+            let cid = cids[i]
+            if cid == protected_conv_id { continue }
+            if st.conversations.get_view(cid) is .Some(rec) {
+                if victim is .None || rec.updated_ms < victim_ts {
+                    victim = .Some(cid.clone())
+                    victim_ts = rec.updated_ms
+                }
+            }
+        }
+        let .Some(drop_cid) = victim else { break }
+        remove_conversation_data(mut st, drop_cid)
+    }
+
+    // 3. Prune expired responses (2h TTL), cap response count, and cap total response checkpoint bytes (O(N log N)).
+    if now_ms > 0u64 {
+        let rids = st.responses.keys_view()
+        let exp_rids: Vec<str> = []
+        for i in 0..rids.len {
+            let rid = rids[i]
+            if st.responses.get_view(rid) is .Some(r) {
+                if r.created_ms > 0u64 && now_ms >= r.created_ms && (now_ms - r.created_ms) > RESPONSE_TTL_MS {
+                    exp_rids.push(rid.clone())
+                }
+            }
+        }
+        for i in 0..exp_rids.len() {
+            let _ = st.remove_response(exp_rids[i])
+        }
+    }
+    if st.responses.len() > MAX_RESPONSES || st.responses_bytes > MAX_RESPONSE_CHECKPOINT_BYTES {
+        let rids = st.responses.keys_view()
+        let order: Vec<(u64, str)> = Vec.with_capacity(rids.len)
+        for i in 0..rids.len {
+            let rid = rids[i]
+            if st.responses.get_view(rid) is .Some(r) {
+                order.push((r.created_ms, rid.clone()))
+            }
+        }
+        order.sort_by_key { p => p.0 }
+        for i in 0..order.len() {
+            if st.responses.len() <= MAX_RESPONSES && st.responses_bytes <= MAX_RESPONSE_CHECKPOINT_BYTES {
+                break
+            }
+            let _ = st.remove_response(order[i].1)
+        }
+    }
+}
+
+/// Linear entry for a live suspended Run waiting on client tool execution.
+pub linear struct HeldRunEntry {
+    pub backend: BackendKind = .Cursor,
+    pub held_id: str,
+    pub response_id: str,
+    pub conversation_id: str,
+    pub prompt_cache_key: Option<str>,
+    pub pending_call_ids: Vec<str>,
+    pub account_name: Option<str> = .None,
+    pub created_ms: u64,
+    pub last_active_ms: u64,
+    pub cmd_tx: std.sync.Sink<RunCommand>,
+    pub ev_rx: std.sync.Channel<RunStepEvent>,
+}
+
+pub fn HeldRunEntry.abort_and_release(move entry: HeldRunEntry, reason: str) {
+    let HeldRunEntry { cmd_tx, ev_rx, .. } = move entry
+    let _ = cmd_tx.try_send(.Abort { reason: reason.clone() })
+    std.sync.Sink.close(cmd_tx)
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Channel.close(ev_rx)
+    std.sync.Channel.release(move ev_rx)
+}
+
+pub fn HeldRunEntry.release_finished(move entry: HeldRunEntry) {
+    let HeldRunEntry { cmd_tx, ev_rx, .. } = move entry
+    std.sync.Sink.close(cmd_tx)
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Channel.close(ev_rx)
+    std.sync.Channel.release(move ev_rx)
+}
+
+/// Linear pool of currently suspended Runs (checked out exclusively while pumping).
+pub linear struct HeldRunPool {
+    priv entries: Vec<HeldRunEntry>,
+}
+
+pub fn HeldRunPool.new() -> HeldRunPool {
+    HeldRunPool { entries: Vec.new_linear() }
+}
+
+pub fn HeldRunPool.release_all(move pool: HeldRunPool) {
+    let HeldRunPool { entries } = move pool
+    Vec.drain_with(move entries) { move e =>
+        HeldRunEntry.abort_and_release(move e, "proxy shutdown")
+    }
+}
+
+pub fn HeldRunPool.len(pool: HeldRunPool) -> u64 {
+    pool.entries.len()
+}
+
+pub fn HeldRunPool.insert(mut pool: HeldRunPool, move entry: HeldRunEntry) {
+    Vec.push_linear(mut pool.entries, move entry)
+}
+
+priv fn replace_entries(mut pool: HeldRunPool, move next: Vec<HeldRunEntry>) {
+    let prev = std.mem.replace(mut pool.entries, move next)
+    Vec.drain_with(move prev) { move e =>
+        HeldRunEntry.abort_and_release(move e, "replaced")
+    }
+}
+
+/// Evict the oldest idle held Run(s) in a single drain pass when the pool exceeds `max_held`.
+pub fn HeldRunPool.evict_oldest_if_over(mut pool: HeldRunPool, max_held: u64) -> u64 {
+    let cur_len = pool.entries.len()
+    if cur_len <= max_held { return 0u64 }
+    let to_evict = cur_len - max_held
+    let order: Vec<(u64, str)> = Vec.with_capacity(cur_len)
+    for i in 0..cur_len {
+        order.push((pool.entries[i].last_active_ms, pool.entries[i].held_id.clone()))
+    }
+    order.sort_by_key { p => p.0 }
+    let victims: Set<str> = Set.new()
+    for i in 0..to_evict {
+        let _ = victims.insert(order[i].1.clone())
+    }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let evicted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        if evicted < to_evict && victims.contains(e.held_id) {
+            HeldRunEntry.abort_and_release(move e, "evicted to free worker slot")
+            evicted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    evicted
+}
+
+/// Abort and release a batch of held Runs outside the `HeldRunPool` mutex.
+pub fn abort_held_runs(move entries: Vec<HeldRunEntry>, reason: str) {
+    Vec.drain_with(move entries) { move e =>
+        HeldRunEntry.abort_and_release(move e, reason)
+    }
+}
+
+/// Remove expired held Runs whose `now_ms - last_active_ms > ttl_ms` so callers can abort outside the mutex.
+pub fn HeldRunPool.take_expired(mut pool: HeldRunPool, now_ms: u64, ttl_ms: u64) -> Vec<HeldRunEntry> {
+    if pool.entries.is_empty() { return Vec.new_linear() }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let expired_out: Vec<HeldRunEntry> = Vec.new_linear()
+    Vec.drain_with(move old) { move e =>
+        let expired = now_ms >= e.last_active_ms && (now_ms - e.last_active_ms) > ttl_ms
+        if expired {
+            Vec.push_linear(mut expired_out, move e)
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    move expired_out
+}
+
+/// Check out a held Run matching `response_id` scoped to `backend`.
+pub fn HeldRunPool.checkout_by_response_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    response_id: str,
+) -> Option<HeldRunEntry> {
+    if pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && e.backend == backend && e.response_id == response_id {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
+}
+
+/// Check out a held Run matching `response_id` (and optionally verifying `call_ids` belong to it).
+priv fn HeldRunPool.checkout_by_response(
+    mut pool: HeldRunPool,
+    response_id: str,
+) -> Option<HeldRunEntry> {
+    if pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && e.response_id == response_id {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
+}
+
+/// Check out a held Run matching any of the submitted `call_id`s (fallback when `previous_response_id` is omitted).
+pub fn HeldRunPool.checkout_by_call_id(
+    mut pool: HeldRunPool,
+    call_id: str,
+) -> Option<HeldRunEntry> {
+    if pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && e.pending_call_ids.contains(call_id) {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
+}
+
+/// Check out a held Run matching any submitted tool output scoped to `backend`.
+pub fn HeldRunPool.checkout_matching_outputs_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    outputs: Vec<SubmittedToolOutput>,
+) -> Option<HeldRunEntry> {
+    if outputs.is_empty() || pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && e.backend == backend && outputs_match_pending(e.pending_call_ids, outputs) {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
+}
+
+/// Check out a held Run matching any submitted tool output (scans full-history outputs from newest to oldest).
+pub fn HeldRunPool.checkout_matching_outputs(
+    mut pool: HeldRunPool,
+    outputs: Vec<SubmittedToolOutput>,
+) -> Option<HeldRunEntry> {
+    if outputs.is_empty() || pool.entries.is_empty() { return .None }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let found: Option<HeldRunEntry> = .None
+    Vec.drain_with(move old) { move e =>
+        if found is .None && outputs_match_pending(e.pending_call_ids, outputs) {
+            let prev = std.mem.replace(mut found, .Some(move e))
+            match move prev {
+                .Some(p) => Vec.push_linear(mut kept, move p),
+                .None => (),
+            }
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    found
+}
+
+/// Abort and remove any held Run owned by `conversation_id` scoped to `backend`.
+pub fn HeldRunPool.abort_conversation_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    conversation_id: str,
+    reason: str,
+) -> u64 {
+    if pool.entries.is_empty() { return 0u64 }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let aborted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        if e.backend == backend && e.conversation_id == conversation_id {
+            HeldRunEntry.abort_and_release(move e, reason.clone())
+            aborted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    aborted
+}
+
+/// Abort and remove any held Run owned by `conversation_id` (e.g. on fresh turn, branch, or compaction).
+pub fn HeldRunPool.abort_conversation(mut pool: HeldRunPool, conversation_id: str, reason: str) -> u64 {
+    if pool.entries.is_empty() { return 0u64 }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let aborted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        if e.conversation_id == conversation_id {
+            HeldRunEntry.abort_and_release(move e, reason.clone())
+            aborted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    aborted
+}
+
+/// Abort and remove any held Run matching `prompt_cache_key` scoped to `backend`.
+pub fn HeldRunPool.abort_cache_key_for_backend(
+    mut pool: HeldRunPool,
+    backend: BackendKind,
+    cache_key: str,
+    reason: str,
+) -> u64 {
+    if cache_key.is_empty() || pool.entries.is_empty() { return 0u64 }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let aborted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        let matches = e.backend == backend && match e.prompt_cache_key {
+            .Some(k) => k == cache_key,
+            .None => false,
+        }
+        if matches {
+            HeldRunEntry.abort_and_release(move e, reason.clone())
+            aborted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    aborted
+}
+
+/// Abort and remove any held Run matching `prompt_cache_key` (e.g. when a new turn supersedes an abandoned tool pause).
+pub fn HeldRunPool.abort_cache_key(mut pool: HeldRunPool, cache_key: str, reason: str) -> u64 {
+    if cache_key.is_empty() || pool.entries.is_empty() { return 0u64 }
+    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
+    let kept: Vec<HeldRunEntry> = Vec.new_linear()
+    let aborted: u64 = 0u64
+    Vec.drain_with(move old) { move e =>
+        let matches = match e.prompt_cache_key {
+            .Some(k) => k == cache_key,
+            .None => false,
+        }
+        if matches {
+            HeldRunEntry.abort_and_release(move e, reason.clone())
+            aborted += 1u64
+        } else {
+            Vec.push_linear(mut kept, move e)
+        }
+    }
+    replace_entries(mut pool, move kept)
+    aborted
+}
+
+/// Linear request sent to the Run worker pool to open a fresh Cursor Run stream.
+pub linear struct SpawnRunRequest {
+    pub origin: str,
+    pub token: str,
+    pub device_ids: DeviceIds,
+    pub compress: bool,
+    pub allow_insecure_local: bool,
+    pub held_run_ttl_ms: u64,
+    pub read_only: bool,
+    pub req_spec: RunRequestSpec,
+    pub cmd_rx: std.sync.Channel<RunCommand>,
+    pub ev_tx: std.sync.Sink<RunStepEvent>,
+}
+
+pub fn SpawnRunRequest.drop_unused(move r: SpawnRunRequest) {
+    let SpawnRunRequest { cmd_rx, ev_tx, .. } = move r
+    std.sync.Channel.close(cmd_rx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Sink.close(ev_tx)
+    std.sync.Sink.release(move ev_tx)
+}
+
+/// Shared handles passed to every HTTP/WS handler and Run worker.
+pub linear struct ProxyHandles {
+    pub state: std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    pub auth: std.sync.Shared<std.sync.Mutex<AuthState>>,
+    pub held: std.sync.Shared<std.sync.Mutex<HeldRunPool>>,
+    pub spawn_tx: std.sync.Sink<SpawnRunRequest>,
+    pub persist_tx: std.sync.Sink<PersistJob>,
+    pub catalog_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    pub acp_meta: std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    pub acp_idle: std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    pub acp_mcp: std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    pub acp_spawn_tx: std.sync.Sink<SpawnAcpRunRequest>,
+}
+
+pub fn ProxyHandles.share(h: ProxyHandles) -> ProxyHandles {
+    ProxyHandles {
+        state: std.sync.Shared.share(h.state),
+        auth: std.sync.Shared.share(h.auth),
+        held: std.sync.Shared.share(h.held),
+        spawn_tx: std.sync.Sink.share(h.spawn_tx),
+        persist_tx: std.sync.Sink.share(h.persist_tx),
+        catalog_lock: std.sync.Shared.share(h.catalog_lock),
+        acp_meta: std.sync.Shared.share(h.acp_meta),
+        acp_idle: std.sync.Shared.share(h.acp_idle),
+        acp_mcp: std.sync.Shared.share(h.acp_mcp),
+        acp_spawn_tx: std.sync.Sink.share(h.acp_spawn_tx),
+    }
+}
+
+pub fn ProxyHandles.release(move h: ProxyHandles) needs { std.sys.Process } {
+    let ProxyHandles { state, auth, held, spawn_tx, persist_tx, catalog_lock, acp_meta, acp_idle, acp_mcp, acp_spawn_tx } = move h
+    std.sync.Sink.release(move acp_spawn_tx)
+    std.sync.Shared.release_mutex_with(move acp_mcp) { move reg =>
+        McpBridgeRegistry.release_all(move reg)
+    }
+    std.sync.Shared.release_mutex_with(move acp_idle) { move pool =>
+        AcpIdlePool.release_all(move pool)
+    }
+    std.sync.Shared.release_mutex(move acp_meta)
+    std.sync.Shared.release_mutex(move catalog_lock)
+    std.sync.Sink.release(move persist_tx)
+    std.sync.Sink.release(move spawn_tx)
+    std.sync.Shared.release_mutex_with(move held) { move pool =>
+        HeldRunPool.release_all(move pool)
+    }
+    std.sync.Shared.release_mutex(move auth)
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "held run pool insert checkout and expire" {
+    let pool = HeldRunPool.new()
+    let c1 = std.sync.Channel.unbounded<RunCommand>()
+    let s1 = c1.sink()
+    let e1 = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        held_id: "h1",
+        response_id: "resp_1",
+        conversation_id: "conv_1",
+        prompt_cache_key: .Some("pck_1"),
+        pending_call_ids: ["call_a"],
+        created_ms: 1_000u64,
+        last_active_ms: 1_000u64,
+        cmd_tx: move s1,
+        ev_rx: move e1,
+    })
+    std.sync.Channel.release(move c1)
+
+    let checked = pool.checkout_by_response("resp_1")
+    match move checked {
+        .Some(entry) => {
+            assert entry.held_id == "h1"
+            pool.insert(move entry)
+        },
+        .None => assert false,
+    }
+    let expired = pool.take_expired(1_000_000u64, 10_000u64)
+    assert expired.len() == 1u64
+    abort_held_runs(move expired, "held run expired")
+    HeldRunPool.release_all(move pool)
+}
+
