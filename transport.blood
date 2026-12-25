@@ -90,17 +90,25 @@ pub fn normalize_agent_origin(raw: str) -> Option<str> {
     }
 }
 
+pub struct UnaryRpcCall {
+    pub api_base: str,
+    pub procedure: str,
+    pub body_json: str,
+    pub token: str,
+}
+
 /// Run a Connect unary JSON RPC on `api_base` over `http.Client`.
 pub fn unary_connect_json(
-    api_base: str,
-    procedure: str,
-    body_json: str,
-    token: str,
+    call: UnaryRpcCall,
     ids: DeviceIds,
     timeout_ms: u64,
 ) -> str
     needs { http.Client, std.sys.Clock, std.sys.Random }
     fails { TransportError } {
+    let api_base = call.api_base
+    let procedure = call.procedure
+    let body_json = call.body_json
+    let token = call.token
     let base = if api_base.ends_with("/") { api_base[0u64..(api_base.len() - 1u64)].clone() } else { api_base.clone() }
     let proc_path = if procedure.starts_with("/") { procedure.clone() } else { "/${procedure}" }
     let url = "${base}${proc_path}"
@@ -143,10 +151,12 @@ pub fn fetch_agent_url(api_base: str, token: str, ids: DeviceIds) -> str
     needs { http.Client, std.sys.Clock, std.sys.Random }
     fails { TransportError } {
     let raw = unary_connect_json(
-        api_base,
-        SERVER_CONFIG_PROC,
-        r#"{"telem_enabled":false}"#,
-        token,
+        UnaryRpcCall {
+            api_base: api_base.clone(),
+            procedure: SERVER_CONFIG_PROC,
+            body_json: r#"{"telem_enabled":false}"#,
+            token: token.clone(),
+        },
         ids,
         10_000u64,
     )?
@@ -395,12 +405,23 @@ priv fn make_synthetic_end_stream_frame(err: EndStreamError) -> ConnectFrame {
     ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.Bytes.into_vec(move out) }
 }
 
+@derive(Copy, Eq, Show)
+pub struct RunClientOptions {
+    pub compress: bool = true,
+    pub allow_insecure_local: bool = false,
+    pub connect_timeout_ms: u64 = 15_000u64,
+}
+
+priv struct OpenStreamTarget {
+    pub origin: str,
+    pub scheme: str,
+    pub authority: str,
+    pub token: str,
+}
+
 priv fn open_stream_on_socket(
     move socket: http.H2Socket,
-    origin: str,
-    scheme: str,
-    authority: str,
-    token: str,
+    target: OpenStreamTarget,
     ids: DeviceIds,
     compress: bool,
     deadline: u64,
@@ -408,7 +429,7 @@ priv fn open_stream_on_socket(
 ) -> BidiRunClient
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { TransportError } {
-    let headers = build_run_h2_headers(scheme, authority, token, ids, compress)
+    let headers = build_run_h2_headers(target.scheme, target.authority, target.token, ids, compress)
     let stream_id = try { socket.open_stream(move headers, false)? } catch {
         e => {
             http.H2Socket.close(move socket)
@@ -424,7 +445,7 @@ priv fn open_stream_on_socket(
     BidiRunClient {
         socket: move socket,
         stream_id,
-        origin: origin.clone(),
+        origin: target.origin.clone(),
         frames: FrameBuffer.new(),
         compress,
         reused_conn,
@@ -437,14 +458,15 @@ pub fn BidiRunClient.open_with_cache(
     origin: str,
     token: str,
     ids: DeviceIds,
-    compress: bool,
-    allow_insecure_local: bool,
-    connect_timeout_ms: u64,
+    opts: RunClientOptions,
     cached_roots: Option<tls.TrustStore>,
     move pooled_socket: Option<http.H2Socket>,
 ) -> BidiRunClient
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { TransportError } {
+    let compress = opts.compress
+    let allow_insecure_local = opts.allow_insecure_local
+    let connect_timeout_ms = opts.connect_timeout_ms
     let url = try { http.parse_url(origin)? } catch {
         _ => {
             match move pooled_socket {
@@ -457,7 +479,8 @@ pub fn BidiRunClient.open_with_cache(
     let is_http = url.scheme is .Http
     let scheme: str = if is_http { "http" } else { "https" }
     let default_port: u16 = if is_http { 80u16 } else { 443u16 }
-    let authority: str = if url.port == default_port { url.host } else { "${url.host}:${url.port}" }
+    let authority: str = if url.port == default_port { url.host.clone() } else { "${url.host}:${url.port}" }
+    let target = OpenStreamTarget { origin: origin.clone(), scheme, authority, token: token.clone() }
 
     match move pooled_socket {
         .Some(reused_sock) => {
@@ -465,10 +488,7 @@ pub fn BidiRunClient.open_with_cache(
             let reused_res: Option<BidiRunClient> = try {
                 .Some(open_stream_on_socket(
                     move reused_sock,
-                    origin,
-                    scheme,
-                    authority,
-                    token,
+                    target,
                     ids,
                     compress,
                     pooled_deadline,
@@ -509,7 +529,7 @@ pub fn BidiRunClient.open_with_cache(
     let socket = try { http.H2Socket.connect(url, policy, roots, cfg, fresh_deadline)? } catch {
         e => fail .Connect { detail: "H2 connect to $origin failed: ${std.text.show(e)}" },
     }
-    open_stream_on_socket(move socket, origin, scheme, authority, token, ids, compress, fresh_deadline, false)?
+    open_stream_on_socket(move socket, target, ids, compress, fresh_deadline, false)?
 }
 
 /// Open a full-duplex HTTP/2 Connect-RPC stream to `<origin>/agent.v1.AgentService/Run`.
@@ -517,13 +537,11 @@ pub fn BidiRunClient.open(
     origin: str,
     token: str,
     ids: DeviceIds,
-    compress: bool,
-    allow_insecure_local: bool,
-    connect_timeout_ms: u64,
+    opts: RunClientOptions,
 ) -> BidiRunClient
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { TransportError } {
-    BidiRunClient.open_with_cache(origin, token, ids, compress, allow_insecure_local, connect_timeout_ms, .None, .None)?
+    BidiRunClient.open_with_cache(origin, token, ids, opts, .None, .None)?
 }
 
 priv fn is_non200_status(c: BidiRunClient) -> bool {

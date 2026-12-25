@@ -482,7 +482,7 @@ pub fn HeldRunPool.checkout_by_response_for_backend(
 }
 
 /// Check out a held Run matching `response_id` (and optionally verifying `call_ids` belong to it).
-pub fn HeldRunPool.checkout_by_response(
+priv fn HeldRunPool.checkout_by_response(
     mut pool: HeldRunPool,
     response_id: str,
 ) -> Option<HeldRunEntry> {
@@ -811,8 +811,8 @@ pub fn resolve_proxy_agent_origin(
 
 priv fn build_model_catalog_cache(models: Vec<ModelCatalogEntry>, now_ms: u64) -> ModelCatalogCache {
     let published = build_published_models(models)
-    let models_json = format_published_models_openai_json(published.clone(), now_ms)
-    let model_info_json = format_published_models_litellm_json(published.clone())
+    let models_json = format_published_models_openai_json(published, now_ms)
+    let model_info_json = format_published_models_litellm_json(published)
     ModelCatalogCache {
         published,
         models_json,
@@ -850,7 +850,7 @@ pub fn resolve_proxy_models(
             }
         },
     }
-    let cache = build_model_catalog_cache(models.clone(), now_ms)
+    let cache = build_model_catalog_cache(models, now_ms)
     std.sync.Shared.with_mutex(state_shared) { mut st =>
         st.catalog = ModelCatalog { models: models.clone(), fetched_at_ms: now_ms }
         st.catalog_cache = cache
@@ -1080,16 +1080,16 @@ priv fn make_json_obj_1(k1: str, v1: str) -> str {
     bytes_into_str_or(move b, "{}")
 }
 
-priv fn make_json_obj_2(k1: str, v1: str, k2: str, v2: str) -> str {
+priv fn make_json_obj_2(p1: (str, str), p2: (str, str)) -> str {
     let b = std.bytes.Bytes.new()
     b.push_byte('{')
-    std.json.push_str(mut b, k1)
+    std.json.push_str(mut b, p1.0)
     b.push_byte(':')
-    std.json.push_str(mut b, v1)
+    std.json.push_str(mut b, p1.1)
     b.push_byte(',')
-    std.json.push_str(mut b, k2)
+    std.json.push_str(mut b, p2.0)
     b.push_byte(':')
-    std.json.push_str(mut b, v2)
+    std.json.push_str(mut b, p2.1)
     b.push_byte('}')
     bytes_into_str_or(move b, "{}")
 }
@@ -1120,7 +1120,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
                 .Some(t) => t.name,
                 .None => "shell",
             }
-            let cwd_key = tool_shell_cwd_key(tool_opt.clone())
+            let cwd_key = tool_shell_cwd_key(tool_opt)
             let b = std.bytes.Bytes.new()
             b.push_str(r#"{"command":"#)
             std.json.push_str(mut b, command)
@@ -1190,7 +1190,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
             .Some(PendingToolCall {
                 call_id: cid,
                 name,
-                args_json: make_json_obj_2(path_key, path, "content", content),
+                args_json: make_json_obj_2((path_key, path.clone()), ("content", content)),
                 is_custom: false,
                 exec_id: id,
                 exec_id_str: exec_id,
@@ -1199,7 +1199,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
         },
         .Delete { path, tool_call_id } => {
             let cid = if !tool_call_id.is_empty() { tool_call_id } else { "call_${id}" }
-            match find_declared_tool(tools.clone(), ["delete", "Delete", "delete_file"]) {
+            match find_declared_tool(tools, ["delete", "Delete", "delete_file"]) {
                 .Some(t) => {
                     let path_key = tool_file_path_key(.Some(t.clone()))
                     .Some(PendingToolCall {
@@ -1247,7 +1247,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
                 let args = if path.is_empty() {
                     make_json_obj_1("pattern", glob_pat)
                 } else {
-                    make_json_obj_2("pattern", glob_pat, "path", path)
+                    make_json_obj_2(("pattern", glob_pat), ("path", path.clone()))
                 }
                 return .Some(PendingToolCall {
                     call_id: cid,
@@ -1300,7 +1300,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
                 .None => "read",
             }
             let args = if name == "glob" || name == "Glob" {
-                if path.is_empty() { make_json_obj_1("pattern", "*") } else { make_json_obj_2("pattern", "*", "path", path) }
+                if path.is_empty() { make_json_obj_1("pattern", "*") } else { make_json_obj_2(("pattern", "*"), ("path", path.clone())) }
             } else if name == "read" || name == "Read" {
                 let path_key = tool_file_path_key(tool_opt)
                 make_json_obj_1(path_key, path)
@@ -1326,7 +1326,7 @@ pub fn exec_to_pending_tool_call(move exec: ExecRequest, tools: Vec<ToolSpec>) -
             .Some(PendingToolCall {
                 call_id: cid,
                 name,
-                args_json: make_json_obj_2("subagent_type", subagent_type, "prompt", prompt),
+                args_json: make_json_obj_2(("subagent_type", subagent_type), ("prompt", prompt)),
                 is_custom: false,
                 exec_id: id,
                 exec_id_str: exec_id,
@@ -1386,7 +1386,7 @@ priv fn send_exec_result_frames(
                     client.send_message(frames[i].view_of(), 10_000u64)?
                 }
             } else {
-                let msg = encode_shell_exec_result(call.exec_id, call.exec_id_str, command, cwd, output, is_error)
+                let msg = encode_shell_exec_result(ShellExecReply { exec_id: call.exec_id, exec_id_str: call.exec_id_str.clone(), command: command.clone(), cwd: cwd.clone(), output: output.clone(), is_error })
                 client.send_message(msg.view_of(), 10_000u64)?
                 let sc = encode_exec_stream_close(call.exec_id)
                 client.send_message(sc.view_of(), 10_000u64)?
@@ -1411,7 +1411,7 @@ priv fn send_exec_result_frames(
             client.send_message(sc.view_of(), 10_000u64)?
         },
         .Grep { pattern, path, files_mode } => {
-            let msg = encode_grep_exec_result(call.exec_id, call.exec_id_str, pattern, path, output, files_mode, is_error)
+            let msg = encode_grep_exec_result(GrepExecReply { exec_id: call.exec_id, exec_id_str: call.exec_id_str.clone(), pattern: pattern.clone(), path: path.clone(), output: output.clone(), files_mode, is_error })
             client.send_message(msg.view_of(), 10_000u64)?
             let sc = encode_exec_stream_close(call.exec_id)
             client.send_message(sc.view_of(), 10_000u64)?
@@ -1491,15 +1491,14 @@ priv fn open_run_stream(
     } else {
         .None
     }
+    let run_opts = RunClientOptions { compress, allow_insecure_local, connect_timeout_ms: 15_000u64 }
     let client = try {
         BidiRunClient.open_with_cache(
-            origin.clone(),
-            token.clone(),
-            device_ids.clone(),
-            compress,
-            allow_insecure_local,
-            15_000u64,
-            cached_roots.clone(),
+            origin,
+            token,
+            device_ids,
+            run_opts,
+            cached_roots,
             move pooled,
         )?
     } catch {
@@ -1521,9 +1520,7 @@ priv fn open_run_stream(
                     origin,
                     token,
                     device_ids,
-                    compress,
-                    allow_insecure_local,
-                    15_000u64,
+                    run_opts,
                     cached_roots,
                     .None,
                 )?
@@ -1877,7 +1874,7 @@ pub fn run_live_cursor_worker(
                     let http_err = classify_non200_run_error(
                         status,
                         raw_body,
-                        client.trailer_error.clone(),
+                        client.trailer_error,
                         client.retry_after_ms,
                     )
                     let _ = ev_tx.try_send(.Failed(http_err))
@@ -2239,7 +2236,7 @@ pub fn persist_worker_loop(rx: view std.sync.Channel<PersistJob>)
     let last_prune_ms: u64 = 0u64
     loop {
         let job = try { rx.recv()? } catch { _ => break }
-        save_session_snapshot(job.cache_dir.clone(), job.cache_key, job.snap)
+        save_session_snapshot(job.cache_dir, job.cache_key, job.snap)
         let now_ms = if job.now_ms > 0u64 { job.now_ms } else { wall_epoch_ms() }
         if last_prune_ms == 0u64 || (now_ms >= last_prune_ms && (now_ms - last_prune_ms) >= DISK_PRUNE_INTERVAL_MS) {
             last_prune_ms = now_ms
@@ -2385,7 +2382,7 @@ priv fn spawn_fresh_run_entry(
                 cid = new_uuid_v4()
             }
             if !read_only {
-                let rec = st.conversations.remove(cid) ?? ConversationRecord.new(cid.clone())
+                let rec = st.conversations.remove(cid) ?? ConversationRecord.new(cid)
                 rec.model_id = sel.wire_model_id.clone()
                 rec.updated_ms = now_ms
                 if req.store { rec.explicitly_stored = true }
@@ -2547,7 +2544,7 @@ pub fn drive_responses_stream(
                 }
                 HeldRunEntry.release_finished(move active_entry)
                 if !emitted_start { return .Err(err) }
-                let fevs = builder.finish_failed(err.clone())
+                let fevs = builder.finish_failed(err)
                 for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
                 return .Ok(builder.build_response_object_json("failed", .Some(err)))
             },
@@ -2591,7 +2588,7 @@ pub fn drive_responses_stream(
                 if !emitted_start {
                     return .Err(err.clone())
                 }
-                let fevs = builder.finish_failed(err.clone())
+                let fevs = builder.finish_failed(err)
                 for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
                 return .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
             },
@@ -3020,7 +3017,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
     // 1. Empty-pattern Grep with glob -> remaps to `glob` (prevents empty-pattern grep loop!).
     let g1 = exec_to_pending_tool_call(
         ExecRequest { id: 1u32, exec_id: "e1", kind: .Grep { pattern: "", path: "/repo", glob: "**/*.ts", output_mode: "files_with_matches", case_insensitive: false, tool_call_id: "tc1" } },
-        oc2_tools.clone(),
+        oc2_tools,
     )
     let .Some(pc1) = g1 else { assert false; return }
     assert pc1.name == "glob"
@@ -3030,7 +3027,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
     // 2. Empty-pattern Grep without glob -> defaults to "**/*".
     let g2 = exec_to_pending_tool_call(
         ExecRequest { id: 2u32, exec_id: "e2", kind: .Grep { pattern: "", path: "/repo", glob: "", output_mode: "", case_insensitive: false, tool_call_id: "tc2" } },
-        oc2_tools.clone(),
+        oc2_tools,
     )
     let .Some(pc2) = g2 else { assert false; return }
     assert pc2.name == "glob"
@@ -3039,7 +3036,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
     // 3. Normal Grep with pattern + glob -> stays `grep` with `include`.
     let g3 = exec_to_pending_tool_call(
         ExecRequest { id: 3u32, exec_id: "e3", kind: .Grep { pattern: "foo", path: "/repo", glob: "*.blood", output_mode: "content", case_insensitive: false, tool_call_id: "tc3" } },
-        oc2_tools.clone(),
+        oc2_tools,
     )
     let .Some(pc3) = g3 else { assert false; return }
     assert pc3.name == "grep"
@@ -3049,7 +3046,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
     // 4. Ls without `ls` tool -> remaps to OpenCode V2 `read` (directory listing), not bare `glob`.
     let l1 = exec_to_pending_tool_call(
         ExecRequest { id: 4u32, exec_id: "e4", kind: .Ls { path: "/repo/src", tool_call_id: "tc4" } },
-        oc2_tools.clone(),
+        oc2_tools,
     )
     let .Some(pc4) = l1 else { assert false; return }
     assert pc4.name == "read"
@@ -3058,7 +3055,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
     // 5. Shell uses `workdir` when declared in OpenCode V2 schema.
     let s1 = exec_to_pending_tool_call(
         ExecRequest { id: 5u32, exec_id: "e5", kind: .Shell { command: "ls", cwd: "/repo", timeout: 5000u32, tool_call_id: "tc5", streaming: true } },
-        oc2_tools.clone(),
+        oc2_tools,
     )
     let .Some(pc5) = s1 else { assert false; return }
     assert pc5.name == "shell"
@@ -3068,7 +3065,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
     // 6. Delete without `delete` tool -> emulates via `shell` `rm -f --`.
     let d1 = exec_to_pending_tool_call(
         ExecRequest { id: 6u32, exec_id: "e6", kind: .Delete { path: "/tmp/a b.txt", tool_call_id: "tc6" } },
-        oc2_tools.clone(),
+        oc2_tools,
     )
     let .Some(pc6) = d1 else { assert false; return }
     assert pc6.name == "shell"

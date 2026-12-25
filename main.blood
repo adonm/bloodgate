@@ -23,7 +23,7 @@ pub enum CliAction {
 pub fn run_live_spike(config: ProxyConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
     let ids = derive_device_ids()
-    let auth = AuthState.new(config.api_base.clone(), config.auth_file_override.clone(), config.account_override.clone())
+    let auth = AuthState.new(config.api_base, config.auth_file_override, config.account_override)
     let preload: Option<LoadedCredential> = try {
         .Some(load_stored_credential_info(config.auth_file_override, config.account_override)?)
     } catch { _ => .None }
@@ -36,7 +36,7 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
     }
     std.sys.Stdio.eprintln("spike: auth ok (jwt len=${token.len()})")
 
-    let models = try { fetch_cursor_models(config.api_base, token, ids.clone())? } catch {
+    let models = try { fetch_cursor_models(config.api_base, token, ids)? } catch {
         e => {
             std.sys.Stdio.eprintln("spike: AvailableModels failed: ${std.text.show(e)}")
             return 1u8
@@ -46,7 +46,7 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
 
     let agent_origin = match config.agent_origin_override {
         .Some(o) => o,
-        .None => try { fetch_agent_url(config.api_base, token, ids.clone())? } catch {
+        .None => try { fetch_agent_url(config.api_base, token, ids)? } catch {
             e => {
                 std.sys.Stdio.eprintln("spike: GetServerConfig failed: ${std.text.show(e)}")
                 return 1u8
@@ -55,7 +55,14 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
     }
     std.sys.Stdio.eprintln("spike: GetServerConfig ok -> $agent_origin")
 
-    let client = try { BidiRunClient.open(agent_origin, token, ids.clone(), config.compress_runs, config.allow_insecure_local, 15_000u64)? } catch {
+    let client = try {
+        BidiRunClient.open(
+            agent_origin,
+            token,
+            ids,
+            RunClientOptions { compress: config.compress_runs, allow_insecure_local: config.allow_insecure_local, connect_timeout_ms: 15_000u64 },
+        )?
+    } catch {
         e => {
             std.sys.Stdio.eprintln("spike: BidiRunClient.open failed: ${std.text.show(e)}")
             return 1u8
@@ -73,7 +80,7 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
         instructions: "Be concise.",
         workspace_dir: "/tmp",
     }
-    let req_bytes = encode_run_request(req_spec.clone())
+    let req_bytes = encode_run_request(req_spec)
     let send_ok = try { client.send_message(req_bytes.view_of(), 10_000u64)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("spike: send run_request failed: ${std.text.show(e)}")
@@ -321,8 +328,8 @@ priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
                     std.json.push_str(mut out, ra)
                 }
                 out.push_str(r#","type":"#)
-                std.json.push_str(mut out, cred_kind_label(r.cred.clone()))
-                if cred_sub_opt(r.cred.clone()) is .Some(sub) {
+                std.json.push_str(mut out, cred_kind_label(r.cred))
+                if cred_sub_opt(r.cred) is .Some(sub) {
                     out.push_str(r#","sub":"#)
                     std.json.push_str(mut out, sub)
                 }
@@ -344,8 +351,8 @@ priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
             out.push_str(r#","active":"#)
             out.push_str(if is_act { "true" } else { "false" })
             out.push_str(r#","type":"#)
-            std.json.push_str(mut out, cred_kind_label(cred.clone()))
-            if cred_sub_opt(cred.clone()) is .Some(sub) {
+            std.json.push_str(mut out, cred_kind_label(cred))
+            if cred_sub_opt(cred) is .Some(sub) {
                 out.push_str(r#","sub":"#)
                 std.json.push_str(mut out, sub)
             }
@@ -367,11 +374,11 @@ priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
                 .Some(a) => "$a ",
                 .None => "",
             }
-            let sub_desc = match cred_sub_opt(r.cred.clone()) {
+            let sub_desc = match cred_sub_opt(r.cred) {
                 .Some(s) => " [$s]",
                 .None => "",
             }
-            write_stdout_line("Active: ${acct_desc}(${cred_kind_label(r.cred.clone())}, ${cred_status_label(r.cred, now_ms)})${sub_desc}")
+            write_stdout_line("Active: ${acct_desc}(${cred_kind_label(r.cred)}, ${cred_status_label(r.cred, now_ms)})${sub_desc}")
             write_stdout_line("Source: ${r.source}")
         },
         .None => {
@@ -390,11 +397,11 @@ priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
                 .Some(a) => if a == name { "*" } else { " " },
                 .None => " ",
             }
-            let sub_desc = match cred_sub_opt(cred.clone()) {
+            let sub_desc = match cred_sub_opt(cred) {
                 .Some(s) => "  $s",
                 .None => "",
             }
-            write_stdout_line("  $mark $name  (${cred_kind_label(cred.clone())}, ${cred_status_label(cred, now_ms)})${sub_desc}")
+            write_stdout_line("  $mark $name  (${cred_kind_label(cred)}, ${cred_status_label(cred, now_ms)})${sub_desc}")
         }
     }
     0u8
@@ -434,7 +441,7 @@ priv fn run_cli_logout(cfg: ProxyConfig, account: Option<str>) -> u8
 priv fn run_cli_usage(cfg: ProxyConfig, json_out: bool) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, http.Client } {
     let ids = derive_device_ids()
-    let auth = AuthState.new(cfg.api_base.clone(), cfg.auth_file_override.clone(), cfg.account_override.clone())
+    let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
     let token = try { auth.resolve_token(false)? } catch {
         e => {
             std.sys.Stdio.eprintln("bloodgate: auth failed: ${std.text.show(e)}")
@@ -443,7 +450,7 @@ priv fn run_cli_usage(cfg: ProxyConfig, json_out: bool) -> u8
         },
     }
     let snap = try {
-        fetch_cursor_usage(cfg.api_base.clone(), cfg.website_base.clone(), token, ids.clone())?
+        fetch_cursor_usage(cfg.api_base, cfg.website_base, token, ids)?
     } catch {
         e => {
             let is_401 = match e.clone() {
@@ -490,7 +497,7 @@ priv fn run_cli_backend_usage(cfg: ProxyConfig, backend: BackendKind, json_out: 
             std.sys.Stdio.eprintln("bloodgate: Antigravity CLI ('agy') not found on PATH or ~/.local/bin/agy")
             return 1u8
         }
-        let snap = match fetch_antigravity_usage(bin.clone(), cfg.agy_profile_override) {
+        let snap = match fetch_antigravity_usage(bin, cfg.agy_profile_override) {
             .Ok(s) => s,
             .Err(msg) => {
                 std.sys.Stdio.eprintln("bloodgate: failed to fetch Antigravity usage: $msg")
@@ -551,7 +558,7 @@ priv fn run_cli_setup_opencode(
     } else {
         ""
     }
-    let merged = match merge_bloodgate_into_opencode_jsonc(existing, backends.clone(), cfg.host, cfg.port, discovery_format) {
+    let merged = match merge_bloodgate_into_opencode_jsonc(existing, backends, cfg.host, cfg.port, discovery_format) {
         .Ok(m) => m,
         .Err(msg) => {
             std.sys.Stdio.eprintln("bloodgate: $msg")
