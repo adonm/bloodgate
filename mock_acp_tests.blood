@@ -796,6 +796,7 @@ for line in sys.stdin:
                             agy_bin_override: .Some(ag_bin.clone()),
                             acp_workers: 3u64,
                             acp_idle_ttl_ms: 600u64,
+                            acp_multiplex: false,
                         }
                         let _ = port_tx.try_send(actual_port)
                         run_proxy_server_on_listener(move listener, cfg, st_stop)
@@ -1013,6 +1014,7 @@ for line in sys.stdin:
                             agy_bin_override: .Some(ag_bin.clone()),
                             acp_workers: 6u64,
                             acp_idle_ttl_ms: 30_000u64,
+                            acp_multiplex: false,
                         }
                         let _ = port_tx.try_send(actual_port)
                         run_proxy_server_on_listener(move listener, cfg, st_stop)
@@ -2170,6 +2172,7 @@ for line in sys.stdin:
                             acp_workers: 2u64,
                             acp_max_idle_per_backend: 1u64,
                             acp_idle_ttl_ms: 30_000u64,
+                            acp_multiplex: false,
                         }
                         let _ = port_tx.try_send(actual_port)
                         run_proxy_server_on_listener(move listener, cfg, st_stop)
@@ -2339,6 +2342,293 @@ for line in sys.stdin:
             assert resp2_str.contains("Connection: close")
             assert resp2_str.contains("X-Request-Id: ka-sse-2")
             assert resp2_str.contains("STREAM_OK")
+        }
+        }
+    }
+    }
+}
+
+test "ACP multiplexed Antigravity host: single shared process, concurrent MCP sessions, zero session/resume across turns, isolated cancel, and idle reap" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        let (c_def, a_def) = parse_cli([])
+        assert a_def == .Serve
+        assert c_def.acp_multiplex
+        let (c_nomux, a_nomux) = parse_cli(["--no-acp-multiplex"])
+        assert a_nomux == .Serve
+        assert !c_nomux.acp_multiplex
+
+        let tmp = std.r#test.TempDir.with_prefix("bg-acp-mux-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let ag_bin = "${dir}/mock_agy_mux.py"
+        let log_path = "${dir}/mux_events.log"
+        let pid_path = "${dir}/mux_pid.txt"
+
+        let script_tpl = r#"#!/usr/bin/env python3
+import json, os, sys, threading, urllib.request
+LOG = "__LOG__"
+PIDF = "__PIDF__"
+lock = threading.Lock()
+sessions = {}
+seq = 0
+def log(msg):
+    with open(LOG, 'a') as f:
+        f.write(f'{os.getpid()}:{msg}\n')
+def emit(obj):
+    with lock:
+        print(json.dumps(obj), flush=True)
+with open(PIDF, 'w') as f:
+    f.write(str(os.getpid()))
+log('spawn')
+def run_prompt(rid, sid, txt):
+    mcp_url = sessions.get(sid, '')
+    if 'CALL_TOOL' in txt and mcp_url:
+        tag = txt.split('CALL_TOOL', 1)[1].strip()
+        body = json.dumps({'jsonrpc':'2.0','id':99,'method':'tools/call','params':{'name':'read_file','arguments':{'path':tag}}}).encode()
+        try:
+            req = urllib.request.Request(mcp_url, data=body, headers={'Content-Type':'application/json'})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                res = json.loads(r.read().decode())
+            out = res.get('result', {}).get('content', [{}])[0].get('text', '')
+        except Exception as e:
+            out = f'ERR:{e}'
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'MUX:{sid}:{out}'}}}})
+    else:
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'ECHO:{sid}:{txt.strip()}'}}}})
+    emit({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get('id')
+    m = req.get('method', '')
+    params = req.get('params', {}) or {}
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1,'agentCapabilities':{'sessionCapabilities':{'resume':{},'close':{}}}}})
+    elif m == 'session/new':
+        seq += 1
+        sid = f'mux-s-{os.getpid()}-{seq}'
+        mcps = params.get('mcpServers') or []
+        sessions[sid] = mcps[0].get('url', '') if mcps else ''
+        log(f'new:{sid}')
+        emit({'jsonrpc':'2.0','id':rid,'result':{'sessionId':sid,'configOptions':[{'id':'model','currentValue':'gemini-4-neon','options':[{'value':'gemini-4-neon','name':'Gemini 4 Neon'}]}]}})
+    elif m == 'session/resume':
+        sid = params.get('sessionId', '')
+        mcps = params.get('mcpServers') or []
+        sessions[sid] = mcps[0].get('url', '') if mcps else ''
+        log(f'resume:{sid}')
+        emit({'jsonrpc':'2.0','id':rid,'result':{'sessionId':sid}})
+    elif m == 'session/close':
+        sid = params.get('sessionId', '')
+        sessions.pop(sid, None)
+        log(f'close:{sid}')
+        emit({'jsonrpc':'2.0','id':rid,'result':{}})
+    elif m == 'session/cancel':
+        sid = params.get('sessionId', '')
+        log(f'cancel:{sid}')
+    elif m == 'session/set_config_option':
+        emit({'jsonrpc':'2.0','id':rid,'result':{}})
+    elif m == 'session/prompt':
+        sid = params.get('sessionId', '')
+        txt = ''.join(p.get('text', '') for p in (params.get('prompt') or []))
+        threading.Thread(target=run_prompt, args=(rid, sid, txt), daemon=True).start()
+"#
+        let script = script_tpl.replace("__LOG__", log_path).replace("__PIDF__", pid_path)
+
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(script))?
+        let chmod_c = std.sys.command("chmod")
+        chmod_c.args = ["+x", ag_bin.clone()]
+        let _ = std.sys.Process.run(chmod_c)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        let port_tx = port_ch.sink()
+        defer {
+            std.sync.Sink.release(move port_tx)
+            std.sync.Channel.close(port_ch)
+            std.sync.Channel.release(move port_ch)
+            std.sync.Shared.release_atomic(move stop)
+        }
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let cfg = ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            agy_profile_override: .Some("user"),
+                            acp_workers: 6u64,
+                            acp_idle_ttl_ms: 700u64,
+                            acp_multiplex: true,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            assert p > 0u16
+
+            // 1. Zero spawns on startup!
+            assert !(try { std.sys.Fs.exists(log_path)? } catch { _ => true })
+
+            // 2. Model discovery warms the ONE shared process.
+            let m_body = acp_test_http_body(acp_test_http_get(p, "/antigravity/v1/models"))
+            assert m_body.contains("gemini-4-neon")
+
+            // 3. Two simultaneous held MCP sessions (sess-A and sess-B) inside the SAME process!
+            let t1_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "mux-A",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"CALL_TOOL A"}]
+            }"#))
+            let t1_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "mux-B",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"CALL_TOOL B"}]
+            }"#))
+            let r1_a = json_str(std.json.Cursor.new(t1_a), "id", "")
+            let r1_b = json_str(std.json.Cursor.new(t1_b), "id", "")
+            let cid_a: str = ""
+            if json_opt_field(std.json.Cursor.new(t1_a), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" { cid_a = json_str(el, "call_id", "") }
+                }
+            }
+            let cid_b: str = ""
+            if json_opt_field(std.json.Cursor.new(t1_b), "output") is .Some(oc) {
+                let it = oc
+                while json_next_elem(mut it) is .Some(el) {
+                    if json_str(el, "type", "") == "function_call" { cid_b = json_str(el, "call_id", "") }
+                }
+            }
+            assert cid_a.starts_with("call_acp_")
+            assert cid_b.starts_with("call_acp_")
+
+            // Open a 3rd held session (mux-C) and cancel ONLY mux-C while mux-A and mux-B are still held!
+            let t1_c = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "mux-C",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"CALL_TOOL C"}]
+            }"#))
+            let r1_c = json_str(std.json.Cursor.new(t1_c), "id", "")
+            assert r1_c.starts_with("resp_")
+            let cancel_c = acp_test_http_post(p, "/antigravity/v1/responses/${r1_c}/cancel", "{}")
+            assert cancel_c.starts_with("HTTP/1.1 200 ")
+
+            // Resume mux-A and mux-B cleanly on the exact same shared process!
+            let t2_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"mux-A\",\"previous_response_id\":\"${r1_a}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"OUT_A\"}]}"
+            ))
+            assert t2_a.contains("OUT_A")
+            let t2_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"mux-B\",\"previous_response_id\":\"${r1_b}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_b}\",\"output\":\"OUT_B\"}]}"
+            ))
+            assert t2_b.contains("OUT_B")
+
+            // 4. Follow-up turns on mux-A and mux-B reuse resident sessions with ZERO session/resume!
+            let t3_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "mux-A",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"FOLLOWUP_A"}]
+            }"#))
+            assert t3_a.contains("FOLLOWUP_A")
+
+            // 5. Stateless turn closes its temporary session via session/close.
+            let sl = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "store": false,
+                "input": "STATELESS_PING"
+            }"#))
+            assert sl.contains("STATELESS_PING")
+
+            // Verify STILL only 1 spawned process, 0 resumes, and at least 1 isolated cancel + 2 closes (models + stateless)!
+            let spawns1: u64 = 0u64
+            let resumes1: u64 = 0u64
+            let cancels1: u64 = 0u64
+            let closes1: u64 = 0u64
+            for _ in 0u64..20u64 {
+                spawns1 = 0u64
+                resumes1 = 0u64
+                cancels1 = 0u64
+                closes1 = 0u64
+                let ev1 = try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
+                let l1 = ev1.lines()
+                for li in 0u64..l1.len() {
+                    if l1[li].ends_with(":spawn") { spawns1 += 1u64 }
+                    if l1[li].contains(":resume:") { resumes1 += 1u64 }
+                    if l1[li].contains(":cancel:") { cancels1 += 1u64 }
+                    if l1[li].contains(":close:") { closes1 += 1u64 }
+                }
+                if cancels1 >= 1u64 && closes1 >= 2u64 { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+            }
+            assert spawns1 == 1u64
+            assert resumes1 == 0u64
+            assert cancels1 >= 1u64
+            assert closes1 >= 2u64
+
+            // 6. Wait for fleet-wide idle reap (700ms), then verify transparent respawn + session/resume!
+            let pid1_str = try { std.sys.Fs.read_text(pid_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
+            let pid1 = try { std.num.parse_u64(pid1_str.trim())? } catch { _ => 0u64 }
+            assert pid1 > 0u64
+            let reaped: bool = false
+            for _ in 0u64..30u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                let alive = try { std.sys.Process.kill(pid1, 0i32)?; true } catch { _ => false }
+                if !alive { reaped = true; break }
+            }
+            assert reaped
+
+            let t4_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "prompt_cache_key": "mux-A",
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"AFTER_REAP_A"}]
+            }"#))
+            assert t4_a.contains("AFTER_REAP_A")
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+
+            let ev2 = try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
+            let spawns2: u64 = 0u64
+            let resumes2: u64 = 0u64
+            let l2 = ev2.lines()
+            for li in 0u64..l2.len() {
+                if l2[li].ends_with(":spawn") { spawns2 += 1u64 }
+                if l2[li].contains(":resume:") { resumes2 += 1u64 }
+            }
+            assert spawns2 == 2u64
+            assert resumes2 == 1u64
         }
         }
     }

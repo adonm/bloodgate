@@ -308,9 +308,10 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | — | `BLOODGATE_CONN_WORKERS` | `64` | Inbound HTTP/SSE/WS worker pool size (`4..512`; internal MCP callbacks use a separate dedicated pool) |
 | `--acp-workers <N>` | `BLOODGATE_ACP_WORKERS` | `16` | Shared ACP worker pool size (`1..64`) |
 | `--acp-max-idle <N>` | `BLOODGATE_ACP_MAX_IDLE` | `6` | Max warm idle ACP children per backend (`0..32`, with `session/close` recycling when advertised) |
-| `--acp-idle-secs <SECS>` | `BLOODGATE_ACP_IDLE_SECS` | `300` | Idle timeout before reaping warm ACP child processes |
+| `--acp-idle-secs <SECS>` | `BLOODGATE_ACP_IDLE_SECS` | `3600` | Idle timeout before reaping warm ACP child processes / shared Antigravity mux host |
 | `--acp-ttft-timeout-secs <SECS>` | `BLOODGATE_ACP_TTFT_TIMEOUT_SECS` | `60` | First-event (TTFT) timeout per ACP turn before failing fast / retrying fresh (`5..3600`) |
-| `--acp-timeout-secs <SECS>` | `BLOODGATE_ACP_TIMEOUT_SECS` | `300` | Mid-stream idle timeout per ACP prompt stream (`15..3600`) |
+| `--acp-timeout-secs <SECS>` | `BLOODGATE_ACP_TIMEOUT_SECS` | `600` | Mid-stream idle timeout per ACP prompt stream (`15..3600`) |
+| `--no-acp-multiplex` | `BLOODGATE_ACP_MULTIPLEX` | *(enabled)* | Disable shared multiplexed Antigravity host (default hosts all `agy` sessions in one persistent process) |
 | `--api-base <URL>` | `CURSOR_API_BASE` | `https://api2.cursor.sh` | Cursor API base URL |
 | `--agent-url <URL>` | — | *(via `GetServerConfig`)* | Override Cursor agent Run origin |
 | `--no-gzip` | — | *(gzip on)* | Disable gzip compression on Cursor Run frames |

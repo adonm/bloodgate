@@ -22,7 +22,7 @@ pub fn SpawnAcpRunRequest.drop_unused(move r: SpawnAcpRunRequest) {
     std.sync.Sink.release(move ev_tx)
 }
 
-priv fn encode_acp_session_cancel_json(session_id: str) -> str {
+pub fn encode_acp_session_cancel_json(session_id: str) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64 + session_id.len())
     out.push_str(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"#)
     std.json.push_str(mut out, session_id)
@@ -30,7 +30,7 @@ priv fn encode_acp_session_cancel_json(session_id: str) -> str {
     bytes_into_str_or(move out, "{}")
 }
 
-priv fn hash_tools_spec(tools: Vec<ToolSpec>) -> u64 {
+pub fn hash_tools_spec(tools: Vec<ToolSpec>) -> u64 {
     let h = std.hash.Xxh64.new(0x544F4F4Cu64)
     for i in 0u64..tools.len() {
         let t = tools[i]
@@ -44,11 +44,11 @@ priv fn hash_tools_spec(tools: Vec<ToolSpec>) -> u64 {
     h.finish()
 }
 
-priv fn hash_instructions_str(instructions: str) -> u64 {
+pub fn hash_instructions_str(instructions: str) -> u64 {
     std.hash.xxh64(instructions.trim(), 0x494E5354u64)
 }
 
-priv fn abort_all_pending_invocations(move pending: Vec<McpToolInvocation>, reason: str) {
+pub fn abort_all_pending_invocations(move pending: Vec<McpToolInvocation>, reason: str) {
     Vec.drain_with(move pending) { move inv => McpToolInvocation.abort_and_release(move inv, reason) }
 }
 
@@ -68,7 +68,7 @@ priv fn resolve_wire_model_from_meta(
     mapped ?? requested.clone()
 }
 
-priv fn resolve_default_effort_from_meta(
+pub fn resolve_default_effort_from_meta(
     backend: BackendKind,
     model_id: str,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
@@ -88,7 +88,7 @@ priv fn resolve_default_effort_from_meta(
     }
 }
 
-priv fn update_opportunistic_catalog(
+pub fn update_opportunistic_catalog(
     backend: BackendKind,
     parsed_models: Vec<PublishedModelEntry>,
     wire_map: Map<str, str>,
@@ -111,7 +111,7 @@ priv fn update_opportunistic_catalog(
     }
 }
 
-priv struct AcpPromptCounters {
+pub struct AcpPromptCounters {
     pub usage: AcpUsageTracker = AcpUsageTracker {},
     pub last_activity_ms: u64 = 0u64,
     pub emitted_output: bool = false,
@@ -119,14 +119,14 @@ priv struct AcpPromptCounters {
 }
 
 @derive(Copy, Eq, Show)
-priv enum AcpLineAction {
+pub enum AcpLineAction {
     Continue,
     TurnDone,
     TurnIncomplete,
     Failed,
 }
 
-priv fn emit_acp_content_deltas(
+pub fn emit_acp_content_deltas(
     ccur: std.json.Cursor,
     is_thinking: bool,
     ev_tx: view std.sync.Sink<RunStepEvent>,
@@ -563,7 +563,7 @@ priv fn apply_acp_session_config(
 }
 
 @derive(Copy, Eq, Show)
-priv enum AcpAttemptOutcome {
+pub enum AcpAttemptOutcome {
     Done,
     RetryFresh,
 }
@@ -1217,6 +1217,8 @@ pub fn run_live_acp_worker(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let SpawnAcpRunRequest { backend, req, response_id: _, conversation_id: _, cursor_token, cmd_rx, ev_tx } = move spawn
     let cfg = std.sync.Shared.with_mutex(state_shared) { mut st => st.config.clone() }
@@ -1248,39 +1250,74 @@ pub fn run_live_acp_worker(
             } else {
                 .None
             }
-            let first_outcome = run_live_acp_attempt(
-                backend,
-                req,
-                cfg.clone(),
-                cli_bin,
-                loopback_host.clone(),
-                mcp_port,
-                cursor_token,
-                cached_agy_dir,
-                true,
-                cmd_rx,
-                ev_tx,
-                acp_meta,
-                acp_idle,
-                acp_mcp,
-            )
-            if first_outcome is .RetryFresh {
-                let _ = run_live_acp_attempt(
+            if (backend is .Antigravity) && cfg.acp_multiplex {
+                let first_outcome = run_live_acp_mux_attempt(
+                    req,
+                    cfg.clone(),
+                    cli_bin,
+                    loopback_host.clone(),
+                    mcp_port,
+                    cached_agy_dir,
+                    true,
+                    cmd_rx,
+                    ev_tx,
+                    acp_meta,
+                    acp_mcp,
+                    acp_mux_tx,
+                    acp_mux_state,
+                )
+                if first_outcome is .RetryFresh {
+                    let _ = run_live_acp_mux_attempt(
+                        req,
+                        cfg,
+                        cli_bin,
+                        loopback_host,
+                        mcp_port,
+                        cached_agy_dir,
+                        false,
+                        cmd_rx,
+                        ev_tx,
+                        acp_meta,
+                        acp_mcp,
+                        acp_mux_tx,
+                        acp_mux_state,
+                    )
+                }
+            } else {
+                let first_outcome = run_live_acp_attempt(
                     backend,
                     req,
-                    cfg,
+                    cfg.clone(),
                     cli_bin,
-                    loopback_host,
+                    loopback_host.clone(),
                     mcp_port,
                     cursor_token,
                     cached_agy_dir,
-                    false,
+                    true,
                     cmd_rx,
                     ev_tx,
                     acp_meta,
                     acp_idle,
                     acp_mcp,
                 )
+                if first_outcome is .RetryFresh {
+                    let _ = run_live_acp_attempt(
+                        backend,
+                        req,
+                        cfg,
+                        cli_bin,
+                        loopback_host,
+                        mcp_port,
+                        cursor_token,
+                        cached_agy_dir,
+                        false,
+                        cmd_rx,
+                        ev_tx,
+                        acp_meta,
+                        acp_idle,
+                        acp_mcp,
+                    )
+                }
             }
         },
     }
@@ -1297,10 +1334,12 @@ pub fn acp_worker_loop(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     loop {
         let req = try { spawn_rx.recv()? } catch { std.sync.ChannelClosed => break }
-        run_live_acp_worker(move req, state_shared, acp_meta, acp_idle, acp_mcp)
+        run_live_acp_worker(move req, state_shared, acp_meta, acp_idle, acp_mcp, acp_mux_tx, acp_mux_state)
     }
 }
 

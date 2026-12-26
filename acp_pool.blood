@@ -1026,6 +1026,8 @@ pub fn resolve_acp_backend_models(
     auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
     meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) -> Result<Vec<PublishedModelEntry>, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let slug = backend.slug()
@@ -1086,6 +1088,28 @@ pub fn resolve_acp_backend_models(
         }
     }
 
+    let cached_agy_dir: Option<str> = if backend is .Antigravity && cfg.agy_profile_override.is_none() {
+        resolve_cached_isolated_agy_dir(meta_shared)
+    } else {
+        .None
+    }
+    if (backend is .Antigravity) && cfg.acp_multiplex {
+        let (parsed, wire_map) = match acp_mux_discover_models(bin, cfg, cached_agy_dir, mux_tx, mux_state) {
+            .Ok(pair) => pair,
+            .Err(emsg) => return .Err(classify_acp_error(backend, emsg)),
+        }
+        if !parsed.is_empty() {
+            std.sync.Shared.with_mutex(meta_shared) { mut st =>
+                st.catalogs.insert(slug.clone(), AcpBackendCatalog {
+                    models: parsed.clone(),
+                    wire_model_map: wire_map,
+                    fetched_at_ms: wall_epoch_ms(),
+                })
+            }
+        }
+        return .Ok(parsed)
+    }
+
     let mono_now = acp_monotonic_ms()
     let (checked_out, expired_evicted) = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
         pool.checkout_with_evicted(backend, .None, "/tmp", mono_now, cfg.acp_idle_ttl_ms, cfg.acp_max_idle_per_backend)
@@ -1093,11 +1117,6 @@ pub fn resolve_acp_backend_models(
     abort_acp_children(move expired_evicted)
 
     let cursor_tok = best_effort_cursor_token(backend, auth_shared)
-    let cached_agy_dir: Option<str> = if backend is .Antigravity && cfg.agy_profile_override.is_none() {
-        resolve_cached_isolated_agy_dir(meta_shared)
-    } else {
-        .None
-    }
     let acp_res: Result<AcpChild, str> = match move checked_out {
         .Some(c) => .Ok(move c),
         .None => AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok, cached_agy_dir),

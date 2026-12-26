@@ -129,7 +129,10 @@ priv fn dispatch_http_request(
             )
         }
         let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
-        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() }
+        let mux_alive_idle: u64 = std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
+            if ms.child_alive && ms.active_prompts == 0u64 { 1u64 } else { 0u64 }
+        }
+        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() } + mux_alive_idle
         let (bind_host, bound_port, acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
             (m.bind_host.clone(), m.actual_port, m.saved_sessions.len(), m.active_session_ids.len())
         }
@@ -167,7 +170,10 @@ priv fn dispatch_http_request(
                 )
             }
         let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
-        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() }
+        let mux_alive_idle: u64 = std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
+            if ms.child_alive && ms.active_prompts == 0u64 { 1u64 } else { 0u64 }
+        }
+        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() } + mux_alive_idle
         let (acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
             (m.saved_sessions.len(), m.active_session_ids.len())
         }
@@ -232,7 +238,7 @@ priv fn dispatch_http_request(
             }
 
             // Lazy ACP backend catalog discovery (only touches THIS backend's CLI).
-            return match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle) {
+            return match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle, handles.acp_mux_tx, handles.acp_mux_state) {
                 .Ok(published) => {
                     let json = if sub == "/models" {
                         format_published_models_openai_json(published, wall_epoch_ms())
@@ -276,7 +282,7 @@ priv fn dispatch_http_request(
                     }, ka) && ka,
                 }
             }
-            return match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle) {
+            return match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle, handles.acp_mux_tx, handles.acp_mux_state) {
                 .Ok(published) => match find_published_model_json(published, want_id, created_s) {
                     .Some(body) => send_json_response(fd, 200u16, body, [], ka) && ka,
                     .None => send_error_response(fd, HttpErrorResponse {
@@ -886,6 +892,9 @@ pub fn run_proxy_server_on_listener(
     let acp_meta_shared = std.sync.Shared.new_mutex(AcpMetaState.new(bind_host, bound_port, mcp_port))
     let acp_idle_shared = std.sync.Shared.new_mutex(AcpIdlePool.new())
     let acp_mcp_shared = std.sync.Shared.new_mutex(McpBridgeRegistry.new())
+    let acp_mux_state_shared = std.sync.Shared.new_mutex(AcpMuxState.new())
+    let acp_mux_ch = std.sync.Channel.unbounded<AcpMuxCmd>()
+    let acp_mux_tx = acp_mux_ch.sink()
     let spawn_ch = std.sync.Channel.unbounded<SpawnRunRequest>()
     let spawn_tx = spawn_ch.sink()
     let persist_ch = std.sync.Channel.new<PersistJob>(64u64)
@@ -918,7 +927,18 @@ pub fn run_proxy_server_on_listener(
             Vec.push_linear(mut rw_tasks, move t)
         }
 
-        // Pool 1b: Lazy multi-backend ACP Run workers (zero child processes spawned until first request!)
+        // Pool 1b: Lazy shared multiplexed Antigravity ACP host (0 child spawns until first Antigravity request!)
+        let acp_mux_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        if any_acp_enabled && config.antigravity_enabled && config.acp_multiplex {
+            let mt = fork {
+                let mux_st_ref = std.sync.Shared.share(acp_mux_state_shared)
+                acp_mux_actor_loop(acp_mux_ch, mux_st_ref, acp_idle_ttl_ms)
+                std.sync.Shared.release_mutex(move mux_st_ref)
+            }
+            Vec.push_linear(mut acp_mux_tasks, move mt)
+        }
+
+        // Pool 1c: Lazy multi-backend ACP Run workers (zero child processes spawned until first request!)
         let acp_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         if any_acp_enabled {
             for _ in 0u64..acp_workers {
@@ -927,7 +947,11 @@ pub fn run_proxy_server_on_listener(
                     let meta_ref = std.sync.Shared.share(acp_meta_shared)
                     let idle_ref = std.sync.Shared.share(acp_idle_shared)
                     let mcp_ref = std.sync.Shared.share(acp_mcp_shared)
-                    acp_worker_loop(acp_spawn_ch, st_ref, meta_ref, idle_ref, mcp_ref)
+                    let mux_tx_ref = std.sync.Sink.share(acp_mux_tx)
+                    let mux_st_ref = std.sync.Shared.share(acp_mux_state_shared)
+                    acp_worker_loop(acp_spawn_ch, st_ref, meta_ref, idle_ref, mcp_ref, mux_tx_ref, mux_st_ref)
+                    std.sync.Shared.release_mutex(move mux_st_ref)
+                    std.sync.Sink.release(move mux_tx_ref)
                     std.sync.Shared.release_mutex_with(move mcp_ref) { move reg => McpBridgeRegistry.release_all(move reg) }
                     std.sync.Shared.release_mutex_with(move idle_ref) { move pool => AcpIdlePool.release_all(move pool) }
                     std.sync.Shared.release_mutex(move meta_ref)
@@ -952,6 +976,8 @@ pub fn run_proxy_server_on_listener(
                     acp_idle: std.sync.Shared.share(acp_idle_shared),
                     acp_mcp: std.sync.Shared.share(acp_mcp_shared),
                     acp_spawn_tx: std.sync.Sink.share(acp_spawn_tx),
+                    acp_mux_tx: std.sync.Sink.share(acp_mux_tx),
+                    acp_mux_state: std.sync.Shared.share(acp_mux_state_shared),
                 }
                 let stop_ref = std.sync.Shared.share(stop)
                 conn_worker_loop(conn_ch, h_ref, allow_public_mcp, stop_ref)
@@ -1127,6 +1153,11 @@ pub fn run_proxy_server_on_listener(
         Vec.drain_with(move acp_tasks) { move t => std.tasks.Task.join_ok(move t) }
         Vec.drain_with(move rw_tasks) { move t => std.tasks.Task.join_ok(move t) }
 
+        // Close multiplexed ACP host channel AFTER all HTTP and ACP workers have drained cleanly.
+        std.sync.Sink.close(acp_mux_tx)
+        std.sync.Channel.close(acp_mux_ch)
+        Vec.drain_with(move acp_mux_tasks) { move t => std.tasks.Task.join_ok(move t) }
+
         // Close persist channel AFTER all client/run workers finish so every queued snapshot drains to disk.
         std.sync.Sink.close(persist_tx)
         std.tasks.Task.join_ok(move persist_task)
@@ -1140,6 +1171,9 @@ pub fn run_proxy_server_on_listener(
     std.sync.Channel.close_drain(move mcp_conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Sink.release(move conn_tx)
     std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Sink.release(move acp_mux_tx)
+    std.sync.Channel.close_drain(move acp_mux_ch) { move cmd => AcpMuxCmd.drop_unused(move cmd) }
+    std.sync.Shared.release_mutex(move acp_mux_state_shared)
     std.sync.Sink.release(move acp_spawn_tx)
     std.sync.Channel.close_drain(move acp_spawn_ch) { move r => SpawnAcpRunRequest.drop_unused(move r) }
     std.sync.Sink.release(move persist_tx)
