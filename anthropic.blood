@@ -1,0 +1,844 @@
+namespace bloodgate
+
+// ── Anthropic Messages API compatibility layer (`POST /<backend>/v1/messages`) ──
+// Translates Anthropic Messages requests into the internal OpenAI Responses turn pipeline and
+// serializes OpenAI Responses events back into Anthropic Messages JSON or SSE frames.
+
+pub fn anthropic_message_id(response_id: str) -> str {
+    if response_id.starts_with("resp_") {
+        "msg_${response_id[5u64..response_id.len()]}"
+    } else if response_id.starts_with("msg_") {
+        response_id.clone()
+    } else {
+        "msg_${response_id}"
+    }
+}
+
+pub fn anthropic_error_type(status: u16, openai_type: str) -> str {
+    match status {
+        400u16 => "invalid_request_error",
+        401u16 => "authentication_error",
+        403u16 => "permission_error",
+        404u16 => "not_found_error",
+        413u16 => "request_too_large",
+        429u16 => "rate_limit_error",
+        503u16 => "overloaded_error",
+        529u16 => "overloaded_error",
+        500u16 => "api_error",
+        502u16 => "api_error",
+        _ => if openai_type.is_empty() { "api_error" } else { openai_type.clone() },
+    }
+}
+
+pub fn encode_anthropic_error_json(err: HttpErrorResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + err.message.len())
+    out.push_str(r#"{"type":"error","error":{"type":"#)
+    std.json.push_str(mut out, anthropic_error_type(err.status, err.error_type))
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, err.message)
+    out.push_str(r#"}}"#)
+    bytes_into_str_or(move out, r#"{"type":"error","error":{"type":"api_error","message":"internal error"}}"#)
+}
+
+priv fn send_anthropic_error_response(
+    fd: std.os.Fd,
+    err: HttpErrorResponse,
+    keep_alive: bool,
+    req_id: str,
+) -> bool needs { std.sys.Net } {
+    let headers: Vec<(str, str)> = [
+        ("x-should-retry", if err.should_retry { "true" } else { "false" }),
+        ("request-id", req_id.clone()),
+    ]
+    if err.retry_after_ms is .Some(ms) {
+        headers.push(("retry-after-ms", "${ms}"))
+    }
+    send_json_response(fd, err.status, encode_anthropic_error_json(err), headers, keep_alive, req_id)
+}
+
+priv fn anthropic_parse_image_block(block: std.json.Cursor, mut images: Vec<ImageAttachment>) {
+    let .Some(source) = json_opt_field(block, "source") else { return }
+    if json_str(source, "type", "") != "base64" { return }
+    let mime = json_str(source, "media_type", "image/png")
+    let data_b64 = json_str(source, "data", "")
+    if data_b64.is_empty() { return }
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec_with(data_b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
+    } catch { std.Malformed => .None }
+    let .Some(raw) = raw_opt else { return }
+    let ext = if mime.contains("jpeg") || mime.contains("jpg") {
+        "jpg"
+    } else if mime.contains("webp") {
+        "webp"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "png"
+    }
+    let idx = images.len()
+    images.push(ImageAttachment {
+        data: raw,
+        mime_type: mime,
+        filename: "image-${idx}.${ext}",
+        uuid: "img-${idx}",
+    })
+}
+
+priv fn anthropic_tool_result_content(cur: std.json.Cursor, mut images: Vec<ImageAttachment>) -> str {
+    let kind = json_kind(cur)
+    if kind is .Str { return json_as_str(cur) ?? "" }
+    if !(kind is .Array) { return "" }
+    let buf = std.bytes.Bytes.new()
+    let it = cur
+    while json_next_elem(mut it) is .Some(part) {
+        let ptype = json_str(part, "type", "")
+        if ptype == "text" || ptype.is_empty() {
+            let s = json_str(part, "text", "")
+            if !s.is_empty() {
+                if !buf.is_empty() { buf.push_byte('\n') }
+                buf.push_str(s)
+            }
+        } else if ptype == "image" {
+            anthropic_parse_image_block(part, mut images)
+        }
+    }
+    bytes_into_str_or(move buf, "")
+}
+
+priv fn anthropic_append_text(mut buf: std.bytes.Bytes, text: str) {
+    if text.is_empty() { return }
+    if !buf.is_empty() { buf.push_byte('\n') }
+    buf.push_str(text)
+}
+
+priv fn anthropic_process_message(
+    msg: std.json.Cursor,
+    mut history: Vec<HistoryEntry>,
+    mut latest_user_text: str,
+    mut latest_user_images: Vec<ImageAttachment>,
+    mut has_latest_user_turn: bool,
+    mut tool_outputs: Vec<SubmittedToolOutput>,
+    mut tool_output_images: Vec<ImageAttachment>,
+) {
+    let role = json_str(msg, "role", "user")
+    flush_pending_user_turn(mut history, mut latest_user_text, mut latest_user_images, mut has_latest_user_turn)
+    let .Some(content) = json_opt_field(msg, "content") else { return }
+    let kind = json_kind(content)
+
+    if role == "assistant" {
+        if kind is .Str {
+            let s = json_as_str(content) ?? ""
+            if !s.is_empty() {
+                history.push(HistoryEntry { role: "assistant", content: s })
+            }
+            return
+        }
+        if !(kind is .Array) { return }
+        let it = content
+        while json_next_elem(mut it) is .Some(block) {
+            let btype = json_str(block, "type", "text")
+            if btype == "text" {
+                let s = json_str(block, "text", "")
+                if !s.is_empty() {
+                    history.push(HistoryEntry { role: "assistant", content: s })
+                }
+            } else if btype == "tool_use" {
+                let name = json_str(block, "name", "")
+                let cid = json_str(block, "id", "")
+                let args: str = match json_opt_field(block, "input") {
+                    .Some(ic) => json_raw_str(ic, "{}"),
+                    .None => "{}",
+                }
+                if !cid.is_empty() {
+                    history.push(HistoryEntry { role: "assistant", content: "[Tool call ${name} (${cid})]: ${args}" })
+                }
+            }
+        }
+        return
+    }
+
+    let msg_buf = std.bytes.Bytes.new()
+    let msg_imgs: Vec<ImageAttachment> = []
+    let result_imgs: Vec<ImageAttachment> = []
+    if kind is .Str {
+        anthropic_append_text(mut msg_buf, json_as_str(content) ?? "")
+    } else if kind is .Array {
+        let it = content
+        while json_next_elem(mut it) is .Some(block) {
+            let btype = json_str(block, "type", "text")
+            if btype == "text" {
+                anthropic_append_text(mut msg_buf, json_str(block, "text", ""))
+            } else if btype == "image" {
+                anthropic_parse_image_block(block, mut msg_imgs)
+            } else if btype == "tool_result" {
+                let tid = json_str(block, "tool_use_id", "")
+                if tid.is_empty() { continue }
+                let out_text: str = match json_opt_field(block, "content") {
+                    .Some(cc) => anthropic_tool_result_content(cc, mut result_imgs),
+                    .None => "",
+                }
+                tool_outputs.push(SubmittedToolOutput { call_id: tid.clone(), output: out_text.clone(), is_custom: false })
+                history.push(HistoryEntry { role: "user", content: "[Tool result for ${tid}]\n${out_text}" })
+            } else if btype == "document" {
+                if json_opt_field(block, "source") is .Some(src) {
+                    if json_str(src, "type", "") == "text" {
+                        anthropic_append_text(mut msg_buf, json_str(src, "data", ""))
+                    }
+                }
+            }
+        }
+    }
+    let content_str = bytes_into_str_or(move msg_buf, "")
+    if !content_str.is_empty() || !msg_imgs.is_empty() {
+        latest_user_text = content_str
+        latest_user_images = msg_imgs
+        has_latest_user_turn = true
+    }
+    for i in 0..result_imgs.len() {
+        tool_output_images.push(result_imgs[i].clone())
+    }
+}
+
+/// Parse an Anthropic Messages API request into the internal Responses request representation.
+pub fn parse_anthropic_messages_request(raw: str) -> ResponsesRequest fails { ParseRequestError } {
+    let cur = std.json.Cursor.new(raw)
+    let root_kind = try { cur.kind()? } catch {
+        std.json.Bad => fail ParseRequestError { message: "invalid JSON request body" },
+    }
+    if !(root_kind is .Object) {
+        fail ParseRequestError { message: "invalid JSON request body" }
+    }
+    let model: str = ""
+    let stream: bool = false
+    let max_tokens: Option<u64> = .None
+    let temperature: Option<f64> = .None
+    let top_p: Option<f64> = .None
+    let prompt_cache_key: Option<str> = .None
+    let user: Option<str> = .None
+    let metadata_json: Option<str> = .None
+    let reasoning_effort: Option<str> = .None
+    let tool_choice: str = "auto"
+    let parallel_tool_calls: bool = true
+    let allowed_tool_names: Option<Vec<str>> = .None
+    let raw_tools: Vec<ToolSpec> = []
+    let history: Vec<HistoryEntry> = []
+    let latest_user_text: str = ""
+    let latest_user_images: Vec<ImageAttachment> = []
+    let has_latest_user_turn: bool = false
+    let tool_outputs: Vec<SubmittedToolOutput> = []
+    let tool_output_images: Vec<ImageAttachment> = []
+    let instr_buf = std.bytes.Bytes.new()
+    let saw_messages: bool = false
+
+    let root_it = cur
+    loop {
+        let f_opt = try { root_it.next_field()? } catch {
+            std.json.Bad => fail ParseRequestError { message: "invalid JSON request body" },
+        }
+        let .Some(f) = f_opt else { break }
+        let key = utf8_slice_or(f.key_raw, "")
+        match key {
+            "model" => {
+                if json_as_str(f.value) is .Some(s) { model = s }
+            },
+            "stream" => {
+                if json_as_bool(f.value) is .Some(b) { stream = b }
+            },
+            "max_tokens" => {
+                if json_as_u64(f.value) is .Some(n) { max_tokens = .Some(n) }
+            },
+            "temperature" => {
+                if json_as_f64(f.value) is .Some(v) { temperature = .Some(v) }
+            },
+            "top_p" => {
+                if json_as_f64(f.value) is .Some(v) { top_p = .Some(v) }
+            },
+            "system" => {
+                let skind = json_kind(f.value)
+                if skind is .Str {
+                    append_instruction(mut instr_buf, json_as_str(f.value) ?? "")
+                } else if skind is .Array {
+                    let it = f.value
+                    while json_next_elem(mut it) is .Some(block) {
+                        append_instruction(mut instr_buf, json_str(block, "text", ""))
+                    }
+                }
+            },
+            "metadata" => {
+                if json_kind(f.value) is .Object {
+                    metadata_json = .Some(json_raw_str(f.value, "{}"))
+                    if json_opt_str(f.value, "user_id") is .Some(uid) {
+                        let t = uid.trim()
+                        if !t.is_empty() {
+                            user = .Some(t.clone())
+                            if prompt_cache_key is .None { prompt_cache_key = .Some(t.clone()) }
+                        }
+                    }
+                }
+            },
+            "thinking" => {
+                if json_kind(f.value) is .Object {
+                    let ttype = std.text.ascii_lower_str(json_str(f.value, "type", "enabled"))
+                    if ttype == "enabled" {
+                        let budget = json_opt_u64(f.value, "budget_tokens") ?? 0u64
+                        reasoning_effort = .Some(if budget >= 16_000u64 {
+                            "high"
+                        } else if budget >= 4_000u64 {
+                            "medium"
+                        } else {
+                            "low"
+                        })
+                    }
+                }
+            },
+            "tool_choice" => {
+                if json_kind(f.value) is .Object {
+                    let ttype = std.text.ascii_lower_str(json_str(f.value, "type", "auto"))
+                    if json_opt_bool(f.value, "disable_parallel_tool_use") is .Some(dp) {
+                        parallel_tool_calls = !dp
+                    }
+                    if ttype == "any" {
+                        tool_choice = "required"
+                    } else if ttype == "tool" {
+                        let tname = json_str(f.value, "name", "")
+                        if !tname.is_empty() {
+                            tool_choice = "function:${tname}"
+                            allowed_tool_names = .Some([tname])
+                        }
+                    } else if ttype == "none" {
+                        tool_choice = "none"
+                    } else {
+                        tool_choice = "auto"
+                    }
+                }
+            },
+            "tools" => {
+                let tit = f.value
+                while json_next_elem(mut tit) is .Some(t) {
+                    let name = json_str(t, "name", "")
+                    if name.is_empty() { continue }
+                    let desc = json_str(t, "description", "")
+                    let schema: str = match json_opt_field(t, "input_schema") {
+                        .Some(sc) => json_raw_str(sc, r#"{"type":"object","properties":{}}"#),
+                        .None => r#"{"type":"object","properties":{}}"#,
+                    }
+                    raw_tools.push(ToolSpec {
+                        name,
+                        description: desc,
+                        parameters_json: schema,
+                        server: "proxy",
+                        is_custom: false,
+                    })
+                }
+            },
+            "messages" => {
+                if json_kind(f.value) is .Array {
+                    saw_messages = true
+                    let it = f.value
+                    while json_next_elem(mut it) is .Some(msg) {
+                        anthropic_process_message(
+                            msg,
+                            mut history,
+                            mut latest_user_text,
+                            mut latest_user_images,
+                            mut has_latest_user_turn,
+                            mut tool_outputs,
+                            mut tool_output_images,
+                        )
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    if model.trim().is_empty() {
+        fail ParseRequestError { message: "missing required field `model`" }
+    }
+    if !saw_messages {
+        fail ParseRequestError { message: "missing required field `messages`" }
+    }
+    let .Some(mt) = max_tokens else {
+        fail ParseRequestError { message: "missing required field `max_tokens`" }
+    }
+    if mt == 0u64 {
+        fail ParseRequestError { message: "`max_tokens` must be greater than 0" }
+    }
+
+    let tools: Vec<ToolSpec> = []
+    if tool_choice != "none" {
+        for ti in 0u64..raw_tools.len() {
+            if tool_name_allowed(allowed_tool_names, raw_tools[ti].name) {
+                tools.push(raw_tools[ti].clone())
+            }
+        }
+    }
+    if tool_choice == "required" && !tools.is_empty() {
+        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke at least one of the provided tools before concluding.")
+    } else if tool_choice.starts_with("function:") && tool_choice.len() > 9u64 {
+        let req_fn = tool_choice[9u64..tool_choice.len()]
+        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke the tool '${req_fn}'.")
+    }
+    if !parallel_tool_calls && !tools.is_empty() {
+        append_instruction(mut instr_buf, "TOOL CALLING CONSTRAINT: Invoke at most one tool per step (do not make parallel tool calls).")
+    }
+
+    let images: Vec<ImageAttachment> = if has_latest_user_turn {
+        latest_user_images
+    } else {
+        tool_output_images
+    }
+    if has_latest_user_turn && latest_user_text.is_empty() && !images.is_empty() {
+        latest_user_text = "[User attached an image]"
+    }
+    let instructions = bytes_into_str_or(move instr_buf, "")
+    ResponsesRequest {
+        model,
+        stream,
+        instructions,
+        previous_response_id: .None,
+        prompt_cache_key,
+        store: true,
+        reasoning_effort,
+        tool_choice,
+        parallel_tool_calls,
+        max_output_tokens: .Some(mt),
+        temperature,
+        top_p,
+        truncation: .None,
+        user,
+        metadata_json,
+        strict_tool_names: [],
+        tools,
+        history,
+        latest_user_text,
+        has_latest_user_turn,
+        images,
+        tool_outputs,
+        workspace_dir: "/tmp",
+    }
+}
+
+priv fn anthropic_usage_triplet(usage_cur: std.json.Cursor) -> (u64, u64, u64) {
+    let total_in = json_opt_u64(usage_cur, "input_tokens") ?? 0u64
+    let out_tokens = json_opt_u64(usage_cur, "output_tokens") ?? 0u64
+    let cached_raw = match json_opt_field(usage_cur, "input_tokens_details") {
+        .Some(d) => json_opt_u64(d, "cached_tokens") ?? 0u64,
+        .None => 0u64,
+    }
+    let cached = std.num.min<u64>(cached_raw, total_in)
+    (total_in - cached, out_tokens, cached)
+}
+
+priv fn push_anthropic_usage_object(mut out: std.bytes.Bytes, usage_cur: std.json.Cursor) {
+    let (inp, outp, cached) = anthropic_usage_triplet(usage_cur)
+    out.push_str(r#"{"input_tokens":"#)
+    out.push_u64(inp)
+    out.push_str(r#","output_tokens":"#)
+    out.push_u64(outp)
+    out.push_str(r#","cache_creation_input_tokens":0,"cache_read_input_tokens":"#)
+    out.push_u64(cached)
+    out.push_byte('}')
+}
+
+priv fn push_anthropic_summary_text(mut out: std.bytes.Bytes, item: std.json.Cursor) {
+    let .Some(summary) = json_opt_field(item, "summary") else { return }
+    let it = summary
+    let txt_buf = std.bytes.Bytes.new()
+    while json_next_elem(mut it) is .Some(part) {
+        let t = json_str(part, "text", "")
+        if !t.is_empty() {
+            if !txt_buf.is_empty() { txt_buf.push_byte('\n') }
+            txt_buf.push_str(t)
+        }
+    }
+    let text = bytes_into_str_or(move txt_buf, "")
+    std.json.push_str(mut out, text)
+}
+
+/// Convert a completed/failed internal Responses response JSON into an Anthropic `message` object.
+pub fn anthropic_message_from_response_json(raw: str) -> str {
+    let cur = std.json.Cursor.new(raw)
+    let resp_id = json_str(cur, "id", "")
+    let msg_id = anthropic_message_id(resp_id)
+    let model = json_str(cur, "model", "")
+    let status = json_str(cur, "status", "")
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 256u64)
+    out.push_str(r#"{"id":"#)
+    std.json.push_str(mut out, msg_id)
+    out.push_str(r#","type":"message","role":"assistant","model":"#)
+    std.json.push_str(mut out, model)
+    out.push_str(r#","content":["#)
+    let has_tool_use: bool = false
+    let .Some(output_cur) = json_opt_field(cur, "output") else { return "{}" }
+    let it = output_cur
+    let mut_first: bool = true
+    while json_next_elem(mut it) is .Some(item) {
+        let itype = json_str(item, "type", "")
+        if itype == "reasoning" {
+            if !mut_first { out.push_byte(',') }
+            mut_first = false
+            out.push_str(r#"{"type":"thinking","thinking":"#)
+            push_anthropic_summary_text(mut out, item)
+            out.push_str(r#","signature":""}"#)
+        } else if itype == "message" {
+            if json_opt_field(item, "content") is .Some(cc) {
+                let cit = cc
+                while json_next_elem(mut cit) is .Some(part) {
+                    let ptype = json_str(part, "type", "")
+                    if ptype == "output_text" || ptype == "text" {
+                        if !mut_first { out.push_byte(',') }
+                        mut_first = false
+                        out.push_str(r#"{"type":"text","text":"#)
+                        std.json.push_str(mut out, json_str(part, "text", ""))
+                        out.push_str(r#"}"#)
+                    }
+                }
+            }
+        } else if itype == "function_call" {
+            if !mut_first { out.push_byte(',') }
+            mut_first = false
+            has_tool_use = true
+            out.push_str(r#"{"type":"tool_use","id":"#)
+            std.json.push_str(mut out, json_str(item, "call_id", ""))
+            out.push_str(r#","name":"#)
+            std.json.push_str(mut out, json_str(item, "name", ""))
+            out.push_str(r#","input":"#)
+            let args_str = json_str(item, "arguments", "")
+            let args_cur = std.json.Cursor.new(args_str)
+            if json_kind(args_cur) is .Object {
+                out.push_str(args_str)
+            } else {
+                out.push_str("{}")
+            }
+            out.push_byte('}')
+        } else if itype == "custom_tool_call" {
+            if !mut_first { out.push_byte(',') }
+            mut_first = false
+            has_tool_use = true
+            out.push_str(r#"{"type":"tool_use","id":"#)
+            std.json.push_str(mut out, json_str(item, "call_id", ""))
+            out.push_str(r#","name":"#)
+            std.json.push_str(mut out, json_str(item, "name", ""))
+            out.push_str(r#","input":{"input":"#)
+            std.json.push_str(mut out, json_str(item, "input", ""))
+            out.push_str(r#"}}"#)
+        }
+    }
+    out.push_str(r#"],"stop_reason":"#)
+    let stop_reason: str = if has_tool_use {
+        "tool_use"
+    } else if status == "incomplete" && json_opt_field(cur, "incomplete_details") is .Some(details) && json_str(details, "reason", "") == "max_output_tokens" {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+    std.json.push_str(mut out, stop_reason)
+    out.push_str(r#","stop_sequence":null,"usage":"#)
+    match json_opt_field(cur, "usage") {
+        .Some(uc) => push_anthropic_usage_object(mut out, uc),
+        .None => out.push_str(r#"{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}"#),
+    }
+    out.push_byte('}')
+    bytes_into_str_or(move out, r#"{"type":"message"}"#)
+}
+
+priv struct AnthropicBlockState {
+    pub output_index: u64,
+    pub block_index: u64,
+    pub kind: str,
+    pub item_id: str,
+}
+
+pub struct AnthropicTranslator {
+    pub message_id: str = "",
+    pub model: str = "",
+    pub started: bool = false,
+    pub finished: bool = false,
+    pub next_block_index: u64 = 0u64,
+    pub blocks: Vec<AnthropicBlockState> = [],
+    pub has_tool_use: bool = false,
+}
+
+priv fn AnthropicTranslator.find_block(t: AnthropicTranslator, output_index: u64) -> Option<AnthropicBlockState> {
+    for i in 0..t.blocks.len() {
+        if t.blocks[i].output_index == output_index {
+            return .Some(t.blocks[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn make_anthropic_event(event_type: str, json: str) -> ResponsesEvent {
+    ResponsesEvent { event_type: event_type.clone(), json: json.clone() }
+}
+
+priv fn anthropic_block_start_json(item: std.json.Cursor, block_index: u64, kind: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(r#"{"type":"content_block_start","index":"#)
+    out.push_u64(block_index)
+    out.push_str(r#","content_block":"#)
+    if kind == "reasoning" {
+        out.push_str(r#"{"type":"thinking","thinking":""}"#)
+    } else if kind == "message" {
+        out.push_str(r#"{"type":"text","text":""}"#)
+    } else {
+        let call_id = json_str(item, "call_id", "")
+        let id_str = if call_id.is_empty() { json_str(item, "id", "") } else { call_id }
+        out.push_str(r#"{"type":"tool_use","id":"#)
+        std.json.push_str(mut out, id_str)
+        out.push_str(r#","name":"#)
+        std.json.push_str(mut out, json_str(item, "name", ""))
+        out.push_str(r#","input":{}}"#)
+    }
+    out.push_byte('}')
+    bytes_into_str_or(move out, r#"{"type":"content_block_start"}"#)
+}
+
+priv fn anthropic_delta_event_json(block_index: u64, delta_type: str, field: str, value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + value.len())
+    out.push_str(r#"{"type":"content_block_delta","index":"#)
+    out.push_u64(block_index)
+    out.push_str(r#","delta":{"type":"#)
+    std.json.push_str(mut out, delta_type)
+    out.push_str(r#","#)
+    std.json.push_str(mut out, field)
+    out.push_str(r#":"#)
+    std.json.push_str(mut out, value)
+    out.push_str("}}")
+    bytes_into_str_or(move out, r#"{"type":"content_block_delta"}"#)
+}
+
+/// Translate one internal Responses event into zero or more Anthropic Messages SSE events.
+pub fn AnthropicTranslator.on_event(mut t: AnthropicTranslator, ev: ResponsesEvent) -> Vec<ResponsesEvent> {
+    let out: Vec<ResponsesEvent> = []
+    if ev.event_type == "poll" || ev.event_type.is_empty() { return out }
+    if ev.event_type == "keepalive" {
+        if t.started && !t.finished {
+            out.push(make_anthropic_event("ping", r#"{"type":"ping"}"#))
+        }
+        return out
+    }
+    let cur = std.json.Cursor.new(ev.json)
+    if ev.event_type == "response.created" {
+        if t.started { return out }
+        let .Some(resp) = json_opt_field(cur, "response") else { return out }
+        t.message_id = anthropic_message_id(json_str(resp, "id", ""))
+        t.model = json_str(resp, "model", "")
+        t.started = true
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str(r#"{"type":"message_start","message":{"id":"#)
+        std.json.push_str(mut b, t.message_id)
+        b.push_str(r#","type":"message","role":"assistant","model":"#)
+        std.json.push_str(mut b, t.model)
+        b.push_str(r#","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#)
+        out.push(make_anthropic_event("message_start", bytes_into_str_or(move b, r#"{"type":"message_start"}"#)))
+        return out
+    }
+    if ev.event_type == "response.output_item.added" {
+        let .Some(item) = json_opt_field(cur, "item") else { return out }
+        let itype = json_str(item, "type", "")
+        if itype != "reasoning" && itype != "message" && itype != "function_call" && itype != "custom_tool_call" {
+            return out
+        }
+        let output_index = json_opt_u64(cur, "output_index") ?? 0u64
+        if t.find_block(output_index) is .Some(_) { return out }
+        let bi = t.next_block_index
+        t.next_block_index += 1u64
+        if itype == "function_call" || itype == "custom_tool_call" { t.has_tool_use = true }
+        t.blocks.push(AnthropicBlockState {
+            output_index,
+            block_index: bi,
+            kind: itype.clone(),
+            item_id: json_str(item, "id", ""),
+        })
+        out.push(make_anthropic_event("content_block_start", anthropic_block_start_json(item, bi, itype)))
+        return out
+    }
+    if ev.event_type == "response.reasoning_summary_text.delta"
+        || ev.event_type == "response.output_text.delta"
+        || ev.event_type == "response.function_call_arguments.delta"
+        || ev.event_type == "response.custom_tool_call_input.delta"
+    {
+        let output_index = json_opt_u64(cur, "output_index") ?? 0u64
+        let .Some(bs) = t.find_block(output_index) else { return out }
+        let delta = json_str(cur, "delta", "")
+        let json: str = if ev.event_type == "response.reasoning_summary_text.delta" {
+            anthropic_delta_event_json(bs.block_index, "thinking_delta", "thinking", delta)
+        } else if ev.event_type == "response.output_text.delta" {
+            anthropic_delta_event_json(bs.block_index, "text_delta", "text", delta)
+        } else {
+            anthropic_delta_event_json(bs.block_index, "input_json_delta", "partial_json", delta)
+        }
+        out.push(make_anthropic_event("content_block_delta", json))
+        return out
+    }
+    if ev.event_type == "response.output_item.done" {
+        let output_index = json_opt_u64(cur, "output_index") ?? 0u64
+        if t.find_block(output_index) is .Some(bs) {
+            let b = std.bytes.Bytes.with_capacity(64u64)
+            b.push_str(r#"{"type":"content_block_stop","index":"#)
+            b.push_u64(bs.block_index)
+            b.push_byte('}')
+            out.push(make_anthropic_event("content_block_stop", bytes_into_str_or(move b, r#"{"type":"content_block_stop"}"#)))
+        }
+        return out
+    }
+    if ev.event_type == "response.completed" || ev.event_type == "response.incomplete" {
+        if t.finished { return out }
+        let .Some(resp) = json_opt_field(cur, "response") else { return out }
+        let stop_reason: str = if t.has_tool_use {
+            "tool_use"
+        } else if ev.event_type == "response.incomplete" && json_opt_field(resp, "incomplete_details") is .Some(details) && json_str(details, "reason", "") == "max_output_tokens" {
+            "max_tokens"
+        } else {
+            "end_turn"
+        }
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str(r#"{"type":"message_delta","delta":{"stop_reason":"#)
+        std.json.push_str(mut b, stop_reason)
+        b.push_str(r#","stop_sequence":null},"usage":"#)
+        match json_opt_field(resp, "usage") {
+            .Some(uc) => push_anthropic_usage_object(mut b, uc),
+            .None => b.push_str(r#"{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}"#),
+        }
+        b.push_byte('}')
+        out.push(make_anthropic_event("message_delta", bytes_into_str_or(move b, r#"{"type":"message_delta"}"#)))
+        out.push(make_anthropic_event("message_stop", r#"{"type":"message_stop"}"#))
+        t.finished = true
+        return out
+    }
+    if ev.event_type == "response.failed" {
+        if t.finished { return out }
+        let msg: str = match json_opt_field(cur, "response") {
+            .Some(resp) => match json_opt_field(resp, "error") {
+                .Some(er) => json_str(er, "message", "response failed"),
+                .None => "response failed",
+            },
+            .None => "response failed",
+        }
+        let b = std.bytes.Bytes.with_capacity(96u64 + msg.len())
+        b.push_str(r#"{"type":"error","error":{"type":"api_error","message":"#)
+        std.json.push_str(mut b, msg)
+        b.push_str(r#"}}"#)
+        out.push(make_anthropic_event("error", bytes_into_str_or(move b, r#"{"type":"error","error":{"type":"api_error","message":"response failed"}}"#)))
+        t.finished = true
+        return out
+    }
+    if ev.event_type == "error" {
+        if t.finished { return out }
+        let msg = json_str(cur, "message", "stream error")
+        let b = std.bytes.Bytes.with_capacity(96u64 + msg.len())
+        b.push_str(r#"{"type":"error","error":{"type":"api_error","message":"#)
+        std.json.push_str(mut b, msg)
+        b.push_str(r#"}}"#)
+        out.push(make_anthropic_event("error", bytes_into_str_or(move b, r#"{"type":"error","error":{"type":"api_error","message":"stream error"}}"#)))
+        t.finished = true
+    }
+    out
+}
+
+/// Handle `POST /<backend>/v1/messages` (Anthropic Messages API JSON + SSE).
+priv fn handle_anthropic_messages_request(
+    fd: std.os.Fd,
+    req: HttpInboundRequest,
+    backend: BackendKind,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let ka = req.keep_alive
+    let req_id = resolve_request_id(req.headers)
+    let body_str = try { std.text.from_utf8(req.body)? } catch {
+        _ => return send_anthropic_error_response(
+            fd,
+            bad_request_error("invalid_utf8", "Request body is not valid UTF-8"),
+            ka,
+            req_id,
+        ) && ka,
+    }
+    let parsed = try { parse_anthropic_messages_request(body_str)? } catch {
+        e => return send_anthropic_error_response(fd, bad_request_error("invalid_request", e.message), ka, req_id) && ka,
+    }
+    parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
+    let metric_slug = match backend {
+        .Custom(_) => {
+            let route_cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+            backend_slug_for_config(backend, route_cfg)
+        },
+        _ => backend.slug(),
+    }
+    let turn_start_ns = std.sys.Clock.now()
+
+    if parsed.stream {
+        let translator = AnthropicTranslator {}
+        let sent_head: bool = false
+        let write_ok: bool = true
+        let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+            if ev.event_type == "poll" { return !is_stop_requested(stop) }
+            if is_stop_requested(stop) { return false }
+            let aevs = translator.on_event(ev)
+            for i in 0..aevs.len() {
+                let aev = aevs[i].clone()
+                if !sent_head {
+                    sent_head = true
+                    let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
+                    handles.metrics.record_ttft(metric_slug, ttft_ms)
+                    if !send_sse_first_event(fd, aev, ka, req_id) {
+                        write_ok = false
+                        return false
+                    }
+                } else if !send_sse_next_event(fd, aev, ka) {
+                    write_ok = false
+                    return false
+                }
+            }
+            true
+        }
+        match turn_res {
+            .Ok(_) => {
+                handles.metrics.record_request(metric_slug, 200u16)
+                if sent_head && ka && write_ok {
+                    return send_sse_chunked_end(fd)
+                }
+                false
+            },
+            .Err(err) => {
+                handles.metrics.record_request(metric_slug, err.status)
+                log_event(.Warn, "http", "[${req_id}] ${metric_slug} anthropic stream failed status=${err.status} code=${err.error_code}")
+                if !sent_head {
+                    return send_anthropic_error_response(fd, err, ka, req_id) && ka
+                }
+                if ka && write_ok {
+                    let _ = send_sse_chunked_end(fd)
+                }
+                false
+            },
+        }
+    } else {
+        let got_first_ev: bool = false
+        let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+            if ev.event_type == "poll" { return !is_stop_requested(stop) }
+            if is_stop_requested(stop) { return false }
+            if !got_first_ev && ev.event_type != "keepalive" {
+                got_first_ev = true
+                let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
+                handles.metrics.record_ttft(metric_slug, ttft_ms)
+            }
+            true
+        }
+        match turn_res {
+            .Ok(resp_json) => {
+                handles.metrics.record_request(metric_slug, 200u16)
+                let msg_json = anthropic_message_from_response_json(resp_json)
+                let headers: Vec<(str, str)> = [("request-id", req_id.clone())]
+                send_json_response(fd, 200u16, msg_json, headers, ka, req_id) && ka
+            },
+            .Err(err) => {
+                handles.metrics.record_request(metric_slug, err.status)
+                log_event(.Warn, "http", "[${req_id}] ${metric_slug} anthropic turn failed status=${err.status} code=${err.error_code}")
+                send_anthropic_error_response(fd, err, ka, req_id) && ka
+            },
+        }
+    }
+}

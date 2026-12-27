@@ -208,9 +208,15 @@ priv fn dispatch_http_request(
         return send_text_response(fd, 200u16, metrics.CONTENT_TYPE_PROMETHEUS, body, ka, req_id) && ka
     }
 
-    // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
-    let route_cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
-    let route_opt = parse_backend_route_with_config(req.path, route_cfg)
+    // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,messages,usage}`
+    // Fast path avoids cloning the full ProxyConfig for built-in backends; custom ACP backends fall back to config lookup.
+    let route_opt: Option<(BackendKind, str)> = match parse_backend_route(req.path) {
+        .Some(hit) => Option.Some(hit),
+        .None => {
+            let route_cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+            parse_backend_route_with_config(req.path, route_cfg)
+        },
+    }
     let .Some((backend, sub)) = route_opt else {
         return send_error_response(fd, HttpErrorResponse {
             status: 404u16,
@@ -219,6 +225,11 @@ priv fn dispatch_http_request(
             error_code: "not_found",
             message: "Unknown endpoint '${req.path}'. Use a per-backend base URL such as /cursor/v1, /antigravity/v1, /cursor-acp/v1, or /grok/v1 (run 'bloodgate setup opencode' to configure).",
         }, ka, req_id) && ka
+    }
+
+    // Anthropic Messages API compatibility (`POST /<backend>/v1/messages`, JSON + SSE)
+    if req.method is .Post && sub == "/messages" {
+        return handle_anthropic_messages_request(fd, req, backend, handles, stop)
     }
 
     // WebSocket upgrade on `/<backend>/v1/responses`
@@ -573,7 +584,13 @@ priv fn dispatch_http_request(
         }
         // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
         parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
-        let metric_slug = backend_slug_for_config(backend, route_cfg)
+        let metric_slug = match backend {
+            .Custom(_) => {
+                let route_cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+                backend_slug_for_config(backend, route_cfg)
+            },
+            _ => backend.slug(),
+        }
         let turn_start_ns = std.sys.Clock.now()
 
         if parsed.stream {
@@ -586,18 +603,17 @@ priv fn dispatch_http_request(
                 if is_stop_requested(stop) {
                     return false
                 }
-                let frame = format_sse_event(ev)
                 if !sent_head {
                     sent_head = true
                     let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
                     handles.metrics.record_ttft(metric_slug, ttft_ms)
-                    if !send_sse_first_frame(fd, frame, ka, req_id) {
+                    if !send_sse_first_event(fd, ev, ka, req_id) {
                         write_ok = false
                         return false
                     }
                     return true
                 }
-                if !send_sse_next_frame(fd, frame, ka) {
+                if !send_sse_next_event(fd, ev, ka) {
                     write_ok = false
                     return false
                 }

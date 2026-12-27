@@ -1,0 +1,1187 @@
+namespace bloodgate
+
+// Conformance suite for the OpenAI Responses API and Anthropic Messages API wire protocols,
+// error envelopes, usage/cache accounting, multi-turn tool roundtrips, and account failover.
+
+priv fn conf_http_body(raw: str) -> str {
+    match str_find_opt(raw, "\r\n\r\n") {
+        .Some(pos) => raw[(pos + 4u64)..raw.len()].clone(),
+        .None => "",
+    }
+}
+
+priv fn conf_post_with_headers(path: str, body: str, extra_headers: str) -> str {
+    let b = std.bytes.of_str(body)
+    "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${b.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn conf_event_index(raw: str, needle: str) -> u64 {
+    str_find_opt(raw, needle) ?? 999_999u64
+}
+
+priv fn conf_sse_data_valid(raw: str) -> u64 {
+    let count: u64 = 0u64
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("data: ") {
+            let payload = line[6u64..line.len()].trim()
+            assert !payload.is_empty()
+            assert json_is_valid(payload)
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn conf_make_jwt(sub: str, exp: u64) -> str {
+    let payload = std.enc.base64_str("{\"sub\":\"${sub}\",\"exp\":${exp}}", std.enc.Base64.UrlNoPad)
+    "eyJhbGciOiJIUzI1NiJ9.${payload}.sig"
+}
+
+priv fn conf_make_pool_auth_file(dir: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(dir, "pool-auth.json")
+    let tok_a = conf_make_jwt("auth0|pool_a", 4_100_000_000u64)
+    let tok_b = conf_make_jwt("auth0|pool_b", 4_100_000_000u64)
+    let _ = try {
+        let _ = save_account_credential(
+            path,
+            "acct_a",
+            .OAuth { access: tok_a.clone(), refresh: tok_a, expires_ms: 4_100_000_000_000u64 },
+            true,
+        )?
+        true
+    } catch { _ => false }
+    let _ = try {
+        let _ = save_account_credential(
+            path,
+            "acct_b",
+            .OAuth { access: tok_b.clone(), refresh: tok_b, expires_ms: 4_100_000_000_000u64 },
+            false,
+        )?
+        true
+    } catch { _ => false }
+    path
+}
+
+priv fn conf_run_error_server(
+    port_tx: view std.sync.Channel<u16>,
+    payloads: Vec<str>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch {
+        _ => {
+            let _ = port_tx.try_send(0u16)
+            return
+        },
+    }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    for pi in 0u64..payloads.len() {
+        let cfd_opt = test_accept_bounded(listener, 5_000u64)
+        let .Some(cfd) = cfd_opt else { break }
+        let h2_opt: Option<http.H2Socket> = try {
+            .Some(http.H2Socket.accept(move cfd, http.H2Config.streaming())?)
+        } catch { _ => .None }
+        let .Some(h2) = h2_opt else { continue }
+        let fb = FrameBuffer.new()
+        if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+            let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
+            mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, std.bytes.of_str(payloads[pi]).view_of(), true)
+        }
+        http.H2Socket.close(move h2)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn conf_run_midstream_fail_server(
+    port_tx: view std.sync.Channel<u16>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch {
+        _ => {
+            let _ = port_tx.try_send(0u16)
+            return
+        },
+    }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    let cfd_opt = test_accept_bounded(listener, 5_000u64)
+    std.sys.Net.close_quiet(move listener)
+    let .Some(cfd) = cfd_opt else { return }
+    let h2 = try { http.H2Socket.accept(move cfd, http.H2Config.streaming())? } catch { _ => return }
+    let fb = FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
+        mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_text("partial").view_of(), false)
+        let err_json = r#"{"error":{"code":"resource_exhausted","message":"quota reached mid-stream"}}"#
+        mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, std.bytes.of_str(err_json).view_of(), true)
+    }
+    http.H2Socket.close(move h2)
+}
+
+priv fn conf_run_failover_server(
+    port_tx: view std.sync.Channel<u16>,
+    streams: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch {
+        _ => {
+            let _ = port_tx.try_send(0u16)
+            return
+        },
+    }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = port_tx.try_send(p)
+    let served: u64 = 0u64
+    let conns: u64 = 0u64
+    while served < streams && conns < streams + 4u64 {
+        conns += 1u64
+        let cfd_opt = test_accept_bounded(listener, 3_000u64)
+        let .Some(cfd) = cfd_opt else { break }
+        let h2_opt: Option<http.H2Socket> = try {
+            .Some(http.H2Socket.accept(move cfd, http.H2Config.streaming())?)
+        } catch { _ => .None }
+        let .Some(h2) = h2_opt else { continue }
+        let fb = FrameBuffer.new()
+        while served < streams {
+            let hit = mock_h2_accept_stream(mut h2, mut fb)
+            let .Some(sid) = hit else { break }
+            let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
+            if served == 0u64 {
+                let err_json = r#"{"error":{"code":"resource_exhausted","message":"quota reached"}}"#
+                mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, std.bytes.of_str(err_json).view_of(), true)
+            } else {
+                mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_checkpoint(b"cp-fo").view_of(), false)
+                mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_text("failover-ok-${served}").view_of(), false)
+                mock_h2_send_frame(mut h2, sid, FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
+                mock_h2_send_frame(mut h2, sid, FLAG_END_STREAM, b"{}", true)
+            }
+            served += 1u64
+        }
+        http.H2Socket.close(move h2)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn conf_run_disabled_proxy(
+    port_tx: view std.sync.Channel<u16>,
+    auth_path: str,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+    let listener = try { bind_proxy_listener("127.0.0.1", 0u16)? } catch {
+        _ => {
+            let _ = port_tx.try_send(0u16)
+            return
+        },
+    }
+    let p = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let cfg = ProxyConfig {
+        host: "127.0.0.1",
+        port: p,
+        api_base: "http://127.0.0.1:1",
+        agent_origin_override: .Some("http://127.0.0.1:1"),
+        auth_file_override: .Some(auth_path.clone()),
+        cache_dir_override: .Some(""),
+        allow_insecure_local: true,
+        compress_runs: false,
+        cursor_enabled: false,
+        antigravity_enabled: false,
+        cursor_acp_enabled: false,
+        grok_enabled: false,
+        run_workers: 2u64,
+        conn_workers: 4u64,
+        acp_workers: 1u64,
+    }
+    let _ = port_tx.try_send(p)
+    run_proxy_server_on_listener(move listener, cfg, stop)
+}
+
+test "conformance: OpenAI Responses stream event ordering and schema fields" {
+    let b = ResponseStreamBuilder.from_request("resp_conf", ResponsesRequest { model: "claude-4.5-sonnet" }, 1_700_000_000u64)
+    let all: Vec<ResponsesEvent> = []
+    let sevs = b.start_events()
+    for i in 0..sevs.len() { all.push(sevs[i].clone()) }
+    let tevs = b.push_thinking_delta("plan")
+    for i in 0..tevs.len() { all.push(tevs[i].clone()) }
+    let xevs = b.push_text_delta("Hello")
+    for i in 0..xevs.len() { all.push(xevs[i].clone()) }
+    let fevs = b.push_tool_call("call_1", "read_file", r#"{"path":"a.blood"}"#, false)
+    for i in 0..fevs.len() { all.push(fevs[i].clone()) }
+    let (done, _) = b.finish_completed_with_json(TurnUsage {
+        input_tokens: 100u64,
+        output_tokens: 25u64,
+        cache_read: 50u64,
+        cache_write: 0u64,
+        reasoning_tokens: 8u64,
+    })
+    for i in 0..done.len() { all.push(done[i].clone()) }
+
+    let expected: Vec<str> = [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.done",
+        "response.reasoning_summary_part.done",
+        "response.output_item.done",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.output_item.done",
+        "response.completed",
+    ]
+    assert all.len() == expected.len()
+    for i in 0u64..all.len() {
+        let ev = all[i]
+        assert ev.event_type == expected[i]
+        let c = std.json.Cursor.new(ev.json)
+        assert json_str(c, "type", "") == ev.event_type
+        assert json_opt_u64(c, "sequence_number") == .Some(i)
+    }
+
+    // response.created / response.in_progress carry full in-progress response schema with null usage.
+    let c0 = std.json.Cursor.new(all[0].json)
+    let .Some(resp0) = json_opt_field(c0, "response") else { assert false; return }
+    assert json_str(resp0, "id", "") == "resp_conf"
+    assert json_str(resp0, "object", "") == "response"
+    assert json_str(resp0, "status", "") == "in_progress"
+    assert json_get_field(resp0, "usage") is .Some(_)
+    let .Some(u0) = json_get_field(resp0, "usage") else { assert false; return }
+    assert json_kind(u0) is .Null
+    assert json_opt_field(resp0, "output") is .Some(_)
+    assert json_get_field(resp0, "incomplete_details") is .Some(_)
+
+    // Delta events carry item_id/output_index/content_index or arguments delta.
+    let c4 = std.json.Cursor.new(all[4].json)
+    assert json_str(c4, "item_id", "").starts_with("rs_resp_conf_")
+    assert json_opt_u64(c4, "output_index") == .Some(0u64)
+    assert json_str(c4, "delta", "") == "plan"
+    let c10 = std.json.Cursor.new(all[10].json)
+    assert json_str(c10, "item_id", "").starts_with("msg_resp_conf_")
+    assert json_opt_u64(c10, "content_index") == .Some(0u64)
+    assert json_str(c10, "delta", "") == "Hello"
+    let c15 = std.json.Cursor.new(all[15].json)
+    assert json_str(c15, "item_id", "").starts_with("fc_resp_conf_")
+    assert json_str(c15, "delta", "") == r#"{"path":"a.blood"}"#
+
+    // response.completed carries usage (including cached/reasoning details) and output[] items.
+    let c18 = std.json.Cursor.new(all[18].json)
+    let .Some(resp18) = json_opt_field(c18, "response") else { assert false; return }
+    assert json_str(resp18, "id", "") == "resp_conf"
+    assert json_str(resp18, "object", "") == "response"
+    assert json_str(resp18, "status", "") == "completed"
+    assert json_get_field(resp18, "error") is .Some(_)
+    let .Some(usage) = json_opt_field(resp18, "usage") else { assert false; return }
+    assert json_opt_u64(usage, "input_tokens") == .Some(100u64)
+    assert json_opt_u64(usage, "output_tokens") == .Some(25u64)
+    assert json_opt_u64(usage, "total_tokens") == .Some(125u64)
+    let .Some(ud) = json_opt_field(usage, "input_tokens_details") else { assert false; return }
+    assert json_opt_u64(ud, "cached_tokens") == .Some(50u64)
+    let .Some(od) = json_opt_field(usage, "output_tokens_details") else { assert false; return }
+    assert json_opt_u64(od, "reasoning_tokens") == .Some(8u64)
+    let .Some(output) = json_opt_field(resp18, "output") else { assert false; return }
+    let it = output
+    let item_types: Vec<str> = []
+    while json_next_elem(mut it) is .Some(item) {
+        item_types.push(json_str(item, "type", "").clone())
+    }
+    assert item_types.len() == 3u64
+    assert item_types[0] == "reasoning"
+    assert item_types[1] == "message"
+    assert item_types[2] == "function_call"
+
+    // response.failed emits error + response.failed with failed status and error object.
+    let b2 = ResponseStreamBuilder.from_request("resp_fail", ResponsesRequest { model: "claude-4.5-sonnet" }, 1_700_000_001u64)
+    let _ = b2.start_events()
+    let fevs2 = b2.finish_failed(HttpErrorResponse {
+        status: 502u16,
+        should_retry: true,
+        error_type: "server_error",
+        error_code: "stream_closed",
+        message: "closed",
+    })
+    let last = fevs2[fevs2.len() - 1u64]
+    assert last.event_type == "response.failed"
+    assert fevs2[fevs2.len() - 2u64].event_type == "error"
+    assert json_is_valid(last.json)
+    let lc = std.json.Cursor.new(last.json)
+    let .Some(fresp) = json_opt_field(lc, "response") else { assert false; return }
+    assert json_str(fresp, "status", "") == "failed"
+    let .Some(ferr) = json_opt_field(fresp, "error") else { assert false; return }
+    assert json_str(ferr, "code", "") == "stream_closed"
+    assert json_str(ferr, "message", "") == "closed"
+}
+
+test "conformance: OpenAI and Anthropic error envelopes and HTTP status mappings" {
+    let statuses: Vec<u16> = [400u16, 401u16, 404u16, 429u16, 502u16, 503u16]
+    let types: Vec<str> = [
+        "invalid_request_error",
+        "authentication_error",
+        "invalid_request_error",
+        "rate_limit_error",
+        "server_error",
+        "server_error",
+    ]
+    let codes: Vec<str> = ["bad", "auth", "missing", "rate", "upstream", "unavailable"]
+    for i in 0u64..statuses.len() {
+        let err = HttpErrorResponse {
+            status: statuses[i],
+            should_retry: statuses[i] == 429u16 || statuses[i] == 502u16 || statuses[i] == 503u16,
+            error_type: types[i].clone(),
+            error_code: codes[i].clone(),
+            message: "quote \" and newline\n${statuses[i]}",
+        }
+        let body = encode_openai_error_json(err)
+        assert json_is_valid(body)
+        let cur = std.json.Cursor.new(body)
+        let .Some(ec) = json_opt_field(cur, "error") else { assert false; return }
+        assert json_str(ec, "message", "") == err.message
+        assert json_str(ec, "type", "") == types[i]
+        assert json_str(ec, "code", "") == codes[i]
+        assert json_get_field(ec, "param") is .Some(_)
+
+        let abody = encode_anthropic_error_json(err)
+        assert json_is_valid(abody)
+        let acur = std.json.Cursor.new(abody)
+        assert json_str(acur, "type", "") == "error"
+        let .Some(aec) = json_opt_field(acur, "error") else { assert false; return }
+        assert json_str(aec, "message", "") == err.message
+        let expect_at: str = match statuses[i] {
+            400u16 => "invalid_request_error",
+            401u16 => "authentication_error",
+            404u16 => "not_found_error",
+            429u16 => "rate_limit_error",
+            502u16 => "api_error",
+            _ => "overloaded_error",
+        }
+        assert json_str(aec, "type", "") == expect_at
+    }
+
+    assert bad_request_error("invalid_request", "bad").status == 400u16
+    let auth_err = classify_auth_error(.NotFound { detail: "missing" })
+    assert auth_err.status == 401u16
+    assert !auth_err.should_retry
+    assert auth_err.error_code == "missing_credentials"
+    let nf = classify_connect_error("not_found", "missing", .None)
+    assert nf.status == 404u16
+    assert !nf.should_retry
+    let rl = classify_connect_error("resource_exhausted", "slow down", .Some(9u64))
+    assert rl.status == 429u16
+    assert rl.should_retry
+    let h2_err = classify_transport_error(.H2 { detail: "bad" })
+    assert h2_err.status == 502u16
+    assert h2_err.should_retry
+    assert h2_err.error_code == "http2_error"
+    let closed = classify_transport_error(.Closed)
+    assert closed.status == 502u16
+    let conn = classify_transport_error(.Connect { detail: "refused" })
+    assert conn.status == 503u16
+    assert conn.should_retry
+    assert conn.error_code == "upstream_connect_error"
+    let transient = classify_auth_error(.Transient { detail: "wait" })
+    assert transient.status == 503u16
+    assert transient.error_code == "auth_transient"
+}
+
+test "conformance: Anthropic Messages request parsing, images, tools, thinking, and validation" {
+    let b64_png = std.enc.base64_str(b"\x89PNG\r\n\x1a\n", std.enc.Base64.Standard)
+    let raw = """
+    {
+      "model": "claude-4.5-sonnet",
+      "max_tokens": 2048,
+      "stream": true,
+      "system": [
+        { "type": "text", "text": "Be precise.", "cache_control": { "type": "ephemeral" } }
+      ],
+      "thinking": { "type": "enabled", "budget_tokens": 20000 },
+      "metadata": { "user_id": "user_42" },
+      "tool_choice": { "type": "any", "disable_parallel_tool_use": true },
+      "tools": [
+        { "name": "read_file", "description": "Read a file", "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } }, "cache_control": { "type": "ephemeral" } }
+      ],
+      "messages": [
+        { "role": "user", "content": [
+          { "type": "text", "text": "Inspect this", "cache_control": { "type": "ephemeral" } },
+          { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "${b64_png}" } }
+        ]},
+        { "role": "assistant", "content": [
+          { "type": "thinking", "thinking": "hmm", "signature": "sig" },
+          { "type": "text", "text": "Sure." },
+          { "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": { "path": "a.blood" } }
+        ]},
+        { "role": "user", "content": [
+          { "type": "tool_result", "tool_use_id": "toolu_1", "content": [ { "type": "text", "text": "file data" } ] }
+        ]}
+      ]
+    }
+    """
+    let req = parse_anthropic_messages_request(raw)?
+    assert req.model == "claude-4.5-sonnet"
+    assert req.stream
+    assert req.max_output_tokens == .Some(2048u64)
+    assert req.reasoning_effort == .Some("high")
+    assert req.tool_choice == "required"
+    assert !req.parallel_tool_calls
+    assert req.prompt_cache_key == .Some("user_42")
+    assert req.user == .Some("user_42")
+    assert req.instructions.contains("Be precise.")
+    assert req.instructions.contains("invoke at least one")
+    assert req.instructions.contains("at most one tool per step")
+    assert req.tools.len() == 1u64
+    assert req.tools[0].name == "read_file"
+    assert req.tools[0].parameters_json.contains("\"path\"")
+    assert req.tool_outputs.len() == 1u64
+    assert req.tool_outputs[0].call_id == "toolu_1"
+    assert req.tool_outputs[0].output == "file data"
+    assert !req.has_latest_user_turn
+    assert req.history.len() == 4u64
+    assert req.history[0].role == "user"
+    assert req.history[0].content == "Inspect this"
+    assert req.history[1].role == "assistant"
+    assert req.history[2].content.contains("toolu_1")
+    assert req.history[3].content.contains("file data")
+
+    let raw_img = """
+    {
+      "model": "claude-4.5-sonnet",
+      "max_tokens": 64,
+      "messages": [
+        { "role": "user", "content": [
+          { "type": "text", "text": "Look" },
+          { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "${b64_png}" } }
+        ]}
+      ]
+    }
+    """
+    let req_img = parse_anthropic_messages_request(raw_img)?
+    assert req_img.has_latest_user_turn
+    assert req_img.latest_user_text == "Look"
+    assert req_img.images.len() == 1u64
+    assert req_img.images[0].mime_type == "image/png"
+    assert req_img.images[0].data.len() == 8u64
+
+    let err_missing_model: bool = try {
+        let _ = parse_anthropic_messages_request(r#"{"max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#)?
+        false
+    } catch { _ => true }
+    assert err_missing_model
+    let err_missing_mt: bool = try {
+        let _ = parse_anthropic_messages_request(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#)?
+        false
+    } catch { _ => true }
+    assert err_missing_mt
+    let err_missing_msgs: bool = try {
+        let _ = parse_anthropic_messages_request(r#"{"model":"m","max_tokens":1}"#)?
+        false
+    } catch { _ => true }
+    assert err_missing_msgs
+    let err_zero_mt: bool = try {
+        let _ = parse_anthropic_messages_request(r#"{"model":"m","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#)?
+        false
+    } catch { _ => true }
+    assert err_zero_mt
+}
+
+test "conformance: Anthropic Messages response JSON and SSE translator parity" {
+    let raw_resp = r#"{
+      "id": "resp_abc",
+      "object": "response",
+      "status": "completed",
+      "model": "claude-4.5-sonnet",
+      "output": [
+        { "id": "rs_1", "type": "reasoning", "status": "completed", "summary": [ { "type": "summary_text", "text": "plan" } ] },
+        { "id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": [ { "type": "output_text", "text": "Hello", "annotations": [] } ] },
+        { "id": "fc_1", "type": "function_call", "status": "completed", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"a\"}" }
+      ],
+      "usage": { "input_tokens": 100, "input_tokens_details": { "cached_tokens": 40 }, "output_tokens": 20, "total_tokens": 120 }
+    }"#
+    let msg = anthropic_message_from_response_json(raw_resp)
+    assert json_is_valid(msg)
+    let cur = std.json.Cursor.new(msg)
+    assert json_str(cur, "id", "") == "msg_abc"
+    assert json_str(cur, "type", "") == "message"
+    assert json_str(cur, "role", "") == "assistant"
+    assert json_str(cur, "model", "") == "claude-4.5-sonnet"
+    assert json_str(cur, "stop_reason", "") == "tool_use"
+    assert json_get_field(cur, "stop_sequence") is .Some(_)
+    let .Some(content) = json_opt_field(cur, "content") else { assert false; return }
+    let it = content
+    let block_types: Vec<str> = []
+    while json_next_elem(mut it) is .Some(block) {
+        block_types.push(json_str(block, "type", "").clone())
+    }
+    assert block_types.len() == 3u64
+    assert block_types[0] == "thinking"
+    assert block_types[1] == "text"
+    assert block_types[2] == "tool_use"
+    let .Some(usage) = json_opt_field(cur, "usage") else { assert false; return }
+    assert json_opt_u64(usage, "input_tokens") == .Some(60u64)
+    assert json_opt_u64(usage, "output_tokens") == .Some(20u64)
+    assert json_opt_u64(usage, "cache_read_input_tokens") == .Some(40u64)
+    assert json_opt_u64(usage, "cache_creation_input_tokens") == .Some(0u64)
+
+    let incomplete_raw = r#"{"id":"resp_inc","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"model":"m","output":[],"usage":null}"#
+    let inc_msg = anthropic_message_from_response_json(incomplete_raw)
+    let inc_cur = std.json.Cursor.new(inc_msg)
+    assert json_str(inc_cur, "stop_reason", "") == "max_tokens"
+
+    // SSE translator: message_start -> content_block_start -> delta -> stop -> message_delta -> message_stop.
+    let b = ResponseStreamBuilder.from_request("resp_sse", ResponsesRequest { model: "claude-4.5-sonnet" }, 1_700_000_000u64)
+    let tr = AnthropicTranslator {}
+    let aout: Vec<ResponsesEvent> = []
+    let sevs = b.start_events()
+    for i in 0..sevs.len() {
+        let conv = tr.on_event(sevs[i].clone())
+        for j in 0..conv.len() { aout.push(conv[j].clone()) }
+    }
+    let tevs = b.push_text_delta("Hi")
+    for i in 0..tevs.len() {
+        let conv = tr.on_event(tevs[i].clone())
+        for j in 0..conv.len() { aout.push(conv[j].clone()) }
+    }
+    let (devs, _) = b.finish_completed_with_json(TurnUsage { input_tokens: 10u64, output_tokens: 2u64, cache_read: 4u64, cache_write: 0u64, reasoning_tokens: 0u64 })
+    for i in 0..devs.len() {
+        let conv = tr.on_event(devs[i].clone())
+        for j in 0..conv.len() { aout.push(conv[j].clone()) }
+    }
+    let types: Vec<str> = []
+    for i in 0..aout.len() { types.push(aout[i].event_type.clone()); assert json_is_valid(aout[i].json) }
+    assert types.len() == 6u64
+    assert types[0] == "message_start"
+    assert types[1] == "content_block_start"
+    assert types[2] == "content_block_delta"
+    assert types[3] == "content_block_stop"
+    assert types[4] == "message_delta"
+    assert types[5] == "message_stop"
+    let md = std.json.Cursor.new(aout[4].json)
+    let .Some(md_delta) = json_opt_field(md, "delta") else { assert false; return }
+    assert json_str(md_delta, "stop_reason", "") == "end_turn"
+    let .Some(md_usage) = json_opt_field(md, "usage") else { assert false; return }
+    assert json_opt_u64(md_usage, "input_tokens") == .Some(6u64)
+    assert json_opt_u64(md_usage, "output_tokens") == .Some(2u64)
+    assert json_opt_u64(md_usage, "cache_read_input_tokens") == .Some(4u64)
+
+    assert resolve_session_cache_key([("x-opencode-session-id", "child_1"), ("x-session-id", "parent")], .Some("body_key")) == .Some("child_1")
+    assert resolve_session_cache_key([("x-opencode-session", "gen_1")], .Some("body_key")) == .Some("body_key")
+}
+
+test "conformance: e2e OpenAI Responses SSE ordering, headers, and cache-hit lifecycle" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-sse-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_sse_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let body = r#"{"model":"claude-4.5-sonnet","stream":true,"prompt_cache_key":"sess-conf","reasoning":{"effort":"high"},"input":"Hi!"}"#
+            let raw = http_raw_exchange(proxy_port, conf_post_with_headers(
+                "/cursor/v1/responses",
+                body,
+                "x-request-id: conf-req-1\r\nx-opencode-session-id: sess-child-1\r\n",
+            ))
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw.starts_with("HTTP/1.1 200 OK")
+            assert raw.contains("Content-Type: text/event-stream")
+            assert raw.contains("X-Request-Id: conf-req-1")
+            assert raw.contains("request-id: conf-req-1")
+            assert conf_sse_data_valid(raw) >= 14u64
+            let i_created = conf_event_index(raw, "event: response.created")
+            let i_prog = conf_event_index(raw, "event: response.in_progress")
+            let i_reason_add = conf_event_index(raw, "event: response.output_item.added")
+            let i_reason_delta = conf_event_index(raw, "event: response.reasoning_summary_text.delta")
+            let i_text_add = conf_event_index(raw, "event: response.content_part.added")
+            let i_text_delta = conf_event_index(raw, "event: response.output_text.delta")
+            let i_text_done = conf_event_index(raw, "event: response.output_text.done")
+            let i_completed = conf_event_index(raw, "event: response.completed")
+            assert i_created < i_prog
+            assert i_prog < i_reason_add
+            assert i_reason_add < i_reason_delta
+            assert i_reason_delta < i_text_add
+            assert i_text_add < i_text_delta
+            assert i_text_delta < i_text_done
+            assert i_text_done < i_completed
+            assert raw.contains("\"object\":\"response\"")
+            assert raw.contains("\"status\":\"completed\"")
+            assert raw.contains("\"input_tokens\":100")
+            assert raw.contains("\"cached_tokens\":42")
+            assert raw.contains("\"output_tokens\":25")
+            assert raw.contains("\"reasoning_tokens\":17")
+            assert raw.contains("\"total_tokens\":125")
+        }
+        }
+    }
+}
+
+test "conformance: e2e Responses stored response cache-hit and delete lifecycle" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-cache-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_sse_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let body = r#"{"model":"claude-4.5-sonnet","stream":false,"store":true,"input":"cache me"}"#
+            let raw_post = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", body))
+            let post_body = conf_http_body(raw_post)
+            let post_cur = std.json.Cursor.new(post_body)
+            let rid = json_str(post_cur, "id", "")
+            let raw_get = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/${rid}"))
+            let get_body = conf_http_body(raw_get)
+            let raw_del = http_raw_exchange(proxy_port, "DELETE /cursor/v1/responses/${rid} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            let raw_gone = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/${rid}"))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw_post.starts_with("HTTP/1.1 200 OK")
+            assert rid.starts_with("resp_")
+            assert post_body.contains("\"object\":\"response\"")
+            assert post_body.contains("\"cached_tokens\":42")
+            assert raw_get.starts_with("HTTP/1.1 200 OK")
+            assert get_body == post_body
+            assert raw_del.starts_with("HTTP/1.1 200 OK")
+            assert conf_http_body(raw_del).contains("\"deleted\":true")
+            assert raw_gone.starts_with("HTTP/1.1 404 Not Found")
+            let gone_body = conf_http_body(raw_gone)
+            assert json_is_valid(gone_body)
+            let gone_cur = std.json.Cursor.new(gone_body)
+            let .Some(gone_err) = json_opt_field(gone_cur, "error") else { assert false; return }
+            assert json_str(gone_err, "type", "") == "invalid_request_error"
+            assert json_str(gone_err, "code", "") == "not_found"
+        }
+        }
+    }
+}
+
+test "conformance: e2e Anthropic Messages JSON response schema and headers" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-anthropic-json-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_sse_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let body = r#"{"model":"claude-4.5-sonnet","max_tokens":256,"stream":false,"system":"Be terse.","messages":[{"role":"user","content":[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]}]}"#
+            let raw = http_raw_exchange(proxy_port, conf_post_with_headers(
+                "/cursor/v1/messages",
+                body,
+                "x-request-id: anth-req-1\r\nanthropic-version: 2023-06-01\r\nx-api-key: unused\r\n",
+            ))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw.starts_with("HTTP/1.1 200 OK")
+            assert raw.contains("X-Request-Id: anth-req-1")
+            assert raw.contains("request-id: anth-req-1")
+            let body_resp = conf_http_body(raw)
+            assert json_is_valid(body_resp)
+            let cur = std.json.Cursor.new(body_resp)
+            assert json_str(cur, "id", "").starts_with("msg_")
+            assert json_str(cur, "type", "") == "message"
+            assert json_str(cur, "role", "") == "assistant"
+            assert json_str(cur, "model", "") == "claude-4.5-sonnet"
+            assert json_str(cur, "stop_reason", "") == "end_turn"
+            let .Some(content) = json_opt_field(cur, "content") else { assert false; return }
+            let it = content
+            let texts: Vec<str> = []
+            let kinds: Vec<str> = []
+            while json_next_elem(mut it) is .Some(block) {
+                kinds.push(json_str(block, "type", "").clone())
+                if json_str(block, "type", "") == "text" {
+                    texts.push(json_str(block, "text", "").clone())
+                } else if json_str(block, "type", "") == "thinking" {
+                    texts.push(json_str(block, "thinking", "").clone())
+                }
+            }
+            assert kinds.len() == 2u64
+            assert kinds[0] == "thinking"
+            assert kinds[1] == "text"
+            assert texts[0] == "step by step"
+            assert texts[1] == "Hello from Blood!"
+            let .Some(usage) = json_opt_field(cur, "usage") else { assert false; return }
+            assert json_opt_u64(usage, "input_tokens") == .Some(58u64)
+            assert json_opt_u64(usage, "output_tokens") == .Some(25u64)
+            assert json_opt_u64(usage, "cache_read_input_tokens") == .Some(42u64)
+            assert json_opt_u64(usage, "cache_creation_input_tokens") == .Some(0u64)
+        }
+        }
+    }
+}
+
+test "conformance: e2e Anthropic Messages SSE event lifecycle" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-anthropic-sse-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_sse_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let body = r#"{"model":"claude-4.5-sonnet","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"Hi"}]}"#
+            let raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/messages", body))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw.starts_with("HTTP/1.1 200 OK")
+            assert raw.contains("Content-Type: text/event-stream")
+            assert conf_sse_data_valid(raw) >= 8u64
+            let i_start = conf_event_index(raw, "event: message_start")
+            let i_block = conf_event_index(raw, "event: content_block_start")
+            let i_delta = conf_event_index(raw, "event: content_block_delta")
+            let i_stop = conf_event_index(raw, "event: content_block_stop")
+            let i_mdelta = conf_event_index(raw, "event: message_delta")
+            let i_mstop = conf_event_index(raw, "event: message_stop")
+            assert i_start < i_block
+            assert i_block < i_delta
+            assert i_delta < i_stop
+            assert i_stop < i_mdelta
+            assert i_mdelta < i_mstop
+            assert raw.contains("\"type\":\"thinking\"")
+            assert raw.contains("\"type\":\"thinking_delta\"")
+            assert raw.contains("step by step")
+            assert raw.contains("\"type\":\"text_delta\"")
+            assert raw.contains("Hello from Blood!")
+            assert raw.contains("\"stop_reason\":\"end_turn\"")
+            assert raw.contains("\"input_tokens\":58")
+            assert raw.contains("\"output_tokens\":25")
+            assert raw.contains("\"cache_read_input_tokens\":42")
+        }
+        }
+    }
+}
+
+test "conformance: e2e Anthropic multi-turn tool_use/tool_result roundtrip" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-anthropic-tools-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let received_tool_out = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move received_tool_out)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork {
+                let out_ref = std.sync.Shared.share(received_tool_out)
+                run_mock_tools_server(mock_port_ch, out_ref)
+                std.sync.Shared.release_mutex(move out_ref)
+            }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let req1 = r#"{"model":"claude-4.5-sonnet","max_tokens":512,"stream":true,"tools":[{"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"Read README.md"}]}"#
+            let raw1 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/messages", req1))
+            let req2 = r#"{"model":"claude-4.5-sonnet","max_tokens":512,"stream":false,"tools":[{"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"Read README.md"},{"role":"assistant","content":[{"type":"tool_use","id":"call_tool_1","name":"read_file","input":{"path":"README.md"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_tool_1","content":"Hello from README"}]}]}"#
+            let raw2 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/messages", req2))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            let seen_tool = std.sync.Shared.with_mutex(received_tool_out) { mut s => s.clone() }
+            assert raw1.starts_with("HTTP/1.1 200 OK")
+            assert raw1.contains("event: content_block_start")
+            assert raw1.contains("\"type\":\"tool_use\"")
+            assert raw1.contains("\"id\":\"call_tool_1\"")
+            assert raw1.contains("\"name\":\"read_file\"")
+            assert raw1.contains("event: response") == false
+            assert raw1.contains("\"type\":\"input_json_delta\"")
+            assert raw1.contains("\"stop_reason\":\"tool_use\"")
+            assert seen_tool == "Hello from README"
+            assert raw2.starts_with("HTTP/1.1 200 OK")
+            let body2 = conf_http_body(raw2)
+            assert json_is_valid(body2)
+            let cur2 = std.json.Cursor.new(body2)
+            assert json_str(cur2, "type", "") == "message"
+            assert json_str(cur2, "stop_reason", "") == "end_turn"
+            let .Some(content2) = json_opt_field(cur2, "content") else { assert false; return }
+            let cit = content2
+            let .Some(first_block) = json_next_elem(mut cit) else { assert false; return }
+            assert json_str(first_block, "type", "") == "text"
+            assert json_str(first_block, "text", "") == "Done reading README!"
+        }
+        }
+    }
+}
+
+test "conformance: e2e error envelopes and HTTP 400/404/503 semantics" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-err-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                conf_run_disabled_proxy(proxy_port_ch, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let raw_400 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", r#"{"stream":true}"#))
+            let raw_404_route = http_raw_exchange(proxy_port, make_get_req("/does-not-exist"))
+            let raw_404_resp = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/resp_missing"))
+            let raw_503 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", r#"{"model":"m","stream":false,"input":"hi"}"#))
+            let raw_a400 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/messages", r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#))
+            let raw_a503 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/messages", r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw_400.starts_with("HTTP/1.1 400 Bad Request")
+            assert raw_400.contains("x-should-retry: false")
+            let b400 = conf_http_body(raw_400)
+            let c400 = std.json.Cursor.new(b400)
+            let .Some(e400) = json_opt_field(c400, "error") else { assert false; return }
+            assert json_str(e400, "type", "") == "invalid_request_error"
+            assert json_str(e400, "code", "") == "invalid_request"
+            assert !json_str(e400, "message", "").is_empty()
+
+            assert raw_404_route.starts_with("HTTP/1.1 404 Not Found")
+            let c404 = std.json.Cursor.new(conf_http_body(raw_404_route))
+            let .Some(e404) = json_opt_field(c404, "error") else { assert false; return }
+            assert json_str(e404, "code", "") == "not_found"
+            assert raw_404_resp.starts_with("HTTP/1.1 404 Not Found")
+            assert conf_http_body(raw_404_resp).contains("Response 'resp_missing' not found")
+
+            assert raw_503.starts_with("HTTP/1.1 503 Service Unavailable")
+            assert raw_503.contains("x-should-retry: false")
+            let c503 = std.json.Cursor.new(conf_http_body(raw_503))
+            let .Some(e503) = json_opt_field(c503, "error") else { assert false; return }
+            assert json_str(e503, "type", "") == "server_error"
+            assert json_str(e503, "code", "") == "cursor_disabled"
+
+            assert raw_a400.starts_with("HTTP/1.1 400 Bad Request")
+            let ca400 = std.json.Cursor.new(conf_http_body(raw_a400))
+            assert json_str(ca400, "type", "") == "error"
+            let .Some(ae400) = json_opt_field(ca400, "error") else { assert false; return }
+            assert json_str(ae400, "type", "") == "invalid_request_error"
+            assert json_str(ae400, "message", "").contains("max_tokens")
+
+            assert raw_a503.starts_with("HTTP/1.1 503 Service Unavailable")
+            let ca503 = std.json.Cursor.new(conf_http_body(raw_a503))
+            let .Some(ae503) = json_opt_field(ca503, "error") else { assert false; return }
+            assert json_str(ae503, "type", "") == "overloaded_error"
+        }
+        }
+    }
+}
+
+test "conformance: e2e HTTP 401 missing credentials envelope" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-401-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let missing_auth = std.path.join(tmp.path(), "no-auth.json")
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, 1u16, missing_auth, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", r#"{"model":"m","stream":false,"input":"hi"}"#))
+            let raw_a = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/messages", r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw.starts_with("HTTP/1.1 401 Unauthorized")
+            assert raw.contains("x-should-retry: false")
+            let c = std.json.Cursor.new(conf_http_body(raw))
+            let .Some(e) = json_opt_field(c, "error") else { assert false; return }
+            assert json_str(e, "type", "") == "authentication_error"
+            assert json_str(e, "code", "") == "missing_credentials"
+
+            assert raw_a.starts_with("HTTP/1.1 401 Unauthorized")
+            let ca = std.json.Cursor.new(conf_http_body(raw_a))
+            let .Some(ae) = json_opt_field(ca, "error") else { assert false; return }
+            assert json_str(ae, "type", "") == "authentication_error"
+        }
+        }
+    }
+}
+
+test "conformance: e2e HTTP 429 rate limit and 502 upstream envelopes" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-429502-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+
+        // 429 rate limit from upstream (both OpenAI and Anthropic envelopes).
+        {
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move stop)
+            let mock_port_ch = std.sync.Channel.unbounded<u16>()
+            defer std.sync.Channel.release(move mock_port_ch)
+            let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+            defer std.sync.Channel.release(move proxy_port_ch)
+            provide { std.sys.Env.Snapshot } {
+            scope {
+                let mock_task = fork {
+                    let payloads: Vec<str> = [
+                        r#"{"error":{"code":"resource_exhausted","message":"slow down"}}"#,
+                        r#"{"error":{"code":"resource_exhausted","message":"slow down"}}"#,
+                    ]
+                    conf_run_error_server(mock_port_ch, payloads)
+                }
+                let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+                let proxy_task = fork {
+                    let st = std.sync.Shared.share(stop)
+                    run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                    std.sync.Shared.release_atomic(move st)
+                }
+                let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+                let raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", r#"{"model":"m","stream":true,"input":"hi"}"#))
+                let raw_a = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/messages", r#"{"model":"m","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#))
+
+                stop.with { a => a.store(true, .Release) }
+                std.tasks.Task.join_ok(move mock_task)
+                std.tasks.Task.join_ok(move proxy_task)
+
+                assert raw.starts_with("HTTP/1.1 429 Too Many Requests")
+                assert raw.contains("x-should-retry: true")
+                let c = std.json.Cursor.new(conf_http_body(raw))
+                let .Some(e) = json_opt_field(c, "error") else { assert false; return }
+                assert json_str(e, "type", "") == "rate_limit_error"
+                assert json_str(e, "code", "") == "rate_limit_exceeded"
+                assert raw_a.starts_with("HTTP/1.1 429 Too Many Requests")
+                let ca = std.json.Cursor.new(conf_http_body(raw_a))
+                let .Some(ae) = json_opt_field(ca, "error") else { assert false; return }
+                assert json_str(ae, "type", "") == "rate_limit_error"
+            }
+            }
+        }
+
+        // 502 unknown upstream Connect error.
+        {
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move stop)
+            let mock_port_ch = std.sync.Channel.unbounded<u16>()
+            defer std.sync.Channel.release(move mock_port_ch)
+            let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+            defer std.sync.Channel.release(move proxy_port_ch)
+            provide { std.sys.Env.Snapshot } {
+            scope {
+                let mock_task = fork {
+                    let payloads: Vec<str> = [r#"{"error":{"code":"upstream_explosion","message":"bad gateway from upstream"}}"#]
+                    conf_run_error_server(mock_port_ch, payloads)
+                }
+                let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+                let proxy_task = fork {
+                    let st = std.sync.Shared.share(stop)
+                    run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                    std.sync.Shared.release_atomic(move st)
+                }
+                let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+                let raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", r#"{"model":"m","stream":false,"input":"hi"}"#))
+
+                stop.with { a => a.store(true, .Release) }
+                std.tasks.Task.join_ok(move mock_task)
+                std.tasks.Task.join_ok(move proxy_task)
+
+                assert raw.starts_with("HTTP/1.1 502 Bad Gateway")
+                assert raw.contains("x-should-retry: true")
+                let c = std.json.Cursor.new(conf_http_body(raw))
+                let .Some(e) = json_opt_field(c, "error") else { assert false; return }
+                assert json_str(e, "type", "") == "server_error"
+                assert json_str(e, "code", "") == "upstream_explosion"
+                assert json_str(e, "message", "") == "bad gateway from upstream"
+            }
+            }
+        }
+    }
+}
+
+test "conformance: e2e multi-account failover and cooldown transitions" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-failover-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = conf_make_pool_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { conf_run_failover_server(mock_port_ch, 3u64) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let r1 = http_raw_exchange(proxy_port, make_post_req(
+                "/cursor/v1/responses",
+                r#"{"model":"m","stream":false,"prompt_cache_key":"fo-sess","input":"first"}"#,
+            ))
+            let metrics = http_raw_exchange(proxy_port, make_get_req("/metrics"))
+            let r2 = http_raw_exchange(proxy_port, make_post_req(
+                "/cursor/v1/responses",
+                r#"{"model":"m","stream":false,"prompt_cache_key":"fo-sess","input":"second"}"#,
+            ))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert r1.starts_with("HTTP/1.1 200 OK")
+            assert conf_http_body(r1).contains("failover-ok-1")
+            assert metrics.contains("bloodgate_account_pool_failovers_total 1")
+            assert metrics.contains("bloodgate_account_pool_cooling 1")
+            assert r2.starts_with("HTTP/1.1 200 OK")
+            assert conf_http_body(r2).contains("failover-ok-2")
+        }
+        }
+    }
+}
+
+test "conformance: e2e OpenAI streaming response.failed event ordering" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-conf-failed-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { conf_run_midstream_fail_server(mock_port_ch) }
+            let mock_port = try { mock_port_ch.recv()? } catch { _ => 0u16 }
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
+
+            let raw = http_raw_exchange(proxy_port, make_post_req(
+                "/cursor/v1/responses",
+                r#"{"model":"claude-4.5-sonnet","stream":true,"store":false,"input":"hi"}"#,
+            ))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert raw.starts_with("HTTP/1.1 200 OK")
+            assert conf_sse_data_valid(raw) >= 8u64
+            let i_delta = conf_event_index(raw, "event: response.output_text.delta")
+            let i_msg_done = conf_event_index(raw, "event: response.output_text.done")
+            let i_item_done = conf_event_index(raw, "event: response.output_item.done")
+            let i_error = conf_event_index(raw, "event: error")
+            let i_failed = conf_event_index(raw, "event: response.failed")
+            assert i_delta < i_msg_done
+            assert i_msg_done < i_item_done
+            assert i_item_done < i_error
+            assert i_error < i_failed
+            assert raw.contains("\"status\":\"failed\"")
+            assert raw.contains("\"code\":\"rate_limit_exceeded\"")
+        }
+        }
+    }
+}

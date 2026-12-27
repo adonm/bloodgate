@@ -229,6 +229,73 @@ priv fn bench_run_keepalive_workload(
     }
 }
 
+priv fn bench_http_once(port: u16, raw_req: str) -> str needs { std.sys.Net } {
+    let sock = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(sock, .None)?) } catch { _ => .None }
+    match move fd_opt {
+        .Some(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = try { std.sys.Net.send(fd, raw_req)? } catch { _ => () }
+            let out = std.bytes.Bytes.with_capacity(8_192u64)
+            let tmp = std.bytes.Bytes.with_capacity(8_192u64)
+            loop {
+                let n = try { std.sys.Net.recv_upto(fd, mut tmp, 16_384u64)? } catch { _ => 0u64 }
+                if n == 0u64 { break }
+                out.push_bytes(tmp.view_of())
+            }
+            bytes_into_str_or(move out, "")
+        },
+        .None => "",
+    }
+}
+
+priv fn bench_extract_response_id(raw: str) -> str {
+    let marker = "\"id\":\"resp_"
+    let .Some(pos) = str_find_opt(raw, marker) else { return "" }
+    let rest = raw[(pos + 6u64)..raw.len()]
+    let .Some(end) = str_find_opt(rest, "\"") else { return "" }
+    rest[0..end].clone()
+}
+
+priv fn bench_routing_overhead_workload(requests: u64) -> BenchWorkloadResult needs { std.sys.Clock } {
+    let n_req = if requests < 1u64 { 100u64 } else { requests }
+    let pool = AccountPoolState.new(.RoundRobin)
+    let accts: Vec<str> = ["acct_a", "acct_b", "acct_c"]
+    let cfg = ProxyConfig {}
+    let now_ms: u64 = 1_000_000u64
+    let _ = pool.record_quota_failure("acct_a", now_ms, .Some(30_000u64), "429")
+    let samples: Vec<u64> = Vec.with_capacity(n_req)
+    let ok_count: u64 = 0u64
+    let t_all_start = std.sys.Clock.now()
+    for _ in 0u64..n_req {
+        let t0 = std.sys.Clock.now()
+        let route_ok = parse_backend_route_with_config("/cursor/v1/responses", cfg) is .Some(_)
+        let picked = pool.pick_account(accts, .Some("acct_b"), .Some("bench-sess"), [], now_ms + 1_000u64)
+        let alt_ok = pool.has_healthy_alternative(accts, "acct_a", now_ms + 1_000u64)
+        let classified = classify_connect_error("resource_exhausted", "slow down", .Some(9u64))
+        let frame = format_sse_event(ResponsesEvent {
+            event_type: "response.output_text.delta",
+            json: r#"{"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"x"}"#,
+        })
+        let dt_us = (std.sys.Clock.now() - t0) / 1_000u64
+        samples.push(dt_us)
+        if route_ok && picked is .Some(_) && alt_ok && classified.status == 429u16 && !frame.is_empty() {
+            ok_count += 1u64
+        }
+    }
+    let total_ns = std.sys.Clock.now() - t_all_start
+    let total_ms = total_ns / 1_000_000u64
+    let rps: u64 = if total_ns > 0u64 { (ok_count * 1_000_000_000u64) / total_ns } else { 0u64 }
+    BenchWorkloadResult {
+        name: "routing + failover selection (in-process)",
+        requests: ok_count,
+        total_ms,
+        p50_us: percentile_u64(samples, 50u64),
+        p99_us: percentile_u64(samples, 99u64),
+        rps,
+    }
+}
+
 /// Run the reproducible in-process mock benchmark suite and return structured timings.
 pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
@@ -323,6 +390,26 @@ pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
             let sse_req = "POST /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ${sse_body.len()}\r\n\r\n${sse_body}"
             workloads.push(bench_run_keepalive_workload(sp, "POST /cursor/v1/responses (chunked SSE)", sse_req, eff_reqs))
 
+            // Response cache-hit path: seed one stored response, then repeatedly GET /responses/:id from memory.
+            let seed_body = r#"{"model":"claude-4.5-sonnet","stream":false,"store":true,"input":"cache seed"}"#
+            let seed_req = "POST /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${seed_body.len()}\r\n\r\n${seed_body}"
+            let seed_raw = bench_http_once(sp, seed_req)
+            let cached_id = bench_extract_response_id(seed_raw)
+            if !cached_id.is_empty() {
+                let cache_hit_req = "GET /cursor/v1/responses/${cached_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+                workloads.push(bench_run_keepalive_workload(sp, "GET /cursor/v1/responses/:id (cache hit)", cache_hit_req, eff_reqs))
+            }
+
+            let anth_json_body = r#"{"model":"claude-4.5-sonnet","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"ping"}]}"#
+            let anth_json_req = "POST /cursor/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ${anth_json_body.len()}\r\n\r\n${anth_json_body}"
+            workloads.push(bench_run_keepalive_workload(sp, "POST /cursor/v1/messages (JSON)", anth_json_req, eff_reqs))
+
+            let anth_sse_body = r#"{"model":"claude-4.5-sonnet","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"ping"}]}"#
+            let anth_sse_req = "POST /cursor/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ${anth_sse_body.len()}\r\n\r\n${anth_sse_body}"
+            workloads.push(bench_run_keepalive_workload(sp, "POST /cursor/v1/messages (chunked SSE)", anth_sse_req, eff_reqs))
+
+            workloads.push(bench_routing_overhead_workload(eff_reqs))
+
             rss_kb = read_self_rss_kb()
         }
 
@@ -397,6 +484,7 @@ test "P2c: Prometheus /metrics exposition, VmRSS parser, percentiles, and in-pro
         assert percentile_u64([100u64, 50u64, 200u64, 150u64, 10u64], 50u64) == 100u64
         assert percentile_u64([100u64, 50u64, 200u64, 150u64, 10u64], 99u64) == 200u64
         assert parse_vmrss_kb("Name:\tbloodgate\nVmRSS:\t   18432 kB\nThreads:\t8\n") == 18_432u64
+        assert bench_extract_response_id(r#"{"id":"resp_abc","x":1}"#) == "resp_abc"
 
         // Prometheus /metrics text format
         let gm = GatewayMetrics.new()
@@ -421,12 +509,16 @@ test "P2c: Prometheus /metrics exposition, VmRSS parser, percentiles, and in-pro
 
         // Run a fast 5-request end-to-end in-process mock benchmark!
         let sum = provide { std.sys.Env.Snapshot } { run_gateway_benchmark(5u64) }
-        assert sum.workloads.len() == 3u64
+        assert sum.workloads.len() >= 7u64
         assert sum.workloads[0].requests == 5u64
         assert sum.workloads[1].requests == 5u64
         assert sum.workloads[2].requests == 5u64
         let md = format_bench_text(sum)
         assert md.contains("POST /cursor/v1/responses (chunked SSE)")
+        assert md.contains("GET /cursor/v1/responses/:id (cache hit)")
+        assert md.contains("POST /cursor/v1/messages (JSON)")
+        assert md.contains("POST /cursor/v1/messages (chunked SSE)")
+        assert md.contains("routing + failover selection (in-process)")
         let js = format_bench_json(sum)
         assert js.contains("\"workloads\":[")
     }

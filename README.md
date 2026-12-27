@@ -285,6 +285,7 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `GET` | `/<backend>/v1/models/<id>` | Retrieve a single published model object by ID |
 | `GET` | `/<backend>/v1/model/info` | LiteLLM model metadata catalog (`max_input_tokens`, `max_output_tokens`, `reasoning_effort_levels`) |
 | `POST` | `/<backend>/v1/responses` | OpenAI Responses API (`stream: true` SSE and `stream: false` JSON, `tool_choice` enforcement, `response.incomplete`, `store: false` non-retention, `x-should-retry`) |
+| `POST` | `/<backend>/v1/messages` | Anthropic Messages API compatibility (`stream: true` SSE and `stream: false` JSON, thinking/tool_use/tool_result blocks, `cache_read_input_tokens`, Anthropic error envelope) |
 | `GET` | `/<backend>/v1/responses` | RFC 6455 WebSocket channel (`OpenAI-Beta: responses_websockets=2026-02-06`; `response.create`, live mid-stream `response.interrupt` / `response.cancel`) |
 | `GET` | `/<backend>/v1/responses/<id>` | Retrieve a backend-scoped stored completed response object by ID |
 | `GET` | `/<backend>/v1/responses/<id>/input_items` | List input items for a stored response object |
@@ -325,14 +326,18 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 
 Reproducible in-process zero-latency mock benchmark (`bloodgate bench --requests 100`, Linux x86\_64, Blood `0.0.25`):
 
-- **Cold start:** `~0.9 ms` to first `/health` 200 OK
-- **RSS:** `~10 MB` in-process (gateway + mock HTTP/2 upstream)
+- **Cold start:** `~1.3 ms` to first `/health` 200 OK
+- **RSS:** `~11 MB` in-process (gateway + mock HTTP/2 upstream)
 
 | Workload | p50 (ms) | p99 (ms) | req/s |
 |---|---:|---:|---:|
-| `GET /health` (keep-alive) | `0.01` | `0.02` | `~55,000` |
-| `POST /cursor/v1/responses` (JSON, pooled H2) | `0.08` | `0.18` | `~10,700` |
-| `POST /cursor/v1/responses` (chunked SSE, pooled H2) | `0.13` | `0.20` | `~7,400` |
+| `GET /health` (keep-alive) | `0.01` | `0.09` | `~42,000` |
+| `POST /cursor/v1/responses` (JSON, pooled H2) | `0.10` | `0.23` | `~7,900` |
+| `POST /cursor/v1/responses` (chunked SSE, pooled H2) | `0.16` | `0.27` | `~5,700` |
+| `GET /cursor/v1/responses/:id` (stored response cache hit) | `0.01` | `0.02` | `~50,600` |
+| `POST /cursor/v1/messages` (JSON, pooled H2) | `0.12` | `0.24` | `~7,800` |
+| `POST /cursor/v1/messages` (chunked SSE, pooled H2) | `0.23` | `0.32` | `~4,400` |
+| routing + failover selection (in-process) | — | — | `~2,150,000` |
 
 ## License
 
