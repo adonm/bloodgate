@@ -1283,14 +1283,16 @@ priv fn spawn_fresh_run_entry(
         }
 
     if abort_conv_id is .Some(old_cid) {
-        let _ = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-            pool.abort_conversation_for_backend(.Cursor, old_cid, "superseded by new turn")
+        let superseded = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+            pool.take_conversation_for_backend(.Cursor, old_cid)
         }
+        abort_held_runs(move superseded, "superseded by new turn")
     }
-    // Keep headroom in the Run worker pool so held Runs can never starve/deadlock fresh turns or subagents.
-    let _ = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-        pool.evict_oldest_if_over(max_held)
+    // Keep headroom in the Cursor Run worker pool without evicting unrelated ACP held runs or aborting under mutex.
+    let evicted = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+        pool.take_evicted_if_over_for_pool(false, max_held)
     }
+    abort_held_runs(move evicted, "evicted to free worker slot")
 
     let user_text = if !req.latest_user_text.is_empty() {
         req.latest_user_text.clone()
@@ -1407,14 +1409,24 @@ pub fn drive_responses_stream(
     let tried_accounts: Vec<str> = []
     let quota_failovers: u64 = 0u64
 
+    let last_keepalive_ns: u64 = std.sys.Clock.now()
+
     loop {
-        let step_ev: RunStepEvent = match active_entry.ev_rx.recv_timeout(SSE_KEEPALIVE_INTERVAL_NS) {
+        let step_ev: RunStepEvent = match active_entry.ev_rx.recv_timeout(250_000_000u64) {
             .Ok(ev) => ev.clone(),
             .Err(.Timeout) => {
-                if emitted_start {
-                    if !on_event(ResponsesEvent { event_type: "keepalive", json: "" }) {
-                        HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                        return .Ok(builder.build_response_object_json("incomplete", .None))
+                if !on_event(ResponsesEvent { event_type: "poll", json: "" }) {
+                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected or shutdown")
+                    return .Ok(builder.build_response_object_json("incomplete", .None))
+                }
+                let now_ka = std.sys.Clock.now()
+                if now_ka >= last_keepalive_ns && (now_ka - last_keepalive_ns) >= SSE_KEEPALIVE_INTERVAL_NS {
+                    last_keepalive_ns = now_ka
+                    if emitted_start {
+                        if !on_event(ResponsesEvent { event_type: "keepalive", json: "" }) {
+                            HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
+                            return .Ok(builder.build_response_object_json("incomplete", .None))
+                        }
                     }
                 }
                 continue
@@ -2039,7 +2051,9 @@ test "backend isolation, tool error detection, and history fingerprint divergenc
         },
         .None => (),
     }
-    assert pool.abort_cache_key_for_backend(.Cursor, "pck_shared", "other backend") == 0u64
+    let wrong_backend = pool.take_cache_key_for_backend(.Cursor, "pck_shared")
+    assert wrong_backend.is_empty()
+    abort_held_runs(move wrong_backend, "other backend")
     let hit = pool.checkout_by_response_for_backend(.Antigravity, "resp_shared")
     match move hit {
         .Some(entry) => {

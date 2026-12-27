@@ -325,14 +325,14 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 
 Reproducible in-process zero-latency mock benchmark (`bloodgate bench --requests 100`, Linux x86\_64, Blood `0.0.24`):
 
-- **Cold start:** `~2.6 ms` to first `/health` 200 OK
-- **RSS:** `~13 MB` in-process (gateway + mock HTTP/2 upstream)
+- **Cold start:** `~0.9 ms` to first `/health` 200 OK
+- **RSS:** `~10 MB` in-process (gateway + mock HTTP/2 upstream)
 
 | Workload | p50 (ms) | p99 (ms) | req/s |
 |---|---:|---:|---:|
-| `GET /health` (keep-alive) | `0.02` | `0.04` | `~34,000` |
-| `POST /cursor/v1/responses` (JSON, pooled H2) | `0.22` | `2.48` | `~2,700` |
-| `POST /cursor/v1/responses` (chunked SSE, pooled H2) | `0.39` | `2.15` | `~1,900` |
+| `GET /health` (keep-alive) | `0.01` | `0.02` | `~55,000` |
+| `POST /cursor/v1/responses` (JSON, pooled H2) | `0.08` | `0.18` | `~10,700` |
+| `POST /cursor/v1/responses` (chunked SSE, pooled H2) | `0.13` | `0.20` | `~7,400` |
 
 ## License
 

@@ -413,14 +413,26 @@ priv fn replace_entries(mut pool: HeldRunPool, move next: Vec<HeldRunEntry>) {
     }
 }
 
-/// Evict the oldest idle held Run(s) in a single drain pass when the pool exceeds `max_held`.
-pub fn HeldRunPool.evict_oldest_if_over(mut pool: HeldRunPool, max_held: u64) -> u64 {
-    let cur_len = pool.entries.len()
-    if cur_len <= max_held { return 0u64 }
-    let to_evict = cur_len - max_held
-    let order: Vec<(u64, str)> = Vec.with_capacity(cur_len)
-    for i in 0..cur_len {
-        order.push((pool.entries[i].last_active_ms, pool.entries[i].held_id.clone()))
+/// Remove and return the oldest idle held Run(s) belonging to the given pool (`is_acp_pool`)
+/// when that pool's count exceeds `max_held`, so callers can abort them outside the mutex.
+pub fn HeldRunPool.take_evicted_if_over_for_pool(
+    mut pool: HeldRunPool,
+    is_acp_pool: bool,
+    max_held: u64,
+) -> Vec<HeldRunEntry> {
+    let pool_len: u64 = 0u64
+    for i in 0..pool.entries.len() {
+        if pool.entries[i].backend.is_acp() == is_acp_pool {
+            pool_len += 1u64
+        }
+    }
+    if pool_len <= max_held { return Vec.new_linear() }
+    let to_evict = pool_len - max_held
+    let order: Vec<(u64, str)> = Vec.with_capacity(pool_len)
+    for i in 0..pool.entries.len() {
+        if pool.entries[i].backend.is_acp() == is_acp_pool {
+            order.push((pool.entries[i].last_active_ms, pool.entries[i].held_id.clone()))
+        }
     }
     order.sort_by_key { p => p.0 }
     let victims: Set<str> = Set.new()
@@ -429,17 +441,16 @@ pub fn HeldRunPool.evict_oldest_if_over(mut pool: HeldRunPool, max_held: u64) ->
     }
     let old = std.mem.replace(mut pool.entries, Vec.new_linear())
     let kept: Vec<HeldRunEntry> = Vec.new_linear()
-    let evicted: u64 = 0u64
+    let evicted_out: Vec<HeldRunEntry> = Vec.new_linear()
     Vec.drain_with(move old) { move e =>
-        if evicted < to_evict && victims.contains(e.held_id) {
-            HeldRunEntry.abort_and_release(move e, "evicted to free worker slot")
-            evicted += 1u64
+        if e.backend.is_acp() == is_acp_pool && evicted_out.len() < to_evict && victims.contains(e.held_id) {
+            Vec.push_linear(mut evicted_out, move e)
         } else {
             Vec.push_linear(mut kept, move e)
         }
     }
     replace_entries(mut pool, move kept)
-    evicted
+    move evicted_out
 }
 
 /// Abort and release a batch of held Runs outside the `HeldRunPool` mutex.
@@ -589,27 +600,26 @@ pub fn HeldRunPool.checkout_matching_outputs(
     found
 }
 
-/// Abort and remove any held Run owned by `conversation_id` scoped to `backend`.
-pub fn HeldRunPool.abort_conversation_for_backend(
+/// Remove and return any held Run owned by `conversation_id` scoped to `backend`
+/// so callers can abort them outside the mutex.
+pub fn HeldRunPool.take_conversation_for_backend(
     mut pool: HeldRunPool,
     backend: BackendKind,
     conversation_id: str,
-    reason: str,
-) -> u64 {
-    if pool.entries.is_empty() { return 0u64 }
+) -> Vec<HeldRunEntry> {
+    if pool.entries.is_empty() { return Vec.new_linear() }
     let old = std.mem.replace(mut pool.entries, Vec.new_linear())
     let kept: Vec<HeldRunEntry> = Vec.new_linear()
-    let aborted: u64 = 0u64
+    let taken: Vec<HeldRunEntry> = Vec.new_linear()
     Vec.drain_with(move old) { move e =>
         if e.backend == backend && e.conversation_id == conversation_id {
-            HeldRunEntry.abort_and_release(move e, reason.clone())
-            aborted += 1u64
+            Vec.push_linear(mut taken, move e)
         } else {
             Vec.push_linear(mut kept, move e)
         }
     }
     replace_entries(mut pool, move kept)
-    aborted
+    move taken
 }
 
 /// Abort and remove any held Run owned by `conversation_id` (e.g. on fresh turn, branch, or compaction).
@@ -630,31 +640,30 @@ pub fn HeldRunPool.abort_conversation(mut pool: HeldRunPool, conversation_id: st
     aborted
 }
 
-/// Abort and remove any held Run matching `prompt_cache_key` scoped to `backend`.
-pub fn HeldRunPool.abort_cache_key_for_backend(
+/// Remove and return any held Run matching `prompt_cache_key` scoped to `backend`
+/// so callers can abort them outside the mutex.
+pub fn HeldRunPool.take_cache_key_for_backend(
     mut pool: HeldRunPool,
     backend: BackendKind,
     cache_key: str,
-    reason: str,
-) -> u64 {
-    if cache_key.is_empty() || pool.entries.is_empty() { return 0u64 }
+) -> Vec<HeldRunEntry> {
+    if cache_key.is_empty() || pool.entries.is_empty() { return Vec.new_linear() }
     let old = std.mem.replace(mut pool.entries, Vec.new_linear())
     let kept: Vec<HeldRunEntry> = Vec.new_linear()
-    let aborted: u64 = 0u64
+    let taken: Vec<HeldRunEntry> = Vec.new_linear()
     Vec.drain_with(move old) { move e =>
         let matches = e.backend == backend && match e.prompt_cache_key {
             .Some(k) => k == cache_key,
             .None => false,
         }
         if matches {
-            HeldRunEntry.abort_and_release(move e, reason.clone())
-            aborted += 1u64
+            Vec.push_linear(mut taken, move e)
         } else {
             Vec.push_linear(mut kept, move e)
         }
     }
     replace_entries(mut pool, move kept)
-    aborted
+    move taken
 }
 
 /// Abort and remove any held Run matching `prompt_cache_key` (e.g. when a new turn supersedes an abandoned tool pause).
@@ -786,5 +795,121 @@ test "held run pool insert checkout and expire" {
     assert expired.len() == 1u64
     abort_held_runs(move expired, "held run expired")
     HeldRunPool.release_all(move pool)
+}
+
+test "held run pool per-pool eviction isolates cursor and acp runs" {
+    let pool = HeldRunPool.new()
+
+    // Insert 2 Cursor runs (oldest t=100, newer t=300) and 2 ACP runs (oldest t=200, newer t=400).
+    let c_cur1 = std.sync.Channel.unbounded<RunCommand>()
+    let s_cur1 = c_cur1.sink()
+    let e_cur1 = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Cursor,
+        held_id: "cur_1",
+        response_id: "resp_cur_1",
+        conversation_id: "conv_cur_1",
+        prompt_cache_key: .Some("pck_shared"),
+        pending_call_ids: [],
+        created_ms: 100u64,
+        last_active_ms: 100u64,
+        cmd_tx: move s_cur1,
+        ev_rx: move e_cur1,
+    })
+
+    let c_cur2 = std.sync.Channel.unbounded<RunCommand>()
+    let s_cur2 = c_cur2.sink()
+    let e_cur2 = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Cursor,
+        held_id: "cur_2",
+        response_id: "resp_cur_2",
+        conversation_id: "conv_cur_2",
+        prompt_cache_key: .Some("pck_cur_2"),
+        pending_call_ids: [],
+        created_ms: 300u64,
+        last_active_ms: 300u64,
+        cmd_tx: move s_cur2,
+        ev_rx: move e_cur2,
+    })
+
+    let c_acp1 = std.sync.Channel.unbounded<RunCommand>()
+    let s_acp1 = c_acp1.sink()
+    let e_acp1 = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Antigravity,
+        held_id: "acp_1",
+        response_id: "resp_acp_1",
+        conversation_id: "conv_shared",
+        prompt_cache_key: .Some("pck_shared"),
+        pending_call_ids: [],
+        created_ms: 200u64,
+        last_active_ms: 200u64,
+        cmd_tx: move s_acp1,
+        ev_rx: move e_acp1,
+    })
+
+    let c_acp2 = std.sync.Channel.unbounded<RunCommand>()
+    let s_acp2 = c_acp2.sink()
+    let e_acp2 = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .CursorAcp,
+        held_id: "acp_2",
+        response_id: "resp_acp_2",
+        conversation_id: "conv_acp_2",
+        prompt_cache_key: .Some("pck_acp_2"),
+        pending_call_ids: [],
+        created_ms: 400u64,
+        last_active_ms: 400u64,
+        cmd_tx: move s_acp2,
+        ev_rx: move e_acp2,
+    })
+
+    // Evicting ACP pool to max_held=1 must evict only acp_1 (oldest ACP), leaving both Cursor runs untouched.
+    let evicted_acp = pool.take_evicted_if_over_for_pool(true, 1u64)
+    assert evicted_acp.len() == 1u64
+    assert evicted_acp[0].held_id == "acp_1"
+    assert pool.len() == 3u64
+    // Not yet aborted while returned from take_* (caller aborts outside mutex).
+    assert c_acp1.try_recv() is .Err(.Empty)
+    abort_held_runs(move evicted_acp, "evicted acp")
+    assert c_acp1.try_recv() is .Ok(.Abort { .. })
+
+    // Cursor runs must remain untouched; evicting Cursor pool to max_held=1 evicts only cur_1.
+    let evicted_cur = pool.take_evicted_if_over_for_pool(false, 1u64)
+    assert evicted_cur.len() == 1u64
+    assert evicted_cur[0].held_id == "cur_1"
+    assert pool.len() == 2u64
+    assert c_cur1.try_recv() is .Err(.Empty)
+    abort_held_runs(move evicted_cur, "evicted cursor")
+    assert c_cur1.try_recv() is .Ok(.Abort { .. })
+
+    // take_cache_key_for_backend and take_conversation_for_backend are backend-scoped and defer abort.
+    let wrong_pck = pool.take_cache_key_for_backend(.Antigravity, "pck_acp_2")
+    assert wrong_pck.is_empty()
+    abort_held_runs(move wrong_pck, "none")
+
+    let taken_pck = pool.take_cache_key_for_backend(.CursorAcp, "pck_acp_2")
+    assert taken_pck.len() == 1u64
+    assert c_acp2.try_recv() is .Err(.Empty)
+    abort_held_runs(move taken_pck, "superseded")
+    assert c_acp2.try_recv() is .Ok(.Abort { .. })
+
+    let wrong_conv = pool.take_conversation_for_backend(.Antigravity, "conv_cur_2")
+    assert wrong_conv.is_empty()
+    abort_held_runs(move wrong_conv, "none")
+
+    let taken_conv = pool.take_conversation_for_backend(.Cursor, "conv_cur_2")
+    assert taken_conv.len() == 1u64
+    assert c_cur2.try_recv() is .Err(.Empty)
+    abort_held_runs(move taken_conv, "superseded conv")
+    assert c_cur2.try_recv() is .Ok(.Abort { .. })
+
+    assert pool.len() == 0u64
+    HeldRunPool.release_all(move pool)
+    std.sync.Channel.release(move c_cur1)
+    std.sync.Channel.release(move c_cur2)
+    std.sync.Channel.release(move c_acp1)
+    std.sync.Channel.release(move c_acp2)
 }
 

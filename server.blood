@@ -129,9 +129,11 @@ priv fn dispatch_http_request(
             )
         }
         let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
-        let mux_alive_idle: u64 = std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
-            if ms.child_alive && ms.active_prompts == 0u64 { 1u64 } else { 0u64 }
-        }
+        let (acp_mux_alive, acp_mux_host_epoch, acp_mux_active_prompts, acp_mux_rpc_waiters, acp_mux_resident_sessions) =
+            std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
+                (ms.child_alive, ms.host_epoch, ms.active_prompts, ms.rpc_waiters, ms.sessions.len())
+            }
+        let mux_alive_idle: u64 = if acp_mux_alive && acp_mux_active_prompts == 0u64 && acp_mux_rpc_waiters == 0u64 { 1u64 } else { 0u64 }
         let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() } + mux_alive_idle
         let (bind_host, bound_port, acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
             (m.bind_host.clone(), m.actual_port, m.saved_sessions.len(), m.active_session_ids.len())
@@ -148,6 +150,11 @@ priv fn dispatch_http_request(
             acp_saved_sessions,
             acp_active_sessions,
             mcp_bridges,
+            acp_mux_alive,
+            acp_mux_host_epoch,
+            acp_mux_active_prompts,
+            acp_mux_rpc_waiters,
+            acp_mux_resident_sessions,
         }
         let body = build_health_json(cfg, BLOODGATE_VERSION, bind_host, bound_port, .Some(runtime_stats))
         return send_json_response(fd, 200u16, body, [], ka, req_id) && ka
@@ -170,9 +177,11 @@ priv fn dispatch_http_request(
                 )
             }
         let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
-        let mux_alive_idle: u64 = std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
-            if ms.child_alive && ms.active_prompts == 0u64 { 1u64 } else { 0u64 }
-        }
+        let (acp_mux_alive, acp_mux_host_epoch, acp_mux_active_prompts, acp_mux_rpc_waiters, acp_mux_resident_sessions) =
+            std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
+                (ms.child_alive, ms.host_epoch, ms.active_prompts, ms.rpc_waiters, ms.sessions.len())
+            }
+        let mux_alive_idle: u64 = if acp_mux_alive && acp_mux_active_prompts == 0u64 && acp_mux_rpc_waiters == 0u64 { 1u64 } else { 0u64 }
         let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() } + mux_alive_idle
         let (acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
             (m.saved_sessions.len(), m.active_session_ids.len())
@@ -189,6 +198,11 @@ priv fn dispatch_http_request(
             acp_saved_sessions,
             acp_active_sessions,
             mcp_bridges,
+            acp_mux_alive,
+            acp_mux_host_epoch,
+            acp_mux_active_prompts,
+            acp_mux_rpc_waiters,
+            acp_mux_resident_sessions,
         }
         let uptime_s: u64 = if started_ms > 0u64 && now_ms >= started_ms { (now_ms - started_ms) / 1_000u64 } else { 0u64 }
         let body = format_prometheus_metrics(runtime_stats, metrics_snap, cooling_accts, uptime_s)
@@ -570,6 +584,12 @@ priv fn dispatch_http_request(
             let sent_head: bool = false
             let write_ok: bool = true
             let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+                if ev.event_type == "poll" {
+                    return !is_stop_requested(stop)
+                }
+                if is_stop_requested(stop) {
+                    return false
+                }
                 let frame = format_sse_event(ev)
                 if !sent_head {
                     sent_head = true
@@ -616,8 +636,14 @@ priv fn dispatch_http_request(
         }
 
         let got_first_ev: bool = false
-        let turn_res = execute_turn_for_backend(backend, parsed, handles) { _ =>
-            if !got_first_ev {
+        let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+            if ev.event_type == "poll" {
+                return !is_stop_requested(stop)
+            }
+            if is_stop_requested(stop) {
+                return false
+            }
+            if !got_first_ev && ev.event_type != "keepalive" {
                 got_first_ev = true
                 let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
                 std.sync.Shared.with_mutex(handles.state) { mut st =>
@@ -726,7 +752,9 @@ priv fn handle_mcp_connection(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     defer std.sys.Net.close_quiet(move fd)
 
-    // Reuse one Poller + rx buffer + poll_events with HTTP/1.1 keep-alive across MCP JSON-RPC requests.
+    // Always close loopback `/_internal/mcp/*` sockets after each JSON-RPC exchange (`Connection: close`)
+    // so idle Go `http.Transport` keep-alive sockets from multiplexed `agy` sessions can never pin MCP workers!
+    let _ = try { std.sys.Net.set_nonblocking(fd, false)? } catch { std.sys.IoError => () }
     let poller_opt = open_fd_poller(fd)
     defer {
         if std.mem.replace(mut poller_opt, .None) is .Some(p) {
@@ -735,50 +763,42 @@ priv fn handle_mcp_connection(
     }
     let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     let rx = std.bytes.Bytes.new()
-    let requests_served: u64 = 0u64
 
-    loop {
-        if is_stop_requested(stop) { return }
-        let timeout_ms = if requests_served == 0u64 { HTTP_READ_TIMEOUT_MS } else { HTTP_KEEPALIVE_IDLE_MS }
-        match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, timeout_ms, stop) {
-            .Ok(req) => {
-                rx.consume(req.consumed)
-                requests_served += 1u64
-                let ka = req.keep_alive && requests_served < 256u64
-                let ok: bool = if req.path.starts_with("/_internal/mcp/") {
-                    if req.method is .Post {
-                        let bridge_id = req.path[15u64..req.path.len()]
-                        let (status, resp_json) = handle_internal_mcp_request(bridge_id, req.body.view_of(), acp_mcp)
-                        if status == 202u16 || resp_json.is_empty() {
-                            send_empty_response(fd, status, ka)
-                        } else {
-                            send_json_response(fd, status, resp_json, [], ka)
-                        }
-                    } else if req.method is .Get {
-                        send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], ka)
-                    } else if req.method is .Delete {
-                        send_empty_response(fd, 204u16, ka)
+    if is_stop_requested(stop) { return }
+    match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, 5_000u64, stop) {
+        .Ok(req) => {
+            rx.consume(req.consumed)
+            if req.path.starts_with("/_internal/mcp/") {
+                if req.method is .Post {
+                    let bridge_id = req.path[15u64..req.path.len()]
+                    let (status, resp_json) = handle_internal_mcp_request_with_stop(bridge_id, req.body.view_of(), acp_mcp, stop)
+                    if status == 202u16 || resp_json.is_empty() {
+                        let _ = send_empty_response(fd, status, false)
                     } else {
-                        send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], ka)
+                        let _ = send_json_response(fd, status, resp_json, [], false)
                     }
+                } else if req.method is .Get {
+                    let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false)
+                } else if req.method is .Delete {
+                    let _ = send_empty_response(fd, 204u16, false)
                 } else {
-                    send_json_response(fd, 404u16, r#"{"error":"not_found"}"#, [], ka)
+                    let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false)
                 }
-                if !ok || !ka { return }
-            },
-            .Error { status, code, message } => {
-                let _ = send_error_response(fd, HttpErrorResponse {
-                    status,
-                    should_retry: false,
-                    error_type: "invalid_request_error",
-                    error_code: code,
-                    message,
-                }, false)
-                return
-            },
-            .Eof => return,
-            .Timeout => return,
-        }
+            } else {
+                let _ = send_json_response(fd, 404u16, r#"{"error":"not_found"}"#, [], false)
+            }
+        },
+        .Error { status, code, message } => {
+            let _ = send_error_response(fd, HttpErrorResponse {
+                status,
+                should_retry: false,
+                error_type: "invalid_request_error",
+                error_code: code,
+                message,
+            }, false)
+        },
+        .Eof => (),
+        .Timeout => (),
     }
 }
 
@@ -862,8 +882,8 @@ pub fn run_proxy_server_on_listener(
     }
     let allow_public_mcp: bool = any_acp_enabled && mcp_listeners.is_empty()
     let mcp_conn_workers: u64 = if !mcp_listeners.is_empty() {
-        let desired = acp_workers * 4u64
-        if desired < 16u64 { 16u64 } else { desired }
+        let desired = acp_workers * 8u64
+        if desired < 64u64 { 64u64 } else if desired > 256u64 { 256u64 } else { desired }
     } else {
         0u64
     }
@@ -1068,6 +1088,8 @@ pub fn run_proxy_server_on_listener(
                                     if conn_tx.try_send(move cfd) is .Err(se) {
                                         match move se {
                                             .Full { item } => {
+                                                let _ = try { std.sys.Net.set_nonblocking(item, true)? } catch { std.sys.IoError => () }
+                                                std.sync.Shared.with_mutex(state_shared) { mut st => st.metrics.record_public_queue_full() }
                                                 log_event(.Warn, "server", "public connection queue full; returning 503")
                                                 send_overloaded_503(item)
                                                 std.sys.Net.close_quiet(move item)
@@ -1095,6 +1117,8 @@ pub fn run_proxy_server_on_listener(
                                     if mcp_conn_tx.try_send(move cfd) is .Err(se) {
                                         match move se {
                                             .Full { item } => {
+                                                let _ = try { std.sys.Net.set_nonblocking(item, true)? } catch { std.sys.IoError => () }
+                                                std.sync.Shared.with_mutex(state_shared) { mut st => st.metrics.record_mcp_queue_full() }
                                                 log_event(.Warn, "server", "internal MCP connection queue full; returning 503")
                                                 send_overloaded_503(item)
                                                 std.sys.Net.close_quiet(move item)

@@ -138,16 +138,38 @@ priv fn run_ws_turn_worker(
     cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
     tx: view std.sync.Sink<WsTurnMsg>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let turn_start_ns = std.sys.Clock.now()
+    let metric_slug = backend.slug()
+    let recorded_ttft: bool = false
     let turn_res = execute_turn_for_backend(backend, req, handles) { ev =>
         if (cancel_flag.with { a => a.load(.Acquire) }) {
-            false
-        } else {
-            tx.try_send(.Event(ev.clone())) is .Ok(())
+            return false
         }
+        if ev.event_type == "poll" {
+            return true
+        }
+        if !recorded_ttft && ev.event_type != "keepalive" {
+            recorded_ttft = true
+            let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                st.metrics.record_ttft(metric_slug, ttft_ms)
+            }
+        }
+        tx.try_send(.Event(ev.clone())) is .Ok(())
     }
     match turn_res {
-        .Ok(_) => { let _ = tx.try_send(.Done) },
-        .Err(err) => { let _ = tx.try_send(.Failed(err)) },
+        .Ok(_) => {
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                st.metrics.record_request(metric_slug, 200u16)
+            }
+            let _ = tx.try_send(.Done)
+        },
+        .Err(err) => {
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                st.metrics.record_request(metric_slug, err.status)
+            }
+            let _ = tx.try_send(.Failed(err))
+        },
     }
 }
 
@@ -400,11 +422,11 @@ priv fn handle_ws_responses(
                                 }
                                 if turn_done || ws_closed { break }
 
-                                // 2. Briefly poll client WS socket (20ms) for live interrupt / ping / close.
+                                // 2. Briefly poll client WS socket (5ms) for live interrupt / ping / close.
                                 let has_client_data: bool = if !ws_buf.is_empty() && !need_more_ws {
                                     true
                                 } else if poller_opt is .Some(_) {
-                                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 16_384u64, 20u64, stop) {
+                                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 16_384u64, 5u64, stop) {
                                         .Bytes(_) => {
                                             need_more_ws = false
                                             true

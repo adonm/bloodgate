@@ -863,7 +863,8 @@ priv fn run_live_acp_attempt(
         return .Done
     }
 
-    let counters = AcpPromptCounters { last_activity_ms: acp_monotonic_ms() }
+    let turn_start_ms = acp_monotonic_ms()
+    let counters = AcpPromptCounters { last_activity_ms: turn_start_ms }
     let clean_finish: bool = false
     let should_retry_fresh: bool = false
     let idle_polls: u64 = 0u64
@@ -1008,6 +1009,7 @@ priv fn run_live_acp_attempt(
                         .Err(e) => {
                             if e is .Closed {
                                 abort_all_pending_invocations(move batch, "client channel closed")
+                                let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
                                 resumed = false
                                 break
                             }
@@ -1031,10 +1033,8 @@ priv fn run_live_acp_attempt(
                                 5u64
                             } else if held_for < 1_000u64 {
                                 15u64
-                            } else if held_for < 5_000u64 {
-                                50u64
                             } else {
-                                150u64
+                                50u64
                             }
                             match acp.read_line(wait_ms) {
                                 .Timeout => (),
@@ -1085,22 +1085,43 @@ priv fn run_live_acp_attempt(
             }
         }
 
-        // 2. Check for abort while streaming.
-        if cmd_rx.try_recv() is .Ok(cmd) {
-            if cmd is .Abort { .. } {
+        // 2. Check for abort or closed client channel while streaming.
+        match cmd_rx.try_recv() {
+            .Ok(.Abort { .. }) => {
                 let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
                 break
-            }
+            },
+            .Ok(_) => (),
+            .Err(.Closed) => {
+                let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
+                break
+            },
+            .Err(_) => (),
         }
 
         // 3. Poll next ACP JSON-RPC line from stdout with short initial slices for low MCP dispatch latency.
         //    Split first-event (TTFT) budget from mid-stream idle timeout so wedged warm children fail fast & retry.
+        //    Enforce pre-output TTFT against `turn_start_ms` so non-content updates cannot extend TTFT indefinitely.
         let prompt_timeout_ms = if cfg.acp_prompt_timeout_ms == 0u64 { ACP_PROMPT_IDLE_TIMEOUT_MS } else { cfg.acp_prompt_timeout_ms }
         let raw_ttft_ms = if cfg.acp_ttft_timeout_ms == 0u64 { ACP_TTFT_TIMEOUT_MS } else { cfg.acp_ttft_timeout_ms }
         let effective_timeout_ms = if !counters.emitted_output {
             if raw_ttft_ms < prompt_timeout_ms { raw_ttft_ms } else { prompt_timeout_ms }
         } else {
             prompt_timeout_ms
+        }
+        let now_p = acp_monotonic_ms()
+        let deadline_base_ms = if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms }
+        if now_p >= deadline_base_ms && (now_p - deadline_base_ms) >= effective_timeout_ms {
+            if !counters.emitted_output && can_retry_warm {
+                log_event(.Warn, "acp", "${backend.slug()} warm child exceeded TTFT timeout (${effective_timeout_ms}ms); retrying fresh")
+                should_retry_fresh = true
+                break
+            }
+            let kind_label = if counters.emitted_output { "stream" } else { "TTFT" }
+            let msg = acp.with_stderr_context("${backend.display_name()} ACP ${kind_label} timed out after ${effective_timeout_ms}ms")
+            log_event(.Warn, "acp", "${backend.slug()} ${kind_label} timed out after ${effective_timeout_ms}ms")
+            let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
+            break
         }
         let poll_ms: u64 = if !has_tools {
             50u64
@@ -1114,19 +1135,6 @@ priv fn run_live_acp_attempt(
         match acp.read_line(poll_ms) {
             .Timeout => {
                 idle_polls += 1u64
-                let now_p = acp_monotonic_ms()
-                if now_p >= counters.last_activity_ms && (now_p - counters.last_activity_ms) >= effective_timeout_ms {
-                    if !counters.emitted_output && can_retry_warm {
-                        log_event(.Warn, "acp", "${backend.slug()} warm child exceeded TTFT timeout (${effective_timeout_ms}ms); retrying fresh")
-                        should_retry_fresh = true
-                        break
-                    }
-                    let kind_label = if counters.emitted_output { "stream" } else { "TTFT" }
-                    let msg = acp.with_stderr_context("${backend.display_name()} ACP ${kind_label} timed out after ${effective_timeout_ms}ms")
-                    log_event(.Warn, "acp", "${backend.slug()} ${kind_label} timed out after ${effective_timeout_ms}ms")
-                    let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, msg)))
-                    break
-                }
                 continue
             },
             .Eof => {
@@ -1453,14 +1461,16 @@ pub fn execute_acp_responses_turn(
                 effective_req.prompt_cache_key = .None
             } else if effective_req.prompt_cache_key is .Some(pck) {
                 if !pck.is_empty() {
-                    let _ = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                        pool.abort_cache_key_for_backend(backend, pck, "superseded by new turn")
+                    let superseded_held = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+                        pool.take_cache_key_for_backend(backend, pck)
                     }
+                    abort_held_runs(move superseded_held, "superseded by new turn")
                 }
             }
-            let _ = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                pool.evict_oldest_if_over(max_held)
+            let evicted_held = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+                pool.take_evicted_if_over_for_pool(true, max_held)
             }
+            abort_held_runs(move evicted_held, "evicted to free worker slot")
             let cid = match effective_req.prompt_cache_key {
                 .Some(k) => k.clone(),
                 .None => new_uuid_v4(),

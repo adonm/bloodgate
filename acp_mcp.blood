@@ -424,6 +424,27 @@ pub fn handle_internal_mcp_request(
     body: [u8],
     registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
 ) -> (u16, str) needs { std.sys.Random } {
+    handle_internal_mcp_request_inner(bridge_id, body, registry, false) { false }
+}
+
+/// Handle a loopback HTTP MCP JSON-RPC request with cooperative shutdown (`stop`) cancellation
+/// so blocked `tools/call` waits release MCP workers within ~100ms on SIGINT/SIGTERM.
+pub fn handle_internal_mcp_request_with_stop(
+    bridge_id: str,
+    body: [u8],
+    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (u16, str) needs { std.sys.Random } {
+    handle_internal_mcp_request_inner(bridge_id, body, registry, true) { is_stop_requested(stop) }
+}
+
+priv fn handle_internal_mcp_request_inner(
+    bridge_id: str,
+    body: [u8],
+    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    check_stop: bool,
+    should_stop: || -> bool,
+) -> (u16, str) needs { std.sys.Random } {
     let text = try { std.text.from_utf8_slice(body)? } catch {
         std.Malformed => return (400u16, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid UTF-8"}}"#),
     }
@@ -580,8 +601,22 @@ pub fn handle_internal_mcp_request(
             return (200u16, format_mcp_tool_result_json(id_raw, "ACP MCP bridge inactive for session", true))
         }
 
-        let reply = try { reply_ch.recv()? } catch {
-            std.sync.ChannelClosed => McpToolReply { output: "Tool call cancelled", is_error: true },
+        let reply = loop {
+            if check_stop {
+                if should_stop() {
+                    break McpToolReply { output: "Tool call cancelled (server shutting down)", is_error: true }
+                }
+                match reply_ch.recv_timeout(100_000_000u64) {
+                    .Ok(r) => break r,
+                    .Err(.Timeout) => continue,
+                    .Err(.Closed) => break McpToolReply { output: "Tool call cancelled", is_error: true },
+                }
+            } else {
+                let r = try { reply_ch.recv()? } catch {
+                    std.sync.ChannelClosed => McpToolReply { output: "Tool call cancelled", is_error: true },
+                }
+                break r
+            }
         }
         std.sync.Channel.close(reply_ch)
         std.sync.Channel.release(move reply_ch)
