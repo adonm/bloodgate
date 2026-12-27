@@ -109,7 +109,7 @@ pub fn is_quota_or_rate_limit_error(err: HttpErrorResponse) -> bool {
 pub struct AccountPoolState {
     pub strategy: AccountRoutingStrategy = .Sticky,
     pub cooldowns: Map<str, AccountCooldown>,
-    pub session_bindings: Map<str, (str, u64)>,
+    pub session_bindings: cache.Cache<str, str>,
     pub rr_last_account: Option<str> = .None,
 }
 
@@ -117,7 +117,11 @@ pub fn AccountPoolState.new(strategy: AccountRoutingStrategy = .Sticky) -> Accou
     AccountPoolState {
         strategy,
         cooldowns: Map.new(),
-        session_bindings: Map.new(),
+        session_bindings: must_new_cache<str, str>(cache.Config {
+            max_entries: ACCOUNT_SESSION_MAX_ENTRIES,
+            tti_ns: ACCOUNT_SESSION_TTL_MS * 1_000_000u64,
+            policy: .Lru,
+        }),
         rr_last_account: .None,
     }
 }
@@ -157,29 +161,6 @@ pub fn AccountPoolState.record_success(mut pool: AccountPoolState, account: str)
     let _ = pool.cooldowns.remove(account)
 }
 
-priv fn AccountPoolState.bind_session(mut pool: AccountPoolState, session_key: str, account: str, now_ms: u64) {
-    if session_key.is_empty() { return }
-    pool.session_bindings.insert(session_key.clone(), (account.clone(), now_ms))
-    if pool.session_bindings.len() > ACCOUNT_SESSION_MAX_ENTRIES {
-        let keys = pool.session_bindings.keys_view()
-        let victim: Option<str> = .None
-        let oldest: u64 = std.u64.MAX
-        for i in 0u64..keys.len {
-            let k = keys[i]
-            if k == session_key { continue }
-            if pool.session_bindings.get_view(k) is .Some(entry) {
-                if victim is .None || entry.1 < oldest {
-                    victim = .Some(k.clone())
-                    oldest = entry.1
-                }
-            }
-        }
-        if victim is .Some(v) {
-            let _ = pool.session_bindings.remove(v)
-        }
-    }
-}
-
 /// Select the next eligible account from `available_accounts` according to `pool.strategy`.
 /// Skips accounts in `exclude` and accounts currently in an active quota cooldown window.
 pub fn AccountPoolState.pick_account(
@@ -205,12 +186,11 @@ pub fn AccountPoolState.pick_account(
 
     match pool.strategy {
         .Sticky => {
+            let now_ns = if now_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { now_ms * 1_000_000u64 }
             if session_key is .Some(sk) {
                 if !sk.is_empty() {
-                    if pool.session_bindings.lookup(sk) is .Some((bound, ts)) {
-                        let fresh = now_ms >= ts && (now_ms - ts) < ACCOUNT_SESSION_TTL_MS
-                        if fresh && eligible.contains(bound) {
-                            pool.bind_session(sk, bound, now_ms)
+                    if pool.session_bindings.get_at(sk, now_ns) is .Some(bound) {
+                        if eligible.contains(bound) {
                             return .Some(bound)
                         }
                     }
@@ -221,7 +201,9 @@ pub fn AccountPoolState.pick_account(
                 .None => eligible[0].clone(),
             }
             if session_key is .Some(sk) {
-                pool.bind_session(sk, picked, now_ms)
+                if !sk.is_empty() {
+                    let _ = pool.session_bindings.put_at(sk.clone(), picked.clone(), now_ns)
+                }
             }
             .Some(picked)
         },

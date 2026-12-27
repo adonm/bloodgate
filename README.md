@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/adonm/bloodgate/releases/latest"><img src="https://img.shields.io/github/v/release/adonm/bloodgate?style=flat-square&color=e11d48&label=release" alt="Latest Release" /></a>
   <a href="https://github.com/adonm/bloodgate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/adonm/bloodgate/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.24-be123c?style=flat-square" alt="Blood 0.0.24" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.25-be123c?style=flat-square" alt="Blood 0.0.25" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-38bdf8?style=flat-square" alt="Apache-2.0 License" /></a>
   <img src="https://img.shields.io/badge/platforms-Linux%20x86__64%20%7C%20arm64%20%C2%B7%20macOS%20arm64-334155?style=flat-square" alt="Supported Platforms" />
 </p>
@@ -22,7 +22,7 @@
 
 ---
 
-**bloodgate** is a standalone local multi-backend **OpenAI Responses API** gateway written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.24`). It bridges [OpenCode V2](https://opencode.ai) — and any standard OpenAI Responses client — to proprietary agent backends using **standard protocols only**, with zero custom plugins and zero C FFI shims.
+**bloodgate** is a standalone local multi-backend **OpenAI Responses API** gateway written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.25`). It bridges [OpenCode V2](https://opencode.ai) — and any standard OpenAI Responses client — to proprietary agent backends using **standard protocols only**, with zero custom plugins and zero C FFI shims.
 
 - **Active backends (each exposed on its own lazy-loaded base URL):**
   - `cursor` (`http://127.0.0.1:8787/cursor/v1`) — Native pure-Blood bidirectional HTTP/2 Connect-RPC (`api2.cursor.sh` / `agentn.*.cursor.sh`)
@@ -32,7 +32,7 @@
 - **Lazy loading & idle reaping:** Startup spawns **zero** child processes and makes **zero** upstream requests; hitting `/<backend>/v1/*` initializes only that backend, and idle ACP children are automatically terminated after `--acp-idle-secs` (default `300s`).
 
 > [!WARNING]
-> Blood `0.0.24`'s `pkg/tls` and `std.crypto` are pre-alpha and unaudited. Bind `bloodgate` on `127.0.0.1` for local development only — never expose it as a multi-tenant or public service.
+> Blood `0.0.25`'s `pkg/tls` and `std.crypto` are pre-alpha and unaudited. Bind `bloodgate` on `127.0.0.1` for local development only — never expose it as a multi-tenant or public service.
 
 ## Highlights
 
@@ -92,9 +92,9 @@ Or run once without installing globally:
 mise x github:adonm/bloodgate -- bloodgate --port 8787
 ```
 
-### From source (Blood `0.0.24`)
+### From source (Blood `0.0.25`)
 
-`package.blood` pins `toolchain: "0.0.24"`, so `blood` selects or downloads the matching compiler automatically:
+`package.blood` pins `toolchain: "0.0.25"`, so `blood` selects or downloads the matching compiler automatically:
 
 ```sh
 git clone https://github.com/adonm/bloodgate.git
@@ -323,7 +323,7 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 
 ## Benchmarks
 
-Reproducible in-process zero-latency mock benchmark (`bloodgate bench --requests 100`, Linux x86\_64, Blood `0.0.24`):
+Reproducible in-process zero-latency mock benchmark (`bloodgate bench --requests 100`, Linux x86\_64, Blood `0.0.25`):
 
 - **Cold start:** `~0.9 ms` to first `/health` 200 OK
 - **RSS:** `~10 MB` in-process (gateway + mock HTTP/2 upstream)

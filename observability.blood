@@ -76,54 +76,134 @@ pub struct HealthRuntimeStats {
     pub acp_mux_resident_sessions: u64 = 0u64,
 }
 
-@derive(Copy, Eq, Show)
-pub struct TtftHistogram {
-    pub le_50: u64 = 0u64,
-    pub le_150: u64 = 0u64,
-    pub le_500: u64 = 0u64,
-    pub le_2000: u64 = 0u64,
-    pub le_10000: u64 = 0u64,
-    pub count: u64 = 0u64,
-    pub sum_ms: u64 = 0u64,
+priv const TTFT_MS_BUCKETS: [f64; 5] = [50.0, 150.0, 500.0, 2_000.0, 10_000.0]
+
+priv const RUNTIME_GAUGE_SPECS: [(str, str); 17] = [
+    ("uptime_seconds", "Process uptime in seconds."),
+    ("conversations", "Active in-memory Cursor conversations."),
+    ("responses", "Cached Responses records."),
+    ("responses_bytes", "Cached Responses JSON and checkpoint bytes."),
+    ("blob_conversations", "Conversations holding KV blobs."),
+    ("blobs_bytes", "Total KV blob bytes in RAM."),
+    ("held_runs", "Currently suspended live tool-call runs."),
+    ("acp_idle_children", "Warm idle ACP subprocesses pooled in RAM."),
+    ("acp_saved_sessions", "Saved ACP session mappings."),
+    ("acp_active_sessions", "Active leased ACP sessions."),
+    ("mcp_bridges", "Active loopback MCP tool bridges."),
+    ("acp_mux_alive", "Whether the shared ACP multiplex host is alive (1) or not (0)."),
+    ("acp_mux_host_epoch", "Generation epoch of the shared ACP multiplex host."),
+    ("acp_mux_active_prompts", "Active concurrent prompts on the ACP multiplex host."),
+    ("acp_mux_rpc_waiters", "Pending JSON-RPC waiters on the ACP multiplex host."),
+    ("acp_mux_resident_sessions", "Resident ACP sessions cached on the multiplex host."),
+    ("account_pool_cooling", "Cursor pool accounts currently in quota cooldown."),
+]
+
+priv fn u64_to_i64_sat(v: u64) -> i64 {
+    if v > 9_223_372_036_854_775_807u64 { std.i64.MAX } else { v.to_i64() }
 }
 
-pub fn TtftHistogram.observe(mut h: TtftHistogram, ms: u64) {
-    if ms <= 50u64 { h.le_50 += 1u64 }
-    if ms <= 150u64 { h.le_150 += 1u64 }
-    if ms <= 500u64 { h.le_500 += 1u64 }
-    if ms <= 2_000u64 { h.le_2000 += 1u64 }
-    if ms <= 10_000u64 { h.le_10000 += 1u64 }
-    h.count += 1u64
-    h.sum_ms += ms
-}
-
+/// Thread-safe, lock-free gateway Prometheus metrics backed by upstream `pkg/metrics`.
 pub struct GatewayMetrics {
-    pub requests_total: Map<str, u64>,
-    pub ttft_by_backend: Map<str, TtftHistogram>,
-    pub account_failovers_total: u64 = 0u64,
-    pub mcp_queue_full_total: u64 = 0u64,
-    pub public_queue_full_total: u64 = 0u64,
+    priv registry: metrics.Registry,
+    priv requests_total: Option<metrics.CounterVec>,
+    priv ttft_ms: Option<metrics.HistogramVec>,
+    priv account_failovers_total: metrics.Counter,
+    priv mcp_queue_full_total: metrics.Counter,
+    priv public_queue_full_total: metrics.Counter,
+    priv runtime_gauges: std.sync.Shared<std.sync.Mutex<Vec<metrics.Gauge>>>,
+}
+
+priv fn reg_counter(r: metrics.Registry, name: str, help: str) -> metrics.Counter {
+    try { r.counter(name, help)? } catch { _ => metrics.Counter.new() }
 }
 
 pub fn GatewayMetrics.new() -> GatewayMetrics {
+    let registry = try { metrics.Registry.with_prefix("bloodgate")? } catch { _ => metrics.Registry.new() }
+    let info = metrics.Gauge.new()
+    info.set(1i64)
+    try {
+        registry.register_gauge_with_labels("info", "Bloodgate build metadata.", [metrics.Label { name: "version", value: BLOODGATE_VERSION }], info)?
+    } catch { _ => () }
+    info.close()
+
+    let requests_total: Option<metrics.CounterVec> =
+        try { .Some(registry.counter_vec("requests_total", "Total Responses turns served by backend and status class.", ["backend", "status"])?) } catch { _ => .None }
+    let ttft_ms: Option<metrics.HistogramVec> =
+        try { .Some(registry.histogram_vec("ttft_milliseconds", "Time to first event per backend in milliseconds.", ["backend"], TTFT_MS_BUCKETS)?) } catch { _ => .None }
+    let runtime_gauges: Vec<metrics.Gauge> = Vec.new_linear()
+    for i in 0u64..RUNTIME_GAUGE_SPECS.len() {
+        let (name, help) = RUNTIME_GAUGE_SPECS[i]
+        let g = try { registry.gauge(name, help)? } catch { _ => metrics.Gauge.new() }
+        Vec.push_linear(mut runtime_gauges, move g)
+    }
+    let account_failovers_total = reg_counter(registry, "account_pool_failovers_total", "Total pre-output multi-account quota failovers.")
+    let mcp_queue_full_total = reg_counter(registry, "mcp_queue_full_total", "Total rejected loopback MCP connections due to a full worker queue.")
+    let public_queue_full_total = reg_counter(registry, "public_queue_full_total", "Total rejected public HTTP connections due to a full worker queue.")
     GatewayMetrics {
-        requests_total: Map.new(),
-        ttft_by_backend: Map.new(),
-        account_failovers_total: 0u64,
-        mcp_queue_full_total: 0u64,
-        public_queue_full_total: 0u64,
+        registry: move registry,
+        requests_total: move requests_total,
+        ttft_ms: move ttft_ms,
+        account_failovers_total: move account_failovers_total,
+        mcp_queue_full_total: move mcp_queue_full_total,
+        public_queue_full_total: move public_queue_full_total,
+        runtime_gauges: std.sync.Shared.new_mutex(move runtime_gauges),
     }
 }
 
-pub fn GatewayMetrics.record_mcp_queue_full(mut gm: GatewayMetrics) {
-    gm.mcp_queue_full_total += 1u64
+pub fn GatewayMetrics.share(m: GatewayMetrics) -> GatewayMetrics {
+    let req_share: Option<metrics.CounterVec> = match m.requests_total {
+        .Some(v) => .Some(v.share()),
+        .None => .None,
+    }
+    let ttft_share: Option<metrics.HistogramVec> = match m.ttft_ms {
+        .Some(v) => .Some(v.share()),
+        .None => .None,
+    }
+    GatewayMetrics {
+        registry: m.registry.share(),
+        requests_total: move req_share,
+        ttft_ms: move ttft_share,
+        account_failovers_total: m.account_failovers_total.share(),
+        mcp_queue_full_total: m.mcp_queue_full_total.share(),
+        public_queue_full_total: m.public_queue_full_total.share(),
+        runtime_gauges: std.sync.Shared.share(m.runtime_gauges),
+    }
 }
 
-pub fn GatewayMetrics.record_public_queue_full(mut gm: GatewayMetrics) {
-    gm.public_queue_full_total += 1u64
+pub fn GatewayMetrics.close(move m: GatewayMetrics) {
+    let GatewayMetrics {
+        registry,
+        requests_total,
+        ttft_ms,
+        account_failovers_total,
+        mcp_queue_full_total,
+        public_queue_full_total,
+        runtime_gauges,
+    } = move m
+    std.sync.Shared.release_mutex_with(move runtime_gauges) { move gauges =>
+        Vec.drain_with(move gauges) { move g => g.close() }
+    }
+    public_queue_full_total.close()
+    mcp_queue_full_total.close()
+    account_failovers_total.close()
+    if move ttft_ms is .Some(h) { h.close() }
+    if move requests_total is .Some(c) { c.close() }
+    registry.close()
 }
 
-pub fn GatewayMetrics.record_request(mut m: GatewayMetrics, backend_slug: str, status: u16) {
+pub fn GatewayMetrics.record_failover(gm: GatewayMetrics) {
+    gm.account_failovers_total.inc()
+}
+
+pub fn GatewayMetrics.record_mcp_queue_full(gm: GatewayMetrics) {
+    gm.mcp_queue_full_total.inc()
+}
+
+pub fn GatewayMetrics.record_public_queue_full(gm: GatewayMetrics) {
+    gm.public_queue_full_total.inc()
+}
+
+pub fn GatewayMetrics.record_request(m: GatewayMetrics, backend_slug: str, status: u16) {
     let status_cls = if status >= 200u16 && status < 300u16 {
         "2xx"
     } else if status == 429u16 {
@@ -133,113 +213,51 @@ pub fn GatewayMetrics.record_request(mut m: GatewayMetrics, backend_slug: str, s
     } else {
         "5xx"
     }
-    let key = "${backend_slug}|${status_cls}"
-    let cur = m.requests_total.lookup(key) ?? 0u64
-    m.requests_total.insert(key, cur + 1u64)
+    if m.requests_total is .Some(cv) {
+        let lbls: [str; 2] = [backend_slug.clone(), status_cls]
+        try { cv.inc(lbls)? } catch { _ => () }
+    }
 }
 
-pub fn GatewayMetrics.record_ttft(mut m: GatewayMetrics, backend_slug: str, ttft_ms: u64) {
-    let h = m.ttft_by_backend.lookup(backend_slug) ?? TtftHistogram {}
-    h.observe(ttft_ms)
-    m.ttft_by_backend.insert(backend_slug.clone(), h)
+pub fn GatewayMetrics.record_ttft(m: GatewayMetrics, backend_slug: str, ttft_ms: u64) {
+    if m.ttft_ms is .Some(hv) {
+        let lbls: [str; 1] = [backend_slug.clone()]
+        try { hv.observe(lbls, ttft_ms.to_f64())? } catch { _ => () }
+    }
 }
 
 /// Format live gateway runtime & request metrics in Prometheus text exposition format (v0.0.4).
 pub fn format_prometheus_metrics(
     stats: HealthRuntimeStats,
-    metrics: GatewayMetrics,
+    gm: GatewayMetrics,
     cooling_accounts: u64,
     uptime_secs: u64,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(3_072u64)
-    out.push_str("# HELP bloodgate_info Bloodgate build metadata.\n# TYPE bloodgate_info gauge\n")
-    out.push_str("bloodgate_info{version=\"${BLOODGATE_VERSION}\"} 1\n")
-    out.push_str("# HELP bloodgate_uptime_seconds Process uptime in seconds.\n# TYPE bloodgate_uptime_seconds gauge\n")
-    out.push_str("bloodgate_uptime_seconds ")
-    out.push_u64(uptime_secs)
-    out.push_byte('\n')
-
-    out.push_str("# HELP bloodgate_requests_total Total Responses turns served by backend and status class.\n# TYPE bloodgate_requests_total counter\n")
-    let rkeys = metrics.requests_total.keys()
-    rkeys.sort()
-    for i in 0u64..rkeys.len() {
-        let k = rkeys[i]
-        let v = metrics.requests_total.lookup(k) ?? 0u64
-        if str_find_opt(k, "|") is .Some(sep) {
-            let b = k[0u64..sep]
-            let s = k[(sep + 1u64)..k.len()]
-            out.push_str("bloodgate_requests_total{backend=\"${b}\",status=\"${s}\"} ")
-            out.push_u64(v)
-            out.push_byte('\n')
+    let vals: [u64; 17] = [
+        uptime_secs,
+        stats.conversations,
+        stats.responses,
+        stats.responses_bytes,
+        stats.blob_conversations,
+        stats.blobs_bytes,
+        stats.held_runs,
+        stats.acp_idle_children,
+        stats.acp_saved_sessions,
+        stats.acp_active_sessions,
+        stats.mcp_bridges,
+        if stats.acp_mux_alive { 1u64 } else { 0u64 },
+        stats.acp_mux_host_epoch,
+        stats.acp_mux_active_prompts,
+        stats.acp_mux_rpc_waiters,
+        stats.acp_mux_resident_sessions,
+        cooling_accounts,
+    ]
+    std.sync.Shared.with_mutex(gm.runtime_gauges) { mut gauges =>
+        for i in 0u64..vals.len() {
+            gauges[i].set(u64_to_i64_sat(vals[i]))
         }
+        gm.registry.export_prometheus()
     }
-
-    out.push_str("# HELP bloodgate_ttft_milliseconds Time to first event per backend in milliseconds.\n# TYPE bloodgate_ttft_milliseconds histogram\n")
-    let tkeys = metrics.ttft_by_backend.keys()
-    tkeys.sort()
-    for i in 0u64..tkeys.len() {
-        let b = tkeys[i]
-        if metrics.ttft_by_backend.lookup(b) is .Some(h) {
-            out.push_str("bloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"50\"} ")
-            out.push_u64(h.le_50)
-            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"150\"} ")
-            out.push_u64(h.le_150)
-            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"500\"} ")
-            out.push_u64(h.le_500)
-            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"2000\"} ")
-            out.push_u64(h.le_2000)
-            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"10000\"} ")
-            out.push_u64(h.le_10000)
-            out.push_str("\nbloodgate_ttft_milliseconds_bucket{backend=\"${b}\",le=\"+Inf\"} ")
-            out.push_u64(h.count)
-            out.push_str("\nbloodgate_ttft_milliseconds_sum{backend=\"${b}\"} ")
-            out.push_u64(h.sum_ms)
-            out.push_str("\nbloodgate_ttft_milliseconds_count{backend=\"${b}\"} ")
-            out.push_u64(h.count)
-            out.push_byte('\n')
-        }
-    }
-
-    out.push_str("# HELP bloodgate_conversations Active in-memory Cursor conversations.\n# TYPE bloodgate_conversations gauge\nbloodgate_conversations ")
-    out.push_u64(stats.conversations)
-    out.push_str("\n# HELP bloodgate_responses Cached Responses records.\n# TYPE bloodgate_responses gauge\nbloodgate_responses ")
-    out.push_u64(stats.responses)
-    out.push_str("\n# HELP bloodgate_responses_bytes Cached Responses JSON and checkpoint bytes.\n# TYPE bloodgate_responses_bytes gauge\nbloodgate_responses_bytes ")
-    out.push_u64(stats.responses_bytes)
-    out.push_str("\n# HELP bloodgate_blob_conversations Conversations holding KV blobs.\n# TYPE bloodgate_blob_conversations gauge\nbloodgate_blob_conversations ")
-    out.push_u64(stats.blob_conversations)
-    out.push_str("\n# HELP bloodgate_blobs_bytes Total KV blob bytes in RAM.\n# TYPE bloodgate_blobs_bytes gauge\nbloodgate_blobs_bytes ")
-    out.push_u64(stats.blobs_bytes)
-    out.push_str("\n# HELP bloodgate_held_runs Currently suspended live tool-call runs.\n# TYPE bloodgate_held_runs gauge\nbloodgate_held_runs ")
-    out.push_u64(stats.held_runs)
-    out.push_str("\n# HELP bloodgate_acp_idle_children Warm idle ACP subprocesses pooled in RAM.\n# TYPE bloodgate_acp_idle_children gauge\nbloodgate_acp_idle_children ")
-    out.push_u64(stats.acp_idle_children)
-    out.push_str("\n# HELP bloodgate_acp_saved_sessions Saved ACP session mappings.\n# TYPE bloodgate_acp_saved_sessions gauge\nbloodgate_acp_saved_sessions ")
-    out.push_u64(stats.acp_saved_sessions)
-    out.push_str("\n# HELP bloodgate_acp_active_sessions Active leased ACP sessions.\n# TYPE bloodgate_acp_active_sessions gauge\nbloodgate_acp_active_sessions ")
-    out.push_u64(stats.acp_active_sessions)
-    out.push_str("\n# HELP bloodgate_mcp_bridges Active loopback MCP tool bridges.\n# TYPE bloodgate_mcp_bridges gauge\nbloodgate_mcp_bridges ")
-    out.push_u64(stats.mcp_bridges)
-    out.push_str("\n# HELP bloodgate_acp_mux_alive Whether the shared ACP multiplex host is alive (1) or not (0).\n# TYPE bloodgate_acp_mux_alive gauge\nbloodgate_acp_mux_alive ")
-    out.push_u64(if stats.acp_mux_alive { 1u64 } else { 0u64 })
-    out.push_str("\n# HELP bloodgate_acp_mux_host_epoch Generation epoch of the shared ACP multiplex host.\n# TYPE bloodgate_acp_mux_host_epoch gauge\nbloodgate_acp_mux_host_epoch ")
-    out.push_u64(stats.acp_mux_host_epoch)
-    out.push_str("\n# HELP bloodgate_acp_mux_active_prompts Active concurrent prompts on the ACP multiplex host.\n# TYPE bloodgate_acp_mux_active_prompts gauge\nbloodgate_acp_mux_active_prompts ")
-    out.push_u64(stats.acp_mux_active_prompts)
-    out.push_str("\n# HELP bloodgate_acp_mux_rpc_waiters Pending JSON-RPC waiters on the ACP multiplex host.\n# TYPE bloodgate_acp_mux_rpc_waiters gauge\nbloodgate_acp_mux_rpc_waiters ")
-    out.push_u64(stats.acp_mux_rpc_waiters)
-    out.push_str("\n# HELP bloodgate_acp_mux_resident_sessions Resident ACP sessions cached on the multiplex host.\n# TYPE bloodgate_acp_mux_resident_sessions gauge\nbloodgate_acp_mux_resident_sessions ")
-    out.push_u64(stats.acp_mux_resident_sessions)
-    out.push_str("\n# HELP bloodgate_account_pool_cooling Cursor pool accounts currently in quota cooldown.\n# TYPE bloodgate_account_pool_cooling gauge\nbloodgate_account_pool_cooling ")
-    out.push_u64(cooling_accounts)
-    out.push_str("\n# HELP bloodgate_account_pool_failovers_total Total pre-output multi-account quota failovers.\n# TYPE bloodgate_account_pool_failovers_total counter\nbloodgate_account_pool_failovers_total ")
-    out.push_u64(metrics.account_failovers_total)
-    out.push_str("\n# HELP bloodgate_mcp_queue_full_total Total rejected loopback MCP connections due to a full worker queue.\n# TYPE bloodgate_mcp_queue_full_total counter\nbloodgate_mcp_queue_full_total ")
-    out.push_u64(metrics.mcp_queue_full_total)
-    out.push_str("\n# HELP bloodgate_public_queue_full_total Total rejected public HTTP connections due to a full worker queue.\n# TYPE bloodgate_public_queue_full_total counter\nbloodgate_public_queue_full_total ")
-    out.push_u64(metrics.public_queue_full_total)
-    out.push_byte('\n')
-    bytes_into_str_or(move out, "")
 }
 
 /// Validate a caller-supplied `x-request-id` header value (printable ASCII, no CR/LF, <= 128 bytes).
@@ -694,11 +712,10 @@ test "version, log level parsing, and health runtime stats json" {
 
         // GatewayMetrics queue saturation helpers & Prometheus formatting
         let gm = GatewayMetrics.new()
+        defer gm.close()
         gm.record_mcp_queue_full()
         gm.record_mcp_queue_full()
         gm.record_public_queue_full()
-        assert gm.mcp_queue_full_total == 2u64
-        assert gm.public_queue_full_total == 1u64
         let mux_stats = HealthRuntimeStats {
             held_runs: 1u64,
             acp_active_sessions: 2u64,
@@ -716,7 +733,9 @@ test "version, log level parsing, and health runtime stats json" {
         assert prom.contains("bloodgate_acp_mux_resident_sessions 5\n")
         assert prom.contains("bloodgate_mcp_queue_full_total 2\n")
         assert prom.contains("bloodgate_public_queue_full_total 1\n")
-        let idle_prom = format_prometheus_metrics(HealthRuntimeStats {}, GatewayMetrics.new(), 0u64, 1u64)
+        let idle_gm = GatewayMetrics.new()
+        defer idle_gm.close()
+        let idle_prom = format_prometheus_metrics(HealthRuntimeStats {}, idle_gm, 0u64, 1u64)
         assert idle_prom.contains("bloodgate_acp_mux_alive 0\n")
         assert idle_prom.contains("bloodgate_mcp_queue_full_total 0\n")
         assert idle_prom.contains("bloodgate_public_queue_full_total 0\n")

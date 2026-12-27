@@ -299,29 +299,23 @@ pub fn AcpChild.is_alive(mut acp: AcpChild) -> bool {
 }
 
 pub fn send_acp_permission_outcome(mut acp: AcpChild, req_id_raw: str, option_id: str) {
-    if req_id_raw.is_empty() || req_id_raw == "null" { return }
-    let out = std.bytes.Bytes.with_capacity(96u64 + req_id_raw.len() + option_id.len())
-    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
-    out.push_str(req_id_raw)
+    let .Ok(id) = try jsonrpc.parse_id(req_id_raw) else { return }
+    if id.is_null() { return }
+    let res = std.bytes.Bytes.with_capacity(64u64 + option_id.len())
     if option_id.is_empty() {
-        out.push_str(r#","result":{"outcome":{"outcome":"cancelled"}}}"#)
+        res.push_str(r#"{"outcome":{"outcome":"cancelled"}}"#)
     } else {
-        out.push_str(r#","result":{"outcome":{"outcome":"selected","optionId":"#)
-        std.json.push_str(mut out, option_id)
-        out.push_str(r#"}}}"#)
+        res.push_str(r#"{"outcome":{"outcome":"selected","optionId":"#)
+        std.json.push_str(mut res, option_id)
+        res.push_str(r#"}}"#)
     }
-    let _ = acp.send_line(bytes_into_str_or(move out, "{}"))
+    let _ = acp.send_line(jsonrpc_encode_result_raw(id, bytes_into_str_or(move res, "{}")))
 }
 
 pub fn send_acp_method_not_found(mut acp: AcpChild, req_id_raw: str, method: str) {
-    if req_id_raw.is_empty() || req_id_raw == "null" { return }
-    let out = std.bytes.Bytes.with_capacity(96u64 + req_id_raw.len() + method.len())
-    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
-    out.push_str(req_id_raw)
-    out.push_str(r#","error":{"code":-32601,"message":"#)
-    std.json.push_str(mut out, "Method not found: ${method}")
-    out.push_str(r#"}}"#)
-    let _ = acp.send_line(bytes_into_str_or(move out, "{}"))
+    let .Ok(id) = try jsonrpc.parse_id(req_id_raw) else { return }
+    if id.is_null() { return }
+    let _ = acp.send_line(jsonrpc_encode_error(id, jsonrpc.RpcError.method_not_found_name(method)))
 }
 
 pub fn extract_jsonrpc_error_msg(cur: std.json.Cursor) -> Option<str> {
@@ -445,7 +439,11 @@ pub fn AcpChild.spawn_and_init(
         supports_session_close: false,
         last_used_ms: acp_monotonic_ms(),
     }
-    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodgate\",\"title\":\"bloodgate\",\"version\":\"${BLOODGATE_VERSION}\"}}}"
+    let init_req = jsonrpc_encode_request_raw(
+        1u64,
+        "initialize",
+        "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodgate\",\"title\":\"bloodgate\",\"version\":\"${BLOODGATE_VERSION}\"}}",
+    )
     if !acp.send_line(init_req) {
         let msg = acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI")
         AcpChild.abort(move acp)
@@ -465,7 +463,7 @@ pub fn AcpChild.spawn_and_init(
     if acp_auth_method_for_backend(backend, cfg) is .Some(method_id) {
         let aid = acp.next_id
         acp.next_id += 1u64
-        let auth_req = "{\"jsonrpc\":\"2.0\",\"id\":${aid},\"method\":\"authenticate\",\"params\":{\"methodId\":\"${method_id}\"}}"
+        let auth_req = jsonrpc_encode_request_typed(aid, "authenticate", AcpAuthenticateParams { method_id: method_id.clone() })
         if !acp.send_line(auth_req) {
             let msg = acp.with_stderr_context("Failed to send ACP authenticate to ${backend.display_name()} CLI")
             AcpChild.abort(move acp)
@@ -559,15 +557,6 @@ pub fn AcpIdlePool.take_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms:
     }
     replace_acp_idle_items_empty(mut pool, move kept, mut expired_out)
     move expired_out
-}
-
-/// Terminate and remove any idle ACP children that exceeded `idle_ttl_ms` or exited.
-pub fn AcpIdlePool.reap_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms: u64) -> u64
-    needs { std.sys.Process } {
-    let expired = pool.take_expired(now_ms, idle_ttl_ms)
-    let count = expired.len()
-    abort_acp_children(move expired)
-    count
 }
 
 /// Check out a warm ACP child and return any expired/dead children to abort outside the mutex.
@@ -752,7 +741,7 @@ pub struct AcpSavedSession {
 
 pub struct AcpMetaState {
     pub catalogs: Map<str, AcpBackendCatalog>,
-    pub saved_sessions: Map<str, AcpSavedSession>,
+    pub saved_sessions: cache.Cache<str, AcpSavedSession>,
     pub active_session_ids: Map<str, bool>,
     pub discovering_backends: Map<str, bool>,
     pub resolved_bins: Map<str, str>,
@@ -766,7 +755,11 @@ pub fn AcpMetaState.new(bind_host: str, actual_port: u16, mcp_port: u16 = 0u16) 
     let eff_mcp = if mcp_port == 0u16 { actual_port } else { mcp_port }
     AcpMetaState {
         catalogs: Map.new(),
-        saved_sessions: Map.new(),
+        saved_sessions: must_new_cache<str, AcpSavedSession>(cache.Config {
+            max_entries: ACP_MAX_SAVED_SESSIONS,
+            ttl_ns: CONVERSATION_TTL_MS * 1_000_000u64,
+            policy: .Lru,
+        }),
         active_session_ids: Map.new(),
         discovering_backends: Map.new(),
         resolved_bins: Map.new(),
@@ -877,25 +870,8 @@ priv fn acp_saved_session_disk_path(dir: str, map_key: str) -> str {
     std.path.join(dir, "acp-${hex}.json")
 }
 
-priv fn insert_acp_saved_session_capped(mut st: AcpMetaState, mkey: str, saved: AcpSavedSession) {
-    st.saved_sessions.insert(mkey.clone(), saved.clone())
-    while st.saved_sessions.len() > ACP_MAX_SAVED_SESSIONS {
-        let keys = st.saved_sessions.keys_view()
-        let victim: Option<str> = .None
-        let victim_ts: u64 = std.u64.MAX
-        for i in 0..keys.len {
-            let k = keys[i]
-            if k == mkey { continue }
-            if st.saved_sessions.get_view(k) is .Some(v) {
-                if victim is .None || v.updated_ms < victim_ts {
-                    victim = .Some(k.clone())
-                    victim_ts = v.updated_ms
-                }
-            }
-        }
-        let .Some(drop_k) = victim else { break }
-        let _ = st.saved_sessions.remove(drop_k)
-    }
+priv fn acp_ms_to_ns(ms: u64) -> u64 {
+    if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 }
 }
 
 priv fn unlink_acp_saved_session_disk(cache_dir_override: Option<str>, mkey: str) needs { std.sys.Env, std.sys.Fs } {
@@ -915,27 +891,14 @@ pub fn load_acp_saved_session(
 ) -> Option<AcpSavedSession> needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() { return .None }
     let mkey = acp_saved_session_map_key(backend, cache_key)
-    let (mem_opt, mem_expired): (Option<AcpSavedSession>, bool) = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        match st.saved_sessions.lookup(mkey) {
-            .None => (.None, false),
-            .Some(s) => {
-                let expired = s.session_id.is_empty()
-                    || (now_ms > 0u64 && s.updated_ms > 0u64 && now_ms >= s.updated_ms && (now_ms - s.updated_ms) > CONVERSATION_TTL_MS)
-                if expired {
-                    let _ = st.saved_sessions.remove(mkey.clone())
-                    (.None, true)
-                } else {
-                    (.Some(s), false)
-                }
-            },
-        }
+    let now_ns = acp_ms_to_ns(now_ms)
+    let mem_opt: Option<AcpSavedSession> = std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        st.saved_sessions.get_at(mkey, now_ns)
     }
     if mem_opt is .Some(s) {
-        return .Some(s)
-    }
-    if mem_expired {
-        unlink_acp_saved_session_disk(cache_dir_override, mkey)
-        return .None
+        if !s.session_id.is_empty() {
+            return .Some(s)
+        }
     }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return .None }
     let path = acp_saved_session_disk_path(dir, mkey)
@@ -953,13 +916,19 @@ pub fn load_acp_saved_session(
     }
     let cwd = json_str(cur, "cwd", "")
     let updated_ms = json_opt_u64(cur, "updated_ms") ?? 0u64
-    if now_ms > 0u64 && updated_ms > 0u64 && now_ms >= updated_ms && (now_ms - updated_ms) > CONVERSATION_TTL_MS {
+    let elapsed_ms: u64 = if now_ms > 0u64 && updated_ms > 0u64 {
+        std.u64.saturating_sub(now_ms, updated_ms)
+    } else {
+        0u64
+    }
+    if elapsed_ms >= CONVERSATION_TTL_MS {
         let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
         return .None
     }
+    let rem_ttl_ns = acp_ms_to_ns(CONVERSATION_TTL_MS - elapsed_ms)
     let saved = AcpSavedSession { session_id: sid, cwd, updated_ms }
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        insert_acp_saved_session_capped(mut st, mkey, saved.clone())
+        let _ = st.saved_sessions.put_with_ttl(mkey, saved.clone(), rem_ttl_ns, now_ns)
     }
     .Some(saved)
 }
@@ -975,9 +944,10 @@ pub fn save_acp_saved_session(
 ) needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() || session_id.is_empty() { return }
     let mkey = acp_saved_session_map_key(backend, cache_key)
+    let now_ns = acp_ms_to_ns(now_ms)
     let saved = AcpSavedSession { session_id: session_id.clone(), cwd: cwd.clone(), updated_ms: now_ms }
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        insert_acp_saved_session_capped(mut st, mkey.clone(), saved.clone())
+        let _ = st.saved_sessions.put_at(mkey.clone(), saved.clone(), now_ns)
     }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
     if !fs_exists_quiet(dir) {
@@ -1004,7 +974,7 @@ pub fn forget_acp_saved_session(
     if cache_key.is_empty() { return }
     let mkey = acp_saved_session_map_key(backend, cache_key)
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let _ = st.saved_sessions.remove(mkey.clone())
+        let _ = st.saved_sessions.remove(mkey)
     }
     unlink_acp_saved_session_disk(cache_dir_override, mkey)
 }
@@ -1131,7 +1101,7 @@ pub fn resolve_acp_backend_models(
     }
     let req_id = acp.next_id
     acp.next_id += 1u64
-    let new_req = "{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}"
+    let new_req = jsonrpc_encode_request_raw(req_id, "session/new", r#"{"cwd":"/tmp","mcpServers":[]}"#)
     if !acp.send_line(new_req) {
         let msg = acp.with_stderr_context("Failed to send ACP session/new")
         AcpChild.abort(move acp)

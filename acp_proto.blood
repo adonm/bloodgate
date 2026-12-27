@@ -1178,6 +1178,64 @@ pub fn build_acp_prompt_text(backend: BackendKind, req: ResponsesRequest, is_fre
     )
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AcpSessionIdParams {
+    session_id: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AcpSetConfigParams {
+    session_id: str,
+    config_id: str,
+    value: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AcpAuthenticateParams {
+    pub method_id: str,
+}
+
+pub fn jsonrpc_encode_request_raw(req_id: u64, method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + params_json.len())
+    try {
+        jsonrpc.encode_request_raw_into(jsonrpc.Id.int(req_id.to_i64()), method, .Some(params_json.clone()), mut out)?
+    } catch { _ => return "{}" }
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn jsonrpc_encode_request_typed<P: std.Json>(req_id: u64, method: str, params: P) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + method.len())
+    try {
+        jsonrpc.encode_request_typed_into<P>(jsonrpc.Id.int(req_id.to_i64()), method, params, mut out)?
+    } catch { _ => return "{}" }
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn jsonrpc_encode_notification_typed<P: std.Json>(method: str, params: P) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + method.len())
+    try {
+        jsonrpc.encode_notification_typed_into<P>(method, params, mut out)?
+    } catch { _ => return "{}" }
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn jsonrpc_encode_result_raw(id: jsonrpc.Id, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64 + result_json.len())
+    try {
+        jsonrpc.encode_result_raw_into(id, result_json, mut out)?
+    } catch { _ => return r#"{"jsonrpc":"2.0","result":{},"id":null}"# }
+    bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","result":{},"id":null}"#)
+}
+
+pub fn jsonrpc_encode_error(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + err.message.len())
+    jsonrpc.encode_error_into(id, err, mut out)
+    bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#)
+}
+
 priv fn encode_acp_session_open_json(
     backend: BackendKind,
     method: str,
@@ -1188,35 +1246,31 @@ priv fn encode_acp_session_open_json(
     instructions: str,
     has_tools: bool,
 ) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
-    out.push_u64(req_id)
-    out.push_str(r#","method":"#)
-    std.json.push_str(mut out, method)
-    out.push_str(r#","params":{"#)
+    let params = std.bytes.Bytes.new()
+    params.push_byte('{')
     if session_id_opt is .Some(sid) {
-        out.push_str(r#""sessionId":"#)
-        std.json.push_str(mut out, sid)
-        out.push_byte(',')
+        params.push_str(r#""sessionId":"#)
+        std.json.push_str(mut params, sid)
+        params.push_byte(',')
     }
-    out.push_str(r#""cwd":"#)
-    std.json.push_str(mut out, cwd)
-    out.push_str(r#","mcpServers":["#)
+    params.push_str(r#""cwd":"#)
+    std.json.push_str(mut params, cwd)
+    params.push_str(r#","mcpServers":["#)
     if mcp_url_opt is .Some(murl) {
-        out.push_str(r#"{"type":"http","name":"#)
-        std.json.push_str(mut out, ACP_MCP_SERVER_NAME)
-        out.push_str(r#","url":"#)
-        std.json.push_str(mut out, murl)
-        out.push_str(r#","headers":[]}"#)
+        params.push_str(r#"{"type":"http","name":"#)
+        std.json.push_str(mut params, ACP_MCP_SERVER_NAME)
+        params.push_str(r#","url":"#)
+        std.json.push_str(mut params, murl)
+        params.push_str(r#","headers":[]}"#)
     }
-    out.push_byte(']')
+    params.push_byte(']')
     if backend is .Antigravity {
-        out.push_str(r#","_meta":{"antigravity":{"#)
+        params.push_str(r#","_meta":{"antigravity":{"#)
         let wrote_meta: bool = false
         if mcp_url_opt.is_some() {
-            out.push_str(r#""eagerMcpServers":["#)
-            std.json.push_str(mut out, ACP_MCP_SERVER_NAME)
-            out.push_str(r#"]"#)
+            params.push_str(r#""eagerMcpServers":["#)
+            std.json.push_str(mut params, ACP_MCP_SERVER_NAME)
+            params.push_str(r#"]"#)
             wrote_meta = true
         }
         let sys_buf = std.bytes.Bytes.new()
@@ -1229,15 +1283,15 @@ priv fn encode_acp_session_open_json(
         }
         let sys_str = bytes_into_str_or(move sys_buf, "")
         if !sys_str.is_empty() {
-            if wrote_meta { out.push_byte(',') }
-            out.push_str(r#""systemPrompt":{"append":"#)
-            std.json.push_str(mut out, sys_str)
-            out.push_byte('}')
+            if wrote_meta { params.push_byte(',') }
+            params.push_str(r#""systemPrompt":{"append":"#)
+            std.json.push_str(mut params, sys_str)
+            params.push_byte('}')
         }
-        out.push_str(r#"}}"#)
+        params.push_str(r#"}}"#)
     }
-    out.push_str(r#"}}"#)
-    bytes_into_str_or(move out, "{}")
+    params.push_byte('}')
+    jsonrpc_encode_request_raw(req_id, method, bytes_into_str_or(move params, "{}"))
 }
 
 pub fn encode_acp_session_new_json(
@@ -1264,13 +1318,7 @@ pub fn encode_acp_session_resume_json(
 }
 
 pub fn encode_acp_session_close_json(req_id: u64, session_id: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(96u64 + session_id.len())
-    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
-    out.push_u64(req_id)
-    out.push_str(r#","method":"session/close","params":{"sessionId":"#)
-    std.json.push_str(mut out, session_id)
-    out.push_str(r#"}}"#)
-    bytes_into_str_or(move out, "{}")
+    jsonrpc_encode_request_typed(req_id, "session/close", AcpSessionIdParams { session_id: session_id.clone() })
 }
 
 /// Detect whether an ACP `initialize` result advertises `session/close` capability.
@@ -1292,17 +1340,15 @@ pub fn parse_acp_init_supports_session_close(init_result_json: str) -> bool {
 }
 
 pub fn encode_acp_set_config_json(req_id: u64, session_id: str, config_id: str, value: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(128u64 + session_id.len() + config_id.len() + value.len())
-    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
-    out.push_u64(req_id)
-    out.push_str(r#","method":"session/set_config_option","params":{"sessionId":"#)
-    std.json.push_str(mut out, session_id)
-    out.push_str(r#","configId":"#)
-    std.json.push_str(mut out, config_id)
-    out.push_str(r#","value":"#)
-    std.json.push_str(mut out, value)
-    out.push_str(r#"}}"#)
-    bytes_into_str_or(move out, "{}")
+    jsonrpc_encode_request_typed(
+        req_id,
+        "session/set_config_option",
+        AcpSetConfigParams {
+            session_id: session_id.clone(),
+            config_id: config_id.clone(),
+            value: value.clone(),
+        },
+    )
 }
 
 pub fn encode_acp_prompt_json(

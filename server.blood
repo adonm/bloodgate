@@ -123,7 +123,7 @@ priv fn dispatch_http_request(
                 st.config.clone(),
                 st.conversations.len(),
                 st.responses.len(),
-                st.responses_bytes,
+                st.responses.weight(),
                 st.blobs.conversation_count(),
                 st.blobs.total_bytes(),
             )
@@ -163,15 +163,14 @@ priv fn dispatch_http_request(
     // Prometheus metrics exposition (`GET /metrics`)
     if req.method is .Get && req.path == "/metrics" {
         let now_ms = wall_epoch_ms()
-        let (convs, resps, resps_bytes, blob_convs, blobs_bytes, metrics_snap, cooling_accts, started_ms) =
+        let (convs, resps, resps_bytes, blob_convs, blobs_bytes, cooling_accts, started_ms) =
             std.sync.Shared.with_mutex(handles.state) { mut st =>
                 (
                     st.conversations.len(),
                     st.responses.len(),
-                    st.responses_bytes,
+                    st.responses.weight(),
                     st.blobs.conversation_count(),
                     st.blobs.total_bytes(),
-                    st.metrics.clone(),
                     st.account_pool.cooling_count(now_ms),
                     st.started_ms,
                 )
@@ -205,8 +204,8 @@ priv fn dispatch_http_request(
             acp_mux_resident_sessions,
         }
         let uptime_s: u64 = if started_ms > 0u64 && now_ms >= started_ms { (now_ms - started_ms) / 1_000u64 } else { 0u64 }
-        let body = format_prometheus_metrics(runtime_stats, metrics_snap, cooling_accts, uptime_s)
-        return send_text_response(fd, 200u16, "text/plain; version=0.0.4; charset=utf-8", body, ka, req_id) && ka
+        let body = format_prometheus_metrics(runtime_stats, handles.metrics, cooling_accts, uptime_s)
+        return send_text_response(fd, 200u16, metrics.CONTENT_TYPE_PROMETHEUS, body, ka, req_id) && ka
     }
 
     // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
@@ -312,19 +311,10 @@ priv fn dispatch_http_request(
         }
 
         if sub == "/usage" {
-            let now_ms = wall_epoch_ms()
+            let now_ns = wall_epoch_ms() * 1_000_000u64
             let usage_key: str = if backend is .Cursor || backend is .CursorAcp { "cursor" } else { backend.slug() }
             let (cfg, cached_usage) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                let hit: Option<str> = if st.usage_cache.lookup(usage_key) is .Some(pair) {
-                    if now_ms >= pair.0 && (now_ms - pair.0) < USAGE_CACHE_TTL_MS {
-                        .Some(pair.1.clone())
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
-                }
-                (st.config.clone(), hit)
+                (st.config.clone(), st.usage_cache.peek_at(usage_key, now_ns))
             }
             if cached_usage is .Some(body) {
                 return send_json_response(fd, 200u16, body, [], ka) && ka
@@ -342,9 +332,9 @@ priv fn dispatch_http_request(
                 return match fetch_antigravity_usage(bin, cfg.agy_profile_override) {
                     .Ok(snap) => {
                         let body = encode_antigravity_usage_json(snap)
-                        let ts = wall_epoch_ms()
+                        let ts_ns = wall_epoch_ms() * 1_000_000u64
                         std.sync.Shared.with_mutex(handles.state) { mut st =>
-                            st.usage_cache.insert(usage_key, (ts, body.clone()))
+                            let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
                         }
                         send_json_response(fd, 200u16, body, [], ka) && ka
                     },
@@ -363,9 +353,9 @@ priv fn dispatch_http_request(
                 }
                 return match fetch_grok_usage_raw(bin) {
                     .Ok(raw_json) => {
-                        let ts = wall_epoch_ms()
+                        let ts_ns = wall_epoch_ms() * 1_000_000u64
                         std.sync.Shared.with_mutex(handles.state) { mut st =>
-                            st.usage_cache.insert(usage_key, (ts, raw_json.clone()))
+                            let _ = st.usage_cache.put_at(usage_key.clone(), raw_json.clone(), ts_ns)
                         }
                         send_json_response(fd, 200u16, raw_json, [], ka) && ka
                     },
@@ -400,17 +390,19 @@ priv fn dispatch_http_request(
                 },
             }
             let body = encode_usage_snapshot_json(snap)
-            let ts = wall_epoch_ms()
+            let ts_ns = wall_epoch_ms() * 1_000_000u64
             std.sync.Shared.with_mutex(handles.state) { mut st =>
-                st.usage_cache.insert(usage_key, (ts, body.clone()))
+                let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
             }
             return send_json_response(fd, 200u16, body, [], ka) && ka
         }
 
         if sub.starts_with("/responses/") && sub.ends_with("/input_items") && sub.len() > 23u64 {
             let rid = sub[11u64..(sub.len() - 12u64)]
+            let now_ms = wall_epoch_ms()
+            let now_ns = now_ms * 1_000_000u64
             let (exists_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                let ok = if st.responses.lookup(rid) is .Some(rec) {
+                let ok = if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
                     rec.backend == backend && !rec.response_json.is_empty()
                 } else {
                     false
@@ -418,7 +410,7 @@ priv fn dispatch_http_request(
                 (ok, st.config.cache_dir_override.clone())
             }
             let exists = exists_mem
-                || (backend.is_acp() && load_acp_response_disk(cache_dir_opt, backend.slug(), rid, wall_epoch_ms(), RESPONSE_TTL_MS).is_some())
+                || (backend.is_acp() && load_acp_response_disk(cache_dir_opt, backend.slug(), rid, now_ms, RESPONSE_TTL_MS).is_some())
             if exists {
                 return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka, req_id) && ka
             }
@@ -433,8 +425,10 @@ priv fn dispatch_http_request(
 
         if sub.starts_with("/responses/") && sub.len() > 11u64 {
             let rid = sub[11u64..sub.len()]
+            let now_ms = wall_epoch_ms()
+            let now_ns = now_ms * 1_000_000u64
             let (found_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                let hit: Option<str> = if st.responses.lookup(rid) is .Some(rec) {
+                let hit: Option<str> = if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
                     if rec.backend == backend && !rec.response_json.is_empty() {
                         .Some(rec.response_json.clone())
                     } else {
@@ -448,7 +442,7 @@ priv fn dispatch_http_request(
             let found_json: Option<str> = match found_mem {
                 .Some(b) => .Some(b),
                 .None => if backend.is_acp() {
-                    match load_acp_response_disk(cache_dir_opt, backend.slug(), rid, wall_epoch_ms(), RESPONSE_TTL_MS) {
+                    match load_acp_response_disk(cache_dir_opt, backend.slug(), rid, now_ms, RESPONSE_TTL_MS) {
                         .Some(disk_rec) => if !disk_rec.response_json.is_empty() { .Some(disk_rec.response_json) } else { .None },
                         .None => .None,
                     }
@@ -479,13 +473,14 @@ priv fn dispatch_http_request(
 
     if req.method is .Delete && sub.starts_with("/responses/") && sub.len() > 11u64 {
         let rid = sub[11u64..sub.len()]
+        let now_ns = wall_epoch_ms() * 1_000_000u64
         let (removed_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-            let matches_backend: bool = match st.responses.get_view(rid) {
+            let matches_backend: bool = match st.responses.peek_view_at(rid, now_ns) {
                 .Some(rec) => rec.backend == backend,
                 .None => false,
             }
             let r = if matches_backend {
-                st.remove_response(rid).is_some()
+                st.remove_response(rid, now_ns).is_some()
             } else {
                 false
             }
@@ -535,8 +530,9 @@ priv fn dispatch_http_request(
             },
             .None => false,
         }
+        let now_ns = wall_epoch_ms() * 1_000_000u64
         let stored_json: Option<str> = std.sync.Shared.with_mutex(handles.state) { mut st =>
-            if st.responses.lookup(rid) is .Some(rec) {
+            if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
                 if rec.backend == backend && !rec.response_json.is_empty() {
                     .Some(rec.response_json.clone())
                 } else {
@@ -594,9 +590,7 @@ priv fn dispatch_http_request(
                 if !sent_head {
                     sent_head = true
                     let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        st.metrics.record_ttft(metric_slug, ttft_ms)
-                    }
+                    handles.metrics.record_ttft(metric_slug, ttft_ms)
                     if !send_sse_first_frame(fd, frame, ka, req_id) {
                         write_ok = false
                         return false
@@ -611,18 +605,14 @@ priv fn dispatch_http_request(
             }
             match turn_res {
                 .Ok(_) => {
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        st.metrics.record_request(metric_slug, 200u16)
-                    }
+                    handles.metrics.record_request(metric_slug, 200u16)
                     if sent_head && ka && write_ok {
                         return send_sse_chunked_end(fd)
                     }
                     return false
                 },
                 .Err(err) => {
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        st.metrics.record_request(metric_slug, err.status)
-                    }
+                    handles.metrics.record_request(metric_slug, err.status)
                     log_event(.Warn, "http", "[${req_id}] ${metric_slug} stream failed status=${err.status} code=${err.error_code}")
                     if !sent_head {
                         return send_error_response(fd, err, ka, req_id) && ka
@@ -646,23 +636,17 @@ priv fn dispatch_http_request(
             if !got_first_ev && ev.event_type != "keepalive" {
                 got_first_ev = true
                 let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
-                std.sync.Shared.with_mutex(handles.state) { mut st =>
-                    st.metrics.record_ttft(metric_slug, ttft_ms)
-                }
+                handles.metrics.record_ttft(metric_slug, ttft_ms)
             }
             true
         }
         return match turn_res {
             .Ok(resp_json) => {
-                std.sync.Shared.with_mutex(handles.state) { mut st =>
-                    st.metrics.record_request(metric_slug, 200u16)
-                }
+                handles.metrics.record_request(metric_slug, 200u16)
                 send_json_response(fd, 200u16, resp_json, [], ka, req_id) && ka
             },
             .Err(err) => {
-                std.sync.Shared.with_mutex(handles.state) { mut st =>
-                    st.metrics.record_request(metric_slug, err.status)
-                }
+                handles.metrics.record_request(metric_slug, err.status)
                 log_event(.Warn, "http", "[${req_id}] ${metric_slug} turn failed status=${err.status} code=${err.error_code}")
                 send_error_response(fd, err, ka, req_id) && ka
             },
@@ -913,6 +897,7 @@ pub fn run_proxy_server_on_listener(
     let acp_idle_shared = std.sync.Shared.new_mutex(AcpIdlePool.new())
     let acp_mcp_shared = std.sync.Shared.new_mutex(McpBridgeRegistry.new())
     let acp_mux_state_shared = std.sync.Shared.new_mutex(AcpMuxState.new())
+    let gateway_metrics = GatewayMetrics.new()
     let acp_mux_ch = std.sync.Channel.unbounded<AcpMuxCmd>()
     let acp_mux_tx = acp_mux_ch.sink()
     let spawn_ch = std.sync.Channel.unbounded<SpawnRunRequest>()
@@ -998,6 +983,7 @@ pub fn run_proxy_server_on_listener(
                     acp_spawn_tx: std.sync.Sink.share(acp_spawn_tx),
                     acp_mux_tx: std.sync.Sink.share(acp_mux_tx),
                     acp_mux_state: std.sync.Shared.share(acp_mux_state_shared),
+                    metrics: gateway_metrics.share(),
                 }
                 let stop_ref = std.sync.Shared.share(stop)
                 conn_worker_loop(conn_ch, h_ref, allow_public_mcp, stop_ref)
@@ -1089,7 +1075,7 @@ pub fn run_proxy_server_on_listener(
                                         match move se {
                                             .Full { item } => {
                                                 let _ = try { std.sys.Net.set_nonblocking(item, true)? } catch { std.sys.IoError => () }
-                                                std.sync.Shared.with_mutex(state_shared) { mut st => st.metrics.record_public_queue_full() }
+                                                gateway_metrics.record_public_queue_full()
                                                 log_event(.Warn, "server", "public connection queue full; returning 503")
                                                 send_overloaded_503(item)
                                                 std.sys.Net.close_quiet(move item)
@@ -1118,7 +1104,7 @@ pub fn run_proxy_server_on_listener(
                                         match move se {
                                             .Full { item } => {
                                                 let _ = try { std.sys.Net.set_nonblocking(item, true)? } catch { std.sys.IoError => () }
-                                                std.sync.Shared.with_mutex(state_shared) { mut st => st.metrics.record_mcp_queue_full() }
+                                                gateway_metrics.record_mcp_queue_full()
                                                 log_event(.Warn, "server", "internal MCP connection queue full; returning 503")
                                                 send_overloaded_503(item)
                                                 std.sys.Net.close_quiet(move item)
@@ -1142,6 +1128,7 @@ pub fn run_proxy_server_on_listener(
                             if conn_tx.try_send(move cfd) is .Err(se) {
                                 match move se {
                                     .Full { item } => {
+                                        gateway_metrics.record_public_queue_full()
                                         log_event(.Warn, "server", "public connection queue full; returning 503")
                                         send_overloaded_503(item)
                                         std.sys.Net.close_quiet(move item)
@@ -1213,5 +1200,6 @@ pub fn run_proxy_server_on_listener(
     std.sync.Shared.release_mutex_with(move held_shared) { move pool => HeldRunPool.release_all(move pool) }
     std.sync.Shared.release_mutex(move auth_shared)
     std.sync.Shared.release_mutex(move state_shared)
+    gateway_metrics.close()
 }
 

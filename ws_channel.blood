@@ -151,26 +151,29 @@ priv fn run_ws_turn_worker(
         if !recorded_ttft && ev.event_type != "keepalive" {
             recorded_ttft = true
             let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
-            std.sync.Shared.with_mutex(handles.state) { mut st =>
-                st.metrics.record_ttft(metric_slug, ttft_ms)
-            }
+            handles.metrics.record_ttft(metric_slug, ttft_ms)
         }
         tx.try_send(.Event(ev.clone())) is .Ok(())
     }
     match turn_res {
         .Ok(_) => {
-            std.sync.Shared.with_mutex(handles.state) { mut st =>
-                st.metrics.record_request(metric_slug, 200u16)
-            }
+            handles.metrics.record_request(metric_slug, 200u16)
             let _ = tx.try_send(.Done)
         },
         .Err(err) => {
-            std.sync.Shared.with_mutex(handles.state) { mut st =>
-                st.metrics.record_request(metric_slug, err.status)
-            }
+            handles.metrics.record_request(metric_slug, err.status)
             let _ = tx.try_send(.Failed(err))
         },
     }
+}
+
+priv fn is_valid_ws_subprotocol(proto: str) -> bool {
+    if proto.is_empty() { return false }
+    for i in 0u64..proto.len() {
+        let b = proto.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 { return false }
+    }
+    true
 }
 
 priv fn handle_ws_responses(
@@ -203,20 +206,18 @@ priv fn handle_ws_responses(
         let _ = send_error_response(fd, bad_request_error("missing_websocket_key", "Missing Sec-WebSocket-Key header"), false)
         return
     }
-    let accept = http.websocket_accept_key(ws_key)
-    let hs = std.bytes.Bytes.new()
-    hs.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-    hs.push_str(accept)
-    hs.push_str("\r\nOpenAI-Beta: responses_websockets=2026-02-06\r\n")
+    let extra_headers = "OpenAI-Beta: responses_websockets=2026-02-06\r\n"
     if header_value(req.headers, "sec-websocket-protocol") is .Some(proto_hdr) {
         let first_proto = proto_hdr.split(",")[0].trim()
-        if !first_proto.is_empty() {
-            hs.push_str("Sec-WebSocket-Protocol: ")
-            hs.push_str(first_proto)
-            hs.push_str("\r\n")
+        if is_valid_ws_subprotocol(first_proto) {
+            extra_headers.push("Sec-WebSocket-Protocol: ${first_proto}\r\n")
         }
     }
-    hs.push_str("\r\n")
+    let hs = std.bytes.Bytes.new()
+    if !http.write_websocket_upgrade(mut hs, ws_key, extra_headers, b"") {
+        let _ = send_error_response(fd, bad_request_error("invalid_websocket_key", "Invalid Sec-WebSocket-Key header"), false)
+        return
+    }
     let ok = try { std.sys.Net.send(fd, hs.view_of())?; true } catch { _ => false }
     if !ok { return }
 
@@ -350,6 +351,7 @@ priv fn handle_ws_responses(
                         let h_acp_spawn = handles.acp_spawn_tx
                         let h_acp_mux_tx = handles.acp_mux_tx
                         let h_acp_mux_state = handles.acp_mux_state
+                        let h_metrics = handles.metrics
                         scope {
                             let turn_task = fork {
                                 let h_ref = ProxyHandles {
@@ -365,6 +367,7 @@ priv fn handle_ws_responses(
                                     acp_spawn_tx: std.sync.Sink.share(h_acp_spawn),
                                     acp_mux_tx: std.sync.Sink.share(h_acp_mux_tx),
                                     acp_mux_state: std.sync.Shared.share(h_acp_mux_state),
+                                    metrics: h_metrics.share(),
                                 }
                                 let c_ref = std.sync.Shared.share(cancel_flag)
                                 let tx_ref = std.sync.Sink.share(turn_ev_tx)
@@ -555,5 +558,28 @@ priv fn handle_ws_responses(
             },
         }
     }
+}
+
+test "websocket upgrade uses http.write_websocket_upgrade and validates subprotocol" {
+    assert is_valid_ws_subprotocol("openai-beta.responses-v1")
+    assert !is_valid_ws_subprotocol("")
+    assert !is_valid_ws_subprotocol("bad\r\nX-Injected: 1")
+    assert !is_valid_ws_subprotocol("bad proto")
+    assert !is_valid_ws_subprotocol("bad\x00proto")
+
+    // Invalid Sec-WebSocket-Key returns false and leaves buffer untouched (no empty Accept header).
+    let bad_hs = std.bytes.Bytes.new()
+    assert !http.write_websocket_upgrade(mut bad_hs, "not-a-valid-key", "OpenAI-Beta: responses_websockets=2026-02-06\r\n", b"")
+    assert bad_hs.is_empty()
+
+    // Valid Sec-WebSocket-Key emits 101 + RFC 6455 accept + OpenAI-Beta + validated Sec-WebSocket-Protocol.
+    let good_hs = std.bytes.Bytes.new()
+    let extra = "OpenAI-Beta: responses_websockets=2026-02-06\r\nSec-WebSocket-Protocol: openai-beta.responses-v1\r\n"
+    assert http.write_websocket_upgrade(mut good_hs, "dGhlIHNhbXBsZSBub25jZQ==", extra, b"")
+    let out = bytes_into_str_or(move good_hs, "")
+    assert out.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert out.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert out.contains("OpenAI-Beta: responses_websockets=2026-02-06\r\n")
+    assert out.contains("Sec-WebSocket-Protocol: openai-beta.responses-v1\r\n")
 }
 

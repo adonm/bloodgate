@@ -1200,7 +1200,7 @@ priv fn spawn_fresh_run_entry(
 
             // Case A: previous_response_id points to a known Cursor response snapshot -> resume its checkpoint (or branch cleanly).
             if req.previous_response_id is .Some(prev_id) {
-                if st.responses.lookup(prev_id) is .Some(prev_rec) {
+                if st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) is .Some(prev_rec) {
                     if prev_rec.backend == .Cursor {
                         let prev_cid = prev_rec.conversation_id.clone()
                         cid = prev_cid.clone()
@@ -1462,9 +1462,7 @@ pub fn drive_responses_stream(
                         if !emitted_start && opts.is_fresh_cursor_run && quota_failovers < 4u64 {
                             if select_cursor_pool_account(handles, req.prompt_cache_key, tried_accounts, fail_now) is .Some(next_acct) {
                                 quota_failovers += 1u64
-                                std.sync.Shared.with_mutex(handles.state) { mut st =>
-                                    st.metrics.account_failovers_total += 1u64
-                                }
+                                handles.metrics.record_failover()
                                 log_event(.Info, "account_pool", "failing over pre-output from '${failed_acct}' to '${next_acct}'")
                                 HeldRunEntry.release_finished(move active_entry)
                                 match spawn_fresh_run_entry(req, handles, response_id, fail_now, opts.ttl_ms, opts.max_held, opts.read_only, false, tried_accounts) {
@@ -2098,6 +2096,7 @@ test "response_json byte accounting caps RAM on ACP backends and take_expired re
     assert big_json.len() == 2 * 1024 * 1024u64
 
     // Insert 20 ACP responses (empty checkpoint, 2 MB response_json each -> 40 MB > 32 MB cap).
+    // pkg/cache enforces max_weight (32 MB) O(1) on insert, evicting oldest LRU entries immediately.
     for i in 0u64..20u64 {
         st.insert_response("resp_acp_${i}", ResponseRecord {
             backend: .Antigravity,
@@ -2108,18 +2107,22 @@ test "response_json byte accounting caps RAM on ACP backends and take_expired re
             created_ms: 1_000u64 + i,
         })
     }
-    assert st.responses_bytes == 20u64 * (2 * 1024 * 1024u64)
-    st.prune(2_000u64, "conv_acp")
-    assert st.responses_bytes <= MAX_RESPONSE_CHECKPOINT_BYTES
+    assert st.responses.weight() <= MAX_RESPONSE_CHECKPOINT_BYTES
     assert st.responses.len() <= 16u64
     // Oldest entries must have been evicted first; newest survives.
     assert !st.responses.contains("resp_acp_0")
     assert st.responses.contains("resp_acp_19")
 
-    // Verify remove_response decrements response_json bytes accurately.
-    let before = st.responses_bytes
+    // Verify prune preserves unexpired entries and remove_response decrements bytes accurately.
+    st.prune(2_000u64, "conv_acp")
+    let before = st.responses.weight()
     assert st.remove_response("resp_acp_19").is_some()
-    assert st.responses_bytes + (2 * 1024 * 1024u64) == before
+    assert st.responses.weight() + (2 * 1024 * 1024u64) == before
+
+    // Verify prune purges TTL-expired responses cleanly.
+    st.prune(2_000u64 + RESPONSE_TTL_MS + 1_000u64, "conv_acp")
+    assert st.responses.len() == 0u64
+    assert st.responses.weight() == 0u64
 
     // Verify HeldRunPool.take_expired + abort_held_runs outside lock.
     let pool = HeldRunPool.new()
