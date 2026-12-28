@@ -11,17 +11,18 @@ priv fn mock_asm_request_context(exec_id: u32) -> Vec<u8> {
     asm.finish()
 }
 
-priv fn mock_asm_mcp_call(exec_id: u32, tool_name: str, call_id: str, arg_key: str, arg_val: str) -> Vec<u8> {
-    let val_pb = encode_json_str_as_pb_value("\"${arg_val}\"")
+priv fn mock_asm_mcp_call(exec_id: u32, tool_name: str, call_id: str, arg_key: str, arg_val: str, qualified_only: bool = false) -> Vec<u8> {
+    let val = proto.Writer.new()
+    val.present_string(3u32, arg_val)
     let entry_w = proto.Writer.new()
     entry_w.present_string(1u32, arg_key)
-    entry_w.message(2u32, val_pb.view_of())
+    entry_w.message(2u32, val.finish().view_of())
     let mcp = proto.Writer.new()
     mcp.string(1u32, "proxy-${tool_name}")
     mcp.message(2u32, entry_w.finish().view_of())
     mcp.string(3u32, call_id)
     mcp.string(4u32, "proxy")
-    mcp.string(5u32, tool_name)
+    if !qualified_only { mcp.string(5u32, tool_name) }
     let esm = proto.Writer.new()
     esm.uint32(1u32, exec_id)
     esm.string(15u32, "exec-${exec_id}")
@@ -29,6 +30,56 @@ priv fn mock_asm_mcp_call(exec_id: u32, tool_name: str, call_id: str, arg_key: s
     let asm = proto.Writer.new()
     asm.message(2u32, esm.finish().view_of())
     asm.finish()
+}
+
+test "cursor code mode preserves declared function and custom execute source" {
+    let code = "\r\n  const text = \"café\\\\n\";\n\treturn { text };\n  "
+    let req = parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute","parameters":{"properties":{"code":{"type":"string"}}}}],"input":"test"}"#)?
+    let msg = mock_asm_mcp_call(7u32, "execute", "call_code", "code", code)
+    let .Exec(exec) = decode_server_message(msg.view_of())? else { assert false; return }
+    let .Ok(call) = exec_to_pending_tool_call(move exec, req.tools) else { assert false; return }
+    assert call.name == "execute"
+    assert call.call_id == "call_code"
+    assert !call.is_custom
+    assert std.json.Cursor.new(call.args_json).opt_str("code")? == .Some(code.clone())
+
+    let custom_req = parse_responses_request(r#"{"model":"test","tools":[{"type":"custom","name":"execute"}],"input":"test"}"#)?
+    let custom_msg = mock_asm_mcp_call(8u32, "execute", "call_custom", "input", code, true)
+    let .Exec(custom_exec) = decode_server_message(custom_msg.view_of())? else { assert false; return }
+    let .Ok(custom_call) = exec_to_pending_tool_call(move custom_exec, custom_req.tools) else { assert false; return }
+    assert custom_call.name == "execute"
+    assert custom_call.is_custom
+    let builder = ResponseStreamBuilder.from_request("resp_code", custom_req, 0u64)
+    let events = builder.push_tool_call(custom_call.call_id, custom_call.name, custom_call.args_json, custom_call.is_custom)
+    assert events[1].event_type == "response.custom_tool_call_input.delta"
+    assert std.json.Cursor.new(events[1].json).opt_str("delta")? == .Some(code.clone())
+    assert events[2].event_type == "response.custom_tool_call_input.done"
+    assert std.json.Cursor.new(events[2].json).opt_str("input")? == .Some(code)
+}
+
+test "cursor code mode rejects undeclared native and MCP calls with typed errors" {
+    let req = parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute"},{"type":"function","name":"shell"}],"tool_choice":{"type":"function","name":"execute"},"input":"test"}"#)?
+    let tools = req.tools
+    let read = ExecRequest { id: 7u32, exec_id: "exec-read", kind: .Read { path: "README.md", offset: 0i32, limit: 0u32, tool_call_id: "call_read" } }
+    let .Err(read_frames) = exec_to_pending_tool_call(move read, tools) else { assert false; return }
+    let read_error = "No compatible tool for 'read' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert read_frames == [encode_read_exec_result(7u32, "exec-read", "README.md", read_error, true), encode_exec_stream_close(7u32)]
+
+    let msg = mock_asm_mcp_call(8u32, "read_file", "call_mcp", "path", "README.md")
+    let .Exec(exec) = decode_server_message(msg.view_of())? else { assert false; return }
+    let .Err(frames) = exec_to_pending_tool_call(move exec, tools) else { assert false; return }
+    let mcp_error = "No compatible tool for 'read_file' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert frames == [encode_mcp_exec_result(8u32, "exec-8", mcp_error, true), encode_exec_stream_close(8u32)]
+
+    let delete = ExecRequest { id: 9u32, exec_id: "exec-delete", kind: .Delete { path: "README.md", tool_call_id: "call_delete" } }
+    let .Err(delete_frames) = exec_to_pending_tool_call(move delete, tools) else { assert false; return }
+    let delete_error = "No compatible tool for 'delete' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert delete_frames == [encode_delete_exec_result(9u32, "exec-delete", "README.md", delete_error, true), encode_exec_stream_close(9u32)]
+
+    let shell = ExecRequest { id: 10u32, exec_id: "exec-shell", kind: .Shell { command: "pwd", cwd: "/repo", timeout: 0u32, tool_call_id: "call_shell", streaming: true } }
+    let .Err(shell_frames) = exec_to_pending_tool_call(move shell, tools) else { assert false; return }
+    let shell_error = "No compatible tool for 'shell' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert shell_frames == encode_shell_stream_results(10u32, "exec-shell", "/repo", shell_error, true)
 }
 
 priv fn mock_asm_thinking(text: str) -> Vec<u8> {
@@ -277,7 +328,7 @@ priv fn test_ws_read_frame(
     }
 }
 
-priv fn http_raw_exchange(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn http_raw_exchange(port: u16, request: str, until_completed: bool = false) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
     let fd = try { std.sys.Net.connect(addr, .None)? } catch { _ => return "" }
     defer std.sys.Net.close_quiet(move fd)
@@ -293,7 +344,10 @@ priv fn http_raw_exchange(port: u16, request: str) -> str needs { std.sys.Net, s
     let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + TEST_SOCK_TOTAL_TIMEOUT_MS
     loop {
         match test_recv_bounded(fd, mut poller_opt, mut poll_events, mut out, 32_768u64, deadline_ms) {
-            .Some(n) => if n == 0u64 { break },
+            .Some(n) => {
+                if n == 0u64 { break }
+                if until_completed && (try { out.to_str()? } catch { _ => "" }).contains("event: response.completed") { break }
+            },
             .None => break,
         }
     }
@@ -594,11 +648,14 @@ test "e2e held run tool loop continuation over single live H2 stream" {
             let proxy_port = try { proxy_port_ch.recv()? } catch { _ => 0u16 }
 
             let req1 = r#"{"model":"claude-4.5-sonnet","stream":true,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":"Read README.md"}"#
-            let raw1 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req1))
+            let raw1 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req1), true)
             let resp1_id = extract_response_id_from_sse(raw1)
 
             let req2 = "{\"model\":\"claude-4.5-sonnet\",\"stream\":true,\"previous_response_id\":\"${resp1_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_tool_1\",\"output\":\"Hello from README\"}]}"
             let raw2 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req2))
+            let duplicate = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req2))
+            let stale = r#"{"model":"claude-4.5-sonnet","input":[{"type":"message","role":"user","content":"<additional_context>next</additional_context>"},{"type":"function_call_output","call_id":"call_stale","output":"stale output"}]}"#
+            let missing = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", stale))
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move mock_task)
@@ -606,10 +663,13 @@ test "e2e held run tool loop continuation over single live H2 stream" {
 
             let seen_tool = std.sync.Shared.with_mutex(received_tool_out) { mut s => s.clone() }
             assert raw1.contains("function_call")
+            assert raw1.contains("event: response.completed")
             assert raw1.contains("call_tool_1")
             assert resp1_id.starts_with("resp_")
             assert seen_tool == "Hello from README"
             assert raw2.contains("Done reading README!")
+            assert duplicate.contains("continuation_already_submitted")
+            assert missing.contains("previous_response_not_found")
         }
         }
     }

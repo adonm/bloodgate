@@ -69,7 +69,7 @@ pub struct PendingToolCall {
 
 @derive(Eq, Show)
 pub enum RunCommand {
-    Continue { response_id: str, outputs: Vec<SubmittedToolOutput> },
+    Continue { response_id: str, outputs: Vec<SubmittedToolOutput>, replays_history: bool },
     Abort { reason: str },
 }
 
@@ -329,6 +329,7 @@ pub linear struct HeldRunEntry {
     pub account_name: Option<str> = .None,
     pub created_ms: u64,
     pub last_active_ms: u64,
+    pub parked_ns: u64 = 0u64,
     pub cmd_tx: std.sync.Sink<RunCommand>,
     pub ev_rx: std.sync.Channel<RunStepEvent>,
 }
@@ -353,14 +354,22 @@ pub fn HeldRunEntry.release_finished(move entry: HeldRunEntry) {
 /// Linear pool of currently suspended Runs (checked out exclusively while pumping).
 pub linear struct HeldRunPool {
     priv entries: Vec<HeldRunEntry>,
+    priv accepted_continuations: cache.Cache<str, bool>,
 }
 
 pub fn HeldRunPool.new() -> HeldRunPool {
-    HeldRunPool { entries: Vec.new_linear() }
+    HeldRunPool {
+        entries: Vec.new_linear(),
+        accepted_continuations: must_new_cache<str, bool>(cache.Config {
+            max_entries: 1024u64,
+            ttl_ns: HELD_RUN_TTL_MS * 1_000_000u64,
+            policy: .Lru,
+        }),
+    }
 }
 
 pub fn HeldRunPool.release_all(move pool: HeldRunPool) {
-    let HeldRunPool { entries } = move pool
+    let HeldRunPool { entries, .. } = move pool
     Vec.drain_with(move entries) { move e =>
         HeldRunEntry.abort_and_release(move e, "proxy shutdown")
     }
@@ -495,18 +504,32 @@ priv fn HeldRunPool.checkout_by_response(
     found
 }
 
-/// Check out a held Run matching any submitted tool output scoped to `backend`.
-pub fn HeldRunPool.checkout_matching_outputs_for_backend(
+/// Claim a paused step and remember the submission under the same lock.
+pub fn HeldRunPool.claim_continuation(
     mut pool: HeldRunPool,
     backend: BackendKind,
-    outputs: Vec<SubmittedToolOutput>,
-) -> Option<HeldRunEntry> {
-    if outputs.is_empty() || pool.entries.is_empty() { return .None }
+    req: ResponsesRequest,
+    key: str,
+    now_ns: u64,
+) -> Result<Option<HeldRunEntry>, HttpErrorResponse> {
+    if pool.accepted_continuations.peek_at(key, now_ns).is_some() {
+        return .Err(HttpErrorResponse {
+            status: 409u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "continuation_already_submitted",
+            message: "Tool results for this response were already submitted.",
+        })
+    }
+    if pool.entries.is_empty() { return .Ok(.None) }
     let old = std.mem.replace(mut pool.entries, Vec.new_linear())
     let kept: Vec<HeldRunEntry> = Vec.new_linear()
     let found: Option<HeldRunEntry> = .None
     Vec.drain_with(move old) { move e =>
-        if found is .None && e.backend == backend && outputs_match_pending(e.pending_call_ids, outputs) {
+        if found is .None && e.backend == backend
+            && (req.previous_response_id.is_none() || req.previous_response_id == .Some(e.response_id.clone()))
+            && (req.prompt_cache_key.is_none() || e.prompt_cache_key.is_none() || req.prompt_cache_key == e.prompt_cache_key)
+            && outputs_match_pending(e.pending_call_ids, req.tool_outputs) {
             let prev = std.mem.replace(mut found, .Some(move e))
             match move prev {
                 .Some(p) => Vec.push_linear(mut kept, move p),
@@ -517,7 +540,14 @@ pub fn HeldRunPool.checkout_matching_outputs_for_backend(
         }
     }
     replace_entries(mut pool, move kept)
-    found
+    if found.is_some() {
+        let _ = pool.accepted_continuations.put_at(key.clone(), true, now_ns)
+    }
+    .Ok(move found)
+}
+
+pub fn HeldRunPool.release_continuation_claim(mut pool: HeldRunPool, key: str, now_ns: u64) {
+    let _ = pool.accepted_continuations.remove_at(key, now_ns)
 }
 
 /// Remove and return any held Run owned by `conversation_id` scoped to `backend`
@@ -678,6 +708,66 @@ test "held run pool insert checkout and expire" {
     assert expired.len() == 1u64
     abort_held_runs(move expired, "held run expired")
     HeldRunPool.release_all(move pool)
+}
+
+test "held continuation claims preserve unmatched work and reject duplicate submissions" {
+    let pool = HeldRunPool.new()
+    defer HeldRunPool.release_all(move pool)
+    let commands = std.sync.Channel.unbounded<RunCommand>()
+    defer std.sync.Channel.release(move commands)
+    let sink = commands.sink()
+    let events = std.sync.Channel.unbounded<RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Antigravity,
+        held_id: "held",
+        response_id: "resp_original",
+        conversation_id: "conversation",
+        prompt_cache_key: .Some("current-session"),
+        pending_call_ids: ["call_execute"],
+        created_ms: 0u64,
+        last_active_ms: 0u64,
+        cmd_tx: move sink,
+        ev_rx: move events,
+    })
+
+    let req = ResponsesRequest {
+        model: "fixture",
+        previous_response_id: .Some("resp_original"),
+        prompt_cache_key: .Some("different-session"),
+        tool_outputs: [SubmittedToolOutput { call_id: "call_execute", output: "result", is_custom: true }],
+    }
+    let wrong_session = pool.claim_continuation(.Antigravity, req, "submission", 1u64)
+    match move wrong_session {
+        .Ok(.Some(entry)) => { HeldRunEntry.release_finished(move entry); assert false },
+        .Ok(.None) => (),
+        .Err(_) => assert false,
+    }
+    assert pool.len() == 1u64
+
+    req.prompt_cache_key = .Some("current-session")
+    let wrong_call = req.clone()
+    wrong_call.tool_outputs[0u64].call_id = "different-call"
+    let unmatched = pool.claim_continuation(.Antigravity, wrong_call, "submission", 2u64)
+    match move unmatched {
+        .Ok(.Some(entry)) => { HeldRunEntry.release_finished(move entry); assert false },
+        .Ok(.None) => (),
+        .Err(_) => assert false,
+    }
+    assert pool.len() == 1u64
+
+    let claimed = pool.claim_continuation(.Antigravity, req, "submission", 3u64)
+    match move claimed {
+        .Ok(.Some(entry)) => HeldRunEntry.release_finished(move entry),
+        .Ok(.None) => assert false,
+        .Err(_) => assert false,
+    }
+    assert pool.len() == 0u64
+    let duplicate = pool.claim_continuation(.Antigravity, req, "submission", 4u64)
+    match move duplicate {
+        .Ok(.Some(entry)) => { HeldRunEntry.release_finished(move entry); assert false },
+        .Ok(.None) => assert false,
+        .Err(err) => assert err.error_code == "continuation_already_submitted" && !err.should_retry,
+    }
 }
 
 test "held run pool per-pool eviction isolates cursor and acp runs" {

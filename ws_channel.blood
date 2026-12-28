@@ -176,6 +176,20 @@ priv fn is_valid_ws_subprotocol(proto: str) -> bool {
     true
 }
 
+priv fn ws_terminal_event(event_type: str) -> bool {
+    event_type == "response.completed" || event_type == "response.incomplete" || event_type == "response.failed"
+}
+
+priv fn discard_undelivered_ws_event(ev: ResponsesEvent, backend: BackendKind, handles: view ProxyHandles)
+    needs { std.sys.Clock } {
+    if ev.event_type != "response.completed" { return }
+    let event = std.json.Cursor.new(ev.json)
+    if json_opt_field(event, "response") is .Some(response) {
+        let response_id = json_str(response, "id", "")
+        if !response_id.is_empty() { discard_undelivered_pause(backend, response_id, handles) }
+    }
+}
+
 priv fn handle_ws_responses(
     fd: std.os.Fd,
     req: HttpInboundRequest,
@@ -396,8 +410,14 @@ priv fn handle_ws_responses(
                                                 send_ws_text(fd, ev.json)
                                             }
                                             if !send_ok {
+                                                discard_undelivered_ws_event(ev, backend, handles)
                                                 cancel_flag.with { a => a.store(true, .Release) }
                                                 ws_closed = true
+                                                break
+                                            }
+                                            // response.create is valid as soon as the terminal event is on the wire.
+                                            if ws_terminal_event(ev.event_type) {
+                                                turn_done = true
                                                 break
                                             }
                                         },
@@ -462,8 +482,11 @@ priv fn handle_ws_responses(
                                                 send_ws_text(fd, ev.json)
                                             }
                                             if !send_ok {
+                                                discard_undelivered_ws_event(ev, backend, handles)
                                                 cancel_flag.with { a => a.store(true, .Release) }
                                                 ws_closed = true
+                                            } else if ws_terminal_event(ev.event_type) {
+                                                turn_done = true
                                             }
                                         },
                                         .Ok(.Done) => { turn_done = true },
@@ -538,6 +561,11 @@ priv fn handle_ws_responses(
                                 }
                             }
                             std.tasks.Task.join_ok(move turn_task)
+                        }
+                        if ws_closed {
+                            while turn_ev_ch.try_recv() is .Ok(message) {
+                                if message is .Event(ev) { discard_undelivered_ws_event(ev, backend, handles) }
+                            }
                         }
                         std.sync.Sink.release(move turn_ev_tx)
                         std.sync.Channel.close(turn_ev_ch)

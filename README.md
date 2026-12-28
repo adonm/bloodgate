@@ -63,6 +63,7 @@ Multi-step agent loops require keeping upstream state alive across local tool ex
 - **Isolated loopback MCP, `agy --gemini-dir`, & per-subagent session isolation:** Runs internal `/_internal/mcp/<id>` callbacks on a dedicated loopback listener and worker pool (`max(16, acp_workers * 4)`) so blocking `tools/call` callbacks can never starve public `conn_workers`; launches `agy` with an isolated `--gemini-dir` (`toolPermission: "ask"` + symlinked OAuth token) so native CLI tools never bypass OpenCode; prioritizes `x-opencode-session-id` over shared `prompt_cache_key` across HTTP and WebSocket so parallel subagents never collide with their parent or siblings; keeps per-session warm ACP children isolated with an exclusive active-session lease and `store: false` read-only isolation; preserves held ACP runs when OpenCode appends synthetic user messages alongside `function_call_output`; resumes Antigravity sessions via `session/resume` after idle reaping; and diffs cumulative ACP `turnUsage` per step (`AcpUsageTracker`) for exact per-step token accounting.
 - **Minimal wire overhead:** Advertises Cursor tools names-only in `RequestContext` field `#34` (`McpMetaToolOptions`), reuses one pre-encoded context buffer per Run, and uses an O(N) incremental HTTP/1.1 `ChunkedDecoder` with keep-alive connections.
 - **Multimodal & freeform tools:** Handles `function_call` / `custom_tool_call` matched by `call_id` (including empty-pattern Cursor `Grep` → `glob`, `ls` → `read`, `delete` → `shell`), `input_image` data URIs, and `input_file` PDFs via `pkg/pdf`.
+- **Code Mode continuations:** A paused response can resume as soon as the client receives `response.completed`, including with `store: false`. Cursor forwards declared tools and returns an upstream tool error when a native operation has no declared match. ACP checks the transcript prefix before reusing a warm session and replays rewritten history into a new session.
 
 ## Install
 
@@ -292,6 +293,10 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `DELETE` | `/<backend>/v1/responses/<id>` | Delete a backend-scoped stored response and abort any active held run |
 | `GET` | `/<backend>/v1/usage` | Live backend quota / allowance snapshot (15 s TTL cache) |
 
+Recent duplicate tool-result submissions return `409 continuation_already_submitted`. If a held run is gone and the submission lacks the history needed to replay it, the gateway returns `previous_response_not_found` so clients can retry with the full conversation and tool results.
+
+`bloodgate_turn_events_total` counts continuation resumes, misses, duplicate submissions, held-run evictions, and stream outcomes by backend. `bloodgate_continuation_wait_milliseconds` measures time from parking the run to accepting tool results, including the time spent executing the tool in the client.
+
 ## Configuration
 
 | CLI Flag | Environment Variable | Default | Description |
@@ -333,6 +338,13 @@ Reproducible in-process zero-latency mock benchmark (`bloodgate bench --requests
 | `GET /health` (keep-alive) | `0.01` | `0.02` | `~55,000` |
 | `POST /cursor/v1/responses` (JSON, pooled H2) | `0.08` | `0.18` | `~10,700` |
 | `POST /cursor/v1/responses` (chunked SSE, pooled H2) | `0.13` | `0.20` | `~7,400` |
+
+To verify Code Mode against a local build, run the loopback fixture with OpenCode `2.6.7` and Linux `bubblewrap`:
+
+```sh
+blood build bloodgate.main -o ./bloodgate
+python3 scripts/test_opencode_code_mode.py --bloodgate ./bloodgate
+```
 
 ## License
 

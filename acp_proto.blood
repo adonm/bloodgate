@@ -1014,6 +1014,73 @@ pub fn parse_acp_models(backend: BackendKind, result_json: str) -> (Vec<Publishe
 
 // ── Budgeted ACP Prompt Builder & JSON-RPC Encoders ──
 
+/// Identity of the normalized Responses transcript already present in an ACP session.
+/// Older saved session IDs have no verified transcript and can only accept legacy deltas.
+pub struct AcpHistoryPrefix {
+    pub known: bool = false,
+    pub full: bool = false,
+    pub len: u64 = 0u64,
+    pub digest: str = "",
+    pub response_id: str = "",
+}
+
+pub fn AcpHistoryPrefix.append(mut prefix: AcpHistoryPrefix, role: str, content: str) {
+    if !prefix.known || content.is_empty() { return }
+    let h = std.crypto.Sha256.new()
+    // Length-frame fields because role/content can include any delimiter bytes.
+    h.update(prefix.digest)
+    h.update("${role.len()}:${role}${content.len()}:")
+    h.update(content)
+    prefix.digest = std.enc.hex_32(h.finish())
+    prefix.len += 1u64
+}
+
+priv fn acp_active_turn(req: ResponsesRequest) -> (str, u64) {
+    if !req.latest_user_text.is_empty() {
+        (req.latest_user_text.clone(), req.history.len())
+    } else if req.has_latest_user_turn || !req.images.is_empty() {
+        ("", req.history.len())
+    } else if !req.history.is_empty() && req.history[req.history.len() - 1u64].role == "user" {
+        (req.history[req.history.len() - 1u64].content.clone(), req.history.len() - 1u64)
+    } else {
+        ("", req.history.len())
+    }
+}
+
+/// Return the number of replay entries to skip, or None if ACP must rebase.
+pub fn AcpHistoryPrefix.reuse(prefix: AcpHistoryPrefix, req: ResponsesRequest) -> Option<u64> {
+    let has_previous = !(req.previous_response_id ?? "").is_empty()
+    // With an explicit response link, ordinary input items are a delta from that exact response.
+    // Tool replay after a lost hold still needs the full transcript checked below.
+    if has_previous && req.tool_outputs.is_empty() {
+        return if req.previous_response_id == .Some(prefix.response_id.clone()) { .Some(0u64) } else { .None }
+    }
+    if req.history.is_empty() {
+        // A session that has used full transcript requests can rewind to a single user message.
+        // A client that has only sent single-message requests is indistinguishable from a delta client.
+        return if prefix.full { .None } else { .Some(0u64) }
+    }
+    let (_, prior_count) = acp_active_turn(req)
+    if !prefix.known || prior_count < prefix.len { return .None }
+    let supplied = AcpHistoryPrefix { known: true }
+    for i in 0u64..prefix.len {
+        supplied.append(req.history[i].role, req.history[i].content)
+    }
+    if supplied.digest == prefix.digest { .Some(prefix.len) } else { .None }
+}
+
+pub fn AcpHistoryPrefix.advance(mut prefix: AcpHistoryPrefix, req: ResponsesRequest, history_start: u64, response_id: str) {
+    let (active_turn, prior_count) = acp_active_turn(req)
+    for i in history_start..prior_count {
+        prefix.append(req.history[i].role, req.history[i].content)
+    }
+    prefix.append("user", active_turn)
+    prefix.full = prefix.full || (req.previous_response_id.is_none() && !req.history.is_empty())
+    prefix.response_id = response_id.clone()
+    // The parser preserves current images, but cannot prove they are unchanged in later textual history.
+    if !req.images.is_empty() { prefix.known = false }
+}
+
 pub fn utf8_floor_boundary(bytes: [u8], pos: u64) -> u64 {
     let i = if pos > bytes.len { bytes.len } else { pos }
     while i > 0u64 && i < bytes.len && (bytes[i] & 0xC0u8) == 0x80u8 {
@@ -1074,6 +1141,7 @@ pub fn build_acp_prompt_text_with_budget(
     is_fresh_session: bool,
     max_history_bytes: u64,
     max_entry_bytes: u64,
+    replay_from: Option<u64> = .None,
 ) -> str {
     let out = std.bytes.Bytes.new()
     // For ACP backends without native `_meta.antigravity.systemPrompt.append`, inject instructions on fresh sessions.
@@ -1096,22 +1164,15 @@ pub fn build_acp_prompt_text_with_budget(
 
     // Separate prior conversation history from the active final turn without popping assistant turns
     // or misclassifying image-only user turns.
-    let (active_turn, prior_count): (str, u64) = if !req.latest_user_text.is_empty() {
-        (req.latest_user_text.clone(), req.history.len())
-    } else if req.has_latest_user_turn || !req.images.is_empty() {
-        ("", req.history.len())
-    } else if !req.history.is_empty() && req.history[req.history.len() - 1u64].role == "user" {
-        (req.history[req.history.len() - 1u64].content.clone(), req.history.len() - 1u64)
-    } else {
-        ("", req.history.len())
-    }
+    let (active_turn, prior_count) = acp_active_turn(req)
+    let history_start = replay_from ?? (if is_fresh_session { 0u64 } else { prior_count })
 
-    if is_fresh_session && prior_count > 0u64 && max_history_bytes > 0u64 {
+    if prior_count > history_start && max_history_bytes > 0u64 {
         let rev_selected: Vec<str> = []
         let used_bytes: u64 = 0u64
         let omitted_count: u64 = 0u64
         let idx = prior_count
-        while idx > 0u64 {
+        while idx > history_start {
             idx -= 1u64
             let h = req.history[idx]
             if h.content.is_empty() { continue }
@@ -1142,7 +1203,7 @@ pub fn build_acp_prompt_text_with_budget(
                 } else {
                     omitted_count += 1u64
                 }
-                omitted_count += idx
+                omitted_count += idx - history_start
                 break
             }
             used_bytes += formatted.len()
@@ -1168,13 +1229,19 @@ pub fn build_acp_prompt_text_with_budget(
     bytes_into_str_or(move out, active_turn)
 }
 
-pub fn build_acp_prompt_text(backend: BackendKind, req: ResponsesRequest, is_fresh_session: bool) -> str {
+pub fn build_acp_prompt_text(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    is_fresh_session: bool,
+    replay_from: Option<u64> = .None,
+) -> str {
     build_acp_prompt_text_with_budget(
         backend,
         req,
         is_fresh_session,
         ACP_MAX_HISTORY_BYTES,
         ACP_MAX_HISTORY_ENTRY_BYTES,
+        replay_from,
     )
 }
 
@@ -1406,6 +1473,9 @@ priv fn acp_msg_has_http_status(lower: str, code: str) -> bool {
 pub fn classify_acp_error(backend: BackendKind, msg: str) -> HttpErrorResponse {
     let slug = backend.slug()
     let lower = std.text.ascii_lower_str(msg)
+    if is_context_overflow(lower) {
+        return bad_request_error("context_length_exceeded", msg)
+    }
     if acp_msg_has_http_status(lower, "429")
         || lower.contains("quota")
         || lower.contains("rate limit")

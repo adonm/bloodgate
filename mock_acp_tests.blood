@@ -883,11 +883,8 @@ for line in sys.stdin:
                 "model": "gemini-4-neon",
                 "stream": false,
                 "prompt_cache_key": "sess-A",
-                "input": [
-                    {"role": "user", "content": "OLD_TURN_SHOULD_NOT_REPLAY"},
-                    {"role": "assistant", "content": "OLD_REPLY"},
-                    {"role": "user", "content": "AFTER_IDLE_EVICTION"}
-                ]
+                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
+                "input": [{"role":"user","content":"AFTER_IDLE_EVICTION"}]
             }"#))
             assert t3_a.contains("ECHO:AFTER_IDLE_EVICTION:HIST=False")
             let resumed_sid = try { std.sys.Fs.read_text(ag_resume_log)? } catch { _ => "" }
@@ -1737,7 +1734,7 @@ for line in sys.stdin:
             except Exception:
                 pass
             os._exit(1)
-        elif "SEED_FAIL_RESUME" in ptxt:
+        elif ptxt == "SEED_FAIL_RESUME":
             open(os.path.join(d, "resume_seed.pid"), "w").write(str(os.getpid()))
             send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|SEED_OK"}}}})
             send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
@@ -1863,22 +1860,17 @@ for line in sys.stdin:
             }
             assert fr_reaped
 
-            let fr2_raw = acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "prompt_cache_key": "fail_resume_key",
-                "input": [
-                    {"role":"user","content":"OLD_Q"},
-                    {"role":"assistant","content":"OLD_A"},
-                    {"role":"user","content":"AFTER_FAIL_RESUME"}
-                ]
-            }"#)
+            let fr1_id = json_str(std.json.Cursor.new(fr1_body), "id", "")
+            let fr2_raw = acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"fail_resume_key\",\"previous_response_id\":\"${fr1_id}\",\"input\":[{\"role\":\"user\",\"content\":\"NEW_DELTA_CONTEXT\"},{\"role\":\"user\",\"content\":\"AFTER_FAIL_RESUME\"}]}"
+            )
             assert fr2_raw.starts_with("HTTP/1.1 200 ")
             let fr2_body = acp_test_http_body(fr2_raw)
             let sid_fr2 = acp_test_extract_sid(fr2_body)
             assert sid_fr2.starts_with("race-")
             assert sid_fr2 != sid_fr1
             assert fr2_body.contains("AFTER_FAIL_RESUME")
+            assert fr2_body.contains("NEW_DELTA_CONTEXT")
             assert fr2_body.contains("HIST=True")
             let rlog = try { std.sys.Fs.read_text(resume_log)? } catch { _ => "" }
             assert rlog.contains(sid_fr1)
@@ -1926,8 +1918,8 @@ for line in sys.stdin:
             let crash_elapsed = acp_monotonic_ms() - t_crash
             assert crash_elapsed < 3_000u64
             assert !crash_follow.is_empty()
-            assert crash_follow.starts_with("HTTP/1.1 5")
-                || (crash_follow.starts_with("HTTP/1.1 200 ") && !crash_follow.contains(crash_sid))
+            assert crash_follow.starts_with("HTTP/1.1 400 ")
+            assert crash_follow.contains("previous_response_not_found")
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)
@@ -2095,6 +2087,97 @@ for line in sys.stdin:
     }
 }
 
+priv fn acp_test_history_rebase(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let path = "/antigravity/v1/responses"
+    let prefix = r#"{"model":"gemini-4-neon","prompt_cache_key":"history-check","store":false,"tools":[{"type":"function","name":"execute","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}],"input":"#
+    let initial = acp_test_http_body(acp_test_http_post(port, path, "${prefix}\"ORIGINAL\"}"))
+    let sid = acp_test_extract_sid(initial)
+    assert !sid.is_empty()
+    let output = json_opt_field(std.json.Cursor.new(initial), "output") ?? std.json.Cursor.new("[]")
+    let message = json_next_elem(mut output) ?? std.json.Cursor.new("{}")
+    let content = json_opt_field(message, "content") ?? std.json.Cursor.new("[]")
+    let first = json_next_elem(mut content) ?? std.json.Cursor.new("{}")
+    let reply_json = std.json.encode(json_str(first, "text", ""))
+    assert reply_json != "\"\""
+    let extended = acp_test_http_body(acp_test_http_post(port, path,
+        "${prefix}[{\"role\":\"user\",\"content\":\"ORIGINAL\"},{\"role\":\"assistant\",\"content\":${reply_json}},{\"role\":\"user\",\"content\":\"EXTENDED\"}]}"
+    ))
+    assert acp_test_extract_sid(extended) == sid
+    assert extended.contains("EXTENDED")
+    assert !extended.contains("<conversation_history>")
+    let summary = r#"[
+        {"role":"assistant","content":"COMPACTED SUMMARY"},{"role":"user","content":"AFTER COMPACTION"}
+    ]}"#
+    let compacted = acp_test_http_body(acp_test_http_post(port, path, "${prefix}${summary}"))
+    let compacted_sid = acp_test_extract_sid(compacted)
+    assert !compacted_sid.is_empty() && compacted_sid != sid
+    assert compacted.contains("<conversation_history>") && compacted.contains("COMPACTED SUMMARY")
+    assert !compacted.contains("ORIGINAL")
+    let single_turn = r#"[{"role":"user","content":"REWOUND"}]}"#
+    let rewind = acp_test_http_body(acp_test_http_post(port, path, "${prefix}${single_turn}"))
+    let rewind_sid = acp_test_extract_sid(rewind)
+    assert !rewind_sid.is_empty() && rewind_sid != compacted_sid
+    assert !rewind.contains("COMPACTED SUMMARY")
+    let overflow = acp_test_http_post(port, path, "${prefix}\"OVERFLOW_TEST\"}")
+    assert overflow.starts_with("HTTP/1.1 400 ")
+    assert overflow.contains("context_length_exceeded")
+}
+
+test "ACP saved history version detects disk-hydrated divergence and separates overflow from quota" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-prefix-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: Option<str> = .Some(td.path())
+        let prefix = AcpHistoryPrefix { known: true, full: true }
+        prefix.append("user", "question")
+        prefix.append("assistant", "answer")
+        let writer = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 1u16))
+        defer std.sync.Shared.release_mutex(move writer)
+        save_acp_saved_session(writer, .Antigravity, "test-history", AcpSavedSession {
+            session_id: "saved",
+            cwd: "/tmp",
+            updated_ms: 100u64,
+            tools_hash: .Some(1u64),
+            instructions_hash: .Some(2u64),
+            history: prefix.clone(),
+        }, dir)
+        let reader = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 1u16))
+        defer std.sync.Shared.release_mutex(move reader)
+        let .Some(saved) = load_acp_saved_session(reader, .Antigravity, "test-history", dir, 101u64) else {
+            assert false
+            return
+        }
+        let req = ResponsesRequest {
+            model: "test",
+            latest_user_text: "next",
+            history: [HistoryEntry { role: "user", content: "question" }, HistoryEntry { role: "assistant", content: "answer" }],
+        }
+        assert saved.reuse(req, "/tmp", 1u64, 2u64) == .Some(2u64)
+        req.history[1].content = "edited"
+        assert saved.reuse(req, "/tmp", 1u64, 2u64).is_none()
+
+        let legacy_path = acp_saved_session_disk_path(td.path(), "antigravity:legacy")
+        let legacy_json = r#"{"session_id":"legacy","cwd":"/tmp","updated_ms":100}"#
+        write_private_atomic(legacy_path, legacy_json)?
+        let .Some(legacy) = load_acp_saved_session(reader, .Antigravity, "legacy", dir, 101u64) else {
+            assert false
+            return
+        }
+        assert legacy.reuse(req, "/tmp", 1u64, 2u64).is_none()
+        req.history.clear()
+        assert legacy.reuse(req, "/tmp", 1u64, 2u64) == .Some(0u64)
+
+        let overflow = classify_acp_error(.Antigravity, "429 RESOURCE EXHAUSTED: prompt exceeds the maximum number of input tokens")
+        assert overflow.status == 400u16
+        assert overflow.error_code == "context_length_exceeded"
+        assert !overflow.should_retry
+        let rpc = std.json.Cursor.new(r#"{"error":{"message":"Request failed","data":{"error":{"code":"context_length_exceeded"}}}}"#)
+        let rpc_message = extract_jsonrpc_error_msg(rpc) ?? ""
+        assert classify_acp_error(.Grok, rpc_message).error_code == "context_length_exceeded"
+        assert classify_acp_error(.Antigravity, "quota exhausted").status == 429u16
+    }
+}
+
 test "ACP P0a: session/close capability parsing, --acp-max-idle CLI flag, and stateless warm child recycling" {
     provide { std.sys.Host } {
     provide { http.Client.Host } {
@@ -2147,7 +2230,12 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
     elif m == "session/prompt":
         sid = req.get("params", {}).get("sessionId", "")
-        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"PID={os.getpid()} SID={sid}"}}}}), flush=True)
+        txt = req["params"]["prompt"][0]["text"]
+        if txt == "OVERFLOW_TEST":
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":"RESOURCE EXHAUSTED: prompt exceeds the maximum number of input tokens"}}), flush=True)
+            continue
+        text = f"PID={os.getpid()} SID={sid}|{txt}"
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}), flush=True)
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
 "#)
         let _ = try { std.sys.Fs.write(ag_bin, std.bytes.of_str(script))? } catch { std.sys.IoError => () }
@@ -2208,6 +2296,8 @@ for line in sys.stdin:
             assert r3.starts_with("HTTP/1.1 200 ")
             let r4 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"prompt_cache_key":"sess_y","input":"four"}"#)
             assert r4.starts_with("HTTP/1.1 200 ")
+
+            acp_test_history_rebase(p)
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)
@@ -2396,6 +2486,9 @@ with open(PIDF, 'w') as f:
 log('spawn')
 def run_prompt(rid, sid, txt):
     mcp_url = sessions.get(sid, '')
+    if txt == 'OVERFLOW_TEST':
+        emit({'jsonrpc':'2.0','id':rid,'error':{'code':-32603,'message':'RESOURCE EXHAUSTED: prompt exceeds the maximum number of input tokens'}})
+        return
     if 'CALL_TOOL' in txt and mcp_url:
         tag = txt.split('CALL_TOOL', 1)[1].strip()
         body = json.dumps({'jsonrpc':'2.0','id':99,'method':'tools/call','params':{'name':'read_file','arguments':{'path':tag}}}).encode()
@@ -2408,7 +2501,7 @@ def run_prompt(rid, sid, txt):
             out = f'ERR:{e}'
         emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'MUX:{sid}:{out}'}}}})
     else:
-        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'ECHO:{sid}:{txt.strip()}'}}}})
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'SID={sid}|{txt.strip()}'}}}})
     emit({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})
 for line in sys.stdin:
     line = line.strip()
@@ -2521,13 +2614,16 @@ for line in sys.stdin:
                 "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
                 "input": [{"role":"user","content":"CALL_TOOL B"}]
             }"#))
-            let r1_a = json_str(std.json.Cursor.new(t1_a), "id", "")
             let r1_b = json_str(std.json.Cursor.new(t1_b), "id", "")
             let cid_a: str = ""
+            let args_a: str = ""
             if json_opt_field(std.json.Cursor.new(t1_a), "output") is .Some(oc) {
                 let it = oc
                 while json_next_elem(mut it) is .Some(el) {
-                    if json_str(el, "type", "") == "function_call" { cid_a = json_str(el, "call_id", "") }
+                    if json_str(el, "type", "") == "function_call" {
+                        cid_a = json_str(el, "call_id", "")
+                        args_a = json_str(el, "arguments", "{}")
+                    }
                 }
             }
             let cid_b: str = ""
@@ -2553,9 +2649,10 @@ for line in sys.stdin:
             let cancel_c = acp_test_http_post(p, "/antigravity/v1/responses/${r1_c}/cancel", "{}")
             assert cancel_c.starts_with("HTTP/1.1 200 ")
 
-            // Resume mux-A and mux-B cleanly on the exact same shared process!
+            // Resume one held session with its full transcript and the other with an explicit delta.
+            let args_a_json = std.json.encode(args_a)
             let t2_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
-                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"mux-A\",\"previous_response_id\":\"${r1_a}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"OUT_A\"}]}"
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"mux-A\",\"input\":[{\"role\":\"user\",\"content\":\"CALL_TOOL A\"},{\"type\":\"function_call\",\"call_id\":\"${cid_a}\",\"name\":\"read_file\",\"arguments\":${args_a_json}},{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"OUT_A\"}]}"
             ))
             assert t2_a.contains("OUT_A")
             let t2_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
@@ -2563,7 +2660,7 @@ for line in sys.stdin:
             ))
             assert t2_b.contains("OUT_B")
 
-            // 4. Follow-up turns on mux-A and mux-B reuse resident sessions with ZERO session/resume!
+            // 4. A single-message rewind diverges from the full transcript that first arrived during the hold.
             let t3_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
                 "model": "gemini-4-neon",
                 "stream": false,
@@ -2572,6 +2669,8 @@ for line in sys.stdin:
                 "input": [{"role":"user","content":"FOLLOWUP_A"}]
             }"#))
             assert t3_a.contains("FOLLOWUP_A")
+            let rewind_sid = acp_test_extract_sid(t3_a)
+            assert !rewind_sid.is_empty() && !t2_a.contains(rewind_sid)
 
             // 5. Stateless turn closes its temporary session via session/close.
             let sl = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
@@ -2630,14 +2729,19 @@ for line in sys.stdin:
             }
             assert reaped
 
-            let t4_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+            let t3_a_id = json_str(std.json.Cursor.new(t3_a), "id", "")
+            let after_reap = r#"{
                 "model": "gemini-4-neon",
                 "stream": false,
                 "prompt_cache_key": "mux-A",
+                "previous_response_id": "RESPONSE_ID",
                 "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
                 "input": [{"role":"user","content":"AFTER_REAP_A"}]
-            }"#))
+            }"#.replace("RESPONSE_ID", t3_a_id)
+            let t4_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", after_reap))
             assert t4_a.contains("AFTER_REAP_A")
+
+            acp_test_history_rebase(p)
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)

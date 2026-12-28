@@ -23,6 +23,7 @@ pub struct AcpMuxSessionRecord {
     pub has_tools: bool,
     pub tools_hash: u64,
     pub instructions_hash: u64,
+    pub history: AcpHistoryPrefix,
     pub last_used_ms: u64,
 }
 
@@ -75,6 +76,7 @@ pub linear enum AcpMuxCmd {
         cli_bin: str,
         cfg: ProxyConfig,
         cached_agy_dir: Option<str>,
+        host_epoch: u64,
         session_id: str,
         prompt_id: u64,
         json_line: str,
@@ -275,7 +277,14 @@ priv fn mux_dispatch_cmd(
             std.sync.Shared.with_mutex(mux_state) { mut st => st.rpc_waiters = wc }
             true
         },
-        .StartPrompt { cli_bin: _, cfg: _, cached_agy_dir: _, session_id, prompt_id, json_line, registered_tools, ev_tx } => {
+        .StartPrompt { cli_bin: _, cfg: _, cached_agy_dir: _, host_epoch, session_id, prompt_id, json_line, registered_tools, ev_tx } => {
+            let current_epoch = std.sync.Shared.with_mutex(mux_state) { mut st => st.host_epoch }
+            if current_epoch != host_epoch {
+                let _ = ev_tx.try_send(.HostDied("Shared Antigravity ACP host changed before session/prompt"))
+                std.sync.Sink.close(ev_tx)
+                std.sync.Sink.release(move ev_tx)
+                return true
+            }
             last_activity_ms = acp_monotonic_ms()
             if !acp.send_line(json_line) {
                 let err_msg = acp.with_stderr_context("Failed to send session/prompt to shared Antigravity ACP host")
@@ -489,11 +498,11 @@ pub fn acp_mux_actor_loop(
                 cached_agy_dir.clone(),
                 .Some(.Rpc { cli_bin, cfg, cached_agy_dir, id, json_line, reply_tx }),
             ),
-            .StartPrompt { cli_bin, cfg, cached_agy_dir, session_id, prompt_id, json_line, registered_tools, ev_tx } => (
+            .StartPrompt { cli_bin, cfg, cached_agy_dir, host_epoch, session_id, prompt_id, json_line, registered_tools, ev_tx } => (
                 cli_bin.clone(),
                 cfg.clone(),
                 cached_agy_dir.clone(),
-                .Some(.StartPrompt { cli_bin, cfg, cached_agy_dir, session_id, prompt_id, json_line, registered_tools, ev_tx }),
+                .Some(.StartPrompt { cli_bin, cfg, cached_agy_dir, host_epoch, session_id, prompt_id, json_line, registered_tools, ev_tx }),
             ),
             .EndPrompt { .. } => ("", ProxyConfig {}, .None, .None),
             .CloseSession { .. } => ("", ProxyConfig {}, .None, .None),
@@ -803,33 +812,7 @@ priv fn process_acp_mux_line(
     if method.is_empty() {
         if json_opt_u64(cur, "id") is .Some(rid) {
             if rid == prompt_id {
-                if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
-                    counters.failed_msg = emsg
-                    return .Failed
-                }
-                let stop_reason: str = ""
-                if json_opt_field(cur, "result") is .Some(rc) {
-                    stop_reason = std.text.ascii_lower_str(json_str(rc, "stopReason", ""))
-                    if json_opt_field(rc, "usage") is .Some(uc) {
-                        counters.usage.observe_cursor(.None, uc)
-                    }
-                }
-                let final_usage = counters.usage.take_step_usage()
-                counters.emitted_output = true
-                if stop_reason == "max_tokens" || stop_reason == "length" {
-                    let _ = ev_tx.try_send(.TurnIncomplete { reason: "max_output_tokens", usage: final_usage, checkpoint: [] })
-                    return .TurnIncomplete
-                }
-                if stop_reason == "refusal" || stop_reason == "content_filter" {
-                    let _ = ev_tx.try_send(.TurnIncomplete { reason: "content_filter", usage: final_usage, checkpoint: [] })
-                    return .TurnIncomplete
-                }
-                if stop_reason == "cancelled" || stop_reason == "canceled" {
-                    let _ = ev_tx.try_send(.TurnIncomplete { reason: "cancelled", usage: final_usage, checkpoint: [] })
-                    return .TurnIncomplete
-                }
-                let _ = ev_tx.try_send(.TurnDone { usage: final_usage, checkpoint: [] })
-                return .TurnDone
+                return finish_acp_prompt(cur, mut counters)
             }
         }
         return .Continue
@@ -842,15 +825,11 @@ priv fn process_acp_mux_line(
 
         if kind == "agent_message_chunk" {
             if json_opt_field(ucur, "content") is .Some(ccur) {
-                if emit_acp_content_deltas(ccur, false, ev_tx) {
-                    counters.emitted_output = true
-                }
+                emit_acp_content_deltas(ccur, false, ev_tx, mut counters)
             }
         } else if kind == "agent_thought_chunk" {
             if json_opt_field(ucur, "content") is .Some(ccur) {
-                if emit_acp_content_deltas(ccur, true, ev_tx) {
-                    counters.emitted_output = true
-                }
+                emit_acp_content_deltas(ccur, true, ev_tx, mut counters)
             }
         } else if kind == "usage_update" {
             let used_opt = json_opt_u64(ucur, "used")
@@ -910,6 +889,8 @@ priv fn mux_send_close_session(
 /// without `session/resume` and isolating aborts/timeouts via per-session `session/cancel`).
 pub fn run_live_acp_mux_attempt(
     req: ResponsesRequest,
+    response_id: str,
+    mut finish: Option<RunStepEvent>,
     cfg: ProxyConfig,
     cli_bin: str,
     loopback_host: str,
@@ -930,85 +911,48 @@ pub fn run_live_acp_mux_attempt(
     let cur_instructions_hash = hash_instructions_str(req.instructions)
     let leased_session_id: str = ""
     let concurrent_collision: bool = false
-    let warm_config_mismatch: bool = false
-    let stale_sid_to_close: str = ""
-
-    // 1. Check whether this `prompt_cache_key` already has a live resident session inside the running `agy` process!
-    let (reused_rec_opt, initial_epoch): (Option<AcpMuxSessionRecord>, u64) = match req.prompt_cache_key {
-        .Some(pck) => if !pck.is_empty() {
-            std.sync.Shared.with_mutex(mux_state) { mut st =>
-                if !st.child_alive {
-                    (.None, st.host_epoch)
-                } else if st.sessions.lookup(pck) is .Some(rec) {
-                    if rec.host_epoch == st.host_epoch && rec.cwd == cwd {
-                        (.Some(rec), st.host_epoch)
-                    } else {
-                        (.None, st.host_epoch)
-                    }
-                } else {
-                    (.None, st.host_epoch)
-                }
-            }
-        } else {
-            (.None, 0u64)
-        },
-        .None => (.None, 0u64),
-    }
-
+    let warm_mismatch: bool = false
+    let history = AcpHistoryPrefix { known: true }
+    let replay_from: u64 = 0u64
     let can_reuse_session: bool = false
     let session_id: str = ""
+    let session_epoch: u64 = 0u64
     let cur_model: str = ""
     let cur_thought: str = ""
     let bridge_id: str = new_uuid_v4()
 
-    if reused_rec_opt is .Some(rec) {
-        let config_matches = rec.has_tools == has_tools
-            && rec.tools_hash == cur_tools_hash
-            && rec.instructions_hash == cur_instructions_hash
-            && (!has_tools || rec.bridge_id.is_some())
-        if !config_matches {
-            warm_config_mismatch = true
-            stale_sid_to_close = rec.session_id.clone()
-        } else {
-            let acquired_warm: bool = try_acquire_acp_session_lease(acp_meta, backend, rec.session_id)
-            let retried_warm: bool = false
-            if !acquired_warm {
-                retried_warm = true
-                for _ in 0u64..15u64 {
-                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
-                    if try_acquire_acp_session_lease(acp_meta, backend, rec.session_id) {
-                        acquired_warm = true
-                        break
-                    }
-                }
+    // While we own the cache key, take the resident handle out of the idle map so
+    // the host's idle reaper cannot close it during prompt setup.
+    if req.prompt_cache_key is .Some(pck) {
+        let rec_opt: Option<AcpMuxSessionRecord> = std.sync.Shared.with_mutex(mux_state) { mut st =>
+            let rec_opt = st.sessions.remove(pck)
+            if rec_opt is .Some(rec) {
+                if st.child_alive && rec.host_epoch == st.host_epoch { .Some(rec) } else { .None }
+            } else {
+                .None
             }
-            if acquired_warm {
-                let still_resident: bool = if !retried_warm {
-                    true
-                } else {
-                    match req.prompt_cache_key {
-                        .Some(pck) => std.sync.Shared.with_mutex(mux_state) { mut st =>
-                            if !st.child_alive {
-                                false
-                            } else if st.sessions.lookup(pck) is .Some(cur_rec) {
-                                cur_rec.host_epoch == st.host_epoch && cur_rec.session_id == rec.session_id
-                            } else {
-                                false
-                            }
-                        },
-                        .None => false,
-                    }
-                }
-                if still_resident {
+        }
+        if rec_opt is .Some(rec) {
+            if try_acquire_acp_session_lease(acp_meta, backend, rec.session_id) {
+                let config_matches = rec.cwd == cwd && rec.has_tools == has_tools
+                    && rec.tools_hash == cur_tools_hash
+                    && rec.instructions_hash == cur_instructions_hash
+                    && (!has_tools || rec.bridge_id.is_some())
+                history.full = rec.history.full
+                let reuse: Option<u64> = if allow_retry && config_matches { rec.history.reuse(req) } else { .None }
+                if reuse is .Some(skip) {
                     can_reuse_session = true
                     session_id = rec.session_id.clone()
+                    session_epoch = rec.host_epoch
                     leased_session_id = rec.session_id.clone()
                     cur_model = rec.model.clone()
                     cur_thought = rec.thought_level.clone()
-                    if rec.bridge_id is .Some(bid) {
-                        bridge_id = bid.clone()
-                    }
+                    history = rec.history.clone()
+                    replay_from = skip
+                    if rec.bridge_id is .Some(bid) { bridge_id = bid.clone() }
                 } else {
+                    warm_mismatch = true
+                    mux_send_close_session(mux_tx, mux_state, rec.session_id)
                     release_acp_session_lease(acp_meta, backend, rec.session_id)
                 }
             } else {
@@ -1035,24 +979,17 @@ pub fn run_live_acp_mux_attempt(
     // 2. If not already resident in the running `agy` process, try `session/resume` (only once after
     //    daemon restart or process crash) and otherwise open a fresh `session/new`.
     if !can_reuse_session {
-        if !stale_sid_to_close.is_empty() {
-            if req.prompt_cache_key is .Some(pck) {
-                std.sync.Shared.with_mutex(mux_state) { mut st =>
-                    let _ = st.sessions.remove(pck)
-                }
-            }
-            mux_send_close_session(mux_tx, mux_state, stale_sid_to_close)
-        }
-
-        if !warm_config_mismatch && !concurrent_collision {
+        if allow_retry && !warm_mismatch && !concurrent_collision {
             if req.prompt_cache_key is .Some(pck) {
                 if !pck.is_empty() {
                     let saved_opt = load_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override, wall_epoch_ms())
                     if saved_opt is .Some(saved) {
-                        if saved.cwd == cwd && !saved.session_id.is_empty() {
+                        history.full = history.full || saved.history.full
+                        if saved.reuse(req, cwd, cur_tools_hash, cur_instructions_hash) is .Some(skip) {
                             if !try_acquire_acp_session_lease(acp_meta, backend, saved.session_id) {
                                 concurrent_collision = true
                             } else {
+                                forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
                                 let res_id = acp_mux_alloc_id(mux_state)
                                 let res_json_req = encode_acp_session_resume_json(
                                     backend,
@@ -1074,7 +1011,6 @@ pub fn run_live_acp_mux_attempt(
                                             if try_acquire_acp_session_lease(acp_meta, backend, session_id) {
                                                 leased_session_id = session_id.clone()
                                                 is_fresh_session = false
-                                                save_acp_saved_session(acp_meta, backend, pck, session_id, cwd, cfg.cache_dir_override, wall_epoch_ms())
                                             } else {
                                                 concurrent_collision = true
                                                 session_id = ""
@@ -1082,13 +1018,13 @@ pub fn run_live_acp_mux_attempt(
                                         } else {
                                             leased_session_id = session_id.clone()
                                             is_fresh_session = false
-                                            save_acp_saved_session(acp_meta, backend, pck, session_id, cwd, cfg.cache_dir_override, wall_epoch_ms())
+                                        }
+                                        if !is_fresh_session {
+                                            history = saved.history.clone()
+                                            replay_from = skip
                                         }
                                     },
-                                    .Err(_) => {
-                                        release_acp_session_lease(acp_meta, backend, saved.session_id)
-                                        forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
-                                    },
+                                    .Err(_) => release_acp_session_lease(acp_meta, backend, saved.session_id),
                                 }
                             }
                         }
@@ -1132,13 +1068,6 @@ pub fn run_live_acp_mux_attempt(
                         }))
                         return .Done
                     }
-                    if !concurrent_collision {
-                        if req.prompt_cache_key is .Some(pck) {
-                            if !pck.is_empty() {
-                                save_acp_saved_session(acp_meta, backend, pck, session_id, cwd, cfg.cache_dir_override, wall_epoch_ms())
-                            }
-                        }
-                    }
                 },
                 .Err(err_msg) => {
                     if has_tools {
@@ -1155,6 +1084,28 @@ pub fn run_live_acp_mux_attempt(
         }
     }
 
+    if !can_reuse_session {
+        session_epoch = std.sync.Shared.with_mutex(mux_state) { mut st => st.host_epoch }
+    }
+    let prompt_req = match acp_prompt_request(backend, req, cfg, is_fresh_session) {
+        .Some(r) => r,
+        .None => {
+            mux_send_close_session(mux_tx, mux_state, session_id)
+            release_acp_session_lease(acp_meta, backend, leased_session_id)
+            if has_tools {
+                std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+            }
+            std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "missing response history") }
+            let _ = ev_tx.try_send(.Failed(missing_previous_response()))
+            return .Done
+        },
+    }
+    if !concurrent_collision {
+        if req.prompt_cache_key is .Some(pck) {
+            forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
+        }
+    }
+
     // 3. Apply model & thought_level config options on this session if needed.
     if !apply_acp_mux_session_config(
         session_id,
@@ -1168,9 +1119,8 @@ pub fn run_live_acp_mux_attempt(
         mux_tx,
         mux_state,
     ) {
-        if !leased_session_id.is_empty() {
-            release_acp_session_lease(acp_meta, backend, leased_session_id)
-        }
+        mux_send_close_session(mux_tx, mux_state, session_id)
+        release_acp_session_lease(acp_meta, backend, leased_session_id)
         if has_tools {
             std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
         }
@@ -1182,7 +1132,7 @@ pub fn run_live_acp_mux_attempt(
 
     // 4. Register this turn's prompt stream with `AcpMuxHost` and send `session/prompt`.
     let prompt_id = acp_mux_alloc_id(mux_state)
-    let prompt_text = build_acp_prompt_text(backend, req, is_fresh_session)
+    let prompt_text = build_acp_prompt_text(backend, prompt_req, is_fresh_session, .Some(replay_from))
     let prompt_json = encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images)
     let stream_ch = std.sync.Channel.unbounded<AcpMuxStreamMsg>()
     let stream_tx = stream_ch.sink()
@@ -1190,6 +1140,7 @@ pub fn run_live_acp_mux_attempt(
         cli_bin: cli_bin.clone(),
         cfg: cfg.clone(),
         cached_agy_dir: cached_agy_dir.clone(),
+        host_epoch: session_epoch,
         session_id: session_id.clone(),
         prompt_id,
         json_line: prompt_json,
@@ -1215,12 +1166,12 @@ pub fn run_live_acp_mux_attempt(
     }
 
     let turn_start_ms = acp_monotonic_ms()
-    let counters = AcpPromptCounters { last_activity_ms: turn_start_ms }
+    history.advance(prompt_req, replay_from, response_id)
+    let counters = AcpPromptCounters { last_activity_ms: turn_start_ms, history }
     let clean_finish: bool = false
     let should_retry_fresh: bool = false
     let host_died: bool = false
     let idle_polls: u64 = 0u64
-    let _ = initial_epoch
 
     loop {
         // 4a. Check for client tool invocations arriving from our loopback HTTP MCP endpoint.
@@ -1254,7 +1205,7 @@ pub fn run_live_acp_mux_attempt(
                                                 break
                                             },
                                             .Failed => {
-                                                let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, counters.failed_msg)))
+                                                counters.finish = .Some(.Failed(classify_acp_error(backend, counters.failed_msg)))
                                                 coal_ended_turn = true
                                                 break
                                             },
@@ -1290,6 +1241,7 @@ pub fn run_live_acp_mux_attempt(
                         exec_id_str: batch[bi].call_id.clone(),
                         reply_kind: .Mcp,
                     }
+                    counters.record_tool_call(ptc)
                     let _ = ev_tx.try_send(.ToolCall(ptc.clone()))
                     pending_calls.push(ptc)
                 }
@@ -1310,7 +1262,9 @@ pub fn run_live_acp_mux_attempt(
                                     resumed = false
                                     break
                                 },
-                                .Continue { response_id: _, outputs } => {
+                                .Continue { response_id: next_response_id, outputs, replays_history } => {
+                                    counters.history.response_id = next_response_id.clone()
+                                    counters.history.full = counters.history.full || replays_history
                                     let cur_batch = std.mem.replace(mut batch, Vec.new_linear())
                                     let remaining_pending: Vec<PendingToolCall> = []
                                     Vec.drain_with(move cur_batch) { move inv =>
@@ -1323,6 +1277,7 @@ pub fn run_live_acp_mux_attempt(
                                         }
                                         match matched {
                                             .Some(out_s) => {
+                                                counters.history.append("user", "[Tool result for ${inv.call_id}]\n${out_s}")
                                                 let is_err = is_tool_error_output(out_s)
                                                 McpToolInvocation.reply_and_release(move inv, out_s, is_err)
                                             },
@@ -1392,7 +1347,7 @@ pub fn run_live_acp_mux_attempt(
                                         },
                                         .Failed => {
                                             abort_all_pending_invocations(move batch, "prompt failed while held")
-                                            let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, counters.failed_msg)))
+                                            counters.finish = .Some(.Failed(classify_acp_error(backend, counters.failed_msg)))
                                             resumed = false
                                             break
                                         },
@@ -1495,7 +1450,7 @@ pub fn run_live_acp_mux_attempt(
                             should_retry_fresh = true
                             break
                         }
-                        let _ = ev_tx.try_send(.Failed(classified))
+                        counters.finish = .Some(.Failed(classified))
                         break
                     },
                 }
@@ -1566,8 +1521,16 @@ pub fn run_live_acp_mux_attempt(
         if is_stateful {
             if req.prompt_cache_key is .Some(pck) {
                 let now_w = wall_epoch_ms()
+                save_acp_saved_session(acp_meta, backend, pck, AcpSavedSession {
+                    session_id: session_id.clone(),
+                    cwd: cwd.clone(),
+                    updated_ms: now_w,
+                    tools_hash: .Some(cur_tools_hash),
+                    instructions_hash: .Some(cur_instructions_hash),
+                    history: counters.history.clone(),
+                }, cfg.cache_dir_override)
                 std.sync.Shared.with_mutex(mux_state) { mut st =>
-                    if st.child_alive {
+                    if st.child_alive && st.host_epoch == session_epoch {
                         st.sessions.insert(pck.clone(), AcpMuxSessionRecord {
                             host_epoch: st.host_epoch,
                             session_id: session_id.clone(),
@@ -1579,6 +1542,7 @@ pub fn run_live_acp_mux_attempt(
                             has_tools,
                             tools_hash: cur_tools_hash,
                             instructions_hash: cur_instructions_hash,
+                            history: counters.history.clone(),
                             last_used_ms: now_w,
                         })
                     }
@@ -1587,19 +1551,11 @@ pub fn run_live_acp_mux_attempt(
         } else {
             mux_send_close_session(mux_tx, mux_state, session_id)
         }
-    } else if !host_died && !clean_finish {
-        if !concurrent_collision {
-            if req.prompt_cache_key is .Some(pck) {
-                if !pck.is_empty() {
-                    std.sync.Shared.with_mutex(mux_state) { mut st =>
-                        let _ = st.sessions.remove(pck)
-                    }
-                }
-            }
-        }
+    } else if !host_died {
         mux_send_close_session(mux_tx, mux_state, session_id)
     }
 
+    finish = counters.finish.clone()
     if !leased_session_id.is_empty() {
         release_acp_session_lease(acp_meta, backend, leased_session_id)
     }

@@ -980,19 +980,26 @@ pub fn run_live_cursor_worker(
                                 if !send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx) { break }
                             },
                             _ => {
-                                let eid = exec_req.id
-                                if exec_to_pending_tool_call(move exec_req, tools) is .Some(pc) {
-                                    if is_holding {
-                                        late_calls.push(pc)
-                                    } else {
-                                        if first_tool_seen_ms == 0u64 { first_tool_seen_ms = wall_epoch_ms() }
-                                        pending_calls.push(pc.clone())
-                                        let _ = ev_tx.try_send(.ToolCall(pc))
-                                    }
-                                } else {
-                                    // Never leave an unsupported ExecServerMessage dangling open.
-                                    let sc = encode_exec_stream_close(eid)
-                                    if !send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx) { break }
+                                match exec_to_pending_tool_call(move exec_req, tools) {
+                                    .Ok(pc) => {
+                                        if is_holding {
+                                            late_calls.push(pc)
+                                        } else {
+                                            if first_tool_seen_ms == 0u64 { first_tool_seen_ms = wall_epoch_ms() }
+                                            pending_calls.push(pc.clone())
+                                            let _ = ev_tx.try_send(.ToolCall(pc))
+                                        }
+                                    },
+                                    .Err(frames) => {
+                                        let sent = for i in 0..frames.len() {
+                                            if !send_control_frame(mut client, frames[i].view_of(), 5_000u64, ev_tx) {
+                                                break false
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                        if !sent { break }
+                                    },
                                 }
                             },
                         }
@@ -1050,6 +1057,104 @@ priv fn outputs_match_pending(pending_ids: Vec<str>, outputs: Vec<SubmittedToolO
         if pending_ids.contains(outputs[idx].call_id) { return true }
     }
     false
+}
+
+pub fn has_tool_replay_history(req: ResponsesRequest) -> bool {
+    // Output deltas may contain user context too. A replay includes the assistant/tool-call side.
+    for i in 0..req.history.len() {
+        if req.history[i].role == "assistant" { return true }
+    }
+    false
+}
+
+pub fn missing_previous_response() -> HttpErrorResponse {
+    bad_request_error("previous_response_not_found", "Cannot resume this response. Retry with the full conversation and tool results.")
+}
+
+/// Take a matching run exactly once; a repeated submission must not start a second backend turn.
+pub fn resume_held_turn(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    handles: view ProxyHandles,
+    response_id: str,
+    now_ms: u64,
+) -> Result<Option<HeldRunEntry>, HttpErrorResponse> needs { std.sys.Clock } {
+    if req.tool_outputs.is_empty() || (req.previous_response_id.is_none() && !req.tool_output_tail) {
+        return .Ok(.None)
+    }
+    let slug = backend.slug()
+    let session = req.prompt_cache_key ?? ""
+    let key = match req.previous_response_id {
+        .Some(id) => "${slug}:response:${id}",
+        .None => {
+            let last = req.tool_outputs[req.tool_outputs.len() - 1u64].call_id
+            "${slug}:input:${session.len()}:${session}${last.len()}:${last}:${req.continuation_fingerprint}"
+        },
+    }
+    let now_ns = std.sys.Clock.now()
+    let candidate = match (std.sync.Shared.with_mutex(handles.held) { mut pool =>
+        pool.claim_continuation(backend, req, key, now_ns)
+    }) {
+        .Ok(entry) => move entry,
+        .Err(err) => {
+            handles.metrics.record_turn_event(slug, "continuation_duplicate")
+            return .Err(err)
+        },
+    }
+    let .Some(entry) = move candidate else {
+        handles.metrics.record_turn_event(slug, "continuation_miss")
+        return .Ok(.None)
+    }
+
+    let outputs = req.tool_outputs.filter { output => entry.pending_call_ids.contains(output.call_id) }
+    let extra_text = req.latest_user_text.trim()
+    if !extra_text.is_empty() && !outputs.is_empty() {
+        let last = outputs.len() - 1u64
+        let previous = outputs[last].output
+        let sep = if previous.is_empty() { "" } else { "\n\n" }
+        outputs[last].output = "${previous}${sep}<additional_context>\n${extra_text}\n</additional_context>"
+    }
+    let delivered_ids = if backend is .Cursor { outputs.map { output => output.call_id.clone() } } else { [] }
+    let replays_history = req.previous_response_id.is_none() && has_tool_replay_history(req)
+    if entry.cmd_tx.try_send(.Continue { response_id: response_id.clone(), outputs: move outputs, replays_history }) is .Err(_) {
+        HeldRunEntry.abort_and_release(move entry, "held run worker closed")
+        std.sync.Shared.with_mutex(handles.held) { mut pool => pool.release_continuation_claim(key, now_ns) }
+        handles.metrics.record_turn_event(slug, "continuation_miss")
+        return .Ok(.None)
+    }
+    handles.metrics.record_turn_event(slug, "continuation_resumed")
+    if entry.parked_ns > 0u64 && now_ns >= entry.parked_ns {
+        handles.metrics.record_continuation_wait(slug, (now_ns - entry.parked_ns) / 1_000_000u64)
+    }
+    if !delivered_ids.is_empty() {
+        let conv_id = entry.conversation_id.clone()
+        std.sync.Shared.with_mutex(handles.state) { mut st =>
+            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id)
+            for i in 0..delivered_ids.len() { let _ = rec.delivered_call_ids.insert(delivered_ids[i].clone()) }
+            rec.updated_ms = now_ms
+            st.conversations.insert(conv_id.clone(), move rec)
+        }
+    }
+    .Ok(.Some(move entry))
+}
+
+pub fn evict_held_runs(move entries: Vec<HeldRunEntry>, metrics: GatewayMetrics) {
+    Vec.drain_with(move entries) { move entry =>
+        metrics.record_turn_event(entry.backend.slug(), "held_run_evicted")
+        HeldRunEntry.abort_and_release(move entry, "evicted to free worker slot")
+    }
+}
+
+pub fn discard_undelivered_pause(backend: BackendKind, response_id: str, handles: view ProxyHandles) needs { std.sys.Clock } {
+    let parked = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+        pool.checkout_by_response_for_backend(backend, response_id)
+    }
+    if move parked is .Some(entry) {
+        HeldRunEntry.abort_and_release(move entry, "client disconnected during step pause")
+        std.sync.Shared.with_mutex(handles.state) { mut st =>
+            let _ = st.remove_response(response_id, wall_epoch_ms() * 1_000_000u64)
+        }
+    }
 }
 
 /// Check whether every submitted tool output in a full-history request was already
@@ -1201,7 +1306,8 @@ priv fn spawn_fresh_run_entry(
             // Case A: previous_response_id points to a known Cursor response snapshot -> resume its checkpoint (or branch cleanly).
             if req.previous_response_id is .Some(prev_id) {
                 if st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) is .Some(prev_rec) {
-                    if prev_rec.backend == .Cursor {
+                    if prev_rec.backend == .Cursor
+                        && (req.prompt_cache_key.is_none() || prev_rec.prompt_cache_key.is_none() || req.prompt_cache_key == prev_rec.prompt_cache_key) {
                         let prev_cid = prev_rec.conversation_id.clone()
                         cid = prev_cid.clone()
                         if req.tool_outputs.is_empty() && !prev_rec.checkpoint.is_empty() {
@@ -1226,11 +1332,10 @@ priv fn spawn_fresh_run_entry(
                                 let fp_matches = crec.last_history_len == 0u64
                                     || crec.history_fingerprint == 0u64
                                     || compute_history_fingerprint(req.history, crec.last_history_len) == crec.history_fingerprint
-                                if !crec.checkpoint.is_empty()
-                                    && has_user_turn
-                                    && req.history.len() >= crec.last_history_len
-                                    && fp_matches
-                                    && all_outputs_already_delivered(crec.delivered_call_ids, req.tool_outputs) {
+                                let explicit_previous = req.previous_response_id == .Some(crec.last_response_id.clone()) && req.tool_outputs.is_empty()
+                                let matching_history = has_user_turn && req.history.len() >= crec.last_history_len && fp_matches
+                                    && all_outputs_already_delivered(crec.delivered_call_ids, req.tool_outputs)
+                                if !crec.checkpoint.is_empty() && (explicit_previous || matching_history) {
                                     cid = existing_cid.clone()
                                     cp = crec.checkpoint.clone()
                                     can_resume = true
@@ -1292,7 +1397,7 @@ priv fn spawn_fresh_run_entry(
     let evicted = std.sync.Shared.with_mutex(handles.held) { mut pool =>
         pool.take_evicted_if_over_for_pool(false, max_held)
     }
-    abort_held_runs(move evicted, "evicted to free worker slot")
+    evict_held_runs(move evicted, handles.metrics)
 
     let user_text = if !req.latest_user_text.is_empty() {
         req.latest_user_text.clone()
@@ -1441,6 +1546,7 @@ pub fn drive_responses_stream(
                 }
                 HeldRunEntry.release_finished(move active_entry)
                 if !emitted_start { return .Err(err) }
+                handles.metrics.record_turn_event(opts.backend.slug(), "stream_failed")
                 let fevs = builder.finish_failed(err)
                 for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
                 return .Ok(builder.build_response_object_json("failed", .Some(err)))
@@ -1513,6 +1619,7 @@ pub fn drive_responses_stream(
                 if !emitted_start {
                     return .Err(err.clone())
                 }
+                handles.metrics.record_turn_event(opts.backend.slug(), "stream_failed")
                 let fevs = builder.finish_failed(err)
                 for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
                 return .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
@@ -1585,27 +1692,20 @@ pub fn drive_responses_stream(
                 let call_ids: Vec<str> = []
                 for i in 0..pending.len() { call_ids.push(pending[i].call_id.clone()) }
                 let (done_evs, final_json) = builder.finish_completed_with_json(usage)
-                if client_alive {
-                    for i in 0..done_evs.len() {
-                        if !on_event(done_evs[i]) { client_alive = false; break }
-                    }
-                }
                 if !client_alive {
                     HeldRunEntry.abort_and_release(move active_entry, "client disconnected during step pause")
                     return .Ok(final_json)
                 }
 
-                let conv_id = active_entry.conversation_id.clone()
-                let held_id = active_entry.held_id.clone()
                 if !opts.read_only {
                     let pause_ms = wall_epoch_ms()
+                    let conv_id = active_entry.conversation_id.clone()
+                    let held_id = active_entry.held_id.clone()
                     active_entry.backend = opts.backend
                     active_entry.response_id = response_id.clone()
                     active_entry.pending_call_ids = call_ids.clone()
                     active_entry.last_active_ms = pause_ms
-                    std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                        pool.insert(move active_entry)
-                    }
+                    active_entry.parked_ns = std.sys.Clock.now()
                     if req.store {
                         let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
                         std.sync.Shared.with_mutex(handles.state) { mut st =>
@@ -1624,8 +1724,17 @@ pub fn drive_responses_stream(
                             st.prune(pause_ms, conv_id)
                         }
                     }
+                    // A client can submit results as soon as it sees response.completed.
+                    std.sync.Shared.with_mutex(handles.held) { mut pool => pool.insert(move active_entry) }
                 } else {
                     HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run")
+                }
+                handles.metrics.record_turn_event(opts.backend.slug(), "stream_paused")
+                for i in 0..done_evs.len() {
+                    if !on_event(done_evs[i]) { client_alive = false; break }
+                }
+                if !client_alive && !opts.read_only {
+                    discard_undelivered_pause(opts.backend, response_id, handles)
                 }
                 return .Ok(final_json)
             },
@@ -1639,9 +1748,6 @@ pub fn drive_responses_stream(
                 }
                 builder.usage = usage
                 let inc_evs = builder.finish_incomplete(reason)
-                if client_alive {
-                    for i in 0..inc_evs.len() { let _ = on_event(inc_evs[i]) }
-                }
                 let final_json = builder.build_response_object_json("incomplete", .None)
                 let conv_id = active_entry.conversation_id.clone()
                 let ok_acct = active_entry.account_name.clone()
@@ -1708,6 +1814,10 @@ pub fn drive_responses_stream(
                         })
                     }
                 }
+                if client_alive {
+                    handles.metrics.record_turn_event(opts.backend.slug(), "stream_incomplete")
+                    for i in 0..inc_evs.len() { let _ = on_event(inc_evs[i]) }
+                }
                 return .Ok(final_json)
             },
             .TurnDone { usage, checkpoint } => {
@@ -1717,7 +1827,6 @@ pub fn drive_responses_stream(
                     for i in 0..sevs.len() { let _ = on_event(sevs[i]) }
                 }
                 let (done_evs, final_json) = builder.finish_completed_with_json(usage)
-                for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
 
                 let conv_id = active_entry.conversation_id.clone()
                 let ok_acct = active_entry.account_name.clone()
@@ -1787,6 +1896,8 @@ pub fn drive_responses_stream(
                         })
                     }
                 }
+                handles.metrics.record_turn_event(opts.backend.slug(), "stream_completed")
+                for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
                 return .Ok(final_json)
             },
         }
@@ -1829,98 +1940,31 @@ pub fn execute_responses_turn(
 
     let read_only = !req.store && existing_explicitly_stored && req.tools.is_empty() && req.tool_outputs.is_empty()
 
-    // Continue a held live Cursor Run even when `latest_user_text` is non-empty alongside `tool_outputs`
-    // (e.g., OpenCode synthetic `<additional_context>` / `<background-result>` injections).
-    let continued_entry: Option<HeldRunEntry> = if !read_only && !req.tool_outputs.is_empty() {
-        if req.previous_response_id is .Some(prev_id) {
-            let candidate = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                pool.checkout_by_response_for_backend(.Cursor, prev_id)
-            }
-            match move candidate {
-                .Some(entry) => {
-                    if outputs_match_pending(entry.pending_call_ids, req.tool_outputs) {
-                        .Some(move entry)
-                    } else {
-                        HeldRunEntry.abort_and_release(move entry, "branched from held response")
-                        .None
-                    }
-                },
-                .None => .None,
-            }
-        } else {
-            std.sync.Shared.with_mutex(handles.held) { mut pool =>
-                pool.checkout_matching_outputs_for_backend(.Cursor, req.tool_outputs)
-            }
-        }
-    } else {
-        .None
+    let active_opt = match resume_held_turn(.Cursor, req, handles, response_id, now_ms) {
+        .Ok(entry) => move entry,
+        .Err(err) => return .Err(err),
     }
-
-    let is_fresh_run: bool = false
-    let active_opt: Option<HeldRunEntry> = match move continued_entry {
-        .Some(entry) => {
-            let effective_outputs = req.tool_outputs.clone()
-            let extra_text = req.latest_user_text.trim()
-            if !extra_text.is_empty() && !entry.pending_call_ids.is_empty() {
-                let target_idx: Option<u64> = .None
-                for oi in 0..effective_outputs.len() {
-                    if entry.pending_call_ids.contains(effective_outputs[oi].call_id) {
-                        target_idx = .Some(oi)
-                    }
-                }
-                if target_idx is .Some(ti) {
-                    let prev_out = effective_outputs[ti].output.clone()
-                    let sep = if prev_out.is_empty() { "" } else { "\n\n" }
-                    effective_outputs[ti].output = "${prev_out}${sep}<additional_context>\n${extra_text}\n</additional_context>"
-                }
-            }
-            let delivered_ids: Vec<str> = []
-            for di in 0..entry.pending_call_ids.len() {
-                if find_output_for_call_opt(effective_outputs, entry.pending_call_ids[di]).is_some() {
-                    delivered_ids.push(entry.pending_call_ids[di].clone())
-                }
-            }
-            let cont_conv_id = entry.conversation_id.clone()
-            let send_res = entry.cmd_tx.try_send(.Continue {
-                response_id: response_id.clone(),
-                outputs: effective_outputs,
-            })
-            if send_res is .Err(_) {
-                let queued_err: Option<HttpErrorResponse> = match entry.ev_rx.try_recv() {
-                    .Ok(.Failed(err)) => .Some(err),
-                    _ => .None,
-                }
-                HeldRunEntry.abort_and_release(move entry, "held run worker closed")
-                if req.previous_response_id is .None && !req.history.is_empty() {
-                    .None
-                } else {
-                    return .Err(queued_err ?? HttpErrorResponse {
-                        status: 502u16,
-                        should_retry: true,
-                        error_type: "server_error",
-                        error_code: "held_run_gone",
-                        message: "Held Cursor Run closed before tool output arrived; retry to re-seed",
-                    })
-                }
-            } else {
-                std.sync.Shared.with_mutex(handles.state) { mut st =>
-                    let rec = st.conversations.remove(cont_conv_id) ?? ConversationRecord.new(cont_conv_id.clone())
-                    for i in 0..delivered_ids.len() {
-                        let _ = rec.delivered_call_ids.insert(delivered_ids[i].clone())
-                    }
-                    rec.updated_ms = now_ms
-                    st.conversations.insert(cont_conv_id, move rec)
-                }
-                .Some(move entry)
-            }
-        },
-        .None => .None,
-    }
-
+    let is_fresh_run = active_opt.is_none()
     let active_entry: HeldRunEntry = match move active_opt {
         .Some(e) => move e,
         .None => {
-            is_fresh_run = true
+            if !has_tool_replay_history(req) {
+                if !req.tool_outputs.is_empty() { return .Err(missing_previous_response()) }
+                if req.previous_response_id is .Some(prev_id) {
+                    let known = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                        if st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) is .Some(rec) {
+                            rec.backend is .Cursor && rec.pending_call_ids.is_empty() && !rec.checkpoint.is_empty()
+                                && (req.prompt_cache_key.is_none() || rec.prompt_cache_key.is_none() || req.prompt_cache_key == rec.prompt_cache_key)
+                        } else {
+                            let .Some(pck) = req.prompt_cache_key else { return false }
+                            let .Some(cid) = st.cache_key_to_conv.get_view(pck) else { return false }
+                            let .Some(rec) = st.conversations.get_view(cid) else { return false }
+                            rec.last_response_id == prev_id && !rec.checkpoint.is_empty()
+                        }
+                    }
+                    if !known { return .Err(missing_previous_response()) }
+                }
+            }
             match spawn_fresh_run_entry(req, handles, response_id, now_ms, ttl_ms, max_held, read_only, false) {
                 .Ok(e) => move e,
                 .Err(err) => return .Err(err),
@@ -1960,7 +2004,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
         ExecRequest { id: 1u32, exec_id: "e1", kind: .Grep { pattern: "", path: "/repo", glob: "**/*.ts", output_mode: "files_with_matches", case_insensitive: false, tool_call_id: "tc1" } },
         oc2_tools,
     )
-    let .Some(pc1) = g1 else { assert false; return }
+    let .Ok(pc1) = g1 else { assert false; return }
     assert pc1.name == "glob"
     assert pc1.args_json.contains(r#""pattern":"**/*.ts""#)
     assert pc1.args_json.contains(r#""path":"/repo""#)
@@ -1970,7 +2014,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
         ExecRequest { id: 2u32, exec_id: "e2", kind: .Grep { pattern: "", path: "/repo", glob: "", output_mode: "", case_insensitive: false, tool_call_id: "tc2" } },
         oc2_tools,
     )
-    let .Some(pc2) = g2 else { assert false; return }
+    let .Ok(pc2) = g2 else { assert false; return }
     assert pc2.name == "glob"
     assert pc2.args_json.contains(r#""pattern":"**/*""#)
 
@@ -1979,7 +2023,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
         ExecRequest { id: 3u32, exec_id: "e3", kind: .Grep { pattern: "foo", path: "/repo", glob: "*.blood", output_mode: "content", case_insensitive: false, tool_call_id: "tc3" } },
         oc2_tools,
     )
-    let .Some(pc3) = g3 else { assert false; return }
+    let .Ok(pc3) = g3 else { assert false; return }
     assert pc3.name == "grep"
     assert pc3.args_json.contains(r#""pattern":"foo""#)
     assert pc3.args_json.contains(r#""include":"*.blood""#)
@@ -1989,7 +2033,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
         ExecRequest { id: 4u32, exec_id: "e4", kind: .Ls { path: "/repo/src", tool_call_id: "tc4" } },
         oc2_tools,
     )
-    let .Some(pc4) = l1 else { assert false; return }
+    let .Ok(pc4) = l1 else { assert false; return }
     assert pc4.name == "read"
     assert pc4.args_json == r#"{"path":"/repo/src"}"#
 
@@ -1998,7 +2042,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
         ExecRequest { id: 5u32, exec_id: "e5", kind: .Shell { command: "ls", cwd: "/repo", timeout: 5000u32, tool_call_id: "tc5", streaming: true } },
         oc2_tools,
     )
-    let .Some(pc5) = s1 else { assert false; return }
+    let .Ok(pc5) = s1 else { assert false; return }
     assert pc5.name == "shell"
     assert pc5.args_json.contains(r#""workdir":"/repo""#)
     assert pc5.args_json.contains(r#""timeout":5000"#)
@@ -2008,7 +2052,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
         ExecRequest { id: 6u32, exec_id: "e6", kind: .Delete { path: "/tmp/a b.txt", tool_call_id: "tc6" } },
         oc2_tools,
     )
-    let .Some(pc6) = d1 else { assert false; return }
+    let .Ok(pc6) = d1 else { assert false; return }
     assert pc6.name == "shell"
     assert pc6.args_json.contains("rm -f -- '/tmp/a b.txt'")
 
@@ -2017,7 +2061,7 @@ test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode 
         ExecRequest { id: 7u32, exec_id: "e7", kind: .Grep { pattern: "Foo", path: "/repo", glob: "", output_mode: "content", case_insensitive: true, tool_call_id: "tc7" } },
         oc2_tools,
     )
-    let .Some(pc7) = g4 else { assert false; return }
+    let .Ok(pc7) = g4 else { assert false; return }
     assert pc7.name == "grep"
     assert pc7.args_json.contains(r#""case_insensitive":true"#)
 }

@@ -34,6 +34,7 @@ pub linear struct AcpChild {
     pub has_tools: bool,
     pub tools_hash: u64,
     pub instructions_hash: u64,
+    pub history: AcpHistoryPrefix = AcpHistoryPrefix {},
     pub supports_session_close: bool = false,
     pub last_used_ms: u64,
 }
@@ -288,7 +289,7 @@ pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine nee
 pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } {
     let AcpChild {
         backend: _, child, rx: _, rx_pos: _, stderr_buf: _, next_id: _, session_id: _, bridge_id: _, cache_key: _,
-        cwd: _, model: _, thought_level: _, fast_mode: _, has_tools: _, tools_hash: _, instructions_hash: _, last_used_ms: _,
+        cwd: _, model: _, thought_level: _, fast_mode: _, has_tools: _, tools_hash: _, instructions_hash: _, history: _, last_used_ms: _,
     } = move acp
     std.sys.IoChild.abort(move child)
 }
@@ -327,7 +328,12 @@ pub fn extract_jsonrpc_error_msg(cur: std.json.Cursor) -> Option<str> {
             let ds = json_as_str(dc) ?? ""
             if !ds.is_empty() && ds != msg { return .Some("${msg}: ${ds}") }
         } else if dk is .Object {
-            let dm = json_str(dc, "message", "")
+            let detail = json_opt_field(dc, "error") ?? dc
+            let code = json_str(detail, "code", "")
+            let dm = json_str(detail, "message", "")
+            if is_context_overflow(std.text.ascii_lower_str(code)) {
+                return .Some("${msg}: ${code}: ${dm}")
+            }
             if !dm.is_empty() && dm != msg { return .Some("${msg}: ${dm}") }
         }
     }
@@ -508,6 +514,7 @@ pub fn AcpChild.try_close_session(mut acp: AcpChild) -> bool needs { std.sys.Clo
             acp.has_tools = false
             acp.tools_hash = 0u64
             acp.instructions_hash = 0u64
+            acp.history = AcpHistoryPrefix {}
             true
         },
         .Err(_) => false,
@@ -737,12 +744,23 @@ pub struct AcpSavedSession {
     pub session_id: str,
     pub cwd: str,
     pub updated_ms: u64 = 0u64,
+    pub tools_hash: Option<u64> = .None,
+    pub instructions_hash: Option<u64> = .None,
+    pub history: AcpHistoryPrefix = AcpHistoryPrefix {},
+}
+
+pub fn AcpSavedSession.reuse(s: AcpSavedSession, req: ResponsesRequest, cwd: str, tools_hash: u64, instructions_hash: u64) -> Option<u64> {
+    if s.cwd != cwd || s.session_id.is_empty() { return .None }
+    if s.tools_hash != .None && s.tools_hash != .Some(tools_hash) { return .None }
+    if s.instructions_hash != .None && s.instructions_hash != .Some(instructions_hash) { return .None }
+    s.history.reuse(req)
 }
 
 pub struct AcpMetaState {
     pub catalogs: Map<str, AcpBackendCatalog>,
     pub saved_sessions: cache.Cache<str, AcpSavedSession>,
     pub active_session_ids: Map<str, bool>,
+    pub active_cache_keys: Set<str>,
     pub discovering_backends: Map<str, bool>,
     pub resolved_bins: Map<str, str>,
     pub isolated_agy_dir_cache: Option<str> = .None,
@@ -761,6 +779,7 @@ pub fn AcpMetaState.new(bind_host: str, actual_port: u16, mcp_port: u16 = 0u16) 
             policy: .Lru,
         }),
         active_session_ids: Map.new(),
+        active_cache_keys: Set.new(),
         discovering_backends: Map.new(),
         resolved_bins: Map.new(),
         isolated_agy_dir_cache: .None,
@@ -864,6 +883,23 @@ priv fn acp_saved_session_map_key(backend: BackendKind, cache_key: str) -> str {
     "${backend.slug()}:${cache_key}"
 }
 
+// Keep a single owner of the cached branch. Overlapping calls may use independent ACP sessions.
+pub fn try_acquire_acp_cache_lease(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: BackendKind, key: str,
+) -> bool {
+    if key.is_empty() { return false }
+    let map_key = acp_saved_session_map_key(backend, key)
+    std.sync.Shared.with_mutex(acp_meta) { mut st => st.active_cache_keys.insert(map_key) }
+}
+
+pub fn release_acp_cache_lease(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: BackendKind, key: str,
+) {
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        let _ = st.active_cache_keys.remove(acp_saved_session_map_key(backend, key))
+    }
+}
+
 priv fn acp_saved_session_disk_path(dir: str, map_key: str) -> str {
     let digest: [u8; 32] = std.crypto.sha256(map_key)
     let hex = std.enc.hex_32(digest)
@@ -926,7 +962,29 @@ pub fn load_acp_saved_session(
         return .None
     }
     let rem_ttl_ns = acp_ms_to_ns(CONVERSATION_TTL_MS - elapsed_ms)
-    let saved = AcpSavedSession { session_id: sid, cwd, updated_ms }
+    let history = if json_opt_u64(cur, "history_version") == .Some(1u64) {
+        let digest = json_str(cur, "history_digest", "")
+        let history_len = json_opt_u64(cur, "history_len")
+        let len = history_len ?? 0u64
+        AcpHistoryPrefix {
+            known: history_len.is_some() && json_opt_u64(cur, "history_known") == .Some(1u64)
+                && (if len == 0u64 { digest.is_empty() } else { digest.len() == 64u64 }),
+            full: json_opt_u64(cur, "history_full") == .Some(1u64),
+            len,
+            digest,
+            response_id: json_str(cur, "response_id", ""),
+        }
+    } else {
+        AcpHistoryPrefix {}
+    }
+    let saved = AcpSavedSession {
+        session_id: sid,
+        cwd,
+        updated_ms,
+        tools_hash: json_opt_u64(cur, "tools_hash"),
+        instructions_hash: json_opt_u64(cur, "instructions_hash"),
+        history,
+    }
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
         let _ = st.saved_sessions.put_with_ttl(mkey, saved.clone(), rem_ttl_ns, now_ns)
     }
@@ -937,29 +995,42 @@ pub fn save_acp_saved_session(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     backend: BackendKind,
     cache_key: str,
-    session_id: str,
-    cwd: str,
+    saved: AcpSavedSession,
     cache_dir_override: Option<str>,
-    now_ms: u64,
 ) needs { std.sys.Env, std.sys.Fs } {
-    if cache_key.is_empty() || session_id.is_empty() { return }
+    if cache_key.is_empty() || saved.session_id.is_empty() { return }
     let mkey = acp_saved_session_map_key(backend, cache_key)
-    let now_ns = acp_ms_to_ns(now_ms)
-    let saved = AcpSavedSession { session_id: session_id.clone(), cwd: cwd.clone(), updated_ms: now_ms }
+    let now_ns = acp_ms_to_ns(saved.updated_ms)
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
         let _ = st.saved_sessions.put_at(mkey.clone(), saved.clone(), now_ns)
     }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
-    if !fs_exists_quiet(dir) {
-        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return }
-    }
-    let out = std.bytes.Bytes.with_capacity(96u64 + session_id.len() + cwd.len())
+    if !ensure_private_cache_dir(dir) { return }
+    let out = std.bytes.Bytes.with_capacity(384u64 + saved.session_id.len() + saved.cwd.len())
     out.push_str(r#"{"session_id":"#)
-    std.json.push_str(mut out, session_id)
+    std.json.push_str(mut out, saved.session_id)
     out.push_str(r#","cwd":"#)
-    std.json.push_str(mut out, cwd)
+    std.json.push_str(mut out, saved.cwd)
     out.push_str(r#","updated_ms":"#)
-    out.push_u64(now_ms)
+    out.push_u64(saved.updated_ms)
+    if saved.tools_hash is .Some(hash) {
+        out.push_str(r#","tools_hash":"#)
+        out.push_u64(hash)
+    }
+    if saved.instructions_hash is .Some(hash) {
+        out.push_str(r#","instructions_hash":"#)
+        out.push_u64(hash)
+    }
+    out.push_str(r#","history_version":1,"history_len":"#)
+    out.push_u64(saved.history.len)
+    out.push_str(r#","history_digest":"#)
+    std.json.push_str(mut out, saved.history.digest)
+    out.push_str(r#","history_known":"#)
+    out.push_u64(if saved.history.known { 1u64 } else { 0u64 })
+    out.push_str(r#","history_full":"#)
+    out.push_u64(if saved.history.full { 1u64 } else { 0u64 })
+    out.push_str(r#","response_id":"#)
+    std.json.push_str(mut out, saved.history.response_id)
     out.push_byte('}')
     let path = acp_saved_session_disk_path(dir, mkey)
     let _ = try { write_private_atomic(path, out.view_of())? } catch { std.sys.IoError => () }
