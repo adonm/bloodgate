@@ -1,10 +1,9 @@
-[![BloodPkg](https://bloodpkg.org/badge/adonm/bloodgate.svg)](https://bloodpkg.org/pkg/adonm/bloodgate/)
-
 <p align="center">
   <img src="docs/assets/hero.svg" alt="bloodgate — Local multi-backend OpenAI Responses API gateway in pure Blood" width="100%" />
 </p>
 
 <p align="center">
+  <a href="https://bloodpkg.org/pkg/adonm/bloodgate/"><img src="https://bloodpkg.org/badge/adonm/bloodgate.svg" alt="BloodPkg" /></a>
   <a href="https://github.com/adonm/bloodgate/releases/latest"><img src="https://img.shields.io/github/v/release/adonm/bloodgate?style=flat-square&color=e11d48&label=release" alt="Latest Release" /></a>
   <a href="https://github.com/adonm/bloodgate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/adonm/bloodgate/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-be123c?style=flat-square" alt="Blood 0.0.26" /></a>
