@@ -61,9 +61,7 @@ pub fn parse_backend_name(raw: str) -> Option<BackendKind> {
 }
 
 /// Parse a per-backend route of the form `/<backend>/v1/<endpoint>` or `/<backend>/<endpoint>`.
-/// Returns `(BackendKind, normalized_subpath)` where `normalized_subpath` is one of
-/// `"/models"`, `"/model/info"`, `"/responses"`, `"/responses/<id>"`, or `"/usage"`.
-pub fn parse_backend_route(raw_path: str) -> Option<(BackendKind, str)> {
+priv fn split_backend_route(raw_path: str) -> Option<(str, str)> {
     let path: str = match str_find_opt(raw_path, "?") {
         .Some(q) => raw_path[0u64..q].clone(),
         .None => raw_path.clone(),
@@ -73,8 +71,7 @@ pub fn parse_backend_route(raw_path: str) -> Option<(BackendKind, str)> {
     let .Some(slash) = str_find_opt(rest, "/") else {
         return .None
     }
-    let prefix = rest[0u64..slash]
-    let .Some(backend) = parse_backend_name(prefix) else { return .None }
+    let prefix = rest[0u64..slash].clone()
     let tail = rest[slash..rest.len()]
     let sub: str = if tail == "/v1/models" || tail == "/models" {
         "/models"
@@ -95,8 +92,10 @@ pub fn parse_backend_route(raw_path: str) -> Option<(BackendKind, str)> {
     } else {
         return .None
     }
-    .Some((backend, sub))
+    .Some((prefix, sub))
 }
+
+
 
 pub fn acp_monotonic_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
@@ -315,33 +314,6 @@ pub fn normalize_acp_thought_level(raw: str) -> str {
     if lower == "medium" || lower == "med" { return "medium" }
     if lower == "xhigh" || lower == "max" || lower == "extra" || lower == "extra-high" || lower == "extra_high" { return "xhigh" }
     "high"
-}
-
-/// Normalize single-step ACP usage into real context occupancy (avoiding cumulative multi-step inflation).
-priv fn normalize_acp_usage(
-    used: u64,
-    input_tokens: u64,
-    output_tokens: u64,
-    cached_read: u64,
-    thought_tokens: u64,
-) -> TurnUsage {
-    if used > 0u64 {
-        let inp: u64 = if used > output_tokens { used - output_tokens } else { 0u64 }
-        let cr: u64 = if cached_read > inp { inp } else { cached_read }
-        return TurnUsage {
-            input_tokens: inp,
-            output_tokens,
-            cache_read: cr,
-            reasoning_tokens: std.num.min<u64>(thought_tokens, output_tokens),
-        }
-    }
-    let total_in = input_tokens + cached_read
-    TurnUsage {
-        input_tokens: total_in,
-        output_tokens,
-        cache_read: cached_read,
-        reasoning_tokens: std.num.min<u64>(thought_tokens, output_tokens),
-    }
 }
 
 /// Tracks per-step ACP token usage across multi-step tool-call turns within a single `session/prompt`.
@@ -1269,7 +1241,7 @@ pub fn jsonrpc_encode_request_raw(req_id: u64, method: str, params_json: str) ->
     let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + params_json.len())
     try {
         jsonrpc.encode_request_raw_into(jsonrpc.Id.int(req_id.to_i64()), method, .Some(params_json.clone()), mut out)?
-    } catch { _ => return "{}" }
+    } catch { jsonrpc.Error => return "{}" }
     bytes_into_str_or(move out, "{}")
 }
 
@@ -1277,7 +1249,7 @@ pub fn jsonrpc_encode_request_typed<P: std.Json>(req_id: u64, method: str, param
     let out = std.bytes.Bytes.with_capacity(128u64 + method.len())
     try {
         jsonrpc.encode_request_typed_into<P>(jsonrpc.Id.int(req_id.to_i64()), method, params, mut out)?
-    } catch { _ => return "{}" }
+    } catch { jsonrpc.Error => return "{}" }
     bytes_into_str_or(move out, "{}")
 }
 
@@ -1285,7 +1257,7 @@ pub fn jsonrpc_encode_notification_typed<P: std.Json>(method: str, params: P) ->
     let out = std.bytes.Bytes.with_capacity(96u64 + method.len())
     try {
         jsonrpc.encode_notification_typed_into<P>(method, params, mut out)?
-    } catch { _ => return "{}" }
+    } catch { jsonrpc.Error => return "{}" }
     bytes_into_str_or(move out, "{}")
 }
 
@@ -1293,7 +1265,7 @@ pub fn jsonrpc_encode_result_raw(id: jsonrpc.Id, result_json: str) -> str {
     let out = std.bytes.Bytes.with_capacity(48u64 + result_json.len())
     try {
         jsonrpc.encode_result_raw_into(id, result_json, mut out)?
-    } catch { _ => return r#"{"jsonrpc":"2.0","result":{},"id":null}"# }
+    } catch { jsonrpc.Error => return r#"{"jsonrpc":"2.0","result":{},"id":null}"# }
     bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","result":{},"id":null}"#)
 }
 
@@ -1603,7 +1575,8 @@ pub fn fetch_antigravity_usage(bin: str, profile_opt: Option<str>) -> Result<Ant
     cmd.stderr = std.sys.Stream.Capture
     cmd.timeout_ns = 15_000_000_000u64
     let out = try { std.sys.Process.run(cmd)? } catch {
-        _ => return .Err("Failed to run 'agy usage --json'"),
+        std.sys.IoError => return .Err("Failed to run 'agy usage --json'"),
+        std.sys.Nonzero => return .Err("Failed to run 'agy usage --json'"),
     }
     let trimmed = out.stdout.trim()
     if trimmed.is_empty() {
@@ -1621,7 +1594,8 @@ pub fn fetch_grok_usage_raw(bin: str) -> Result<str, str> needs { std.sys.Proces
     cmd.stderr = std.sys.Stream.Capture
     cmd.timeout_ns = 15_000_000_000u64
     let out = try { std.sys.Process.run(cmd)? } catch {
-        _ => return .Err("Failed to run 'grok usage --json'"),
+        std.sys.IoError => return .Err("Failed to run 'grok usage --json'"),
+        std.sys.Nonzero => return .Err("Failed to run 'grok usage --json'"),
     }
     let trimmed = out.stdout.trim()
     if !trimmed.is_empty() && trimmed.starts_with("{") {
@@ -1755,10 +1729,20 @@ pub fn run_acp_spike(backend: BackendKind, cfg: ProxyConfig) -> u8
 
     let cursor_tok: Option<str> = if backend is .CursorAcp {
         let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
-        if (try { Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?) } catch { _ => .None }) is .Some(loaded) {
+        if (try { Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?) } catch {
+            e => {
+                std.sys.Stdio.eprintln("spike($slug): stored credentials unavailable: ${std.text.show(e)}")
+                .None
+            },
+        }) is .Some(loaded) {
             auth.apply_loaded(move loaded)
         }
-        try { Option.Some(auth.resolve_token(false)?) } catch { _ => .None }
+        try { Option.Some(auth.resolve_token(false)?) } catch {
+            e => {
+                std.sys.Stdio.eprintln("spike($slug): cursor token unavailable: ${std.text.show(e)}")
+                .None
+            },
+        }
     } else {
         .None
     }

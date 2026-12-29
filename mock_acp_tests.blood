@@ -2,15 +2,16 @@ namespace bloodgate
 
 test "per-backend routing and ACP model parsers (antigravity, cursor-acp, grok)" {
     // 1. Per-backend route parser (combined /v1/* is rejected!)
-    assert parse_backend_route("/cursor/v1/responses") == .Some((.Cursor, "/responses"))
-    assert parse_backend_route("/cursor/v1/models") == .Some((.Cursor, "/models"))
-    assert parse_backend_route("/antigravity/v1/model/info") == .Some((.Antigravity, "/model/info"))
-    assert parse_backend_route("/cursor-acp/v1/responses") == .Some((.CursorAcp, "/responses"))
-    assert parse_backend_route("/grok/v1/usage?foo=bar") == .Some((.Grok, "/usage"))
-    assert parse_backend_route("/antigravity/v1/responses/resp_123") == .Some((.Antigravity, "/responses/resp_123"))
-    assert parse_backend_route("/cursor/v1/responses/resp_abc?include=all") == .Some((.Cursor, "/responses/resp_abc"))
-    assert parse_backend_route("/v1/responses") == .None
-    assert parse_backend_route("/v1/models") == .None
+    let default_cfg = ProxyConfig {}
+    assert parse_backend_route_with_config("/cursor/v1/responses", default_cfg) == .Some((.Cursor, "/responses"))
+    assert parse_backend_route_with_config("/cursor/v1/models", default_cfg) == .Some((.Cursor, "/models"))
+    assert parse_backend_route_with_config("/antigravity/v1/model/info", default_cfg) == .Some((.Antigravity, "/model/info"))
+    assert parse_backend_route_with_config("/cursor-acp/v1/responses", default_cfg) == .Some((.CursorAcp, "/responses"))
+    assert parse_backend_route_with_config("/grok/v1/usage?foo=bar", default_cfg) == .Some((.Grok, "/usage"))
+    assert parse_backend_route_with_config("/antigravity/v1/responses/resp_123", default_cfg) == .Some((.Antigravity, "/responses/resp_123"))
+    assert parse_backend_route_with_config("/cursor/v1/responses/resp_abc?include=all", default_cfg) == .Some((.Cursor, "/responses/resp_abc"))
+    assert parse_backend_route_with_config("/v1/responses", default_cfg) == .None
+    assert parse_backend_route_with_config("/v1/models", default_cfg) == .None
 
     // 2. Antigravity model parsing (clean unprefixed IDs!)
     let sample_ag = r#"{
@@ -107,10 +108,7 @@ test "per-backend routing and ACP model parsers (antigravity, cursor-acp, grok)"
     assert grok_models[1].id == "grok-4.7-fast"
     assert grok_wire.lookup("grok-4.7-fast") == .Some("grok-4.7")
 
-    // 5. Usage normalization, toolSummary stripping, permission policy
-    let u = normalize_acp_usage(14_349u64, 16_444u64, 216u64, 11_897u64, 153u64)
-    assert u.input_tokens == 14_133u64
-    assert u.cache_read == 11_897u64
+    // 5. toolSummary stripping, permission policy
     assert strip_tool_summary_if_undeclared(
         r#"{"path":"/tmp/a.txt","toolSummary":"Read"}"#,
         r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
@@ -288,6 +286,53 @@ test "ACP prompt builder budgets history newest-first and preserves latest_user_
     assert reused == "ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE"
 }
 
+priv fn acp_test_close_poller(move p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError => false }
+}
+
+priv fn acp_test_bind_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
+    try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
+}
+
+priv fn acp_test_local_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } {
+    try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError => 0u16 }
+}
+
+priv fn acp_test_recv_u16(ch: std.sync.Channel<u16>) -> u16 {
+    try { ch.recv()? } catch { std.sync.ChannelClosed => 0u16 }
+}
+
+priv fn acp_test_recv_str(ch: std.sync.Channel<str>) -> str {
+    (try { Option.Some(ch.recv()?) } catch { std.sync.ChannelClosed => .None }) ?? ""
+}
+
+priv fn acp_test_fs_exists(path: str, fallback: bool) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError => fallback }
+}
+
+priv fn acp_test_read_u64_file(path: str) -> u64 needs { std.sys.Fs } {
+    parse_u64_opt((fs_read_text_opt(path) ?? "").trim()) ?? 0u64
+}
+
+priv fn acp_test_chmod_x(path: str) needs { std.sys.Process } {
+    let chmod_c = std.sys.command("chmod")
+    chmod_c.args = ["+x", path.clone()]
+    let _ = try { let _ = std.sys.Process.run(chmod_c)?; true } catch { std.sys.IoError => false, std.sys.Nonzero => false }
+}
+
+priv fn acp_test_sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000i64 })
+}
+
+priv fn acp_test_wait_pid_exit(pid: u64, max_iters: u64, step_ms: i64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    for _ in 0u64..max_iters {
+        acp_test_sleep_ms(step_ms)
+        let alive = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno => false }
+        if !alive { return true }
+    }
+    false
+}
+
 priv fn acp_test_open_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Poll } {
     let p = try { std.sys.Poll.open()? } catch { std.sys.IoError => return .None }
     let reg_ok = try {
@@ -297,21 +342,23 @@ priv fn acp_test_open_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { st
     if reg_ok {
         .Some(p)
     } else {
-        let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError => () }
+        acp_test_close_poller(move p)
         .None
     }
 }
 
 priv fn acp_test_http_raw(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let fd = try {
-        std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
-    } catch { _ => return "" }
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?)
+    } catch { std.sys.IoError => .None }
+    let .Some(fd) = move fd_opt else { return "" }
     defer std.sys.Net.close_quiet(move fd)
-    let _ = try { std.sys.Net.send(fd, raw_req)? } catch { _ => return "" }
+    let sent_ok = try { std.sys.Net.send(fd, raw_req)?; true } catch { std.sys.IoError => false }
+    if !sent_ok { return "" }
     let poller_opt = acp_test_open_poller(fd)
     defer {
         if std.mem.replace(mut poller_opt, .None) is .Some(p) {
-            let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError => () }
+            acp_test_close_poller(move p)
         }
     }
     let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
@@ -340,7 +387,7 @@ priv fn acp_test_http_raw(port: u16, raw_req: str) -> str needs { std.sys.Net, s
             },
             .None => (),
         }
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { _ => 0u64 }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { std.sys.IoError => 0u64 }
         if n == 0u64 { break }
     }
     bytes_to_str_or(buf, "")
@@ -366,10 +413,11 @@ priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net, std.
 }
 
 priv fn acp_test_http_body(raw: str) -> str {
-    let sep = try { raw.find("\r\n\r\n")? } catch { _ => return "" }
+    let .Some(sep) = str_find_opt(raw, "\r\n\r\n") else { return "" }
     raw[(sep + 4u64)..raw.len()].clone()
 }
 
+@tag("slow")
 test "multi-backend ACP E2E: lazy isolation, per-backend routes, 404 on /v1, MCP tool loop, and idle reaping" {
     provide { http.Client.Host } {
         let td = std.r#test.TempDir.with_prefix("bloodgate-acp-e2e-")?
@@ -529,10 +577,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -560,7 +608,7 @@ for line in sys.stdin:
                 std.sync.Shared.release_atomic(move st_stop)
             }
 
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // 1. /health reports all 4 backends + per-backend endpoints with ZERO child processes spawned!
@@ -570,9 +618,9 @@ for line in sys.stdin:
             assert health.contains("/antigravity/v1")
             assert health.contains("/cursor-acp/v1")
             assert health.contains("/grok/v1")
-            assert !(try { std.sys.Fs.exists(ag_spawned)? } catch { _ => true })
-            assert !(try { std.sys.Fs.exists(cacp_spawned)? } catch { _ => true })
-            assert !(try { std.sys.Fs.exists(grok_spawned)? } catch { _ => true })
+            assert !acp_test_fs_exists(ag_spawned, true)
+            assert !acp_test_fs_exists(cacp_spawned, true)
+            assert !acp_test_fs_exists(grok_spawned, true)
 
             // 2. Old combined `/v1/models` and `/v1/responses` return 404 with helpful hint
             let old_resp = acp_test_http_get(p, "/v1/models")
@@ -583,9 +631,9 @@ for line in sys.stdin:
             let ag_models = acp_test_http_body(acp_test_http_get(p, "/antigravity/v1/models"))
             assert ag_models.contains(r#""id":"gemini-4-neon""#)
             assert ag_models.contains(r#""owned_by":"antigravity""#)
-            assert try { std.sys.Fs.exists(ag_spawned)? } catch { _ => false }
-            assert !(try { std.sys.Fs.exists(cacp_spawned)? } catch { _ => true })
-            assert !(try { std.sys.Fs.exists(grok_spawned)? } catch { _ => true })
+            assert acp_test_fs_exists(ag_spawned, false)
+            assert !acp_test_fs_exists(cacp_spawned, true)
+            assert !acp_test_fs_exists(grok_spawned, true)
 
             // 4. Antigravity 2-turn MCP tool loop + permission denial + normalized usage
             let t1_body = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
@@ -596,16 +644,14 @@ for line in sys.stdin:
                 "input": [{"role":"user","content":"Read /tmp/x.txt"}]
             }"#))
             let t1_cur = std.json.Cursor.new(t1_body)
-            let r1_id = try { t1_cur.opt_str("id")? ?? "" } catch { _ => "" }
+            let r1_id = json_str(t1_cur, "id", "")
             assert !t1_body.contains("toolSummary")
             let call_id: str = ""
-            if try { t1_cur.opt_field("output")? } catch { _ => .None } is .Some(oc) {
+            if json_opt_field(t1_cur, "output") is .Some(oc) {
                 let oit = oc
-                loop {
-                    let nx = try { oit.next_elem()? } catch { _ => .None }
-                    let .Some(it) = nx else { break }
-                    if (try { it.opt_str("type")? ?? "" } catch { _ => "" }) == "function_call" {
-                        call_id = try { it.opt_str("call_id")? ?? "" } catch { _ => "" }
+                while json_next_elem(mut oit) is .Some(it) {
+                    if json_str(it, "type", "") == "function_call" {
+                        call_id = json_str(it, "call_id", "")
                     }
                 }
             }
@@ -662,19 +708,9 @@ for line in sys.stdin:
             assert grok_usage.contains("grok") && grok_usage.contains("90")
 
             // 7. Automatic idle reaper terminates warm `mock_agy.py` after `acp_idle_ttl_ms` (800ms)
-            let ag_pid_str = try { std.sys.Fs.read_text(ag_pidfile)? } catch { _ => "" }
-            let ag_pid = try { std.num.parse_u64(ag_pid_str.trim())? } catch { _ => 0u64 }
+            let ag_pid = acp_test_read_u64_file(ag_pidfile)
             assert ag_pid > 0u64
-            let reaped: bool = false
-            for _ in 0u64..30u64 {
-                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
-                let alive = try { std.sys.Process.kill(ag_pid, 0i32)?; true } catch { _ => false }
-                if !alive {
-                    reaped = true
-                    break
-                }
-            }
-            assert reaped
+            assert acp_test_wait_pid_exit(ag_pid, 30u64, 100i64)
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)
@@ -683,6 +719,7 @@ for line in sys.stdin:
     }
 }
 
+@tag("slow")
 test "ACP resilience E2E: isolated MCP pool avoids conn_workers deadlock, synthetic tool continuation, and session/resume" {
     provide { http.Client.Host } {
         let td = std.r#test.TempDir.with_prefix("bloodgate-acp-resilience-")?
@@ -777,10 +814,10 @@ for line in sys.stdin:
             // previously this deadlocked 100% of the time when MCP shared `conn_workers`!
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -806,7 +843,7 @@ for line in sys.stdin:
                 std.sync.Shared.release_atomic(move st_stop)
             }
 
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // 1. Open TWO simultaneous held MCP tool pauses (2 blocked `/_internal/mcp/*` requests),
@@ -827,10 +864,9 @@ for line in sys.stdin:
             }"#))
 
             // Verify `--gemini-dir` was passed and MCP used its dedicated loopback port (distinct from public port `p`).
-            let args_seen = try { std.sys.Fs.read_text(ag_args_log)? } catch { _ => "" }
+            let args_seen = fs_read_text_opt(ag_args_log) ?? ""
             assert args_seen.contains("--gemini-dir")
-            let mcp_port_str = try { std.sys.Fs.read_text(ag_mcp_port_log)? } catch { _ => "" }
-            let mcp_port_val = try { std.num.parse_u64(mcp_port_str.trim())? } catch { _ => 0u64 }
+            let mcp_port_val = acp_test_read_u64_file(ag_mcp_port_log)
             assert mcp_port_val > 0u64 && mcp_port_val != p.to_u64()
 
             let r1_a = json_str(std.json.Cursor.new(t1_a), "id", "")
@@ -868,16 +904,9 @@ for line in sys.stdin:
 
             // 3. Wait for idle reaper (`acp_idle_ttl_ms = 600ms`) to terminate the warm mock `agy` child,
             //    then send a follow-up turn for `sess-A` and verify `session/resume` is invoked with NO history replay!
-            let old_pid_str = try { std.sys.Fs.read_text(ag_pidfile)? } catch { _ => "" }
-            let old_pid = try { std.num.parse_u64(old_pid_str.trim())? } catch { _ => 0u64 }
+            let old_pid = acp_test_read_u64_file(ag_pidfile)
             assert old_pid > 0u64
-            let reaped: bool = false
-            for _ in 0u64..30u64 {
-                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
-                let alive = try { std.sys.Process.kill(old_pid, 0i32)?; true } catch { _ => false }
-                if !alive { reaped = true; break }
-            }
-            assert reaped
+            assert acp_test_wait_pid_exit(old_pid, 30u64, 100i64)
 
             let t3_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
                 "model": "gemini-4-neon",
@@ -887,7 +916,7 @@ for line in sys.stdin:
                 "input": [{"role":"user","content":"AFTER_IDLE_EVICTION"}]
             }"#))
             assert t3_a.contains("ECHO:AFTER_IDLE_EVICTION:HIST=False")
-            let resumed_sid = try { std.sys.Fs.read_text(ag_resume_log)? } catch { _ => "" }
+            let resumed_sid = fs_read_text_opt(ag_resume_log) ?? ""
             assert resumed_sid.starts_with("ag-res-")
 
             stop.with { a => a.store(true, .Release) }
@@ -898,12 +927,13 @@ for line in sys.stdin:
 }
 
 priv fn acp_test_extract_sid(body: str) -> str {
-    let pos = try { body.find("SID=")? } catch { _ => return "" }
+    let .Some(pos) = str_find_opt(body, "SID=") else { return "" }
     let rest = body[(pos + 4u64)..body.len()]
-    let end = try { rest.find("|")? } catch { _ => return "" }
+    let .Some(end) = str_find_opt(rest, "|") else { return "" }
     rest[0u64..end].clone()
 }
 
+@tag("slow")
 test "ACP subagent isolation: x-opencode-session-id overrides shared prompt_cache_key, dedicated idle children, read_only isolation, and active lease guard" {
     // 1. Unit assertions for resolve_session_cache_key precedence
     let subagent_hdrs: Vec<(str, str)> = [
@@ -992,10 +1022,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -1021,7 +1051,7 @@ for line in sys.stdin:
                 std.sync.Shared.release_atomic(move st_stop)
             }
 
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // Simulate OpenCode V2: parent + 12A + 12B all share `prompt_cache_key: "ses_parent"`,
@@ -1153,13 +1183,18 @@ for line in sys.stdin:
 
             let meta_sh = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16, 8788u16))
             defer std.sync.Shared.release_mutex(move meta_sh)
-            assert try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            assert !try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            assert try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
-            release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            assert try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            release_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
+            let lease1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            assert lease1.is_some()
+            let dup1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            assert dup1.is_none()
+            release_opt_session_lease(move dup1, meta_sh)
+            let lease2 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
+            assert lease2.is_some()
+            release_opt_session_lease(move lease1, meta_sh)
+            let lease1_re = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+            assert lease1_re.is_some()
+            release_opt_session_lease(move lease1_re, meta_sh)
+            release_opt_session_lease(move lease2, meta_sh)
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)
@@ -1389,11 +1424,12 @@ test "ACP unit edge cases: permissions, toolSummary stripping, MCP JSON-RPC, usa
     assert tail.contains("🚀")
 
     // 7. Single-model route parsing
-    assert parse_backend_route("/antigravity/v1/models/gemini-4-neon") == .Some((.Antigravity, "/models/gemini-4-neon"))
-    assert parse_backend_route("/antigravity/models/gemini-4-neon") == .Some((.Antigravity, "/models/gemini-4-neon"))
+    assert parse_backend_route_with_config("/antigravity/v1/models/gemini-4-neon", ProxyConfig {}) == .Some((.Antigravity, "/models/gemini-4-neon"))
+    assert parse_backend_route_with_config("/antigravity/models/gemini-4-neon", ProxyConfig {}) == .Some((.Antigravity, "/models/gemini-4-neon"))
     }
 }
 
+@tag("slow")
 test "ACP E2E: SSE reasoning streaming, max_tokens incomplete, parallel tool coalescing + multi-step, images, and MCP port isolation" {
     provide { http.Client.Host } {
         let td = std.r#test.TempDir.with_prefix("bloodgate-acp-stream-")?
@@ -1496,10 +1532,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -1524,7 +1560,7 @@ for line in sys.stdin:
                 std.sync.Shared.release_atomic(move st_stop)
             }
 
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // 1. SSE streaming with reasoning chunk + array content blocks
@@ -1644,8 +1680,7 @@ for line in sys.stdin:
             let pub_mcp_post = acp_test_http_post(p, "/_internal/mcp/foo", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
             assert pub_mcp_post.starts_with("HTTP/1.1 404 ")
 
-            let mcp_port_str = try { std.sys.Fs.read_text(ag_mcp_port_log)? } catch { _ => "" }
-            let mcp_port_val = try { std.num.parse_u64(mcp_port_str.trim())? } catch { _ => 0u64 }
+            let mcp_port_val = acp_test_read_u64_file(ag_mcp_port_log)
             assert mcp_port_val > 0u64 && mcp_port_val <= 65_535u64 && mcp_port_val != p.to_u64()
             let mcp_port = mcp_port_val.to_u16()
 
@@ -1661,6 +1696,7 @@ for line in sys.stdin:
     }
 }
 
+@tag("slow")
 test "ACP E2E: concurrent dual-attach lease guard, child crash during held-wait, and session/resume failure respawn" {
     provide { http.Client.Host } {
         let td = std.r#test.TempDir.with_prefix("bloodgate-acp-race-")?
@@ -1767,10 +1803,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -1796,7 +1832,7 @@ for line in sys.stdin:
                 std.sync.Shared.release_atomic(move st_stop)
             }
 
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // 1. Truly concurrent dual-attach lease guard: two overlapping POSTs with the SAME prompt_cache_key
@@ -1830,8 +1866,8 @@ for line in sys.stdin:
             }
             std.tasks.Task.join_ok(move task_a)
             std.tasks.Task.join_ok(move task_b)
-            let race_a = try { res_ch_a.recv()? } catch { _ => "" }
-            let race_b = try { res_ch_b.recv()? } catch { _ => "" }
+            let race_a = acp_test_recv_str(res_ch_a)
+            let race_b = acp_test_recv_str(res_ch_b)
             let sid_a = acp_test_extract_sid(race_a)
             let sid_b = acp_test_extract_sid(race_b)
             assert sid_a.starts_with("race-")
@@ -1849,16 +1885,9 @@ for line in sys.stdin:
             let sid_fr1 = acp_test_extract_sid(fr1_body)
             assert sid_fr1.starts_with("race-")
 
-            let seed_pid_str = try { std.sys.Fs.read_text(resume_seed_pidfile)? } catch { _ => "" }
-            let seed_pid = try { std.num.parse_u64(seed_pid_str.trim())? } catch { _ => 0u64 }
+            let seed_pid = acp_test_read_u64_file(resume_seed_pidfile)
             assert seed_pid > 0u64
-            let fr_reaped: bool = false
-            for _ in 0u64..30u64 {
-                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
-                let alive = try { std.sys.Process.kill(seed_pid, 0i32)?; true } catch { _ => false }
-                if !alive { fr_reaped = true; break }
-            }
-            assert fr_reaped
+            assert acp_test_wait_pid_exit(seed_pid, 30u64, 100i64)
 
             let fr1_id = json_str(std.json.Cursor.new(fr1_body), "id", "")
             let fr2_raw = acp_test_http_post(p, "/antigravity/v1/responses",
@@ -1872,7 +1901,7 @@ for line in sys.stdin:
             assert fr2_body.contains("AFTER_FAIL_RESUME")
             assert fr2_body.contains("NEW_DELTA_CONTEXT")
             assert fr2_body.contains("HIST=True")
-            let rlog = try { std.sys.Fs.read_text(resume_log)? } catch { _ => "" }
+            let rlog = fs_read_text_opt(resume_log) ?? ""
             assert rlog.contains(sid_fr1)
 
             // 3. Child crash/EOF during held-wait: must fail/recover cleanly and quickly (well under 30s held TTL)
@@ -1894,22 +1923,15 @@ for line in sys.stdin:
             }
             assert crash_cid.starts_with("call_acp_")
 
-            let crash_pid_str = try { std.sys.Fs.read_text(crash_pidfile)? } catch { _ => "" }
-            let crash_pid = try { std.num.parse_u64(crash_pid_str.trim())? } catch { _ => 0u64 }
-            let crash_sid_raw = try { std.sys.Fs.read_text(crash_sidfile)? } catch { _ => "" }
+            let crash_pid = acp_test_read_u64_file(crash_pidfile)
+            let crash_sid_raw = fs_read_text_opt(crash_sidfile) ?? ""
             let crash_sid = crash_sid_raw.trim().clone()
             assert crash_pid > 0u64
             assert crash_sid.starts_with("race-")
 
-            let crash_dead: bool = false
-            for _ in 0u64..20u64 {
-                std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
-                let alive = try { std.sys.Process.kill(crash_pid, 0i32)?; true } catch { _ => false }
-                if !alive { crash_dead = true; break }
-            }
-            assert crash_dead
+            assert acp_test_wait_pid_exit(crash_pid, 20u64, 50i64)
             // Allow held-wait poll loop (5-15ms) to observe EOF while parked
-            std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+            acp_test_sleep_ms(100i64)
 
             let t_crash = acp_monotonic_ms()
             let crash_follow = acp_test_http_post(p, "/antigravity/v1/responses",
@@ -1928,6 +1950,7 @@ for line in sys.stdin:
     }
 }
 
+@tag("slow")
 test "ACP E2E: tool error propagation (isError) and partial parallel tool batch retention" {
     provide { http.Client.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bg-acp-parity-")?
@@ -1999,10 +2022,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -2027,7 +2050,7 @@ for line in sys.stdin:
                 std.sync.Shared.release_atomic(move st_stop)
             }
 
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // Turn 1: ACP child emits two parallel MCP tool calls (tool_a and tool_b).
@@ -2178,6 +2201,7 @@ test "ACP saved history version detects disk-hydrated divergence and separates o
     }
 }
 
+@tag("slow")
 test "ACP P0a: session/close capability parsing, --acp-max-idle CLI flag, and stateless warm child recycling" {
     provide { std.sys.Host } {
     provide { http.Client.Host } {
@@ -2196,11 +2220,12 @@ test "ACP P0a: session/close capability parsing, --acp-max-idle CLI flag, and st
         assert act_zero is .Serve
         assert c_zero.acp_max_idle_per_backend == 0u64
         let (_, act_bad) = parse_cli(["--acp-max-idle", "99"])
-        assert act_bad is .CliError { .. }
+        assert act_bad is .CliError
 
         // E2E: mock ACP binary advertises sessionCapabilities.close and tracks spawn PIDs + session/close count.
-        let dir = "/tmp/bloodgate_acp_close_${new_uuid_v4()}"
-        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-close-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
         let log_path = "${dir}/events.log"
         let ag_bin = "${dir}/mock_agy_close.py"
         let script = "#!/usr/bin/env python3\nimport json, os, sys\nlog_path = \"${log_path}\"\n"
@@ -2238,10 +2263,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}), flush=True)
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
 "#)
-        let _ = try { std.sys.Fs.write(ag_bin, std.bytes.of_str(script))? } catch { std.sys.IoError => () }
-        let chmod_c = std.sys.command("chmod")
-        chmod_c.args = ["+x", ag_bin.clone()]
-        let _ = try { let _ = std.sys.Process.run(chmod_c)?; () } catch { std.sys.IoError => (), std.sys.Nonzero => () }
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(script))?
+        acp_test_chmod_x(ag_bin)
 
         let stop = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move stop)
@@ -2254,10 +2277,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -2282,7 +2305,7 @@ for line in sys.stdin:
                 }
                 std.sync.Shared.release_atomic(move st_stop)
             }
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // Two stateless requests (no prompt_cache_key): first closes session & recycles child, second reuses same PID!
@@ -2302,7 +2325,7 @@ for line in sys.stdin:
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)
 
-            let ev_log = try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
+            let ev_log = fs_read_text_opt(log_path) ?? ""
             let spawn_count: u64 = 0u64
             let close_count: u64 = 0u64
             let lines = ev_log.lines()
@@ -2312,13 +2335,13 @@ for line in sys.stdin:
             }
             assert spawn_count == 1u64
             assert close_count >= 3u64
-            let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError => () }
         }
         }
     }
     }
 }
 
+@tag("slow")
 test "P1c: --acp-ttft-timeout-secs flag and chunked HTTP/1.1 keep-alive SSE connection reuse" {
     provide { std.sys.Host } {
     provide { http.Client.Host } {
@@ -2352,9 +2375,7 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
 "#
         std.sys.Fs.write(ag_bin, std.bytes.of_str(script))?
-        let chmod_c = std.sys.command("chmod")
-        chmod_c.args = ["+x", ag_bin.clone()]
-        let _ = try { let _ = std.sys.Process.run(chmod_c)?; () } catch { std.sys.IoError => (), std.sys.Nonzero => () }
+        acp_test_chmod_x(ag_bin)
 
         let stop = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move stop)
@@ -2367,10 +2388,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -2394,14 +2415,14 @@ for line in sys.stdin:
                 }
                 std.sync.Shared.release_atomic(move st_stop)
             }
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // Open ONE TCP socket and issue TWO SSE streaming turns back-to-back with Connection: keep-alive!
             let sock = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: p }
             let resp1_str: str = ""
             let resp2_str: str = ""
-            let _ = try {
+            let ka_ok = try {
                 let fd = std.sys.Net.connect(sock, .None)?
                 defer std.sys.Net.close_quiet(move fd)
 
@@ -2431,7 +2452,9 @@ for line in sys.stdin:
                     resp2_buf.push_bytes(tmp_rx.view_of())
                 }
                 resp2_str = bytes_into_str_or(move resp2_buf, "")
-            } catch { std.sys.IoError => () }
+                true
+            } catch { std.sys.IoError => false }
+            assert ka_ok
 
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)
@@ -2451,6 +2474,7 @@ for line in sys.stdin:
     }
 }
 
+@tag("slow")
 test "ACP multiplexed Antigravity host: single shared process, concurrent MCP sessions, zero session/resume across turns, isolated cancel, and idle reap" {
     provide { std.sys.Host } {
     provide { http.Client.Host } {
@@ -2562,10 +2586,10 @@ for line in sys.stdin:
         scope {
             let srv_task = fork {
                 let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
                 match move listener_opt {
                     .Some(listener) => {
-                        let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+                        let actual_port = acp_test_local_port(listener)
                         let cfg = ProxyConfig {
                             host: "127.0.0.1",
                             port: actual_port,
@@ -2589,11 +2613,11 @@ for line in sys.stdin:
                 }
                 std.sync.Shared.release_atomic(move st_stop)
             }
-            let p = try { port_ch.recv()? } catch { _ => 0u16 }
+            let p = acp_test_recv_u16(port_ch)
             assert p > 0u16
 
             // 1. Zero spawns on startup!
-            assert !(try { std.sys.Fs.exists(log_path)? } catch { _ => true })
+            assert !acp_test_fs_exists(log_path, true)
 
             // 2. Model discovery warms the ONE shared process.
             let m_body = acp_test_http_body(acp_test_http_get(p, "/antigravity/v1/models"))
@@ -2691,7 +2715,7 @@ for line in sys.stdin:
                 resumes1 = 0u64
                 cancels1 = 0u64
                 closes1 = 0u64
-                let ev1 = try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
+                let ev1 = fs_read_text_opt(log_path) ?? ""
                 let l1 = ev1.lines()
                 for li in 0u64..l1.len() {
                     if l1[li].ends_with(":spawn") { spawns1 += 1u64 }
@@ -2700,7 +2724,7 @@ for line in sys.stdin:
                     if l1[li].contains(":close:") { closes1 += 1u64 }
                 }
                 if cancels1 >= 1u64 && closes1 >= 2u64 { break }
-                std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+                acp_test_sleep_ms(25i64)
             }
             assert spawns1 == 1u64
             assert resumes1 == 0u64
@@ -2718,16 +2742,9 @@ for line in sys.stdin:
             assert m_mux.contains("bloodgate_mcp_queue_full_total 0")
 
             // 6. Wait for fleet-wide idle reap (700ms), then verify transparent respawn + session/resume!
-            let pid1_str = try { std.sys.Fs.read_text(pid_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
-            let pid1 = try { std.num.parse_u64(pid1_str.trim())? } catch { _ => 0u64 }
+            let pid1 = acp_test_read_u64_file(pid_path)
             assert pid1 > 0u64
-            let reaped: bool = false
-            for _ in 0u64..30u64 {
-                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
-                let alive = try { std.sys.Process.kill(pid1, 0i32)?; true } catch { _ => false }
-                if !alive { reaped = true; break }
-            }
-            assert reaped
+            assert acp_test_wait_pid_exit(pid1, 30u64, 100i64)
 
             let t3_a_id = json_str(std.json.Cursor.new(t3_a), "id", "")
             let after_reap = r#"{
@@ -2746,7 +2763,7 @@ for line in sys.stdin:
             stop.with { a => a.store(true, .Release) }
             std.tasks.Task.join_ok(move srv_task)
 
-            let ev2 = try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError => "", std.Malformed => "" }
+            let ev2 = fs_read_text_opt(log_path) ?? ""
             let spawns2: u64 = 0u64
             let resumes2: u64 = 0u64
             let l2 = ev2.lines()

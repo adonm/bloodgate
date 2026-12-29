@@ -48,12 +48,12 @@ priv fn parse_headers_from_span(raw: [u8], span: std.bytes.Span) -> Vec<(str, st
     let off: u64 = span.off.to_u64()
     let len: u64 = span.len.to_u64()
     if off + len > raw.len { return out }
-    let text = try { std.text.from_utf8_slice(raw[off..(off + len)])? } catch { _ => return out }
+    let text = try { std.text.from_utf8_slice(raw[off..(off + len)])? } catch { std.Malformed => return out }
     let lines = text.lines()
     for i in 0..lines.len() {
         let line = lines[i].trim()
         if line.is_empty() { continue }
-        let colon: Option<u64> = try { Option.Some(line.find(":")?) } catch { _ => .None }
+        let colon = str_find_opt(line, ":")
         let .Some(idx) = colon else { continue }
         let name = std.text.ascii_lower_str(line[0..idx].trim())
         let val = line[(idx + 1u64)..line.len()].trim()
@@ -208,7 +208,7 @@ priv fn read_http_request(
 
     // Answer `Expect: 100-continue` before blocking for the body (RFC 9110 §10.1.1).
     if head.expect_continue && (head.chunked || head.content_length > 0u64) {
-        let cont_ok = try { std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")?; true } catch { _ => false }
+        let cont_ok = try { std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")?; true } catch { std.sys.IoError => false }
         if !cont_ok { return .Eof }
     }
 
@@ -327,7 +327,7 @@ priv fn send_json_response(
     }
     out.push_str("\r\n")
     out.push_bytes(body_bytes.view_of())
-    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_error_response(fd: std.os.Fd, err: HttpErrorResponse, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
@@ -370,31 +370,31 @@ priv fn send_sse_first_frame(fd: std.os.Fd, frame: str, chunked_keep_alive: bool
     } else {
         out.push_bytes(payload.view_of())
     }
-    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_sse_next_frame(fd: std.os.Fd, frame: str, chunked_keep_alive: bool) -> bool needs { std.sys.Net } {
     if !chunked_keep_alive {
-        return try { std.sys.Net.send(fd, frame)?; true } catch { _ => false }
+        return try { std.sys.Net.send(fd, frame)?; true } catch { std.sys.IoError => false }
     }
     let payload = std.bytes.of_str(frame)
     if payload.is_empty() { return true }
     let out = std.bytes.Bytes.with_capacity(24u64 + payload.len())
     http.encode_chunk(mut out, payload.view_of())
-    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_sse_chunked_end(fd: std.os.Fd) -> bool needs { std.sys.Net } {
     let out = std.bytes.Bytes.with_capacity(5u64)
     http.encode_final_chunk(mut out)
-    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 
 priv fn send_empty_response(fd: std.os.Fd, status: u16, keep_alive: bool) -> bool needs { std.sys.Net } {
     let conn = if keep_alive { "keep-alive" } else { "close" }
     let resp = "HTTP/1.1 ${status} ${reason_phrase(status)}\r\nContent-Length: 0\r\nConnection: ${conn}\r\n\r\n"
-    try { std.sys.Net.send(fd, resp)?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_text_response(
@@ -424,13 +424,13 @@ priv fn send_text_response(
     }
     out.push_str("\r\n")
     out.push_bytes(body_bytes.view_of())
-    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_overloaded_503(fd: std.os.Fd) needs { std.sys.Net } {
     let body = r#"{"error":{"type":"server_error","code":"server_overloaded","message":"Proxy worker pool saturated"}}"#
     let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nRetry-After: 1\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
-    let _ = try { std.sys.Net.send(fd, resp)?; () } catch { _ => () }
+    let _ = try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
 }
 
 
@@ -441,10 +441,10 @@ test "http_codec framing limits, chunked round-trip, and reason_phrase" {
     for _ in 0u64..9_000u64 { big_head.push_byte('a') }
     big_head.push_str("\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n")
     let scan_pos: u64 = 0u64
-    let hend = try { http.scan_head(big_head.view_of(), mut scan_pos)? } catch { _ => 0u64 }
+    let hend = try { http.scan_head(big_head.view_of(), mut scan_pos)? } catch { std.NotFound => 0u64 }
     assert hend == big_head.len()
     let limits = http.ConnLimits { max_head: MAX_HEADER_BYTES, max_headers: 64u64, max_body: MAX_BODY_BYTES }
-    let parsed = try { Option.Some(http.parse_head(big_head.view_of(), hend, limits)?) } catch { _ => .None }
+    let parsed = try { Option.Some(http.parse_head(big_head.view_of(), hend, limits)?) } catch { http.Rejected { .. } => .None }
     assert parsed is .Some(h) && !h.keep_alive
 
     // 2. Chunked encode/decode round-trip and error mapping.
@@ -454,9 +454,12 @@ test "http_codec framing limits, chunked round-trip, and reason_phrase" {
     http.encode_final_chunk(mut wire)
     let dec = http.ChunkedDecoder.new()
     let decoded = std.bytes.Bytes.new()
-    let used = try { dec.feed_bounded(wire.view_of(), mut decoded, MAX_BODY_BYTES)? } catch { _ => 0u64 }
+    let used = try { dec.feed_bounded(wire.view_of(), mut decoded, MAX_BODY_BYTES)? } catch {
+        http.BodyTooLarge { .. } => 0u64,
+        http.BadReply { .. } => 0u64,
+    }
     assert used == wire.len() && dec.is_done()
-    assert try { decoded.to_str()? } catch { _ => "" } == "hello world"
+    assert bytes_to_str_or(decoded, "") == "hello world"
 
     let bad_dec = http.ChunkedDecoder.new()
     let bad_out = std.bytes.Bytes.new()

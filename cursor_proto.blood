@@ -17,26 +17,26 @@ pub fn encode_json_cursor_as_pb_value(cur: std.json.Cursor, depth: u64) -> Vec<u
         w.present_enum_i32(1u32, 0i32)
         return w.finish()
     }
-    let kind = try { cur.kind()? } catch { _ => { w.present_enum_i32(1u32, 0i32); return w.finish() } }
+    let kind = json_kind(cur)
     match kind {
         .Null => w.present_enum_i32(1u32, 0i32),
         .Number => {
-            let v: f64 = try { cur.as_f64()? } catch { _ => 0.0 }
+            let v: f64 = try { cur.as_f64()? } catch { std.json.Bad => 0.0 }
             w.present_double(2u32, v)
         },
         .Str => {
-            let s: str = try { cur.as_str()? } catch { _ => "" }
+            let s: str = json_as_str(cur) ?? ""
             w.present_string(3u32, s)
         },
         .Bool => {
-            let b: bool = try { cur.as_bool()? } catch { _ => false }
+            let b: bool = try { cur.as_bool()? } catch { std.json.Bad => false }
             w.present_bool(4u32, b)
         },
         .Object => {
             let sw = proto.Writer.new()
             let it = cur
-            while try { it.next_field()? } catch { _ => .None } is .Some(f) {
-                let key = try { f.key_str()? } catch { _ => continue }
+            while json_next_field(mut it) is .Some(f) {
+                let .Some(key) = json_field_key_str(f) else { continue }
                 let val_bytes = encode_json_cursor_as_pb_value(f.value, depth + 1u64)
                 let ew = proto.Writer.new()
                 ew.present_string(1u32, key)
@@ -50,7 +50,7 @@ pub fn encode_json_cursor_as_pb_value(cur: std.json.Cursor, depth: u64) -> Vec<u
         .Array => {
             let lw = proto.Writer.new()
             let it = cur
-            while try { it.next_elem()? } catch { _ => .None } is .Some(elem) {
+            while json_next_elem(mut it) is .Some(elem) {
                 let val_bytes = encode_json_cursor_as_pb_value(elem, depth + 1u64)
                 lw.message(1u32, val_bytes.view_of())
             }
@@ -106,7 +106,7 @@ priv fn decode_pb_struct_into_json(mut r: proto.Reader, data: [u8], mut out: std
         } else {
             val_buf.push_str("null")
         }
-        let val_json = try { val_buf.to_str()? } catch { _ => "null" }
+        let val_json = bytes_to_str_or(val_buf, "null")
         fields.insert(move key, move val_json)
     }
     out.push_byte('{')
@@ -185,22 +185,21 @@ pub fn decode_pb_map_entries_to_json(entries: Vec<Vec<u8>>) -> str {
     let fields: Map<str, str> = Map.new()
     for i in 0..entries.len() {
         let entry = entries[i].view_of()
-        let r = try { proto.Reader.new(entry, cursor_proto_opts())? } catch { _ => continue }
+        let .Some(r) = proto_reader_opt(entry, cursor_proto_opts()) else { continue }
         let key: str = ""
         let has_key: bool = false
         let val_slice: [u8] = b""
         let has_val: bool = false
-        while try { r.next(entry)? } catch { _ => .None } is .Some(ef) {
+        while proto_next_opt(mut r, entry) is .Some(ef) {
             match ef.number() {
                 1u32 => {
-                    let k_opt: Option<str> = try { Option.Some(r.string(entry, ef)?) } catch { _ => .None }
-                    if k_opt is .Some(k) {
+                    if proto_str_opt(r, entry, ef) is .Some(k) {
                         key = k
                         has_key = true
                     }
                 },
                 2u32 => {
-                    val_slice = try { r.bytes_view(entry, ef)? } catch { _ => b"" }
+                    val_slice = try { r.bytes_view(entry, ef)? } catch { proto.Error => b"" }
                     has_val = true
                 },
                 _ => (),
@@ -209,11 +208,11 @@ pub fn decode_pb_map_entries_to_json(entries: Vec<Vec<u8>>) -> str {
         if !has_key && !has_val { continue }
         let val_buf = std.bytes.Bytes.new()
         if has_val {
-            try { decode_pb_value_bytes_into_json(val_slice, mut val_buf, 0u64)? } catch { _ => { val_buf.clear(); val_buf.push_str("null") } }
+            try { decode_pb_value_bytes_into_json(val_slice, mut val_buf, 0u64)? } catch { proto.Error => { val_buf.clear(); val_buf.push_str("null") } }
         } else {
             val_buf.push_str("null")
         }
-        let val_json = try { val_buf.to_str()? } catch { _ => "null" }
+        let val_json = bytes_to_str_or(val_buf, "null")
         fields.insert(move key, move val_json)
     }
     let out = std.bytes.Bytes.new()
@@ -230,7 +229,7 @@ pub fn decode_pb_map_entries_to_json(entries: Vec<Vec<u8>>) -> str {
         }
     }
     out.push_byte('}')
-    try { out.to_str()? } catch { _ => "{}" }
+    bytes_to_str_or(out, "{}")
 }
 
 // ── Client request builders ──
@@ -484,12 +483,6 @@ pub fn encode_run_request_with_context(spec: RunRequestSpec, req_ctx: [u8]) -> V
 pub fn encode_run_request(spec: RunRequestSpec) -> Vec<u8> {
     let req_ctx = encode_request_context(spec.instructions, spec.tools, spec.workspace_dir)
     encode_run_request_with_context(spec, req_ctx.view_of())
-}
-
-pub fn encode_client_heartbeat() -> Vec<u8> {
-    let w = proto.Writer.new()
-    w.message(7u32, b"")
-    w.finish()
 }
 
 pub fn encode_exec_heartbeat(exec_id: u32) -> Vec<u8> {
@@ -803,7 +796,7 @@ priv fn parse_positive_i32(s: str) -> Option<i32> {
         let b = s.byte(i)
         if b < '0' || b > '9' { return .None }
     }
-    let v_opt: Option<i32> = try { Option.Some(std.num.parse_i32(s)?) } catch { _ => .None }
+    let v_opt: Option<i32> = try { Option.Some(std.num.parse_i32(s)?) } catch { std.Malformed => .None, std.Overflow => .None }
     if v_opt is .Some(v) {
         if v > 0i32 { return .Some(v) }
     }
@@ -1110,33 +1103,35 @@ pub struct ConversationTokenDetails {
 /// checkpoint without touching any other fields.
 pub fn decode_checkpoint_token_details(checkpoint: [u8]) -> Option<ConversationTokenDetails> {
     if checkpoint.len == 0u64 { return .None }
-    let r = try { proto.Reader.new(checkpoint, cursor_proto_opts())? } catch { _ => return .None }
-    let details: Option<ConversationTokenDetails> = .None
-    while try { r.next(checkpoint)? } catch { _ => return .None } is .Some(f) {
-        if f.number() == 5u32 {
-            let cr = try { r.child(checkpoint, f)? } catch { _ => return .None }
-            let used: u64 = 0u64
-            let max_t: u64 = 0u64
-            let saw_any: bool = false
-            while try { cr.next(checkpoint)? } catch { _ => return .None } is .Some(cf) {
-                match cf.number() {
-                    1u32 => {
-                        used = try { cr.uint64(checkpoint, cf)? } catch { _ => return .None }
-                        saw_any = true
-                    },
-                    2u32 => {
-                        max_t = try { cr.uint64(checkpoint, cf)? } catch { _ => return .None }
-                        saw_any = true
-                    },
-                    _ => (),
+    try {
+        let r = proto.Reader.new(checkpoint, cursor_proto_opts())?
+        let details: Option<ConversationTokenDetails> = .None
+        while r.next(checkpoint)? is .Some(f) {
+            if f.number() == 5u32 {
+                let cr = r.child(checkpoint, f)?
+                let used: u64 = 0u64
+                let max_t: u64 = 0u64
+                let saw_any: bool = false
+                while cr.next(checkpoint)? is .Some(cf) {
+                    match cf.number() {
+                        1u32 => {
+                            used = cr.uint64(checkpoint, cf)?
+                            saw_any = true
+                        },
+                        2u32 => {
+                            max_t = cr.uint64(checkpoint, cf)?
+                            saw_any = true
+                        },
+                        _ => (),
+                    }
+                }
+                if saw_any {
+                    details = .Some(ConversationTokenDetails { used_tokens: used, max_tokens: max_t })
                 }
             }
-            if saw_any {
-                details = .Some(ConversationTokenDetails { used_tokens: used, max_tokens: max_t })
-            }
         }
-    }
-    details
+        details
+    } catch { proto.Error => .None }
 }
 
 /// Normalize Cursor's aggregate `TurnEnded` counters into actual per-step context occupancy
@@ -1353,6 +1348,23 @@ priv fn decode_interaction_update(mut r: proto.Reader, data: [u8]) -> ServerMess
     result
 }
 
+priv fn decode_shell_exec_kind(mut cr: proto.Reader, data: [u8], streaming: bool) -> ExecKind fails { proto.Error } {
+    let cmd: str = ""
+    let cwd: str = ""
+    let to: u32 = 0u32
+    let tcid: str = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => cmd = cr.string(data, cf)?,
+            2u32 => cwd = cr.string(data, cf)?,
+            3u32 => to = cr.uint32(data, cf)?,
+            4u32 => tcid = cr.string(data, cf)?,
+            _ => (),
+        }
+    }
+    .Shell { command: cmd, cwd, timeout: to, tool_call_id: tcid, streaming }
+}
+
 priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
     let id: u32 = 0u32
     let exec_id: str = ""
@@ -1399,37 +1411,11 @@ priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMes
             },
             2u32 => {
                 let cr = r.child(data, f)?
-                let cmd: str = ""
-                let cwd: str = ""
-                let to: u32 = 0u32
-                let tcid: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => cmd = cr.string(data, cf)?,
-                        2u32 => cwd = cr.string(data, cf)?,
-                        3u32 => to = cr.uint32(data, cf)?,
-                        4u32 => tcid = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
-                kind = .Shell { command: cmd, cwd, timeout: to, tool_call_id: tcid, streaming: false }
+                kind = decode_shell_exec_kind(mut cr, data, false)?
             },
             14u32 => {
                 let cr = r.child(data, f)?
-                let cmd: str = ""
-                let cwd: str = ""
-                let to: u32 = 0u32
-                let tcid: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => cmd = cr.string(data, cf)?,
-                        2u32 => cwd = cr.string(data, cf)?,
-                        3u32 => to = cr.uint32(data, cf)?,
-                        4u32 => tcid = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
-                kind = .Shell { command: cmd, cwd, timeout: to, tool_call_id: tcid, streaming: true }
+                kind = decode_shell_exec_kind(mut cr, data, true)?
             },
             7u32 => {
                 let cr = r.child(data, f)?
@@ -1464,7 +1450,7 @@ priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMes
                     }
                 }
                 let content = if !raw_bytes.is_empty() {
-                    try { std.text.from_utf8(raw_bytes)? } catch { _ => txt }
+                    try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed => txt }
                 } else { txt }
                 kind = .Write { path: p, content, tool_call_id: tcid }
             },
@@ -1552,7 +1538,7 @@ priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMes
                 kind = .ReadMcpResource { server: srv, uri }
             },
             other => {
-                if kind is .Unknown { .. } { kind = .Unknown { field_num: other } }
+                if kind is .Unknown { kind = .Unknown { field_num: other } }
             },
         }
     }

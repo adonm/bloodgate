@@ -123,11 +123,13 @@ priv fn decode_data_uri(uri: str) -> Option<(str, Vec<u8>)> {
 
 /// Extract readable text from raw PDF bytes using Blood's `pkg/pdf`.
 pub fn extract_pdf_text(data: [u8]) -> Option<str> {
-    let doc = try { pdf.parse_doc(data)? } catch { _ => return .None }
-    let pages = try { pdf.collect_pages(data, mut doc)? } catch { _ => return .None }
-    let out = std.bytes.Bytes.new()
-    try { pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)? } catch { _ => return .None }
-    let txt = bytes_into_str_or(move out, "")
+    let .Ok(txt) = try {
+        let doc = pdf.parse_doc(data)?
+        let pages = pdf.collect_pages(data, mut doc)?
+        let out = std.bytes.Bytes.new()
+        pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)?
+        bytes_into_str_or(move out, "")
+    } else { return .None }
     let trimmed = txt.trim()
     if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
@@ -684,20 +686,21 @@ pub enum CompletedOutputItem {
     CustomToolCall { id: str, call_id: str, name: str, input: str },
 }
 
+@derive(Eq, Show)
+pub enum ActiveOutputItem {
+    Idle,
+    Reasoning { item_id: str, output_index: u64 },
+    Message { item_id: str, output_index: u64 },
+}
+
 pub struct ResponseStreamBuilder {
     pub response_id: str,
     pub model: str,
     pub created_at_s: u64,
     pub seq: u64 = 0u64,
     pub output_index: u64 = 0u64,
-    pub reasoning_open: bool = false,
-    pub reasoning_item_id: str = "",
-    pub reasoning_output_index: u64 = 0u64,
-    pub reasoning_buf: std.bytes.Bytes,
-    pub message_open: bool = false,
-    pub message_item_id: str = "",
-    pub message_output_index: u64 = 0u64,
-    pub message_buf: std.bytes.Bytes,
+    pub active: ActiveOutputItem = .Idle,
+    pub active_buf: std.bytes.Bytes,
     pub completed_items: Vec<CompletedOutputItem> = [],
     pub usage: TurnUsage,
     pub incomplete_reason: Option<str> = .None,
@@ -711,17 +714,6 @@ pub struct ResponseStreamBuilder {
     pub metadata_json: str = "{}",
 }
 
-priv fn ResponseStreamBuilder.new(response_id: str, model: str, created_at_s: u64) -> ResponseStreamBuilder {
-    ResponseStreamBuilder {
-        response_id: response_id.clone(),
-        model: model.clone(),
-        created_at_s,
-        reasoning_buf: std.bytes.Bytes.new(),
-        message_buf: std.bytes.Bytes.new(),
-        usage: TurnUsage {},
-    }
-}
-
 /// Construct a `ResponseStreamBuilder` populated with request metadata fields to echo in Responses objects.
 pub fn ResponseStreamBuilder.from_request(
     response_id: str,
@@ -732,8 +724,7 @@ pub fn ResponseStreamBuilder.from_request(
         response_id: response_id.clone(),
         model: req.model.clone(),
         created_at_s,
-        reasoning_buf: std.bytes.Bytes.new(),
-        message_buf: std.bytes.Bytes.new(),
+        active_buf: std.bytes.Bytes.new(),
         usage: TurnUsage {},
         max_output_tokens: req.max_output_tokens,
         parallel_tool_calls: req.parallel_tool_calls,
@@ -936,22 +927,30 @@ pub fn ResponseStreamBuilder.start_events(mut b: ResponseStreamBuilder) -> Vec<R
     out
 }
 
+priv fn ResponseStreamBuilder.close_active(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
+    match b.active {
+        .Idle => [],
+        .Reasoning { .. } => b.close_reasoning(),
+        .Message { .. } => b.close_message(),
+    }
+}
+
 pub fn ResponseStreamBuilder.push_thinking_delta(mut b: ResponseStreamBuilder, delta: str) -> Vec<ResponsesEvent> {
     if delta.is_empty() { return [] }
     let out = b.close_message()
-    if !b.reasoning_open {
-        b.reasoning_open = true
-        b.reasoning_output_index = b.output_index
+    if !(b.active is .Reasoning { .. }) {
+        let idx = b.output_index
         b.output_index += 1u64
-        b.reasoning_item_id = "rs_${b.response_id}_${b.reasoning_output_index}"
-        b.reasoning_buf.clear()
-        let q_id = json_encode_str(b.reasoning_item_id)
+        let id = "rs_${b.response_id}_${idx}"
+        let q_id = json_encode_str(id)
+        b.active = .Reasoning { item_id: move id, output_index: idx }
+        b.active_buf.clear()
         let s1 = b.next_seq()
         let jb1 = std.bytes.Bytes.with_capacity(144u64 + q_id.len())
         jb1.push_str(r#"{"type":"response.output_item.added","sequence_number":"#)
         jb1.push_u64(s1)
         jb1.push_str(r#","output_index":"#)
-        jb1.push_u64(b.reasoning_output_index)
+        jb1.push_u64(idx)
         jb1.push_str(r#","item":{"id":"#)
         jb1.push_str(q_id)
         jb1.push_str(r#","type":"reasoning","status":"in_progress","summary":[]}}"#)
@@ -966,41 +965,44 @@ pub fn ResponseStreamBuilder.push_thinking_delta(mut b: ResponseStreamBuilder, d
         jb2.push_str(r#","item_id":"#)
         jb2.push_str(q_id)
         jb2.push_str(r#","output_index":"#)
-        jb2.push_u64(b.reasoning_output_index)
+        jb2.push_u64(idx)
         jb2.push_str(r#","summary_index":0,"part":{"type":"summary_text","text":""}}"#)
         out.push(ResponsesEvent {
             event_type: "response.reasoning_summary_part.added",
             json: bytes_into_str_or(move jb2, "{}"),
         })
     }
-    b.reasoning_buf.push_str(delta)
+    b.active_buf.push_str(delta)
     let s3 = b.next_seq()
-    let jb3 = std.bytes.Bytes.with_capacity(144u64 + b.reasoning_item_id.len() + delta.len() + 16u64)
-    jb3.push_str(r#"{"type":"response.reasoning_summary_text.delta","sequence_number":"#)
-    jb3.push_u64(s3)
-    jb3.push_str(r#","item_id":"#)
-    std.json.push_str(mut jb3, b.reasoning_item_id)
-    jb3.push_str(r#","output_index":"#)
-    jb3.push_u64(b.reasoning_output_index)
-    jb3.push_str(r#","summary_index":0,"delta":"#)
-    std.json.push_str(mut jb3, delta)
-    jb3.push_byte('}')
-    out.push(ResponsesEvent {
-        event_type: "response.reasoning_summary_text.delta",
-        json: bytes_into_str_or(move jb3, "{}"),
-    })
+    if b.active is .Reasoning { item_id, output_index } {
+        let jb3 = std.bytes.Bytes.with_capacity(144u64 + item_id.len() + delta.len() + 16u64)
+        jb3.push_str(r#"{"type":"response.reasoning_summary_text.delta","sequence_number":"#)
+        jb3.push_u64(s3)
+        jb3.push_str(r#","item_id":"#)
+        std.json.push_str(mut jb3, item_id)
+        jb3.push_str(r#","output_index":"#)
+        jb3.push_u64(output_index)
+        jb3.push_str(r#","summary_index":0,"delta":"#)
+        std.json.push_str(mut jb3, delta)
+        jb3.push_byte('}')
+        out.push(ResponsesEvent {
+            event_type: "response.reasoning_summary_text.delta",
+            json: bytes_into_str_or(move jb3, "{}"),
+        })
+    }
     out
 }
 
 pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
-    if !b.reasoning_open { return [] }
-    b.reasoning_open = false
-    let full = bytes_to_str_or(b.reasoning_buf, "")
-    b.reasoning_buf.clear()
-    let q_id = json_encode_str(b.reasoning_item_id)
+    if !(b.active is .Reasoning { .. }) { return [] }
+    let prev = std.mem.replace(mut b.active, ActiveOutputItem.Idle)
+    let .Reasoning { item_id, output_index } = prev else { return [] }
+    let full = bytes_to_str_or(b.active_buf, "")
+    b.active_buf.clear()
+    let q_id = json_encode_str(item_id)
     let q_full = json_encode_str(full)
     b.completed_items.push(CompletedOutputItem.Reasoning {
-        id: b.reasoning_item_id.clone(),
+        id: move item_id,
         summary: move full,
     })
     let out: Vec<ResponsesEvent> = Vec.with_capacity(3u64)
@@ -1012,7 +1014,7 @@ pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Ve
     j1.push_str(r#","item_id":"#)
     j1.push_str(q_id)
     j1.push_str(r#","output_index":"#)
-    j1.push_u64(b.reasoning_output_index)
+    j1.push_u64(output_index)
     j1.push_str(r#","summary_index":0,"text":"#)
     j1.push_str(q_full)
     j1.push_byte('}')
@@ -1025,7 +1027,7 @@ pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Ve
     j2.push_str(r#","item_id":"#)
     j2.push_str(q_id)
     j2.push_str(r#","output_index":"#)
-    j2.push_u64(b.reasoning_output_index)
+    j2.push_u64(output_index)
     j2.push_str(r#","summary_index":0,"part":{"type":"summary_text","text":"#)
     j2.push_str(q_full)
     j2.push_str(r#"}}"#)
@@ -1036,7 +1038,7 @@ pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Ve
     j3.push_str(r#"{"type":"response.output_item.done","sequence_number":"#)
     j3.push_u64(s3)
     j3.push_str(r#","output_index":"#)
-    j3.push_u64(b.reasoning_output_index)
+    j3.push_u64(output_index)
     j3.push_str(r#","item":{"id":"#)
     j3.push_str(q_id)
     j3.push_str(r#","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"#)
@@ -1049,20 +1051,20 @@ pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Ve
 pub fn ResponseStreamBuilder.push_text_delta(mut b: ResponseStreamBuilder, delta: str) -> Vec<ResponsesEvent> {
     if delta.is_empty() { return [] }
     let out = b.close_reasoning()
-    if !b.message_open {
-        b.message_open = true
-        b.message_output_index = b.output_index
+    if !(b.active is .Message { .. }) {
+        let idx = b.output_index
         b.output_index += 1u64
-        b.message_item_id = "msg_${b.response_id}_${b.message_output_index}"
-        b.message_buf.clear()
-        let q_id = json_encode_str(b.message_item_id)
+        let id = "msg_${b.response_id}_${idx}"
+        let q_id = json_encode_str(id)
+        b.active = .Message { item_id: move id, output_index: idx }
+        b.active_buf.clear()
 
         let s1 = b.next_seq()
         let j1 = std.bytes.Bytes.with_capacity(160u64 + q_id.len())
         j1.push_str(r#"{"type":"response.output_item.added","sequence_number":"#)
         j1.push_u64(s1)
         j1.push_str(r#","output_index":"#)
-        j1.push_u64(b.message_output_index)
+        j1.push_u64(idx)
         j1.push_str(r#","item":{"id":"#)
         j1.push_str(q_id)
         j1.push_str(r#","type":"message","status":"in_progress","role":"assistant","content":[]}}"#)
@@ -1075,35 +1077,38 @@ pub fn ResponseStreamBuilder.push_text_delta(mut b: ResponseStreamBuilder, delta
         j2.push_str(r#","item_id":"#)
         j2.push_str(q_id)
         j2.push_str(r#","output_index":"#)
-        j2.push_u64(b.message_output_index)
+        j2.push_u64(idx)
         j2.push_str(r#","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}"#)
         out.push(ResponsesEvent { event_type: "response.content_part.added", json: bytes_into_str_or(move j2, "{}") })
     }
-    b.message_buf.push_str(delta)
+    b.active_buf.push_str(delta)
     let s3 = b.next_seq()
-    let j3 = std.bytes.Bytes.with_capacity(136u64 + b.message_item_id.len() + delta.len() + 16u64)
-    j3.push_str(r#"{"type":"response.output_text.delta","sequence_number":"#)
-    j3.push_u64(s3)
-    j3.push_str(r#","item_id":"#)
-    std.json.push_str(mut j3, b.message_item_id)
-    j3.push_str(r#","output_index":"#)
-    j3.push_u64(b.message_output_index)
-    j3.push_str(r#","content_index":0,"delta":"#)
-    std.json.push_str(mut j3, delta)
-    j3.push_byte('}')
-    out.push(ResponsesEvent { event_type: "response.output_text.delta", json: bytes_into_str_or(move j3, "{}") })
+    if b.active is .Message { item_id, output_index } {
+        let j3 = std.bytes.Bytes.with_capacity(136u64 + item_id.len() + delta.len() + 16u64)
+        j3.push_str(r#"{"type":"response.output_text.delta","sequence_number":"#)
+        j3.push_u64(s3)
+        j3.push_str(r#","item_id":"#)
+        std.json.push_str(mut j3, item_id)
+        j3.push_str(r#","output_index":"#)
+        j3.push_u64(output_index)
+        j3.push_str(r#","content_index":0,"delta":"#)
+        std.json.push_str(mut j3, delta)
+        j3.push_byte('}')
+        out.push(ResponsesEvent { event_type: "response.output_text.delta", json: bytes_into_str_or(move j3, "{}") })
+    }
     out
 }
 
 pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
-    if !b.message_open { return [] }
-    b.message_open = false
-    let full = bytes_to_str_or(b.message_buf, "")
-    b.message_buf.clear()
-    let q_id = json_encode_str(b.message_item_id)
+    if !(b.active is .Message { .. }) { return [] }
+    let prev = std.mem.replace(mut b.active, ActiveOutputItem.Idle)
+    let .Message { item_id, output_index } = prev else { return [] }
+    let full = bytes_to_str_or(b.active_buf, "")
+    b.active_buf.clear()
+    let q_id = json_encode_str(item_id)
     let q_full = json_encode_str(full)
     b.completed_items.push(CompletedOutputItem.Message {
-        id: b.message_item_id.clone(),
+        id: move item_id,
         text: move full,
     })
     let out: Vec<ResponsesEvent> = Vec.with_capacity(3u64)
@@ -1115,7 +1120,7 @@ pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<
     j1.push_str(r#","item_id":"#)
     j1.push_str(q_id)
     j1.push_str(r#","output_index":"#)
-    j1.push_u64(b.message_output_index)
+    j1.push_u64(output_index)
     j1.push_str(r#","content_index":0,"text":"#)
     j1.push_str(q_full)
     j1.push_byte('}')
@@ -1128,7 +1133,7 @@ pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<
     j2.push_str(r#","item_id":"#)
     j2.push_str(q_id)
     j2.push_str(r#","output_index":"#)
-    j2.push_u64(b.message_output_index)
+    j2.push_u64(output_index)
     j2.push_str(r#","content_index":0,"part":{"type":"output_text","text":"#)
     j2.push_str(q_full)
     j2.push_str(r#","annotations":[]}}"#)
@@ -1139,7 +1144,7 @@ pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<
     j3.push_str(r#"{"type":"response.output_item.done","sequence_number":"#)
     j3.push_u64(s3)
     j3.push_str(r#","output_index":"#)
-    j3.push_u64(b.message_output_index)
+    j3.push_u64(output_index)
     j3.push_str(r#","item":{"id":"#)
     j3.push_str(q_id)
     j3.push_str(r#","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"#)
@@ -1168,9 +1173,7 @@ pub fn ResponseStreamBuilder.push_tool_call(
     args_json: str,
     is_custom: bool,
 ) -> Vec<ResponsesEvent> {
-    let out = b.close_reasoning()
-    let msg_ev = b.close_message()
-    for i in 0..msg_ev.len() { out.push(msg_ev[i].clone()) }
+    let out = b.close_active()
 
     let idx = b.output_index
     b.output_index += 1u64
@@ -1329,9 +1332,7 @@ pub fn ResponseStreamBuilder.finish_completed_with_json(
     mut b: ResponseStreamBuilder,
     usage: TurnUsage,
 ) -> (Vec<ResponsesEvent>, str) {
-    let out = b.close_reasoning()
-    let msg_ev = b.close_message()
-    for i in 0..msg_ev.len() { out.push(msg_ev[i].clone()) }
+    let out = b.close_active()
     b.usage = usage
     let resp_json = b.build_response_object_json("completed", .None)
     let seq = b.next_seq()
@@ -1348,15 +1349,8 @@ pub fn ResponseStreamBuilder.finish_completed_with_json(
     (out, resp_json)
 }
 
-pub fn ResponseStreamBuilder.finish_completed(mut b: ResponseStreamBuilder, usage: TurnUsage) -> Vec<ResponsesEvent> {
-    let (evs, _) = b.finish_completed_with_json(usage)
-    evs
-}
-
 pub fn ResponseStreamBuilder.finish_incomplete(mut b: ResponseStreamBuilder, reason: str) -> Vec<ResponsesEvent> {
-    let out = b.close_reasoning()
-    let msg_ev = b.close_message()
-    for i in 0..msg_ev.len() { out.push(msg_ev[i].clone()) }
+    let out = b.close_active()
     let r = if reason.trim().is_empty() { "incomplete" } else { reason.clone() }
     b.incomplete_reason = .Some(r)
     let resp_json = b.build_response_object_json("incomplete", .None)
@@ -1375,9 +1369,7 @@ pub fn ResponseStreamBuilder.finish_incomplete(mut b: ResponseStreamBuilder, rea
 }
 
 pub fn ResponseStreamBuilder.finish_failed(mut b: ResponseStreamBuilder, err: HttpErrorResponse) -> Vec<ResponsesEvent> {
-    let out = b.close_reasoning()
-    let msg_ev = b.close_message()
-    for i in 0..msg_ev.len() { out.push(msg_ev[i].clone()) }
+    let out = b.close_active()
     let resp_json = b.build_response_object_json("failed", .Some(err.clone()))
     let s1 = b.next_seq()
     let ebuf = std.bytes.Bytes.with_capacity(96u64 + err.error_code.len() + err.message.len())
@@ -1627,7 +1619,7 @@ test "multimodal data uri percent decoding, magic sniffing, image history isolat
 }
 
 test "stream builder produces ordered responses SSE events with usage, null in_progress usage, and incomplete" {
-    let b = ResponseStreamBuilder.new("resp_1", "claude-4.5-sonnet", 1700000000u64)
+    let b = ResponseStreamBuilder.from_request("resp_1", ResponsesRequest { model: "claude-4.5-sonnet" }, 1700000000u64)
     let evs = b.start_events()
     assert evs.len() == 2u64
     assert evs[0].event_type == "response.created"
@@ -1669,7 +1661,7 @@ test "stream builder produces ordered responses SSE events with usage, null in_p
     assert sse.contains("\"total_tokens\":120")
 
     // Incomplete response emits response.incomplete with incomplete_details.reason.
-    let b2 = ResponseStreamBuilder.new("resp_2", "gemini-4-neon", 1700000001u64)
+    let b2 = ResponseStreamBuilder.from_request("resp_2", ResponsesRequest { model: "gemini-4-neon" }, 1700000001u64)
     let _ = b2.push_text_delta("partial")
     let inc_evs = b2.finish_incomplete("max_output_tokens")
     assert inc_evs[inc_evs.len() - 1u64].event_type == "response.incomplete"

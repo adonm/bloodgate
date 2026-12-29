@@ -24,13 +24,6 @@ pub const MAX_BLOB_STORE_BYTES: u64 = 128 * 1024 * 1024u64
 pub const MAX_BLOB_CONVERSATIONS: u64 = 64u64
 pub const CONVERSATION_TTL_MS: u64 = 24 * 60 * 60 * 1000u64
 
-priv fn copy_slice_to_vec(data: [u8]) -> Vec<u8> {
-    if data.len == 0u64 { return [] }
-    let b = std.bytes.Bytes.with_capacity(data.len)
-    b.push_bytes(data)
-    std.bytes.Bytes.into_vec(move b)
-}
-
 priv struct BlobBucket {
     pub blobs: Map<str, Vec<u8>>,
     pub bytes: u64 = 0u64,
@@ -109,22 +102,6 @@ pub fn BlobStore.put_hex(
     }
 }
 
-priv fn BlobStore.set_at(
-    mut store: BlobStore,
-    conversation_id: str,
-    blob_id: [u8],
-    blob_data: [u8],
-    now_ms: u64,
-) {
-    let key = std.enc.hex_str(blob_id)
-    let copy = copy_slice_to_vec(blob_data)
-    store.put_hex(conversation_id, move key, move copy, now_ms)
-}
-
-pub fn BlobStore.set(mut store: BlobStore, conversation_id: str, blob_id: [u8], blob_data: [u8]) {
-    store.set_at(conversation_id, blob_id, blob_data, 0u64)
-}
-
 pub fn BlobStore.touch(mut store: BlobStore, conversation_id: str, now_ms: u64) {
     if now_ms == 0u64 { return }
     if store.buckets.index_of_str_opt(conversation_id) is .Some(idx) {
@@ -132,17 +109,6 @@ pub fn BlobStore.touch(mut store: BlobStore, conversation_id: str, now_ms: u64) 
             if now_ms > bucket.last_used_ms { bucket.last_used_ms = now_ms }
         }
     }
-}
-
-/// Look up a blob using a pre-hex-encoded key.
-priv fn BlobStore.get_hex(store: BlobStore, conversation_id: str, hex_key: str) -> Option<Vec<u8>> {
-    let .Some(bucket) = store.buckets.get_view_str(conversation_id) else { return .None }
-    bucket.blobs.get_cloned_str(hex_key)
-}
-
-priv fn BlobStore.get(store: BlobStore, conversation_id: str, blob_id: [u8]) -> Option<Vec<u8>> {
-    let key = std.enc.hex_str(blob_id)
-    store.get_hex(conversation_id, key)
 }
 
 pub fn BlobStore.clear_conversation(mut store: BlobStore, conversation_id: str) {
@@ -251,11 +217,6 @@ pub fn BlobStore.evict(
     evicted
 }
 
-priv fn BlobStore.count(store: BlobStore, conversation_id: str) -> u64 {
-    let .Some(bucket) = store.buckets.get_view_str(conversation_id) else { return 0u64 }
-    bucket.blobs.len()
-}
-
 /// Handle a `KvRequest` against per-run ephemeral blobs + shared conversation `BlobStore`.
 /// When `read_only` is true (`store: false`), `SetBlob` writes only to `run_blobs` so it
 /// never pollutes the sticky conversation store.
@@ -313,9 +274,17 @@ test "blob store set get and read-only isolation" {
         mut shared,
         1_000u64,
     )
-    assert shared.count("conv-1") == 1u64
+    assert shared.export_conversation("conv-1").len() == 1u64
     assert shared.total_bytes() == 5u64
-    assert shared.get("conv-1", hash.view_of()) == .Some(std.bytes.of_str("saved"))
+    let got_reply = handle_kv_request(
+        .GetBlob { id: 4u32, blob_id: hash.clone() },
+        "conv-1",
+        false,
+        mut run_blobs,
+        mut shared,
+        1_000u64,
+    )
+    assert got_reply == encode_kv_get_result(4u32, b"saved")
 
     // Replacing existing key updates bytes in place without duplicating bucket.
     let _ = handle_kv_request(
@@ -326,7 +295,7 @@ test "blob store set get and read-only isolation" {
         mut shared,
         2_000u64,
     )
-    assert shared.count("conv-1") == 1u64
+    assert shared.export_conversation("conv-1").len() == 1u64
     assert shared.total_bytes() == 8u64
 
     // Read-only run writes only to run_blobs, not shared.
@@ -341,7 +310,7 @@ test "blob store set get and read-only isolation" {
         mut shared,
         1_000u64,
     )
-    assert shared.count("conv-1") == 1u64
+    assert shared.export_conversation("conv-1").len() == 1u64
     assert ro_blobs.len() == 1u64
 }
 
@@ -374,9 +343,9 @@ test "is_blob_id_hash does not misclassify valid 32-byte non-ASCII UTF-8" {
 
 test "blob store LRU and TTL eviction respects protected conversation" {
     let shared = BlobStore.new()
-    shared.set_at("c-old", b"k1", b"1234567890", 1_000u64)
-    shared.set_at("c-mid", b"k2", b"1234567890", 5_000u64)
-    shared.set_at("c-new", b"k3", b"1234567890", 9_000u64)
+    shared.put_hex("c-old", std.enc.hex_str(b"k1"), std.bytes.of_str("1234567890"), 1_000u64)
+    shared.put_hex("c-mid", std.enc.hex_str(b"k2"), std.bytes.of_str("1234567890"), 5_000u64)
+    shared.put_hex("c-new", std.enc.hex_str(b"k3"), std.bytes.of_str("1234567890"), 9_000u64)
     assert shared.total_bytes() == 30u64
 
     let evicted = shared.evict(10_000u64, 50_000u64, 20u64, 64u64, "c-old")
@@ -384,8 +353,8 @@ test "blob store LRU and TTL eviction respects protected conversation" {
     assert evicted.len() == 1u64
     assert evicted[0] == "c-mid"
     assert shared.total_bytes() == 20u64
-    assert shared.get("c-old", b"k1") is .Some(_)
-    assert shared.get("c-mid", b"k2") is .None
+    assert shared.export_conversation("c-old").len() == 1u64
+    assert shared.export_conversation("c-mid").is_empty()
 
     // TTL expiration drops c-old when no longer protected.
     let expired = shared.evict(100_000u64, 10_000u64, 1000u64, 64u64, "c-new")

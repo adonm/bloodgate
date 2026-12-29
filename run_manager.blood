@@ -132,43 +132,6 @@ priv fn build_model_catalog_cache(models: Vec<ModelCatalogEntry>, now_ms: u64) -
     }
 }
 
-pub fn resolve_proxy_models(
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
-    token: str,
-) -> Vec<ModelCatalogEntry>
-    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random }
-    fails { HttpErrorResponse } {
-    let now_ms = wall_epoch_ms()
-    let (fresh_opt, api_base, ids) = std.sync.Shared.with_mutex(state_shared) { mut st =>
-        let f: Option<Vec<ModelCatalogEntry>> = if st.catalog.is_fresh(now_ms) {
-            .Some(st.catalog.models.clone())
-        } else { .None }
-        (f, st.config.api_base.clone(), st.device_ids.clone())
-    }
-    if fresh_opt is .Some(models) { return models }
-    let models = try {
-        fetch_cursor_models(api_base.clone(), token, ids.clone())?
-    } catch {
-        e => {
-            if is_auth_rejection(e.clone()) {
-                let refreshed = resolve_proxy_token(auth_shared, true)?
-                try { fetch_cursor_models(api_base, refreshed, ids)? } catch {
-                    e2 => fail classify_transport_rpc_error(e2),
-                }
-            } else {
-                fail classify_transport_rpc_error(e)
-            }
-        },
-    }
-    let cache = build_model_catalog_cache(models, now_ms)
-    std.sync.Shared.with_mutex(state_shared) { mut st =>
-        st.catalog = ModelCatalog { models: models.clone(), fetched_at_ms: now_ms }
-        st.catalog_cache = cache
-    }
-    models
-}
-
 /// Single-flight Cursor model catalog refresh returning cached pre-serialized `/models` and `/model/info` payloads.
 pub fn resolve_proxy_catalog_cache(
     handles: view ProxyHandles,
@@ -267,32 +230,6 @@ pub fn resolve_proxy_catalog_cache(
     cache
 }
 
-/// Resolve a model selection outside the `ProxyState` mutex.
-pub fn resolve_proxy_model_selection(
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
-    token: str,
-    requested_model: str,
-    reasoning_effort: Option<str>,
-) -> ResolvedModelSelection
-    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
-    let now_ms = wall_epoch_ms()
-    let cached_models: Option<Vec<ModelCatalogEntry>> = std.sync.Shared.with_mutex(state_shared) { mut st =>
-        if st.catalog.is_fresh(now_ms) {
-            .Some(st.catalog.models.clone())
-        } else {
-            .None
-        }
-    }
-    let models: Vec<ModelCatalogEntry> = match cached_models {
-        .Some(m) => m,
-        .None => try {
-            resolve_proxy_models(state_shared, auth_shared, token)?
-        } catch { _ => [] },
-    }
-    resolve_model_selection(models, requested_model, reasoning_effort)
-}
-
 /// Resolve a model selection using single-flight catalog refresh and executing matching outside `ProxyState` mutex.
 priv fn resolve_proxy_model_selection_with_handles(
     handles: view ProxyHandles,
@@ -312,7 +249,7 @@ priv fn resolve_proxy_model_selection_with_handles(
     let models: Vec<ModelCatalogEntry> = match cached_models {
         .Some(m) => m,
         .None => {
-            let _ = try { let _ = resolve_proxy_catalog_cache(handles, token)?; () } catch { _ => () }
+            let _ = try { let _ = resolve_proxy_catalog_cache(handles, token)?; true } catch { HttpErrorResponse => false }
             std.sync.Shared.with_mutex(handles.state) { mut st => st.catalog.models.clone() }
         },
     }
@@ -476,6 +413,45 @@ priv fn classify_non200_run_error(
     }
 }
 
+priv fn close_worker_channels(
+    move cmd_rx: std.sync.Channel<RunCommand>,
+    move ev_tx: std.sync.Sink<RunStepEvent>,
+) {
+    std.sync.Channel.close(cmd_rx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Sink.close(ev_tx)
+    std.sync.Sink.release(move ev_tx)
+}
+
+priv fn reopen_stale_cursor_stream(
+    move client: BidiRunClient,
+    origin: str,
+    token: str,
+    device_ids: DeviceIds,
+    compress: bool,
+    allow_insecure_local: bool,
+    open_bytes: [u8],
+    cached_roots: Option<tls.TrustStore>,
+    h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
+) -> Result<BidiRunClient, HttpErrorResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    BidiRunClient.close(move client)
+    match open_run_stream(
+        origin,
+        token,
+        device_ids,
+        compress,
+        allow_insecure_local,
+        open_bytes,
+        cached_roots,
+        h2_pool,
+        false,
+    ) {
+        .Ok(fresh) => .Ok(move fresh),
+        .Err(e2) => .Err(classify_transport_rpc_error(e2)),
+    }
+}
+
 /// Execute a single live Cursor Run from open through zero or more held tool-execution pauses
 /// until TurnEnded, error, abort, or hold timeout.
 pub fn run_live_cursor_worker(
@@ -554,7 +530,7 @@ pub fn run_live_cursor_worker(
                 match cmd {
                     .Abort { reason } => {
                         let cancel_msg = encode_cancel_action(reason)
-                        let _ = try { client.send_message(cancel_msg.view_of(), 2_000u64)? } catch { _ => () }
+                        let _ = (try client.send_message(cancel_msg.view_of(), 2_000u64)).is_ok()
                         aborted = true
                         break
                     },
@@ -631,7 +607,7 @@ pub fn run_live_cursor_worker(
         if is_holding {
             if now_ms >= hold_start_ms && (now_ms - hold_start_ms) > held_run_ttl_ms {
                 let cancel_msg = encode_cancel_action("held run timed out waiting for tool output")
-                let _ = try { client.send_message(cancel_msg.view_of(), 1_000u64)? } catch { _ => () }
+                let _ = (try client.send_message(cancel_msg.view_of(), 1_000u64)).is_ok()
                 let _ = ev_tx.try_send(.Failed(HttpErrorResponse {
                     status: 504u16,
                     should_retry: true,
@@ -713,8 +689,8 @@ pub fn run_live_cursor_worker(
             e => {
                 // If a reused pooled H2 connection died before response headers, transparently reopen once!
                 if client.reused_conn && !saw_headers && !is_holding {
-                    BidiRunClient.close(move client)
-                    match open_run_stream(
+                    match reopen_stale_cursor_stream(
+                        move client,
                         origin,
                         token,
                         device_ids,
@@ -723,19 +699,15 @@ pub fn run_live_cursor_worker(
                         open_bytes.view_of(),
                         cached_roots,
                         h2_pool,
-                        false,
                     ) {
                         .Ok(fresh) => {
                             client = move fresh
                             last_inbound_ms = wall_epoch_ms()
                             continue
                         },
-                        .Err(e2) => {
-                            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e2)))
-                            std.sync.Channel.close(cmd_rx)
-                            std.sync.Channel.release(move cmd_rx)
-                            std.sync.Sink.close(ev_tx)
-                            std.sync.Sink.release(move ev_tx)
+                        .Err(err) => {
+                            let _ = ev_tx.try_send(.Failed(err))
+                            close_worker_channels(move cmd_rx, move ev_tx)
                             return
                         },
                     }
@@ -763,8 +735,8 @@ pub fn run_live_cursor_worker(
             },
             .Reset { code } => {
                 if client.reused_conn && !saw_headers && !is_holding {
-                    BidiRunClient.close(move client)
-                    match open_run_stream(
+                    match reopen_stale_cursor_stream(
+                        move client,
                         origin,
                         token,
                         device_ids,
@@ -773,19 +745,15 @@ pub fn run_live_cursor_worker(
                         open_bytes.view_of(),
                         cached_roots,
                         h2_pool,
-                        false,
                     ) {
                         .Ok(fresh) => {
                             client = move fresh
                             last_inbound_ms = wall_epoch_ms()
                             continue
                         },
-                        .Err(e2) => {
-                            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e2)))
-                            std.sync.Channel.close(cmd_rx)
-                            std.sync.Channel.release(move cmd_rx)
-                            std.sync.Sink.close(ev_tx)
-                            std.sync.Sink.release(move ev_tx)
+                        .Err(err) => {
+                            let _ = ev_tx.try_send(.Failed(err))
+                            close_worker_channels(move cmd_rx, move ev_tx)
                             return
                         },
                     }
@@ -801,8 +769,8 @@ pub fn run_live_cursor_worker(
             },
             .EndOfStream => {
                 if client.reused_conn && !saw_headers && !is_holding {
-                    BidiRunClient.close(move client)
-                    match open_run_stream(
+                    match reopen_stale_cursor_stream(
+                        move client,
                         origin,
                         token,
                         device_ids,
@@ -811,19 +779,15 @@ pub fn run_live_cursor_worker(
                         open_bytes.view_of(),
                         cached_roots,
                         h2_pool,
-                        false,
                     ) {
                         .Ok(fresh) => {
                             client = move fresh
                             last_inbound_ms = wall_epoch_ms()
                             continue
                         },
-                        .Err(e2) => {
-                            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e2)))
-                            std.sync.Channel.close(cmd_rx)
-                            std.sync.Channel.release(move cmd_rx)
-                            std.sync.Sink.close(ev_tx)
-                            std.sync.Sink.release(move ev_tx)
+                        .Err(err) => {
+                            let _ = ev_tx.try_send(.Failed(err))
+                            close_worker_channels(move cmd_rx, move ev_tx)
                             return
                         },
                     }
@@ -859,7 +823,7 @@ pub fn run_live_cursor_worker(
                         break
                     },
                 }
-                let msg = try { decode_server_message(payload.view_of())? } catch { _ => continue }
+                let msg = try { decode_server_message(payload.view_of())? } catch { proto.Error => continue }
                 match msg {
                     .TextDelta { text } => {
                         if is_holding {
@@ -881,18 +845,18 @@ pub fn run_live_cursor_worker(
                         // so checkpoints aren't lost and clean H2 sockets return to H2ConnPool reliably.
                         for _ in 0u64..3u64 {
                             if client.remote_closed { break }
-                            let tail = try { client.poll_event(25u64)? } catch { _ => .Timeout }
+                            let tail = (try client.poll_event(25u64)).unwrap_or_else { move _ => .Timeout }
                             match tail {
                                 .Timeout => break,
                                 .EndOfStream => break,
-                                .Reset { .. } => break,
-                                .Headers { .. } => (),
+                                .Reset => break,
+                                .Headers => (),
                                 .Frame(tf) => {
                                     if tf.is_end_stream() {
                                         break
                                     }
-                                    let t_payload = try { decode_connect_payload_owned(move tf)? } catch { _ => continue }
-                                    let t_msg = try { decode_server_message(t_payload.view_of())? } catch { _ => continue }
+                                    let .Ok(t_payload) = try decode_connect_payload_owned(move tf) else { continue }
+                                    let t_msg = try { decode_server_message(t_payload.view_of())? } catch { proto.Error => continue }
                                     if t_msg is .Checkpoint { bytes } {
                                         latest_checkpoint = bytes.clone()
                                         if !read_only && !conv_id.is_empty() {
@@ -967,7 +931,7 @@ pub fn run_live_cursor_worker(
                                 let sc = encode_exec_stream_close(exec_req.id)
                                 if !send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx) { break }
                             },
-                            .ListMcpResources { .. } => {
+                            .ListMcpResources => {
                                 let reply = encode_list_mcp_resources_fallback(exec_req.id)
                                 if !send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx) { break }
                                 let sc = encode_exec_stream_close(exec_req.id)
@@ -1042,7 +1006,7 @@ pub fn run_worker_loop(
     h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     loop {
-        let req = try { spawn_rx.recv()? } catch { _ => break }
+        let req = try { spawn_rx.recv()? } catch { std.sync.ChannelClosed => break }
         run_live_cursor_worker(move req, state_shared, h2_pool)
     }
 }
@@ -1220,7 +1184,7 @@ pub fn persist_worker_loop(rx: view std.sync.Channel<PersistJob>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let last_prune_ms: u64 = 0u64
     loop {
-        let job = try { rx.recv()? } catch { _ => break }
+        let job = try { rx.recv()? } catch { std.sync.ChannelClosed => break }
         save_session_snapshot(job.cache_dir, job.cache_key, job.snap)
         let now_ms = if job.now_ms > 0u64 { job.now_ms } else { wall_epoch_ms() }
         if last_prune_ms == 0u64 || (now_ms >= last_prune_ms && (now_ms - last_prune_ms) >= DISK_PRUNE_INTERVAL_MS) {
@@ -1493,6 +1457,61 @@ pub struct StreamDriverOptions {
     pub max_held: u64 = 0u64,
 }
 
+priv fn store_terminal_response_record(
+    mut st: ProxyState,
+    opts: StreamDriverOptions,
+    req: ResponsesRequest,
+    response_id: str,
+    conv_id: str,
+    checkpoint: Vec<u8>,
+    final_json: str,
+    finish_ms: u64,
+) {
+    if req.store {
+        let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+        st.insert_response(response_id, ResponseRecord {
+            backend: opts.backend,
+            response_id: response_id.clone(),
+            conversation_id: conv_id.clone(),
+            prompt_cache_key: req.prompt_cache_key.clone(),
+            checkpoint: checkpoint.clone(),
+            pending_call_ids: [],
+            response_json: stored_json,
+            read_only: false,
+            created_ms: finish_ms,
+        })
+    }
+    st.prune(finish_ms, conv_id)
+}
+
+priv fn persist_acp_terminal_response(
+    cache_dir: Option<str>,
+    opts: StreamDriverOptions,
+    req: ResponsesRequest,
+    builder: ResponseStreamBuilder,
+    response_id: str,
+    final_json: str,
+    finish_ms: u64,
+) needs { std.sys.Env, std.sys.Fs } {
+    let transcript: Vec<HistoryEntry> = req.history.clone()
+    if !req.latest_user_text.is_empty() {
+        transcript.push(HistoryEntry { role: "user", content: req.latest_user_text.clone() })
+    }
+    let asst = builder.assistant_text()
+    if !asst.is_empty() {
+        transcript.push(HistoryEntry { role: "assistant", content: asst })
+    }
+    let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+    save_acp_response_disk(cache_dir, PersistedAcpResponse {
+        backend_slug: opts.backend.slug(),
+        response_id: response_id.clone(),
+        prompt_cache_key: req.prompt_cache_key.clone(),
+        created_ms: finish_ms,
+        response_json: stored_json,
+        transcript,
+    })
+}
+
 /// Unified OpenAI Responses API event-stream driver shared by Cursor and all ACP backends.
 /// Handles SSE/WS event emission, client-disconnect abort, held-run parking, and `ResponseRecord` persistence.
 pub fn drive_responses_stream(
@@ -1503,7 +1522,7 @@ pub fn drive_responses_stream(
     created_s: u64,
     opts: StreamDriverOptions,
     cache_dir: Option<str>,
-    on_event: |ResponsesEvent| -> bool,
+    on_event: ResponsesEvent -> bool,
 ) -> Result<str, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let builder = ResponseStreamBuilder.from_request(response_id, req, created_s)
@@ -1700,7 +1719,6 @@ pub fn drive_responses_stream(
                 if !opts.read_only {
                     let pause_ms = wall_epoch_ms()
                     let conv_id = active_entry.conversation_id.clone()
-                    let held_id = active_entry.held_id.clone()
                     active_entry.backend = opts.backend
                     active_entry.response_id = response_id.clone()
                     active_entry.pending_call_ids = call_ids.clone()
@@ -1716,7 +1734,6 @@ pub fn drive_responses_stream(
                                 prompt_cache_key: req.prompt_cache_key.clone(),
                                 checkpoint: checkpoint.clone(),
                                 pending_call_ids: call_ids,
-                                held_run_id: .Some(held_id),
                                 response_json: stored_json,
                                 read_only: false,
                                 created_ms: pause_ms,
@@ -1773,45 +1790,14 @@ pub fn drive_responses_stream(
                             st.conversations.insert(conv_id.clone(), move rec)
                             st.blobs.touch(conv_id, finish_ms)
                         }
-                        if req.store {
-                            let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-                            st.insert_response(response_id.clone(), ResponseRecord {
-                                backend: opts.backend,
-                                response_id: response_id.clone(),
-                                conversation_id: conv_id.clone(),
-                                prompt_cache_key: req.prompt_cache_key.clone(),
-                                checkpoint: checkpoint.clone(),
-                                pending_call_ids: [],
-                                held_run_id: .None,
-                                response_json: stored_json,
-                                read_only: false,
-                                created_ms: finish_ms,
-                            })
-                        }
-                        st.prune(finish_ms, conv_id)
+                        store_terminal_response_record(mut st, opts, req, response_id, conv_id, checkpoint, final_json, finish_ms)
                     }
                     if opts.persist_cursor_conv && !checkpoint.is_empty() {
                         if req.prompt_cache_key is .Some(pck) {
                             persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
                         }
                     } else if !opts.persist_cursor_conv && req.store {
-                        let transcript: Vec<HistoryEntry> = req.history.clone()
-                        if !req.latest_user_text.is_empty() {
-                            transcript.push(HistoryEntry { role: "user", content: req.latest_user_text.clone() })
-                        }
-                        let asst = builder.assistant_text()
-                        if !asst.is_empty() {
-                            transcript.push(HistoryEntry { role: "assistant", content: asst })
-                        }
-                        let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-                        save_acp_response_disk(cache_dir, PersistedAcpResponse {
-                            backend_slug: opts.backend.slug(),
-                            response_id: response_id.clone(),
-                            prompt_cache_key: req.prompt_cache_key.clone(),
-                            created_ms: finish_ms,
-                            response_json: stored_json,
-                            transcript,
-                        })
+                        persist_acp_terminal_response(cache_dir, opts, req, builder, response_id, final_json, finish_ms)
                     }
                 }
                 if client_alive {
@@ -1855,45 +1841,14 @@ pub fn drive_responses_stream(
                             st.conversations.insert(conv_id.clone(), move rec)
                             st.blobs.touch(conv_id, finish_ms)
                         }
-                        if req.store {
-                            let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-                            st.insert_response(response_id.clone(), ResponseRecord {
-                                backend: opts.backend,
-                                response_id: response_id.clone(),
-                                conversation_id: conv_id.clone(),
-                                prompt_cache_key: req.prompt_cache_key.clone(),
-                                checkpoint: checkpoint.clone(),
-                                pending_call_ids: [],
-                                held_run_id: .None,
-                                response_json: stored_json,
-                                read_only: false,
-                                created_ms: finish_ms,
-                            })
-                        }
-                        st.prune(finish_ms, conv_id)
+                        store_terminal_response_record(mut st, opts, req, response_id, conv_id, checkpoint, final_json, finish_ms)
                     }
                     if opts.persist_cursor_conv {
                         if req.prompt_cache_key is .Some(pck) {
                             persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
                         }
                     } else if req.store {
-                        let transcript: Vec<HistoryEntry> = req.history.clone()
-                        if !req.latest_user_text.is_empty() {
-                            transcript.push(HistoryEntry { role: "user", content: req.latest_user_text.clone() })
-                        }
-                        let asst = builder.assistant_text()
-                        if !asst.is_empty() {
-                            transcript.push(HistoryEntry { role: "assistant", content: asst })
-                        }
-                        let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-                        save_acp_response_disk(cache_dir, PersistedAcpResponse {
-                            backend_slug: opts.backend.slug(),
-                            response_id: response_id.clone(),
-                            prompt_cache_key: req.prompt_cache_key.clone(),
-                            created_ms: finish_ms,
-                            response_json: stored_json,
-                            transcript,
-                        })
+                        persist_acp_terminal_response(cache_dir, opts, req, builder, response_id, final_json, finish_ms)
                     }
                 }
                 handles.metrics.record_turn_event(opts.backend.slug(), "stream_completed")
@@ -1909,7 +1864,7 @@ pub fn drive_responses_stream(
 pub fn execute_responses_turn(
     req: ResponsesRequest,
     handles: view ProxyHandles,
-    on_event: |ResponsesEvent| -> bool,
+    on_event: ResponsesEvent -> bool,
 ) -> Result<str, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let now_ms = wall_epoch_ms()

@@ -127,7 +127,7 @@ pub fn clean_display_name(raw: str) -> str {
         stripped.push_byte(b)
         i += 1u64
     }
-    let text = try { stripped.to_str()? } catch { _ => raw.clone() }
+    let text = bytes_to_str_or(stripped, raw)
     let unescaped = unescape_basic_html_entities(text)
     let out = std.bytes.Bytes.with_capacity(unescaped.len())
     let prev_space: bool = true
@@ -143,7 +143,7 @@ pub fn clean_display_name(raw: str) -> str {
             prev_space = false
         }
     }
-    let s = try { out.to_str()? } catch { _ => unescaped }
+    let s = bytes_to_str_or(out, unescaped)
     s.trim()
 }
 
@@ -155,7 +155,7 @@ priv fn parse_scaled_tier(num_str: str, scale: u64) -> u64 {
         if !std.f64.is_finite(f) || f <= 0.0 { return 0u64 }
         return std.f64.round(f * scale.to_f64()).to_u64()
     }
-    let n = try { std.num.parse_u64(num_str)? } catch { _ => 0u64 }
+    let n = parse_u64_opt(num_str) ?? 0u64
     n * scale
 }
 
@@ -170,7 +170,7 @@ pub fn parse_context_tier(raw: str) -> u64 {
         let num_str = lower[0..lower.len() - 1u64]
         return parse_scaled_tier(num_str, 1_000u64)
     }
-    try { std.num.parse_u64(lower)? } catch { _ => 0u64 }
+    parse_u64_opt(lower) ?? 0u64
 }
 
 /// Format a token count as a Cursor/OpenCode tier suffix (`1000000` -> `"1m"`, `500000` -> `"500k"`).
@@ -258,51 +258,48 @@ pub fn primary_context_tier(entry: ModelCatalogEntry) -> u64 {
 }
 
 priv fn opt_str_any(cur: std.json.Cursor, a: str, b: str) -> Option<str> {
-    let first: Option<str> = try { cur.opt_str(a)? } catch { _ => .None }
-    match first {
+    match json_opt_str(cur, a) {
         .Some(v) => .Some(v),
-        .None => try { cur.opt_str(b)? } catch { _ => .None },
+        .None => json_opt_str(cur, b),
     }
 }
 
 priv fn opt_bool_any(cur: std.json.Cursor, a: str, b: str) -> Option<bool> {
-    let first: Option<bool> = try { cur.opt_bool(a)? } catch { _ => .None }
-    match first {
+    match json_opt_bool(cur, a) {
         .Some(v) => .Some(v),
-        .None => try { cur.opt_bool(b)? } catch { _ => .None },
+        .None => json_opt_bool(cur, b),
     }
 }
 
 priv fn opt_u64_any(cur: std.json.Cursor, a: str, b: str) -> Option<u64> {
-    let first: Option<u64> = try { cur.opt_u64(a)? } catch { _ => .None }
-    match first {
+    match json_opt_u64(cur, a) {
         .Some(v) => .Some(v),
-        .None => try { cur.opt_u64(b)? } catch { _ => .None },
+        .None => json_opt_u64(cur, b),
     }
 }
 
 priv fn parse_variant(cur: std.json.Cursor, fallback_id: str) -> Option<ModelVariantInfo> {
     let params: Vec<ModelParam> = []
-    let pv_field: Option<std.json.Cursor> = match try { cur.opt_field("parameterValues")? } catch { _ => .None } {
+    let pv_field: Option<std.json.Cursor> = match json_opt_field(cur, "parameterValues") {
         .Some(c) => .Some(c),
-        .None => try { cur.opt_field("parameter_values")? } catch { _ => .None },
+        .None => json_opt_field(cur, "parameter_values"),
     }
     if pv_field is .Some(arr) {
         let it = arr
-        while try { it.next_elem()? } catch { _ => .None } is .Some(elem) {
-            let pid = try { elem.opt_str("id")? ?? "" } catch { _ => "" }
-            let pval = try { elem.opt_str("value")? ?? "" } catch { _ => "" }
+        while json_next_elem(mut it) is .Some(elem) {
+            let pid = json_str(elem, "id", "")
+            let pval = json_str(elem, "value", "")
             if !pid.is_empty() {
                 params.push(ModelParam { id: pid, value: pval })
             }
         }
     }
-    let key = try { cur.opt_str("key")? ?? fallback_id.clone() } catch { _ => fallback_id.clone() }
+    let key = json_str(cur, "key", fallback_id)
     let display_name = opt_str_any(cur, "displayName", "display_name") ?? key.clone()
     let is_def_non_max = opt_bool_any(cur, "isDefaultNonMaxConfig", "is_default_non_max_config")
-        ?? (try { cur.opt_bool("isDefaultNonMax")? ?? false } catch { _ => false })
+        ?? (json_opt_bool(cur, "isDefaultNonMax") ?? false)
     let is_def_max = opt_bool_any(cur, "isDefaultMaxConfig", "is_default_max_config")
-        ?? (try { cur.opt_bool("isDefaultMax")? ?? false } catch { _ => false })
+        ?? (json_opt_bool(cur, "isDefaultMax") ?? false)
     let is_max_mode = opt_bool_any(cur, "isMaxMode", "is_max_mode")
     .Some(ModelVariantInfo {
         key,
@@ -358,11 +355,10 @@ priv fn derive_variant_max_context(variants: Vec<ModelVariantInfo>) -> u64 {
 /// (e.g. `200k`, `256k`, `272k`, `300k`, `500k`, `1m`), falling back to proto token limit fields.
 pub fn parse_available_models_json(raw: str) -> Vec<ModelCatalogEntry> {
     let cur = std.json.Cursor.new(raw)
-    let models_arr_opt = try { cur.opt_field("models")? } catch { _ => .None }
-    let .Some(models_arr) = models_arr_opt else { return [] }
+    let .Some(models_arr) = json_opt_field(cur, "models") else { return [] }
     let out: Vec<ModelCatalogEntry> = []
     let it = models_arr
-    while try { it.next_elem()? } catch { _ => .None } is .Some(m) {
+    while json_next_elem(mut it) is .Some(m) {
         let id = opt_str_any(m, "name", "id") ?? ""
         if id.is_empty() { continue }
         let raw_display = opt_str_any(m, "clientDisplayName", "client_display_name")
@@ -375,10 +371,9 @@ pub fn parse_available_models_json(raw: str) -> Vec<ModelCatalogEntry> {
         let proto_ctx = opt_u64_any(m, "contextTokenLimit", "context_token_limit") ?? 0u64
         let proto_max_ctx = opt_u64_any(m, "contextTokenLimitForMaxMode", "context_token_limit_for_max_mode") ?? 0u64
         let variants: Vec<ModelVariantInfo> = []
-        let v_arr_opt = try { m.opt_field("variants")? } catch { _ => .None }
-        if v_arr_opt is .Some(v_arr) {
+        if json_opt_field(m, "variants") is .Some(v_arr) {
             let vit = v_arr
-            while try { vit.next_elem()? } catch { _ => .None } is .Some(vc) {
+            while json_next_elem(mut vit) is .Some(vc) {
                 if parse_variant(vc, id) is .Some(v) {
                     variants.push(move v)
                 }
@@ -414,59 +409,6 @@ pub fn variant_effort_value(v: ModelVariantInfo) -> Option<str> {
         }
     }
     .None
-}
-
-/// Whether a slice of variants exposes enabled reasoning choices.
-pub fn variants_support_reasoning(variants: Vec<ModelVariantInfo>) -> bool {
-    let publishes_thinking: bool = false
-    for i in 0..variants.len() {
-        let params = variants[i].parameters
-        for pi in 0..params.len() {
-            if params[pi].id == "thinking" { publishes_thinking = true }
-        }
-    }
-    if publishes_thinking {
-        for i in 0..variants.len() {
-            let params = variants[i].parameters
-            for pi in 0..params.len() {
-                if params[pi].id == "thinking" && is_enabled_reasoning_value(params[pi].value) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-    for i in 0..variants.len() {
-        if variant_effort_value(variants[i]) is .Some(eff) {
-            if is_enabled_reasoning_value(eff) { return true }
-        }
-    }
-    false
-}
-
-/// Return distinct normalized reasoning effort values in canonical order (`none` -> `max`).
-pub fn slice_effort_values(variants: Vec<ModelVariantInfo>) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..variants.len() {
-        if variant_effort_value(variants[i]) is .Some(eff) {
-            let norm = normalize_effort_name(eff)
-            if !norm.is_empty() && !out.contains(norm) {
-                out.push(move norm)
-            }
-        }
-    }
-    // Insertion sort by canonical effort rank.
-    for i in 1u64..out.len() {
-        let key = out[i].clone()
-        let key_rank = effort_order_rank(key)
-        let j: u64 = i
-        while j > 0u64 && effort_order_rank(out[j - 1u64]) > key_rank {
-            out[j] = out[j - 1u64].clone()
-            j -= 1u64
-        }
-        out[j] = key
-    }
-    out
 }
 
 /// Whether a slice of variants (selected by indices) exposes enabled reasoning choices.
@@ -520,10 +462,6 @@ priv fn slice_effort_values_at(variants: Vec<ModelVariantInfo>, idxs: Vec<u64>) 
         out[j] = key
     }
     out
-}
-
-pub fn model_effort_values(entry: ModelCatalogEntry) -> Vec<str> {
-    slice_effort_values(entry.variants)
 }
 
 /// Non-cloning catalog membership check.
@@ -1107,14 +1045,10 @@ pub fn format_openai_models_json_with_extra(
         push_standard_model_json(mut out, published[i], created_s)
     }
     out.push_str(r#"]}"#)
-    try { out.to_str()? } catch { _ => r#"{"object":"list","data":[]}"# }
+    bytes_to_str_or(out, r#"{"object":"list","data":[]}"#)
 }
 
 /// Format standard OpenAI + OpenRouter-compatible `GET /v1/models` JSON.
-priv fn format_openai_models_json(models: Vec<ModelCatalogEntry>, now_ms: u64) -> str {
-    format_openai_models_json_with_extra(models, [], now_ms)
-}
-
 /// Format standard LiteLLM-compatible `GET /v1/model/info` JSON across all active backends.
 pub fn format_litellm_model_info_json_with_extra(
     models: Vec<ModelCatalogEntry>,
@@ -1158,7 +1092,7 @@ pub fn format_litellm_model_info_json_with_extra(
         out.push_str(r#","input_cost_per_token":0,"output_cost_per_token":0,"cache_read_input_token_cost":0,"cache_creation_input_token_cost":0}}"#)
     }
     out.push_str(r#"]}"#)
-    try { out.to_str()? } catch { _ => r#"{"data":[]}"# }
+    bytes_to_str_or(out, r#"{"data":[]}"#)
 }
 
 /// Format standard OpenAI + OpenRouter-compatible `GET /<backend>/v1/models` JSON from published entries.
@@ -1169,11 +1103,6 @@ pub fn format_published_models_openai_json(published: Vec<PublishedModelEntry>, 
 /// Format standard LiteLLM-compatible `GET /<backend>/v1/model/info` JSON from published entries.
 pub fn format_published_models_litellm_json(published: Vec<PublishedModelEntry>) -> str {
     format_litellm_model_info_json_with_extra([], published)
-}
-
-/// Format standard LiteLLM-compatible `GET /v1/model/info` JSON for OpenCode V2 `"discovery": { "format": "litellm" }`.
-priv fn format_litellm_model_info_json(models: Vec<ModelCatalogEntry>) -> str {
-    format_litellm_model_info_json_with_extra(models, [])
 }
 
 test "parse available models auto-detects 300k/500k/1m/fast tiers and resolves selections" {
@@ -1405,7 +1334,7 @@ test "parse available models auto-detects 300k/500k/1m/fast tiers and resolves s
     assert gpt_fast_fallback.parameters[0].value == "272k"
     assert gpt_fast_fallback.parameters[2].value == "true"
 
-    let list_json = format_openai_models_json(models, 1_700_000_000_000u64)
+    let list_json = format_openai_models_json_with_extra(models, [], 1_700_000_000_000u64)
     assert list_json.contains(r#""id":"gemini-4-neon""#)
     assert list_json.contains(r#""id":"gemini-4-neon-300k""#)
     assert list_json.contains(r#""context_length":300000"#)
@@ -1413,7 +1342,7 @@ test "parse available models auto-detects 300k/500k/1m/fast tiers and resolves s
     assert list_json.contains(r#""reasoning":{"supported_efforts":["low","high"],"default_effort":"high"}"#)
     assert list_json.contains(r#""id":"grok-4.7-256k""#)
 
-    let litellm_json = format_litellm_model_info_json(models)
+    let litellm_json = format_litellm_model_info_json_with_extra(models, [])
     assert litellm_json.contains(r#""model_name":"gemini-4-neon-300k""#)
     assert litellm_json.contains(r#""reasoning_effort_levels":["low","high"]"#)
     assert litellm_json.contains(r#""default_reasoning_effort":"high""#)

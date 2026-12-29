@@ -25,9 +25,7 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
     let ids = derive_device_ids()
     let auth = AuthState.new(config.api_base, config.auth_file_override, config.account_override)
-    let preload: Option<LoadedCredential> = try {
-        .Some(load_stored_credential_info(config.auth_file_override, config.account_override)?)
-    } catch { _ => .None }
+    let preload: Option<LoadedCredential> = (try load_stored_credential_info(config.auth_file_override, config.account_override)).ok()
     if preload is .Some(loaded) { auth.apply_loaded(move loaded) }
     let token = try { auth.resolve_token(false)? } catch {
         e => {
@@ -123,8 +121,8 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
                     }
                     break
                 }
-                let payload = try { decode_connect_payload_owned(move frame)? } catch { _ => break }
-                let msg = try { decode_server_message(payload.view_of())? } catch { _ => continue }
+                let .Ok(payload) = try decode_connect_payload_owned(move frame) else { break }
+                let msg = try { decode_server_message(payload.view_of())? } catch { proto.Error => continue }
                 match msg {
                     .TextDelta { text } => text_out.push_str(text),
                     .TurnEnded { usage } => {
@@ -133,14 +131,14 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
                     },
                     .Kv(kv_req) => {
                         let reply = handle_kv_request(kv_req, conv_id, false, mut run_blobs, mut shared_blobs)
-                        let _ = try { client.send_message(reply.view_of(), 5000u64)? } catch { _ => () }
+                        let _ = (try client.send_message(reply.view_of(), 5000u64)).is_ok()
                     },
                     .Exec(exec_req) => {
                         if exec_req.kind is .RequestContext {
                             let reply = encode_request_context_result(exec_req.id, req_ctx.view_of())
-                            let _ = try { client.send_message(reply.view_of(), 5000u64)? } catch { _ => () }
+                            let _ = (try client.send_message(reply.view_of(), 5000u64)).is_ok()
                             let sc = encode_exec_stream_close(exec_req.id)
-                            let _ = try { client.send_message(sc.view_of(), 5000u64)? } catch { _ => () }
+                            let _ = (try client.send_message(sc.view_of(), 5000u64)).is_ok()
                         }
                     },
                     _ => (),
@@ -156,11 +154,11 @@ pub fn run_live_spike(config: ProxyConfig) -> u8
 }
 
 priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of())? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn write_stdout_raw(text: str) needs { std.sys.Stdio } {
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn target_store_path(cfg: ProxyConfig) -> str needs { std.sys.Env } {
@@ -173,7 +171,7 @@ priv fn target_store_path(cfg: ProxyConfig) -> str needs { std.sys.Env } {
 priv fn read_stdin_trimmed() -> str needs { std.sys.Stdio } {
     let buf = std.bytes.Bytes.new()
     while true {
-        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0u64 }
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError => 0u64 }
         if n == 0u64 { break }
     }
     let text = bytes_into_str_or(move buf, "")
@@ -295,9 +293,9 @@ priv fn run_cli_login(
 
 priv fn cred_kind_label(cred: StoredCredential) -> str {
     match cred {
-        .OAuth { .. } => "oauth",
-        .ApiKey { .. } => "api_key",
-        .AccessToken { .. } => "access_token",
+        .OAuth => "oauth",
+        .ApiKey => "api_key",
+        .AccessToken => "access_token",
     }
 }
 
@@ -305,7 +303,7 @@ priv fn cred_sub_opt(cred: StoredCredential) -> Option<str> {
     match cred {
         .OAuth { access, .. } => decode_jwt_sub(access),
         .AccessToken { access } => decode_jwt_sub(access),
-        .ApiKey { .. } => .None,
+        .ApiKey => .None,
     }
 }
 
@@ -320,7 +318,7 @@ priv fn cred_status_label(cred: StoredCredential, now_ms: u64) -> str {
                 "expired"
             }
         },
-        .ApiKey { .. } => "api_key",
+        .ApiKey => "api_key",
         .AccessToken { access } => {
             if is_token_expiring_soon(access, now_ms, 0u64) { "expired" } else { "valid" }
         },
@@ -332,9 +330,7 @@ priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
     let store_path = target_store_path(cfg)
     let store = load_bloodgate_auth_store(store_path)
     let now_ms = wall_epoch_ms()
-    let resolved: Option<LoadedCredential> = try {
-        .Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?)
-    } catch { _ => .None }
+    let resolved: Option<LoadedCredential> = (try load_stored_credential_info(cfg.auth_file_override, cfg.account_override)).ok()
 
     if json_out {
         let out = std.bytes.Bytes.new()
@@ -389,7 +385,7 @@ priv fn run_cli_auth_status(cfg: ProxyConfig, json_out: bool) -> u8
         }
         out.push_str("]}")
         let compact = bytes_into_str_or(move out, "{}")
-        let pretty = try { std.json.format_pretty(compact)? } catch { _ => compact }
+        let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad => compact }
         write_stdout_line(pretty)
         return 0u8
     }
@@ -506,7 +502,7 @@ priv fn run_cli_usage(cfg: ProxyConfig, json_out: bool) -> u8
     }
     if json_out {
         let raw = encode_usage_snapshot_json(snap)
-        let pretty = try { std.json.format_pretty(raw)? } catch { _ => raw }
+        let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
         write_stdout_line(pretty)
     } else {
         write_stdout_raw(format_usage_snapshot_text(snap, auth.loaded_account, auth.loaded_source))
@@ -533,7 +529,7 @@ priv fn run_cli_backend_usage(cfg: ProxyConfig, backend: BackendKind, json_out: 
         }
         if json_out {
             let raw = encode_antigravity_usage_json(snap)
-            let pretty = try { std.json.format_pretty(raw)? } catch { _ => raw }
+            let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
             write_stdout_line(pretty)
         } else {
             write_stdout_raw(format_antigravity_usage_text(snap, bin))
@@ -546,7 +542,7 @@ priv fn run_cli_backend_usage(cfg: ProxyConfig, backend: BackendKind, json_out: 
     }
     match fetch_grok_usage_raw(bin) {
         .Ok(raw) => {
-            let pretty = try { std.json.format_pretty(raw)? } catch { _ => raw }
+            let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
             write_stdout_line(pretty)
             0u8
         },
@@ -575,13 +571,12 @@ priv fn run_cli_setup_opencode(
         .Some(p) => p.trim().clone(),
         .None => default_opencode_config_path(),
     }
-    let existing: str = if try { std.sys.Fs.exists(dest)? } catch { _ => false } {
-        try { std.sys.Fs.read_text(dest)? } catch {
-            _ => {
-                std.sys.Stdio.eprintln("bloodgate: failed to read $dest")
-                return 1u8
-            },
+    let existing: str = if try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError => false } {
+        let .Some(text) = fs_read_text_opt(dest) else {
+            std.sys.Stdio.eprintln("bloodgate: failed to read $dest")
+            return 1u8
         }
+        text
     } else {
         ""
     }
@@ -596,13 +591,14 @@ priv fn run_cli_setup_opencode(
         write_stdout_raw(merged)
         return 0u8
     }
-    let parent = try { std.path.parent(dest)? } catch { _ => "" }
-    if !parent.is_empty() {
-        let _ = try { std.sys.Fs.make_dir_all(parent)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("bloodgate: failed to create directory $parent: ${std.text.show(e)}")
-                return 1u8
-            },
+    if path_parent_opt(dest) is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bloodgate: failed to create directory $parent: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
         }
     }
     let _ = try { std.sys.Fs.write_atomic(dest, std.bytes.of_str(merged).view_of())? } catch {
@@ -775,8 +771,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
     if !env_host.trim().is_empty() { cfg.host = env_host.trim() }
     let env_port = std.sys.Env.var("BLOODGATE_PORT") ?? (std.sys.Env.var("CURSOR_PROXY_PORT") ?? "")
     if !env_port.trim().is_empty() {
-        let parsed_opt: Option<u64> = try { Option.Some(std.num.parse_u64(env_port.trim())?) } catch { _ => .None }
-        if parsed_opt is .Some(parsed) {
+        if parse_u64_opt(env_port.trim()) is .Some(parsed) {
             if parsed <= 65_535u64 { cfg.port = parsed.to_u16() }
         }
     }
@@ -792,11 +787,11 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
         }
     }
     if std.sys.Env.var("BLOODGATE_RUN_WORKERS") is .Some(w) {
-        let parsed = try { std.num.parse_u64(w.trim())? } catch { _ => 0u64 }
+        let parsed = parse_u64_opt(w.trim()) ?? 0u64
         if parsed >= 4u64 && parsed <= 256u64 { cfg.run_workers = parsed }
     }
     if std.sys.Env.var("BLOODGATE_CONN_WORKERS") is .Some(w) {
-        let parsed = try { std.num.parse_u64(w.trim())? } catch { _ => 0u64 }
+        let parsed = parse_u64_opt(w.trim()) ?? 0u64
         if parsed >= 4u64 && parsed <= 512u64 { cfg.conn_workers = parsed }
     }
     if std.sys.Env.var("BLOODGATE_AGY_BIN") is .Some(p) {
@@ -812,25 +807,24 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
         if !p.trim().is_empty() { cfg.grok_bin_override = .Some(p.trim()) }
     }
     if std.sys.Env.var("BLOODGATE_ACP_WORKERS") is .Some(w) {
-        let parsed = try { std.num.parse_u64(w.trim())? } catch { _ => 0u64 }
+        let parsed = parse_u64_opt(w.trim()) ?? 0u64
         if parsed >= 1u64 && parsed <= 64u64 { cfg.acp_workers = parsed }
     }
     if std.sys.Env.var("BLOODGATE_ACP_MAX_IDLE") is .Some(m) {
-        let parsed_opt: Option<u64> = try { Option.Some(std.num.parse_u64(m.trim())?) } catch { _ => .None }
-        if parsed_opt is .Some(parsed) {
+        if parse_u64_opt(m.trim()) is .Some(parsed) {
             if parsed <= 32u64 { cfg.acp_max_idle_per_backend = parsed }
         }
     }
     if std.sys.Env.var("BLOODGATE_ACP_IDLE_SECS") is .Some(s) {
-        let parsed = try { std.num.parse_u64(s.trim())? } catch { _ => 0u64 }
+        let parsed = parse_u64_opt(s.trim()) ?? 0u64
         if parsed >= 5u64 && parsed <= 86_400u64 { cfg.acp_idle_ttl_ms = parsed * 1_000u64 }
     }
     if std.sys.Env.var("BLOODGATE_ACP_TTFT_TIMEOUT_SECS") is .Some(s) {
-        let parsed = try { std.num.parse_u64(s.trim())? } catch { _ => 0u64 }
+        let parsed = parse_u64_opt(s.trim()) ?? 0u64
         if parsed >= 5u64 && parsed <= 3_600u64 { cfg.acp_ttft_timeout_ms = parsed * 1_000u64 }
     }
     if std.sys.Env.var("BLOODGATE_ACP_TIMEOUT_SECS") is .Some(s) {
-        let parsed = try { std.num.parse_u64(s.trim())? } catch { _ => 0u64 }
+        let parsed = parse_u64_opt(s.trim()) ?? 0u64
         if parsed >= 15u64 && parsed <= 3_600u64 { cfg.acp_prompt_timeout_ms = parsed * 1_000u64 }
     }
     if std.sys.Env.var("BLOODGATE_ACP_MULTIPLEX") is .Some(v) {
@@ -935,8 +929,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             if flag == "--host" {
                 cfg.host = val
             } else if flag == "--port" {
-                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
-                let .Some(p) = p_opt else {
+                let .Some(p) = parse_u64_opt(val.trim()) else {
                     return (cfg, .CliError { message: "invalid --port value '${val}' (expected integer 0..65535)" })
                 }
                 if p > 65_535u64 {
@@ -960,8 +953,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             } else if flag == "--grok-bin" {
                 cfg.grok_bin_override = .Some(val)
             } else if flag == "--acp-workers" {
-                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
-                let .Some(parsed) = p_opt else {
+                let .Some(parsed) = parse_u64_opt(val.trim()) else {
                     return (cfg, .CliError { message: "invalid --acp-workers value '${val}' (expected integer 1..64)" })
                 }
                 if parsed < 1u64 || parsed > 64u64 {
@@ -969,8 +961,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
                 }
                 cfg.acp_workers = parsed
             } else if flag == "--acp-max-idle" {
-                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
-                let .Some(parsed) = p_opt else {
+                let .Some(parsed) = parse_u64_opt(val.trim()) else {
                     return (cfg, .CliError { message: "invalid --acp-max-idle value '${val}' (expected integer 0..32)" })
                 }
                 if parsed > 32u64 {
@@ -978,8 +969,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
                 }
                 cfg.acp_max_idle_per_backend = parsed
             } else if flag == "--acp-idle-secs" {
-                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
-                let .Some(parsed) = p_opt else {
+                let .Some(parsed) = parse_u64_opt(val.trim()) else {
                     return (cfg, .CliError { message: "invalid --acp-idle-secs value '${val}' (expected integer 5..86400)" })
                 }
                 if parsed < 5u64 || parsed > 86_400u64 {
@@ -987,8 +977,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
                 }
                 cfg.acp_idle_ttl_ms = parsed * 1_000u64
             } else if flag == "--acp-ttft-timeout-secs" {
-                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
-                let .Some(parsed) = p_opt else {
+                let .Some(parsed) = parse_u64_opt(val.trim()) else {
                     return (cfg, .CliError { message: "invalid --acp-ttft-timeout-secs value '${val}' (expected integer 5..3600)" })
                 }
                 if parsed < 5u64 || parsed > 3_600u64 {
@@ -996,8 +985,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
                 }
                 cfg.acp_ttft_timeout_ms = parsed * 1_000u64
             } else if flag == "--acp-timeout-secs" {
-                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
-                let .Some(parsed) = p_opt else {
+                let .Some(parsed) = parse_u64_opt(val.trim()) else {
                     return (cfg, .CliError { message: "invalid --acp-timeout-secs value '${val}' (expected integer 15..3600)" })
                 }
                 if parsed < 15u64 || parsed > 3_600u64 {
@@ -1029,8 +1017,7 @@ pub fn parse_cli(args: Vec<str>) -> (ProxyConfig, CliAction) needs { std.sys.Env
             } else if flag == "--api-key" {
                 api_key_opt = .Some(val)
             } else if flag == "--requests" {
-                let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(val.trim())?) } catch { _ => .None }
-                let .Some(parsed) = p_opt else {
+                let .Some(parsed) = parse_u64_opt(val.trim()) else {
                     return (cfg, .CliError { message: "invalid --requests value '${val}' (expected integer 1..5000)" })
                 }
                 if parsed < 1u64 || parsed > 5_000u64 {
@@ -1219,7 +1206,7 @@ pub fn main() -> u8 {
                         return 1u8
                     },
                 }
-                let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
+                let actual_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError => cfg.port }
                 let backends = available_backends(cfg)
                 let ep_buf = std.bytes.Bytes.new()
                 for bi in 0..backends.len() {
@@ -1238,7 +1225,7 @@ pub fn main() -> u8 {
                 // worker threads inherit the blocked signal mask on Linux, and close on the same thread.
                 let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
                     .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-                } catch { _ => .None }
+                } catch { std.sys.IoError => .None }
                 let stop = std.sync.Shared.new_atomic<bool>(false)
                 let server_done = std.sync.Shared.new_atomic<bool>(false)
                 let listener_ch = std.sync.Channel.new<std.os.Fd>(1u64)
@@ -1252,7 +1239,7 @@ pub fn main() -> u8 {
                         }
                         match move sig_watcher_opt {
                             .Some(w) => {
-                                let _ = try { std.sys.Signals.close(move w)? } catch { _ => () }
+                                let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError => false }
                             },
                             .None => (),
                         }
@@ -1268,7 +1255,7 @@ pub fn main() -> u8 {
                         let srv_task = fork {
                             let st_srv = std.sync.Shared.share(stop)
                             let done_srv = std.sync.Shared.share(server_done)
-                            let lfd_opt: Option<std.os.Fd> = try { .Some(listener_ch.recv()?) } catch { _ => .None }
+                            let lfd_opt: Option<std.os.Fd> = try { .Some(listener_ch.recv()?) } catch { std.sync.ChannelClosed => .None }
                             match move lfd_opt {
                                 .Some(lfd) => run_proxy_server_on_listener(move lfd, cfg, st_srv),
                                 .None => (),
@@ -1282,7 +1269,7 @@ pub fn main() -> u8 {
                                 while !(server_done.with { a => a.load(.Acquire) }) {
                                     let sig_opt: Option<std.sys.Signal> = try {
                                         std.sys.Signals.wait(watcher, .Some(200_000_000u64))?
-                                    } catch { _ => .None }
+                                    } catch { std.sys.IoError => .None }
                                     if sig_opt is .Some(_) {
                                         std.sys.Stdio.eprintln("bloodgate: received shutdown signal, draining...")
                                         stop.with { a => a.store(true, .Release) }
@@ -1290,7 +1277,7 @@ pub fn main() -> u8 {
                                     }
                                 }
                                 std.tasks.Task.join_ok(move srv_task)
-                                let _ = try { std.sys.Signals.close(move watcher)? } catch { _ => () }
+                                let _ = try { std.sys.Signals.close(move watcher)?; true } catch { std.sys.IoError => false }
                             },
                             .None => {
                                 std.tasks.Task.join_ok(move srv_task)
@@ -1354,15 +1341,15 @@ test "parse cli subcommands for auth, usage, skill, setup, and serve" {
     assert c9.acp_workers == 8u64
 
     let (_, e1) = parse_cli(["--port"])
-    assert e1 is .CliError { .. }
+    assert e1 is .CliError
 
     let (_, e2) = parse_cli(["--port", "notanumber"])
-    assert e2 is .CliError { .. }
+    assert e2 is .CliError
 
     let (_, e3) = parse_cli(["setup", "opencode", "--format=bogus"])
-    assert e3 is .CliError { .. }
+    assert e3 is .CliError
 
     let (_, e4) = parse_cli(["logout", "--backend", "grok"])
-    assert e4 is .CliError { .. }
+    assert e4 is .CliError
     }
 }

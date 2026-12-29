@@ -4,7 +4,7 @@ namespace bloodgate
 
 priv fn send_ws_frame(fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
     let encoded = http.ws_encode_frame(true, opcode, payload, .None)
-    try { std.sys.Net.send(fd, encoded.view_of())?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, encoded.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_ws_close(fd: std.os.Fd, code: u16) -> bool needs { std.sys.Net } {
@@ -78,7 +78,7 @@ priv fn execute_turn_for_backend(
     backend: BackendKind,
     req: ResponsesRequest,
     handles: view ProxyHandles,
-    on_event: |ResponsesEvent| -> bool,
+    on_event: ResponsesEvent -> bool,
 ) -> Result<str, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     if backend is .Cursor {
@@ -232,7 +232,7 @@ priv fn handle_ws_responses(
         let _ = send_error_response(fd, bad_request_error("invalid_websocket_key", "Invalid Sec-WebSocket-Key header"), false)
         return
     }
-    let ok = try { std.sys.Net.send(fd, hs.view_of())?; true } catch { _ => false }
+    let ok = try { std.sys.Net.send(fd, hs.view_of())?; true } catch { std.sys.IoError => false }
     if !ok { return }
 
     let ws_buf = std.bytes.Bytes.with_capacity(leftover.len() + 4096u64)
@@ -273,7 +273,7 @@ priv fn handle_ws_responses(
                     .Error => break,
                 }
             },
-            .TooLarge { .. } => {
+            .TooLarge => {
                 let _ = send_ws_close(fd, 1009u16)
                 break
             },
@@ -327,14 +327,12 @@ priv fn handle_ws_responses(
                     if msg_str.trim().is_empty() { continue }
 
                     let cur = std.json.Cursor.new(msg_str)
-                    let ev_type = try { cur.opt_str("type")? ?? "response.create" } catch { _ => "" }
+                    let ev_type_opt: Option<str> = try { Option.Some(cur.opt_str("type")? ?? "response.create") } catch { std.json.Bad => .None }
+                    let ev_type = ev_type_opt ?? ""
                     if ev_type == "response.create" {
                         // Support both `{ type: "response.create", model, input, ... }` and nested `{ type: "response.create", response: { ... } }`.
-                        let payload_str: str = match try { cur.opt_field("response")? } catch { _ => .None } {
-                            .Some(rc) => {
-                                let raw_s = try { rc.raw()? } catch { _ => b"" }
-                                utf8_slice_or(raw_s, msg_str)
-                            },
+                        let payload_str: str = match json_opt_field(cur, "response") {
+                            .Some(rc) => json_raw_str(rc, msg_str),
                             .None => msg_str.clone(),
                         }
                         let parsed = try { parse_responses_request(payload_str)? } catch {
@@ -507,7 +505,7 @@ priv fn handle_ws_responses(
                                                 need_more_ws = true
                                                 break
                                             },
-                                            .TooLarge { .. } => {
+                                            .TooLarge => {
                                                 cancel_flag.with { a => a.store(true, .Release) }
                                                 let _ = send_ws_close(fd, 1009u16)
                                                 ws_closed = true
@@ -544,7 +542,7 @@ priv fn handle_ws_responses(
                                                 } else if cf.opcode == http.WS_OPCODE_TEXT && cf.fin {
                                                     let c_txt = utf8_slice_or(cf.payload.view_of(), "")
                                                     let c_cur = std.json.Cursor.new(c_txt)
-                                                    let c_ev = try { c_cur.opt_str("type")? ?? "" } catch { _ => "" }
+                                                    let c_ev = json_str(c_cur, "type", "")
                                                     if c_ev == "response.interrupt" || c_ev == "response.cancel" {
                                                         cancel_flag.with { a => a.store(true, .Release) }
                                                         if !handle_ws_interrupt_event(fd, c_ev, c_cur, backend, handles) {

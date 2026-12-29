@@ -283,7 +283,7 @@ pub fn normalize_cursor_usage(usage_json: str, plan_json: Option<str>, now_ms: u
         }
     }
 
-    let enabled = try { ucur.opt_bool("enabled")? ?? false } catch { _ => false }
+    let enabled = json_opt_bool(ucur, "enabled") ?? false
     let message: Option<str> = if enabled {
         let auto_msg: Option<str> = if has_separate {
             json_str_opt(ucur, "autoModelSelectedDisplayMessage", "auto_model_selected_display_message")
@@ -312,9 +312,8 @@ pub fn normalize_cursor_usage(usage_json: str, plan_json: Option<str>, now_ms: u
 pub fn apply_usage_summary(move snap: CursorUsageSnapshot, summary_json: str) -> CursorUsageSnapshot {
     let scur = std.json.Cursor.new(summary_json)
     if snap.lanes.is_empty() {
-        let ind = try { scur.opt_field("individualUsage")? } catch { _ => .None }
-        if ind is .Some(ic) {
-            if try { ic.opt_field("plan")? } catch { _ => .None } is .Some(p) {
+        if json_opt_field(scur, "individualUsage") is .Some(ic) {
+            if json_opt_field(ic, "plan") is .Some(p) {
                 let lim = json_num_opt(p, "limit", "limit")
                 let used = json_num_opt(p, "used", "used")
                 if make_lane("total", "Total", used, lim, json_num_opt(p, "totalPercentUsed", "total_percent_used")) is .Some(l) {
@@ -328,7 +327,7 @@ pub fn apply_usage_summary(move snap: CursorUsageSnapshot, summary_json: str) ->
                 }
             }
             if snap.lanes.is_empty() {
-                if try { ic.opt_field("overall")? } catch { _ => .None } is .Some(ov) {
+                if json_opt_field(ic, "overall") is .Some(ov) {
                     let lim = json_num_opt(ov, "limit", "limit")
                     let used = json_num_opt(ov, "used", "used")
                     if make_lane("total", "Total", used, lim, .None) is .Some(l) {
@@ -338,8 +337,8 @@ pub fn apply_usage_summary(move snap: CursorUsageSnapshot, summary_json: str) ->
             }
         }
         if snap.lanes.is_empty() {
-            if try { scur.opt_field("teamUsage")? } catch { _ => .None } is .Some(tc) {
-                if try { tc.opt_field("pooled")? } catch { _ => .None } is .Some(po) {
+            if json_opt_field(scur, "teamUsage") is .Some(tc) {
+                if json_opt_field(tc, "pooled") is .Some(po) {
                     let lim = json_num_opt(po, "limit", "limit")
                     let used = json_num_opt(po, "used", "used")
                     if make_lane("total", "Team", used, lim, .None) is .Some(l) {
@@ -425,7 +424,7 @@ priv fn fetch_recent_spend(
         let raw = try {
             unary_connect_json(UnaryRpcCall { api_base: api_base.clone(), procedure: DASHBOARD_GET_EVENTS_PROC, body_json: body, token: token.clone() }, ids, 20_000u64)?
         } catch {
-            _ => {
+            TransportError.BadUrl { .. } | TransportError.Tls { .. } | TransportError.Connect { .. } | TransportError.Rpc { .. } | TransportError.H2 { .. } | TransportError.Framing { .. } | TransportError.Closed => {
                 if !fetched_any { return .None }
                 break
             },
@@ -487,7 +486,9 @@ priv fn fetch_dashboard_summary_fallback(
     let team_suffix: str = ""
     let me_raw: Option<str> = try {
         .Some(unary_connect_json(UnaryRpcCall { api_base: api_base.clone(), procedure: DASHBOARD_GET_ME_PROC, body_json: "{}", token: token.clone() }, ids, 5_000u64)?)
-    } catch { _ => .None }
+    } catch {
+        TransportError.BadUrl { .. } | TransportError.Tls { .. } | TransportError.Connect { .. } | TransportError.Rpc { .. } | TransportError.H2 { .. } | TransportError.Framing { .. } | TransportError.Closed => .None,
+    }
     if me_raw is .Some(m) {
         let mc = std.json.Cursor.new(m)
         if json_u64_opt(mc, "teamId", "team_id") is .Some(tid) {
@@ -500,10 +501,14 @@ priv fn fetch_dashboard_summary_fallback(
             .with_header("accept", "application/json")?
             .with_header("cookie", cookie)?
             .with_timeout(http.ClientTimeout { total_ms: 5_000 })
-    } catch { _ => return .None }
-    let resp = try { http.Client.execute(req)? } catch { _ => return .None }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
     if resp.status < 200u16 || resp.status >= 300u16 { return .None }
-    try { .Some(std.text.from_utf8(resp.body)?) } catch { _ => .None }
+    try { .Some(std.text.from_utf8(resp.body)?) } catch { std.Malformed => .None }
 }
 
 /// Fetch live Cursor plan usage and recent spend snapshot.
@@ -519,7 +524,9 @@ pub fn fetch_cursor_usage(
     let usage_raw = unary_connect_json(UnaryRpcCall { api_base: api_base.clone(), procedure: DASHBOARD_GET_USAGE_PROC, body_json: "{}", token: token.clone() }, ids, 10_000u64)?
     let plan_raw: Option<str> = try {
         .Some(unary_connect_json(UnaryRpcCall { api_base: api_base.clone(), procedure: DASHBOARD_GET_PLAN_PROC, body_json: "{}", token: token.clone() }, ids, 10_000u64)?)
-    } catch { _ => .None }
+    } catch {
+        TransportError.BadUrl { .. } | TransportError.Tls { .. } | TransportError.Connect { .. } | TransportError.Rpc { .. } | TransportError.H2 { .. } | TransportError.Framing { .. } | TransportError.Closed => .None,
+    }
     let snap = normalize_cursor_usage(usage_raw, plan_raw, now_ms)
     if snap.lanes.is_empty() {
         if fetch_dashboard_summary_fallback(api_base, website_base, token, ids) is .Some(summary) {

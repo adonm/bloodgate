@@ -110,7 +110,6 @@ pub struct ResponseRecord {
     pub prompt_cache_key: Option<str> = .None,
     pub checkpoint: Vec<u8> = [],
     pub pending_call_ids: Vec<str> = [],
-    pub held_run_id: Option<str> = .None,
     pub response_json: str = "",
     pub read_only: bool = false,
     pub created_ms: u64 = 0u64,
@@ -480,30 +479,6 @@ pub fn HeldRunPool.checkout_by_response_for_backend(
     found
 }
 
-/// Check out a held Run matching `response_id` (and optionally verifying `call_ids` belong to it).
-priv fn HeldRunPool.checkout_by_response(
-    mut pool: HeldRunPool,
-    response_id: str,
-) -> Option<HeldRunEntry> {
-    if pool.entries.is_empty() { return .None }
-    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
-    let kept: Vec<HeldRunEntry> = Vec.new_linear()
-    let found: Option<HeldRunEntry> = .None
-    Vec.drain_with(move old) { move e =>
-        if found is .None && e.response_id == response_id {
-            let prev = std.mem.replace(mut found, .Some(move e))
-            match move prev {
-                .Some(p) => Vec.push_linear(mut kept, move p),
-                .None => (),
-            }
-        } else {
-            Vec.push_linear(mut kept, move e)
-        }
-    }
-    replace_entries(mut pool, move kept)
-    found
-}
-
 /// Claim a paused step and remember the submission under the same lock.
 pub fn HeldRunPool.claim_continuation(
     mut pool: HeldRunPool,
@@ -637,24 +612,6 @@ pub linear struct ProxyHandles {
     pub metrics: GatewayMetrics,
 }
 
-pub fn ProxyHandles.share(h: ProxyHandles) -> ProxyHandles {
-    ProxyHandles {
-        state: std.sync.Shared.share(h.state),
-        auth: std.sync.Shared.share(h.auth),
-        held: std.sync.Shared.share(h.held),
-        spawn_tx: std.sync.Sink.share(h.spawn_tx),
-        persist_tx: std.sync.Sink.share(h.persist_tx),
-        catalog_lock: std.sync.Shared.share(h.catalog_lock),
-        acp_meta: std.sync.Shared.share(h.acp_meta),
-        acp_idle: std.sync.Shared.share(h.acp_idle),
-        acp_mcp: std.sync.Shared.share(h.acp_mcp),
-        acp_spawn_tx: std.sync.Sink.share(h.acp_spawn_tx),
-        acp_mux_tx: std.sync.Sink.share(h.acp_mux_tx),
-        acp_mux_state: std.sync.Shared.share(h.acp_mux_state),
-        metrics: h.metrics.share(),
-    }
-}
-
 pub fn ProxyHandles.release(move h: ProxyHandles) needs { std.sys.Process } {
     let ProxyHandles { state, auth, held, spawn_tx, persist_tx, catalog_lock, acp_meta, acp_idle, acp_mcp, acp_spawn_tx, acp_mux_tx, acp_mux_state, metrics } = move h
     metrics.close()
@@ -696,7 +653,7 @@ test "held run pool insert checkout and expire" {
     })
     std.sync.Channel.release(move c1)
 
-    let checked = pool.checkout_by_response("resp_1")
+    let checked = pool.checkout_by_response_for_backend(.Cursor, "resp_1")
     match move checked {
         .Some(entry) => {
             assert entry.held_id == "h1"
@@ -846,7 +803,7 @@ test "held run pool per-pool eviction isolates cursor and acp runs" {
     // Not yet aborted while returned from take_* (caller aborts outside mutex).
     assert c_acp1.try_recv() is .Err(.Empty)
     abort_held_runs(move evicted_acp, "evicted acp")
-    assert c_acp1.try_recv() is .Ok(.Abort { .. })
+    assert c_acp1.try_recv() is .Ok(.Abort)
 
     // Cursor runs must remain untouched; evicting Cursor pool to max_held=1 evicts only cur_1.
     let evicted_cur = pool.take_evicted_if_over_for_pool(false, 1u64)
@@ -855,7 +812,7 @@ test "held run pool per-pool eviction isolates cursor and acp runs" {
     assert pool.len() == 2u64
     assert c_cur1.try_recv() is .Err(.Empty)
     abort_held_runs(move evicted_cur, "evicted cursor")
-    assert c_cur1.try_recv() is .Ok(.Abort { .. })
+    assert c_cur1.try_recv() is .Ok(.Abort)
 
     // take_cache_key_for_backend and take_conversation_for_backend are backend-scoped and defer abort.
     let wrong_pck = pool.take_cache_key_for_backend(.Antigravity, "pck_acp_2")
@@ -866,7 +823,7 @@ test "held run pool per-pool eviction isolates cursor and acp runs" {
     assert taken_pck.len() == 1u64
     assert c_acp2.try_recv() is .Err(.Empty)
     abort_held_runs(move taken_pck, "superseded")
-    assert c_acp2.try_recv() is .Ok(.Abort { .. })
+    assert c_acp2.try_recv() is .Ok(.Abort)
 
     let wrong_conv = pool.take_conversation_for_backend(.Antigravity, "conv_cur_2")
     assert wrong_conv.is_empty()
@@ -876,7 +833,7 @@ test "held run pool per-pool eviction isolates cursor and acp runs" {
     assert taken_conv.len() == 1u64
     assert c_cur2.try_recv() is .Err(.Empty)
     abort_held_runs(move taken_conv, "superseded conv")
-    assert c_cur2.try_recv() is .Ok(.Abort { .. })
+    assert c_cur2.try_recv() is .Ok(.Abort)
 
     assert pool.len() == 0u64
     HeldRunPool.release_all(move pool)

@@ -34,7 +34,7 @@ pub fn percentile_u64(samples: Vec<u64>, pct: u64) -> u64 {
 
 /// Read current process RSS in KiB from `/proc/self/status` on Linux (returns 0 on unsupported platforms).
 pub fn read_self_rss_kb() -> u64 needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return 0u64 }
+    let .Some(raw) = fs_read_text_opt("/proc/self/status") else { return 0u64 }
     parse_vmrss_kb(raw)
 }
 
@@ -48,8 +48,7 @@ pub fn parse_vmrss_kb(status_text: str) -> u64 {
             for pi in 0u64..parts.len() {
                 let p = parts[pi].trim()
                 if p.is_empty() { continue }
-                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(p)?) } catch { _ => .None }
-                if parsed is .Some(kb) { return kb }
+                if parse_u64_opt(p) is .Some(kb) { return kb }
             }
         }
     }
@@ -89,31 +88,33 @@ priv fn bench_mock_h2_server(
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let reply_bytes = bench_build_turn_reply_frames()
-    let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch { _ => () }
-    let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError => false }
+    let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError => .None }
     let .Some(poller) = poller_opt else {
         std.sys.Net.close_quiet(move listener)
         return
     }
     let _ = try {
         std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-    } catch { _ => () }
+        true
+    } catch { std.sys.IoError => false }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
     while !(stop.with { a => a.load(.Acquire) }) {
-        let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))? } catch { _ => 0u64 }
+        let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))? } catch { std.sys.IoError => 0u64 }
         if ready == 0u64 { continue }
-        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError => .None }
         let .Some(cfd) = cfd_opt else { continue }
-        let _ = try { std.sys.Net.set_nonblocking(cfd, false)? } catch { _ => () }
-        let h2_opt: Option<http.H2Socket> = try { .Some(http.H2Socket.accept(move cfd, http.H2Config.streaming())?) } catch { _ => .None }
+        let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError => false }
+        let h2_opt: Option<http.H2Socket> = (try http.H2Socket.accept(move cfd, http.H2Config.streaming())).ok()
         let .Some(h2) = h2_opt else { continue }
 
         // Serve sequential streams over this pooled H2 connection until EOF or stop.
         let conn_alive: bool = true
         while conn_alive && !(stop.with { a => a.load(.Acquire) }) {
             let dl = http.read_deadline(std.sys.Clock.now(), 200u64)
-            let step = try { h2.poll_stream(dl)? } catch { _ => .Eof }
+            let step_opt: Option<http.H2Poll> = try h2.poll_stream(dl)
+            let step = step_opt ?? .Eof
             match step {
                 .Timeout => continue,
                 .Progress => continue,
@@ -124,14 +125,14 @@ priv fn bench_mock_h2_server(
                             http.H2Field.new(":status", "200"),
                             http.H2Field.new("content-type", "application/connect+proto"),
                         ]
-                        let _ = try { h2.send_headers(stream, move resp_hdrs, false)? } catch { _ => () }
-                        let _ = try { h2.send_data(stream, reply_bytes.view_of(), true)? } catch { _ => () }
+                        let _ = try { h2.send_headers(stream, move resp_hdrs, false)?; true } catch { http.H2Error => false }
+                        let _ = try { h2.send_data(stream, reply_bytes.view_of(), true)?; true } catch { http.H2Error => false }
                         let fl_dl = http.read_deadline(std.sys.Clock.now(), 2_000u64)
-                        let _ = try { h2.flush(fl_dl)? } catch { _ => () }
+                        let _ = (try h2.flush(fl_dl)).is_ok()
                     },
                     .Data { stream, bytes, .. } => {
                         if !bytes.is_empty() {
-                            let _ = try { h2.release_stream_capacity(stream, bytes.len())? } catch { _ => () }
+                            let _ = try { h2.release_stream_capacity(stream, bytes.len())?; true } catch { http.H2Error => false }
                         }
                     },
                     _ => (),
@@ -141,7 +142,7 @@ priv fn bench_mock_h2_server(
         http.H2Socket.close(move h2)
     }
 
-    let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError => false }
     std.sys.Net.close_quiet(move listener)
 }
 
@@ -165,7 +166,7 @@ priv fn bench_read_http_response(fd: std.os.Fd, mut rx: std.bytes.Bytes, mut tmp
                     let l = std.text.ascii_lower_str(lines[li].trim())
                     if l.starts_with("content-length:") {
                         let v = l[15u64..l.len()].trim()
-                        clen = try { std.num.parse_u64(v)? } catch { _ => 0u64 }
+                        clen = parse_u64_opt(v) ?? 0u64
                     }
                 }
                 if rx.len() >= hend + clen {
@@ -175,7 +176,7 @@ priv fn bench_read_http_response(fd: std.os.Fd, mut rx: std.bytes.Bytes, mut tmp
             }
         }
         tmp.clear()
-        let n = try { std.sys.Net.recv_upto(fd, mut tmp, 16_384u64)? } catch { _ => 0u64 }
+        let n = try { std.sys.Net.recv_upto(fd, mut tmp, 16_384u64)? } catch { std.sys.IoError => 0u64 }
         if n == 0u64 { return false }
         rx.push_bytes(tmp.view_of())
     }
@@ -192,7 +193,7 @@ priv fn bench_run_keepalive_workload(
     let ok_count: u64 = 0u64
     let t_all_start = std.sys.Clock.now()
 
-    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(sock, .None)?) } catch { _ => .None }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(sock, .None)?) } catch { std.sys.IoError => .None }
     match move fd_opt {
         .Some(fd) => {
             defer std.sys.Net.close_quiet(move fd)
@@ -200,13 +201,13 @@ priv fn bench_run_keepalive_workload(
             let tmp = std.bytes.Bytes.with_capacity(8_192u64)
             // Warmup 2 requests
             for _ in 0u64..2u64 {
-                let _ = try { std.sys.Net.send(fd, raw_req)? } catch { _ => () }
+                let _ = try { std.sys.Net.send(fd, raw_req)?; true } catch { std.sys.IoError => false }
                 let _ = bench_read_http_response(fd, mut rx, mut tmp)
             }
             t_all_start = std.sys.Clock.now()
             for _ in 0u64..requests {
                 let t0 = std.sys.Clock.now()
-                let sent = try { std.sys.Net.send(fd, raw_req)?; true } catch { _ => false }
+                let sent = try { std.sys.Net.send(fd, raw_req)?; true } catch { std.sys.IoError => false }
                 if !sent { break }
                 if !bench_read_http_response(fd, mut rx, mut tmp) { break }
                 let dt_us = (std.sys.Clock.now() - t0) / 1_000u64
@@ -234,14 +235,11 @@ pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let eff_reqs = if requests < 1u64 { 100u64 } else if requests > 5_000u64 { 5_000u64 } else { requests }
     let tmp_dir = "/tmp/bloodgate-bench-${new_uuid_v4()}"
-    let _ = try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all(tmp_dir)?; true } catch { std.sys.IoError => false }
     let auth_path = "${tmp_dir}/auth.json"
     let payload_b64 = std.enc.base64_str(r#"{"sub":"auth0|bench","exp":4100000000}"#, std.enc.Base64.UrlNoPad)
     let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.${payload_b64}.sig"
-    let _ = try {
-        let _ = save_account_credential(auth_path, "bench", .OAuth { access: fake_jwt.clone(), refresh: fake_jwt, expires_ms: 4_100_000_000_000u64 }, true)?
-        ()
-    } catch { _ => () }
+    let _ = (try save_account_credential(auth_path, "bench", .OAuth { access: fake_jwt.clone(), refresh: fake_jwt, expires_ms: 4_100_000_000_000u64 }, true)).is_ok()
 
     let stop = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move stop)
@@ -262,10 +260,10 @@ pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
     scope {
         let h2_task = fork {
             let st_h2 = std.sync.Shared.share(stop)
-            let l_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+            let l_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
             match move l_opt {
                 .Some(l) => {
-                    let hp = try { std.sys.Net.local_port(l)? } catch { _ => 0u16 }
+                    let hp = try { std.sys.Net.local_port(l)? } catch { std.sys.IoError => 0u16 }
                     let _ = h2_port_tx.try_send(hp)
                     bench_mock_h2_server(move l, st_h2)
                 },
@@ -273,15 +271,15 @@ pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
             }
             std.sync.Shared.release_atomic(move st_h2)
         }
-        let h2_port = try { h2_port_ch.recv()? } catch { _ => 0u16 }
+        let h2_port = try { h2_port_ch.recv()? } catch { std.sync.ChannelClosed => 0u16 }
 
         let t_cold0 = std.sys.Clock.now()
         let srv_task = fork {
             let st_srv = std.sync.Shared.share(stop)
-            let l_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { _ => .None }
+            let l_opt: Option<std.os.Fd> = try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
             match move l_opt {
                 .Some(l) => {
-                    let sp = try { std.sys.Net.local_port(l)? } catch { _ => 0u16 }
+                    let sp = try { std.sys.Net.local_port(l)? } catch { std.sys.IoError => 0u16 }
                     let cfg = ProxyConfig {
                         host: "127.0.0.1",
                         port: sp,
@@ -305,7 +303,7 @@ pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
             }
             std.sync.Shared.release_atomic(move st_srv)
         }
-        let sp = try { srv_port_ch.recv()? } catch { _ => 0u16 }
+        let sp = try { srv_port_ch.recv()? } catch { std.sync.ChannelClosed => 0u16 }
 
         if sp > 0u16 && h2_port > 0u16 {
             // Measure cold start until first /health 200 OK
@@ -331,7 +329,7 @@ pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
         std.tasks.Task.join_ok(move h2_task)
     }
 
-    let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError => false }
     BenchSummary {
         version: BLOODGATE_VERSION,
         cold_start_us,

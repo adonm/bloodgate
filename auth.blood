@@ -66,15 +66,15 @@ pub fn decode_jwt_payload_json(jwt: str) -> Option<str> {
     let seg = parts[1]
     let decoded = try {
         std.enc.base64_decode_vec_with(seg, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Lenient)?
-    } catch { _ => return .None }
-    try { .Some(std.text.from_utf8(decoded)?) } catch { _ => .None }
+    } catch { std.Malformed => return .None }
+    try { .Some(std.text.from_utf8(decoded)?) } catch { std.Malformed => .None }
 }
 
 /// Return JWT `exp` claim in epoch milliseconds, or None if missing/malformed.
 pub fn decode_jwt_expiry_ms(jwt: str) -> Option<u64> {
     let raw = decode_jwt_payload_json(jwt) ?? return .None
     let cur = std.json.Cursor.new(raw)
-    let exp_s: u64 = try { cur.opt_u64("exp")? ?? return .None } catch { _ => return .None }
+    let exp_s: u64 = json_opt_u64(cur, "exp") ?? return .None
     .Some(exp_s * 1_000u64)
 }
 
@@ -82,7 +82,7 @@ pub fn decode_jwt_expiry_ms(jwt: str) -> Option<u64> {
 pub fn decode_jwt_sub(jwt: str) -> Option<str> {
     let raw = decode_jwt_payload_json(jwt) ?? return .None
     let cur = std.json.Cursor.new(raw)
-    try { cur.opt_str("sub")? } catch { _ => .None }
+    json_opt_str(cur, "sub")
 }
 
 priv fn is_expiry_soon(exp_ms: u64, now_ms: u64, threshold_ms: u64) -> bool {
@@ -98,25 +98,25 @@ pub fn is_token_expiring_soon(jwt: str, now_ms: u64, threshold_ms: u64) -> bool 
 }
 
 priv fn parse_cursor_auth_entry(cur: std.json.Cursor) -> Option<StoredCredential> {
-    let kind = try { cur.opt_str("type")? ?? "" } catch { _ => "" }
+    let kind = json_str(cur, "type", "")
     if kind == "oauth" {
-        let access = try { cur.opt_str("access")? ?? "" } catch { _ => "" }
-        let refresh = try { cur.opt_str("refresh")? ?? "" } catch { _ => "" }
-        let expires = try { cur.opt_u64("expires")? ?? 0u64 } catch { _ => 0u64 }
+        let access = json_str(cur, "access", "")
+        let refresh = json_str(cur, "refresh", "")
+        let expires = json_opt_u64(cur, "expires") ?? 0u64
         if !access.is_empty() || !refresh.is_empty() {
             return .Some(.OAuth { access, refresh, expires_ms: expires })
         }
     }
     if kind == "api" {
-        let key = try { cur.opt_str("key")? ?? "" } catch { _ => "" }
+        let key = json_str(cur, "key", "")
         if !key.is_empty() {
             if is_exchangeable_api_key(key) { return .Some(.ApiKey { key }) }
             return .Some(.AccessToken { access: key })
         }
     }
     // Cursor CLI ~/.config/cursor/auth.json shape: { accessToken, refreshToken }
-    let access_tok = try { cur.opt_str("accessToken")? ?? "" } catch { _ => "" }
-    let refresh_tok = try { cur.opt_str("refreshToken")? ?? "" } catch { _ => "" }
+    let access_tok = json_str(cur, "accessToken", "")
+    let refresh_tok = json_str(cur, "refreshToken", "")
     if !access_tok.is_empty() || !refresh_tok.is_empty() {
         let exp = decode_jwt_expiry_ms(access_tok) ?? 0u64
         return .Some(.OAuth { access: access_tok, refresh: refresh_tok, expires_ms: exp })
@@ -126,7 +126,7 @@ priv fn parse_cursor_auth_entry(cur: std.json.Cursor) -> Option<StoredCredential
 
 pub fn parse_opencode_auth_json(raw: str) -> Option<StoredCredential> {
     let cur = std.json.Cursor.new(raw)
-    let entry = try { cur.opt_field("cursor")? } catch { _ => .None }
+    let entry = json_opt_field(cur, "cursor")
     match entry {
         .Some(c) => parse_cursor_auth_entry(c),
         .None => parse_cursor_auth_entry(cur),
@@ -171,12 +171,12 @@ pub fn bloodgate_auth_file_path() -> str needs { std.sys.Env } {
 pub fn parse_bloodgate_auth_store(raw: str) -> BloodgateAuthStore {
     let store = BloodgateAuthStore.new()
     let cur = std.json.Cursor.new(raw)
-    let active_opt = try { cur.opt_str("active")? } catch { _ => .None }
+    let active_opt = json_opt_str(cur, "active")
     if active_opt is .Some(a) {
         let t = a.trim()
         if !t.is_empty() { store.active = .Some(t) }
     }
-    let accts_opt = try { cur.opt_field("accounts")? } catch { _ => .None }
+    let accts_opt = json_opt_field(cur, "accounts")
     if accts_opt is .Some(accts) {
         let it = accts
         while json_next_field(mut it) is .Some(f) {
@@ -244,33 +244,31 @@ pub fn encode_bloodgate_auth_store(store: BloodgateAuthStore) -> str {
     }
     out.push_str("}}")
     let compact = bytes_into_str_or(move out, r#"{"accounts":{}}"#)
-    let pretty = try { std.json.format_pretty(compact)? } catch { _ => compact }
+    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad => compact }
     "${pretty}\n"
 }
 
 pub fn load_bloodgate_auth_store(path: str) -> BloodgateAuthStore needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) { return BloodgateAuthStore.new() }
-    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return BloodgateAuthStore.new() }
+    let .Some(raw) = fs_read_text_opt(path) else { return BloodgateAuthStore.new() }
     parse_bloodgate_auth_store(raw)
 }
 
 priv fn ensure_private_parent_dir(path: str) needs { std.sys.Fs } fails { AuthError } {
-    let parent = try { std.path.parent(path)? } catch { _ => return () }
+    let .Some(parent) = path_parent_opt(path) else { return () }
     if parent.is_empty() || (std.sys.Fs.exists(parent) ?? false) { return () }
-    let grand = try { std.path.parent(parent)? } catch { _ => "" }
-    if !grand.is_empty() && !(std.sys.Fs.exists(grand) ?? false) {
-        try { std.sys.Fs.make_dir_all(grand)? } catch {
-            e => fail .Transient { detail: "could not create config directory $grand: ${std.text.show(e)}" },
+    if path_parent_opt(parent) is .Some(grand) {
+        if !grand.is_empty() && !(std.sys.Fs.exists(grand) ?? false) {
+            try { std.sys.Fs.make_dir_all(grand)? } catch {
+                e => fail .Transient { detail: "could not create config directory $grand: ${std.text.show(e)}" },
+            }
         }
     }
-    try { std.sys.Fs.create_dir_mode(parent, 448u32)? } catch {
-        _ => {
-            if !(std.sys.Fs.exists(parent) ?? false) {
-                try { std.sys.Fs.make_dir_all(parent)? } catch {
-                    e => fail .Transient { detail: "could not create config directory $parent: ${std.text.show(e)}" },
-                }
-            }
-        },
+    let created = try { std.sys.Fs.create_dir_mode(parent, 448u32)?; true } catch { std.sys.IoError => false }
+    if !created && !(std.sys.Fs.exists(parent) ?? false) {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => fail .Transient { detail: "could not create config directory $parent: ${std.text.show(e)}" },
+        }
     }
 }
 
@@ -374,7 +372,7 @@ priv fn pick_store_account(
 }
 
 pub fn file_stat_sig(path: str) -> Option<(i64, u64)> needs { std.sys.Fs } {
-    let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError => return .None }
     .Some((st.modified.ns, st.len))
 }
 
@@ -403,23 +401,21 @@ priv fn opencode_data_dir() -> str needs { std.sys.Env } {
 
 priv fn load_from_opencode_db(db_path: str) -> Option<(Option<str>, StoredCredential)> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return .None }
-    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return .None }
+    let .Ok(db) = try bsqlite.Database.open(db_path) else { return .None }
     defer bsqlite.Database.close(move db)
-    let rows = try {
-        db.query("SELECT label, value FROM credential WHERE integration_id = 'cursor' AND active = 1 ORDER BY time_updated DESC LIMIT 1")?
-    } catch { _ => return .None }
+    let .Ok(rows) = try db.query("SELECT label, value FROM credential WHERE integration_id = 'cursor' AND active = 1 ORDER BY time_updated DESC LIMIT 1") else { return .None }
     if rows.is_empty() { return .None }
     let label_opt: Option<str> = match rows.cell(0, 0) {
         .Some(.Text(bytes)) => try {
             let s = std.text.from_utf8_slice(bytes.view_of())?
             if s.trim().is_empty() { .None } else { .Some(s) }
-        } catch { _ => .None },
+        } catch { std.Malformed => .None },
         _ => .None,
     }
     let .Some(cell) = rows.cell(0, 1) else { return .None }
     match cell {
         .Text(bytes) => {
-            let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => return .None }
+            let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed => return .None }
             if parse_cursor_auth_entry(std.json.Cursor.new(text)) is .Some(cred) {
                 return .Some((label_opt, cred))
             }
@@ -454,16 +450,14 @@ priv fn load_from_fallback_files() -> Option<(str, StoredCredential)> needs { st
     let data_dir = opencode_data_dir()
     let auth_json = std.path.join(data_dir, "auth.json")
     if std.sys.Fs.exists(auth_json) ?? false {
-        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(auth_json)?) } catch { _ => .None }
-        if raw_opt is .Some(raw) {
+        if fs_read_text_opt(auth_json) is .Some(raw) {
             if parse_opencode_auth_json(raw) is .Some(cred) { return .Some((auth_json, cred)) }
         }
     }
     let home = std.sys.Env.var("HOME") ?? "."
     let cursor_auth = std.path.join(std.path.join(std.path.join(home, ".config"), "cursor"), "auth.json")
     if std.sys.Fs.exists(cursor_auth) ?? false {
-        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cursor_auth)?) } catch { _ => .None }
-        if raw_opt is .Some(raw) {
+        if fs_read_text_opt(cursor_auth) is .Some(raw) {
             if parse_opencode_auth_json(raw) is .Some(cred) { return .Some((cursor_auth, cred)) }
         }
     }
@@ -500,8 +494,8 @@ pub fn load_stored_credential_info(
     let bg_sig = file_stat_sig(bg_path)
 
     if auth_file_override is .Some(path) {
-        let raw = try { std.sys.Fs.read_text(path)? } catch {
-            _ => fail .NotFound { detail: "could not read auth file $path" },
+        let .Some(raw) = fs_read_text_opt(path) else {
+            fail .NotFound { detail: "could not read auth file $path" }
         }
         let store = parse_bloodgate_auth_store(raw)
         if pick_store_account(store, acct) is .Some((name, cred)) {
@@ -595,7 +589,7 @@ pub fn poll_cursor_login_once(api_base: str, uuid: str, verifier: str) -> LoginP
         http.ClientRequest.get(url)
             .with_header("accept", "application/json")?
             .with_timeout(http.ClientTimeout { total_ms: 15_000 })
-    } catch { _ => return .Error { status: 0u16, detail: "invalid auth poll request" } }
+    } catch { e => return .Error { status: 0u16, detail: "invalid auth poll request: ${std.text.show(e)}" } }
     let resp = try { http.Client.execute(req)? } catch {
         e => return .Error { status: 0u16, detail: "poll network error: ${std.text.show(e)}" },
     }
@@ -605,10 +599,10 @@ pub fn poll_cursor_login_once(api_base: str, uuid: str, verifier: str) -> LoginP
     if resp.status < 200u16 || resp.status >= 300u16 {
         return .Error { status: resp.status, detail: "poll HTTP ${resp.status}" }
     }
-    let body_text = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+    let body_text = utf8_slice_or(resp.body.view_of(), "")
     let cur = std.json.Cursor.new(body_text)
-    let access = try { cur.opt_str("accessToken")? ?? "" } catch { _ => "" }
-    let refresh = try { cur.opt_str("refreshToken")? ?? "" } catch { _ => "" }
+    let access = json_str(cur, "accessToken", "")
+    let refresh = json_str(cur, "refreshToken", "")
     if !access.is_empty() && !refresh.is_empty() {
         return .Tokens { access, refresh }
     }
@@ -681,14 +675,14 @@ pub fn exchange_api_key(api_key: str, api_base: str) -> (str, str)
             .with_header("authorization", "Bearer $api_key")?
             .with_text_body("{}")
             .with_timeout(http.ClientTimeout { total_ms: 10_000 })
-    } catch { _ => fail .Transient { detail: "invalid API key exchange request" } }
+    } catch { e => fail .Transient { detail: "invalid API key exchange request: ${std.text.show(e)}" } }
     let resp = try { http.Client.execute(req)? } catch {
         e => fail .Transient { detail: "API key exchange network error: ${std.text.show(e)}" },
     }
-    let body_text = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+    let body_text = utf8_slice_or(resp.body.view_of(), "")
     if resp.status < 200 || resp.status >= 300 {
         let cur = std.json.Cursor.new(body_text)
-        let err_code = try { cur.opt_str("error")? ?? "" } catch { _ => "" }
+        let err_code = json_str(cur, "error", "")
         if resp.status == 403 && err_code == SIGN_IN_POLICY_VIOLATION {
             fail .PolicyBlocked { detail: "API key exchange blocked ($SIGN_IN_POLICY_VIOLATION)" }
         }
@@ -698,8 +692,8 @@ pub fn exchange_api_key(api_key: str, api_base: str) -> (str, str)
         fail .Transient { detail: "API key exchange failed with HTTP ${resp.status}" }
     }
     let cur = std.json.Cursor.new(body_text)
-    let access = try { cur.opt_str("accessToken")? ?? "" } catch { _ => "" }
-    let refresh = try { cur.opt_str("refreshToken")? ?? "" } catch { _ => "" }
+    let access = json_str(cur, "accessToken", "")
+    let refresh = json_str(cur, "refreshToken", "")
     if access.is_empty() || refresh.is_empty() {
         fail .Transient { detail: "API key exchange response missing tokens" }
     }
@@ -725,11 +719,11 @@ pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
             .with_header("x-cursor-client-type", "cli")?
             .with_text_body(body)
             .with_timeout(http.ClientTimeout { total_ms: 20_000 })
-    } catch { _ => fail .Transient { detail: "invalid session refresh request" } }
+    } catch { e => fail .Transient { detail: "invalid session refresh request: ${std.text.show(e)}" } }
     let resp = try { http.Client.execute(req)? } catch {
         e => fail .Transient { detail: "session refresh network error: ${std.text.show(e)}" },
     }
-    let body_text = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+    let body_text = utf8_slice_or(resp.body.view_of(), "")
     if resp.status < 200u16 || resp.status >= 300u16 {
         let cur = std.json.Cursor.new(body_text)
         let err_code = json_opt_str(cur, "error") ?? ""
@@ -759,15 +753,15 @@ pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
         fail .Transient { detail: "session refresh failed with HTTP ${resp.status}" }
     }
     let cur = std.json.Cursor.new(body_text)
-    let should_logout = try { cur.bool_or("shouldLogout", false)? } catch { _ => false }
+    let should_logout = try { cur.bool_or("shouldLogout", false)? } catch { std.json.Bad => false }
     if should_logout {
-        let err_code = try { cur.opt_str("error")? ?? "" } catch { _ => "" }
+        let err_code = json_str(cur, "error", "")
         if err_code == SIGN_IN_POLICY_VIOLATION {
             fail .PolicyBlocked { detail: "session blocked by Cursor policy ($SIGN_IN_POLICY_VIOLATION)" }
         }
         fail .LoggedOut { detail: "Cursor ended the session (shouldLogout=true)" }
     }
-    let access = try { cur.opt_str("access_token")? ?? "" } catch { _ => "" }
+    let access = json_str(cur, "access_token", "")
     if access.is_empty() {
         fail .Transient { detail: "session refresh returned empty access_token" }
     }
@@ -968,7 +962,7 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
                         .None => false,
                     }
                     if !force_refresh && !access.is_empty() && !already_expired {
-                        if e is .Transient { .. } {
+                        if e is .Transient {
                             state.cached_access_exp_ms = exp_opt
                             state.cached_access = .Some(access.clone())
                             return access
@@ -995,7 +989,14 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
                         state.loaded_stat = file_stat_sig(sp)
                         state.last_stat_check_ms = mono_now_ms
                         state.has_stat_checked = true
-                    } catch { _ => () }
+                        true
+                    } catch {
+                        AuthError.NotFound { .. } => false,
+                        AuthError.PolicyBlocked { .. } => false,
+                        AuthError.LoggedOut { .. } => false,
+                        AuthError.Rejected { .. } => false,
+                        AuthError.Transient { .. } => false,
+                    }
                 }
             }
             renewed
@@ -1029,12 +1030,8 @@ test "decode jwt payload exp and sub" {
 }
 
 test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
-    provide { std.sys.Host } {
-    provide { http.Client.Host } {
-    let tmp = std.r#test.TempDir.with_prefix("bloodgate-auth-")?
-    defer { let _ = try std.r#test.TempDir.close(move tmp) }
-
-    let store_dir = std.path.join(tmp.path(), "bloodgate")
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let store_dir = "/virtual/bloodgate"
     let store_path = std.path.join(store_dir, "auth.json")
     let p1 = std.enc.base64_str(r#"{"sub":"auth0|user_one","exp":4000000000}"#, std.enc.Base64.UrlNoPad)
     let jwt1 = "eyJhbGciOiJIUzI1NiJ9.${p1}.sig1"
@@ -1094,11 +1091,10 @@ test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
     assert !after.accounts.contains("work")
     assert after.active == .Some("personal")
     }
-    }
 }
 
 test "pkce login url and challenge generation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
     let pkce = create_pkce_login("https://cursor.com")?
     assert pkce.verifier.len() >= 40u64
     assert pkce.challenge.len() >= 40u64

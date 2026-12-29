@@ -74,17 +74,15 @@ priv fn prepare_isolated_agy_gemini_dir() -> Option<str>
     let full_gemini = if rel_dir.starts_with("/") { rel_dir.clone() } else { std.path.join(home, rel_dir) }
     let app_dir = std.path.join(full_gemini, "antigravity-cli")
     if !fs_exists_quiet(app_dir) {
-        let _ = try { std.sys.Fs.make_dir_all(app_dir)? } catch { _ => return .None }
+        try { std.sys.Fs.make_dir_all(app_dir)? } catch { std.sys.IoError => return .None }
     }
 
     // Write locked-down settings.json so native agy tools must ask session/request_permission
     // (which bloodgate denies) instead of silently bypassing OpenCode with `always-proceed`.
     let settings_path = std.path.join(app_dir, "settings.json")
-    let cur_settings = try { std.sys.Fs.read_text(settings_path)? } catch { _ => "" }
+    let cur_settings = fs_read_text_opt(settings_path) ?? ""
     if cur_settings.trim() != ACP_ISOLATED_AGY_SETTINGS_JSON {
-        let _ = try {
-            write_private_atomic(settings_path, std.bytes.of_str(ACP_ISOLATED_AGY_SETTINGS_JSON).view_of())?
-        } catch { std.sys.IoError => () }
+        let _ = write_private_atomic_quiet(settings_path, std.bytes.of_str(ACP_ISOLATED_AGY_SETTINGS_JSON).view_of())
     }
 
     // Symlink the user's OAuth token into the isolated dir so `bloodgate login --backend antigravity`
@@ -96,8 +94,8 @@ priv fn prepare_isolated_agy_gemini_dir() -> Option<str>
         ln_cmd.args = ["-sfn", src_tok, dst_tok]
         let _ = try {
             let _ = std.sys.Process.run(ln_cmd)?
-            ()
-        } catch { _ => () }
+            true
+        } catch { std.sys.IoError => false, std.sys.Nonzero => false }
     }
 
     .Some(full_gemini)
@@ -646,20 +644,6 @@ pub fn AcpIdlePool.checkout_with_evicted(
     (move matched, move evicted)
 }
 
-pub fn AcpIdlePool.checkout(
-    mut pool: AcpIdlePool,
-    backend: BackendKind,
-    cache_key: Option<str>,
-    cwd: str,
-    now_ms: u64,
-    idle_ttl_ms: u64,
-    max_idle_per_backend: u64 = ACP_MAX_IDLE_PER_BACKEND,
-) -> Option<AcpChild> needs { std.sys.Process } {
-    let (matched, evicted) = pool.checkout_with_evicted(backend, cache_key, cwd, now_ms, idle_ttl_ms, max_idle_per_backend)
-    abort_acp_children(move evicted)
-    move matched
-}
-
 /// Check in a warm ACP child, returning any evicted (or dead) child so the caller can abort outside the mutex.
 pub fn AcpIdlePool.checkin_evicting(
     mut pool: AcpIdlePool,
@@ -707,18 +691,6 @@ pub fn AcpIdlePool.checkin_evicting(
     move evicted
 }
 
-pub fn AcpIdlePool.checkin(
-    mut pool: AcpIdlePool,
-    move acp: AcpChild,
-    now_ms: u64,
-    max_idle_per_backend: u64 = ACP_MAX_IDLE_PER_BACKEND,
-) needs { std.sys.Process } {
-    match pool.checkin_evicting(move acp, now_ms, max_idle_per_backend) {
-        .Some(ev) => AcpChild.abort(move ev),
-        .None => (),
-    }
-}
-
 pub fn AcpIdlePool.release_all(move pool: AcpIdlePool) needs { std.sys.Process } {
     let AcpIdlePool { items } = move pool
     Vec.drain_with(move items) { move c => AcpChild.abort(move c) }
@@ -730,10 +702,6 @@ pub struct AcpBackendCatalog {
     pub models: Vec<PublishedModelEntry>,
     pub wire_model_map: Map<str, str>,
     pub fetched_at_ms: u64 = 0u64,
-}
-
-pub fn AcpBackendCatalog.new() -> AcpBackendCatalog {
-    AcpBackendCatalog { models: [], wire_model_map: Map.new(), fetched_at_ms: 0u64 }
 }
 
 pub fn AcpBackendCatalog.is_fresh(cat: AcpBackendCatalog, now_ms: u64) -> bool {
@@ -846,6 +814,23 @@ pub fn resolve_acp_bin_cached(
     resolved
 }
 
+pub linear struct AcpSessionLease {
+    pub backend: BackendKind,
+    pub session_id: str,
+}
+
+pub linear struct AcpCacheLease {
+    pub backend: BackendKind,
+    pub key: str,
+}
+
+priv fn write_private_atomic_quiet(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        write_private_atomic(path, bytes)?
+        true
+    } catch { std.sys.IoError => false }
+}
+
 priv fn acp_active_session_lease_key(backend: BackendKind, session_id: str) -> str {
     "${backend.slug()}:${session_id}"
 }
@@ -854,10 +839,10 @@ pub fn try_acquire_acp_session_lease(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     backend: BackendKind,
     session_id: str,
-) -> bool {
-    if session_id.is_empty() { return false }
+) -> Option<AcpSessionLease> {
+    if session_id.is_empty() { return .None }
     let key = acp_active_session_lease_key(backend, session_id)
-    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+    let acquired = std.sync.Shared.with_mutex(acp_meta) { mut st =>
         if st.active_session_ids.lookup(key).is_some() {
             false
         } else {
@@ -865,17 +850,32 @@ pub fn try_acquire_acp_session_lease(
             true
         }
     }
+    if acquired {
+        .Some(AcpSessionLease { backend, session_id: session_id.clone() })
+    } else {
+        .None
+    }
 }
 
-pub fn release_acp_session_lease(
+pub fn AcpSessionLease.release(
+    move lease: AcpSessionLease,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    backend: BackendKind,
-    session_id: str,
 ) {
+    let AcpSessionLease { backend, session_id } = move lease
     if session_id.is_empty() { return }
     let key = acp_active_session_lease_key(backend, session_id)
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
         let _ = st.active_session_ids.remove(key)
+    }
+}
+
+priv fn release_opt_session_lease(
+    move opt: Option<AcpSessionLease>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) {
+    match move opt {
+        .Some(l) => AcpSessionLease.release(move l, acp_meta),
+        .None => (),
     }
 }
 
@@ -886,17 +886,34 @@ priv fn acp_saved_session_map_key(backend: BackendKind, cache_key: str) -> str {
 // Keep a single owner of the cached branch. Overlapping calls may use independent ACP sessions.
 pub fn try_acquire_acp_cache_lease(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: BackendKind, key: str,
-) -> bool {
-    if key.is_empty() { return false }
+) -> Option<AcpCacheLease> {
+    if key.is_empty() { return .None }
     let map_key = acp_saved_session_map_key(backend, key)
-    std.sync.Shared.with_mutex(acp_meta) { mut st => st.active_cache_keys.insert(map_key) }
+    let acquired = std.sync.Shared.with_mutex(acp_meta) { mut st => st.active_cache_keys.insert(map_key) }
+    if acquired {
+        .Some(AcpCacheLease { backend, key: key.clone() })
+    } else {
+        .None
+    }
 }
 
-pub fn release_acp_cache_lease(
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: BackendKind, key: str,
+pub fn AcpCacheLease.release(
+    move lease: AcpCacheLease,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) {
+    let AcpCacheLease { backend, key } = move lease
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
         let _ = st.active_cache_keys.remove(acp_saved_session_map_key(backend, key))
+    }
+}
+
+priv fn release_opt_cache_lease(
+    move opt: Option<AcpCacheLease>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) {
+    match move opt {
+        .Some(l) => AcpCacheLease.release(move l, acp_meta),
+        .None => (),
     }
 }
 
@@ -914,7 +931,7 @@ priv fn unlink_acp_saved_session_disk(cache_dir_override: Option<str>, mkey: str
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
     let path = acp_saved_session_disk_path(dir, mkey)
     if fs_exists_quiet(path) {
-        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+        let _ = fs_remove_quiet(path)
     }
 }
 
@@ -939,15 +956,15 @@ pub fn load_acp_saved_session(
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return .None }
     let path = acp_saved_session_disk_path(dir, mkey)
     if !fs_exists_quiet(path) { return .None }
-    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let .Some(raw) = fs_read_text_opt(path) else { return .None }
     if raw.trim().is_empty() {
-        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+        let _ = fs_remove_quiet(path)
         return .None
     }
     let cur = std.json.Cursor.new(raw)
     let sid = json_str(cur, "session_id", "")
     if sid.is_empty() {
-        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+        let _ = fs_remove_quiet(path)
         return .None
     }
     let cwd = json_str(cur, "cwd", "")
@@ -958,7 +975,7 @@ pub fn load_acp_saved_session(
         0u64
     }
     if elapsed_ms >= CONVERSATION_TTL_MS {
-        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError => () }
+        let _ = fs_remove_quiet(path)
         return .None
     }
     let rem_ttl_ns = acp_ms_to_ns(CONVERSATION_TTL_MS - elapsed_ms)
@@ -1033,7 +1050,7 @@ pub fn save_acp_saved_session(
     std.json.push_str(mut out, saved.history.response_id)
     out.push_byte('}')
     let path = acp_saved_session_disk_path(dir, mkey)
-    let _ = try { write_private_atomic(path, out.view_of())? } catch { std.sys.IoError => () }
+    let _ = write_private_atomic_quiet(path, out.view_of())
 }
 
 pub fn forget_acp_saved_session(

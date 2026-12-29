@@ -211,6 +211,117 @@ priv fn finish_acp_prompt(cur: std.json.Cursor, mut counters: AcpPromptCounters)
     return .TurnDone
 }
 
+priv fn apply_acp_session_update(
+    cur: std.json.Cursor,
+    ev_tx: view std.sync.Sink<RunStepEvent>,
+    mut counters: AcpPromptCounters,
+) {
+    let .Some(pcur) = json_opt_field(cur, "params") else { return }
+    let .Some(ucur) = json_opt_field(pcur, "update") else { return }
+    let kind = json_str(ucur, "sessionUpdate", "")
+
+    if kind == "agent_message_chunk" {
+        if json_opt_field(ucur, "content") is .Some(ccur) {
+            emit_acp_content_deltas(ccur, false, ev_tx, mut counters)
+        }
+    } else if kind == "agent_thought_chunk" {
+        if json_opt_field(ucur, "content") is .Some(ccur) {
+            emit_acp_content_deltas(ccur, true, ev_tx, mut counters)
+        }
+    } else if kind == "usage_update" {
+        let used_opt = json_opt_u64(ucur, "used")
+        let recorded_turn: bool = false
+        if json_opt_field(ucur, "_meta") is .Some(mc) {
+            if json_opt_field(mc, "antigravity") is .Some(agc) {
+                if json_opt_field(agc, "turnUsage") is .Some(tuc) {
+                    counters.usage.observe_cursor(used_opt, tuc)
+                    recorded_turn = true
+                }
+            }
+        }
+        if !recorded_turn {
+            if json_opt_field(ucur, "usage") is .Some(tuc) {
+                counters.usage.observe_cursor(used_opt, tuc)
+            } else {
+                counters.usage.observe_raw(used_opt, .None, .None, .None, .None)
+            }
+        }
+    }
+}
+
+priv fn emit_acp_tool_pause_batch(
+    batch: Vec<McpToolInvocation>,
+    ev_tx: view std.sync.Sink<RunStepEvent>,
+    mut counters: AcpPromptCounters,
+) {
+    let pending_calls: Vec<PendingToolCall> = []
+    for bi in 0u64..batch.len() {
+        let ptc = PendingToolCall {
+            call_id: batch[bi].call_id.clone(),
+            name: batch[bi].tool_name.clone(),
+            args_json: batch[bi].args_json.clone(),
+            is_custom: batch[bi].is_custom,
+            exec_id: 0u32,
+            exec_id_str: batch[bi].call_id.clone(),
+            reply_kind: .Mcp,
+        }
+        counters.record_tool_call(ptc)
+        let _ = ev_tx.try_send(.ToolCall(ptc.clone()))
+        pending_calls.push(ptc)
+    }
+    counters.emitted_output = true
+    let pause_usage = counters.usage.take_step_usage()
+    let _ = ev_tx.try_send(.StepPaused { pending: pending_calls, usage: pause_usage, checkpoint: [] })
+}
+
+priv fn apply_acp_continue_outputs(
+    mut batch: Vec<McpToolInvocation>,
+    next_response_id: str,
+    outputs: Vec<SubmittedToolOutput>,
+    replays_history: bool,
+    ev_tx: view std.sync.Sink<RunStepEvent>,
+    mut counters: AcpPromptCounters,
+) -> bool needs { std.sys.Clock } {
+    counters.history.response_id = next_response_id.clone()
+    counters.history.full = counters.history.full || replays_history
+    let cur_batch = std.mem.replace(mut batch, Vec.new_linear())
+    let remaining_pending: Vec<PendingToolCall> = []
+    Vec.drain_with(move cur_batch) { move inv =>
+        let matched: Option<str> = for oi in 0..outputs.len() {
+            if outputs[oi].call_id == inv.call_id {
+                break .Some(outputs[oi].output.clone())
+            }
+        } else {
+            .None
+        }
+        match matched {
+            .Some(out_s) => {
+                counters.history.append("user", "[Tool result for ${inv.call_id}]\n${out_s}")
+                let is_err = is_tool_error_output(out_s)
+                McpToolInvocation.reply_and_release(move inv, out_s, is_err)
+            },
+            .None => {
+                remaining_pending.push(PendingToolCall {
+                    call_id: inv.call_id.clone(),
+                    name: inv.tool_name.clone(),
+                    args_json: inv.args_json.clone(),
+                    is_custom: inv.is_custom,
+                    exec_id: 0u32,
+                    exec_id_str: inv.call_id.clone(),
+                    reply_kind: .Mcp,
+                })
+                Vec.push_linear(mut batch, move inv)
+            },
+        }
+    }
+    counters.last_activity_ms = acp_monotonic_ms()
+    if !batch.is_empty() {
+        let _ = ev_tx.try_send(.StepPaused { pending: remaining_pending, usage: TurnUsage {}, checkpoint: [] })
+        return false
+    }
+    true
+}
+
 /// Process a single JSON-RPC line emitted by an ACP child during `session/prompt`.
 /// Used across streaming, tool-coalescing, and held-tool-wait loops so no line is ever dropped.
 priv fn process_acp_stdout_line(
@@ -254,37 +365,7 @@ priv fn process_acp_stdout_line(
     }
 
     if method == "session/update" {
-        let .Some(pcur) = json_opt_field(cur, "params") else { return .Continue }
-        let .Some(ucur) = json_opt_field(pcur, "update") else { return .Continue }
-        let kind = json_str(ucur, "sessionUpdate", "")
-
-        if kind == "agent_message_chunk" {
-            if json_opt_field(ucur, "content") is .Some(ccur) {
-                emit_acp_content_deltas(ccur, false, ev_tx, mut counters)
-            }
-        } else if kind == "agent_thought_chunk" {
-            if json_opt_field(ucur, "content") is .Some(ccur) {
-                emit_acp_content_deltas(ccur, true, ev_tx, mut counters)
-            }
-        } else if kind == "usage_update" {
-            let used_opt = json_opt_u64(ucur, "used")
-            let recorded_turn: bool = false
-            if json_opt_field(ucur, "_meta") is .Some(mc) {
-                if json_opt_field(mc, "antigravity") is .Some(agc) {
-                    if json_opt_field(agc, "turnUsage") is .Some(tuc) {
-                        counters.usage.observe_cursor(used_opt, tuc)
-                        recorded_turn = true
-                    }
-                }
-            }
-            if !recorded_turn {
-                if json_opt_field(ucur, "usage") is .Some(tuc) {
-                    counters.usage.observe_cursor(used_opt, tuc)
-                } else {
-                    counters.usage.observe_raw(used_opt, .None, .None, .None, .None)
-                }
-            }
-        }
+        apply_acp_session_update(cur, ev_tx, mut counters)
         return .Continue
     }
 
@@ -632,13 +713,12 @@ priv fn run_live_acp_attempt(
     let has_tools = !req.tools.is_empty()
     let cur_tools_hash = hash_tools_spec(req.tools)
     let cur_instructions_hash = hash_instructions_str(req.instructions)
-    let leased_session_id: str = ""
     let concurrent_collision: bool = false
     let warm_mismatch: bool = false
     let history = AcpHistoryPrefix { known: true }
     let replay_from: u64 = 0u64
 
-    let can_reuse_session: bool = match acp.session_id {
+    let initial_lease: Option<AcpSessionLease> = match acp.session_id {
         .Some(sid) => {
             let same_conv = match (acp.cache_key, req.prompt_cache_key) {
                 (.Some(a), .Some(b)) => !a.is_empty() && a == b && acp.cwd == cwd,
@@ -652,21 +732,24 @@ priv fn run_live_acp_attempt(
             let reuse: Option<u64> = if same_conv && config_matches { acp.history.reuse(req) } else { .None }
             if same_conv && reuse.is_none() { warm_mismatch = true }
             if reuse is .Some(skip) {
-                if try_acquire_acp_session_lease(acp_meta, backend, sid) {
-                    leased_session_id = sid.clone()
-                    history = acp.history.clone()
-                    replay_from = skip
-                    true
-                } else {
-                    concurrent_collision = true
-                    false
+                match try_acquire_acp_session_lease(acp_meta, backend, sid) {
+                    .Some(l) => {
+                        history = acp.history.clone()
+                        replay_from = skip
+                        .Some(move l)
+                    },
+                    .None => {
+                        concurrent_collision = true
+                        .None
+                    },
                 }
             } else {
-                false
+                .None
             }
         },
-        .None => false,
+        .None => .None,
     }
+    let can_reuse_session: bool = initial_lease.is_some()
 
     let invoke_ch = std.sync.Channel.unbounded<McpToolInvocation>()
     let invoke_tx = invoke_ch.sink()
@@ -691,165 +774,194 @@ priv fn run_live_acp_attempt(
 
     let session_id: str = ""
     let is_fresh_session: bool = !can_reuse_session
-    if can_reuse_session {
-        session_id = match acp.session_id {
-            .Some(s) => s.clone(),
-            .None => "",
-        }
-    } else {
-        // If recycling a warm child that previously held another session, close it cleanly when supported.
-        if !concurrent_collision && acp.session_id.is_some() && acp.supports_session_close {
-            if !acp.try_close_session() {
-                log_event(.Debug, "acp", "${backend.slug()} session/close failed on recycled child; continuing with fresh session")
+    let session_lease: Option<AcpSessionLease> = match move initial_lease {
+        .Some(l) => {
+            session_id = l.session_id.clone()
+            .Some(move l)
+        },
+        .None => {
+            // If recycling a warm child that previously held another session, close it cleanly when supported.
+            if !concurrent_collision && acp.session_id.is_some() && acp.supports_session_close {
+                if !acp.try_close_session() {
+                    log_event(.Debug, "acp", "${backend.slug()} session/close failed on recycled child; continuing with fresh session")
+                }
             }
-        }
-        // Never reach a divergent resident session via the saved session fallback.
-        if allow_warm && backend is .Antigravity && !warm_mismatch && !concurrent_collision {
-            if req.prompt_cache_key is .Some(pck) {
-                if !pck.is_empty() {
-                    let saved_opt = load_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override, wall_epoch_ms())
-                    if saved_opt is .Some(saved) {
-                        history.full = history.full || saved.history.full
-                        if saved.reuse(req, cwd, cur_tools_hash, cur_instructions_hash) is .Some(skip) {
-                            if !try_acquire_acp_session_lease(acp_meta, backend, saved.session_id) {
-                                concurrent_collision = true
-                            } else {
-                                forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
-                                let res_id = acp.next_id
-                                acp.next_id += 1u64
-                                let res_json_req = encode_acp_session_resume_json(
-                                    backend,
-                                    res_id,
-                                    saved.session_id,
-                                    cwd,
-                                    mcp_url_opt,
-                                    req.instructions,
-                                    has_tools,
-                                )
-                                let resume_ok: bool = if acp.send_line(res_json_req) {
-                                    match acp_wait_for_response(mut acp, res_id, 25_000u64) {
-                                        .Ok(res_json) => {
-                                            let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
-                                            update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
-                                            let returned_sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
-                                            session_id = if returned_sid.is_empty() { saved.session_id.clone() } else { returned_sid }
-                                            if session_id != saved.session_id {
-                                                release_acp_session_lease(acp_meta, backend, saved.session_id)
-                                                if !try_acquire_acp_session_lease(acp_meta, backend, session_id) {
-                                                    concurrent_collision = true
-                                                    session_id = ""
-                                                }
+            // Never reach a divergent resident session via the saved session fallback.
+            let resumed_opt: Option<AcpSessionLease> = if allow_warm && backend is .Antigravity && !warm_mismatch && !concurrent_collision {
+                if req.prompt_cache_key is .Some(pck) {
+                    if !pck.is_empty() {
+                        let saved_opt = load_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override, wall_epoch_ms())
+                        if saved_opt is .Some(saved) {
+                            history.full = history.full || saved.history.full
+                            if saved.reuse(req, cwd, cur_tools_hash, cur_instructions_hash) is .Some(skip) {
+                                match try_acquire_acp_session_lease(acp_meta, backend, saved.session_id) {
+                                    .None => {
+                                        concurrent_collision = true
+                                        .None
+                                    },
+                                    .Some(saved_lease) => {
+                                        forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
+                                        let res_id = acp.next_id
+                                        acp.next_id += 1u64
+                                        let res_json_req = encode_acp_session_resume_json(
+                                            backend,
+                                            res_id,
+                                            saved.session_id,
+                                            cwd,
+                                            mcp_url_opt,
+                                            req.instructions,
+                                            has_tools,
+                                        )
+                                        let (resume_ok, resumed_lease): (bool, Option<AcpSessionLease>) = if acp.send_line(res_json_req) {
+                                            match acp_wait_for_response(mut acp, res_id, 25_000u64) {
+                                                .Ok(res_json) => {
+                                                    let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
+                                                    update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
+                                                    let returned_sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
+                                                    session_id = if returned_sid.is_empty() { saved.session_id.clone() } else { returned_sid }
+                                                    let active_lease: Option<AcpSessionLease> = if session_id != saved.session_id {
+                                                        AcpSessionLease.release(move saved_lease, acp_meta)
+                                                        match try_acquire_acp_session_lease(acp_meta, backend, session_id) {
+                                                            .Some(new_l) => .Some(move new_l),
+                                                            .None => {
+                                                                concurrent_collision = true
+                                                                session_id = ""
+                                                                .None
+                                                            },
+                                                        }
+                                                    } else {
+                                                        .Some(move saved_lease)
+                                                    }
+                                                    if !session_id.is_empty() {
+                                                        history = saved.history.clone()
+                                                        replay_from = skip
+                                                        is_fresh_session = false
+                                                        acp.session_id = .Some(session_id.clone())
+                                                        acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
+                                                        acp.cache_key = req.prompt_cache_key.clone()
+                                                        acp.cwd = cwd.clone()
+                                                        acp.model = ""
+                                                        acp.thought_level = ""
+                                                        acp.fast_mode = false
+                                                        acp.has_tools = has_tools
+                                                        acp.tools_hash = cur_tools_hash
+                                                        acp.instructions_hash = cur_instructions_hash
+                                                    }
+                                                    (true, move active_lease)
+                                                },
+                                                .Err(_) => {
+                                                    AcpSessionLease.release(move saved_lease, acp_meta)
+                                                    (false, .None)
+                                                },
                                             }
-                                            if !session_id.is_empty() {
-                                                leased_session_id = session_id.clone()
-                                                history = saved.history.clone()
-                                                replay_from = skip
-                                                is_fresh_session = false
-                                                acp.session_id = .Some(session_id.clone())
-                                                acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
-                                                acp.cache_key = req.prompt_cache_key.clone()
-                                                acp.cwd = cwd.clone()
-                                                acp.model = ""
-                                                acp.thought_level = ""
-                                                acp.fast_mode = false
-                                                acp.has_tools = has_tools
-                                                acp.tools_hash = cur_tools_hash
-                                                acp.instructions_hash = cur_instructions_hash
-                                            }
-                                            true
-                                        },
-                                        .Err(_) => false,
-                                    }
-                                } else {
-                                    false
-                                }
-                                if !resume_ok {
-                                    release_acp_session_lease(acp_meta, backend, saved.session_id)
-                                    if !acp.is_alive() {
-                                        AcpChild.abort(move acp)
-                                        match AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir) {
-                                            .Ok(fresh_child) => acp = move fresh_child,
-                                            .Err(err_msg) => {
-                                                if has_tools {
-                                                    std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                                                }
-                                                let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
-                                                std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "respawn after resume failed") }
-                                                return .Done
-                                            },
+                                        } else {
+                                            AcpSessionLease.release(move saved_lease, acp_meta)
+                                            (false, .None)
                                         }
-                                    }
+                                        if !resume_ok {
+                                            release_opt_session_lease(move resumed_lease, acp_meta)
+                                            if !acp.is_alive() {
+                                                AcpChild.abort(move acp)
+                                                match AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir) {
+                                                    .Ok(fresh_child) => acp = move fresh_child,
+                                                    .Err(err_msg) => {
+                                                        if has_tools {
+                                                            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+                                                        }
+                                                        let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
+                                                        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "respawn after resume failed") }
+                                                        return .Done
+                                                    },
+                                                }
+                                            }
+                                            .None
+                                        } else {
+                                            move resumed_lease
+                                        }
+                                    },
                                 }
+                            } else {
+                                .None
                             }
+                        } else {
+                            .None
                         }
+                    } else {
+                        .None
                     }
+                } else {
+                    .None
                 }
+            } else {
+                .None
             }
-        }
 
-        if session_id.is_empty() {
-            let new_id = acp.next_id
-            acp.next_id += 1u64
-            let new_json = encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
-            if !acp.send_line(new_json) {
-                let err_msg = acp.with_stderr_context("Failed to send ACP session/new")
-                if has_tools {
-                    std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                }
-                AcpChild.abort(move acp)
-                std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "session/new failed") }
-                if can_retry_warm { return .RetryFresh }
-                let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
-                return .Done
-            }
-            match acp_wait_for_response(mut acp, new_id, 25_000u64) {
-                .Ok(res_json) => {
-                    let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
-                    update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
-                    session_id = json_str(std.json.Cursor.new(res_json), "sessionId", "")
-                    if session_id.is_empty() {
-                        if has_tools {
-                            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                        }
-                        AcpChild.abort(move acp)
-                        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "empty sessionId") }
-                        let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, "ACP session/new returned empty sessionId")))
-                        return .Done
-                    }
-                    if try_acquire_acp_session_lease(acp_meta, backend, session_id) {
-                        leased_session_id = session_id.clone()
-                    }
-                    acp.session_id = .Some(session_id.clone())
-                    acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
-                    acp.cache_key = if concurrent_collision { .None } else { req.prompt_cache_key.clone() }
-                    acp.cwd = cwd.clone()
-                    acp.model = ""
-                    acp.thought_level = ""
-                    acp.fast_mode = false
-                    acp.has_tools = has_tools
-                    acp.tools_hash = cur_tools_hash
-                    acp.instructions_hash = cur_instructions_hash
-                },
-                .Err(err_msg) => {
+            if session_id.is_empty() {
+                release_opt_session_lease(move resumed_opt, acp_meta)
+                let new_id = acp.next_id
+                acp.next_id += 1u64
+                let new_json = encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
+                if !acp.send_line(new_json) {
+                    let err_msg = acp.with_stderr_context("Failed to send ACP session/new")
                     if has_tools {
                         std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
                     }
                     AcpChild.abort(move acp)
-                    std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, err_msg) }
-                    if can_retry_warm && classify_acp_error(backend, err_msg).should_retry {
-                        return .RetryFresh
-                    }
+                    std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "session/new failed") }
+                    if can_retry_warm { return .RetryFresh }
                     let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
                     return .Done
-                },
+                }
+                match acp_wait_for_response(mut acp, new_id, 25_000u64) {
+                    .Ok(res_json) => {
+                        let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
+                        update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
+                        session_id = json_str(std.json.Cursor.new(res_json), "sessionId", "")
+                        if session_id.is_empty() {
+                            if has_tools {
+                                std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+                            }
+                            AcpChild.abort(move acp)
+                            std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "empty sessionId") }
+                            let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, "ACP session/new returned empty sessionId")))
+                            return .Done
+                        }
+                        let new_lease = try_acquire_acp_session_lease(acp_meta, backend, session_id)
+                        acp.session_id = .Some(session_id.clone())
+                        acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
+                        acp.cache_key = if concurrent_collision { .None } else { req.prompt_cache_key.clone() }
+                        acp.cwd = cwd.clone()
+                        acp.model = ""
+                        acp.thought_level = ""
+                        acp.fast_mode = false
+                        acp.has_tools = has_tools
+                        acp.tools_hash = cur_tools_hash
+                        acp.instructions_hash = cur_instructions_hash
+                        move new_lease
+                    },
+                    .Err(err_msg) => {
+                        if has_tools {
+                            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
+                        }
+                        AcpChild.abort(move acp)
+                        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, err_msg) }
+                        if can_retry_warm && classify_acp_error(backend, err_msg).should_retry {
+                            return .RetryFresh
+                        }
+                        let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
+                        return .Done
+                    },
+                }
+            } else {
+                move resumed_opt
             }
-        }
+        },
     }
 
     let prompt_req = match acp_prompt_request(backend, req, cfg, is_fresh_session) {
         .Some(r) => r,
         .None => {
-            release_acp_session_lease(acp_meta, backend, leased_session_id)
+            release_opt_session_lease(move session_lease, acp_meta)
             if has_tools {
                 std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
             }
@@ -867,9 +979,7 @@ priv fn run_live_acp_attempt(
 
     if !apply_acp_session_config(backend, mut acp, session_id, req, acp_meta) {
         let err_msg = acp.with_stderr_context("Failed to configure ACP session")
-        if !leased_session_id.is_empty() {
-            release_acp_session_lease(acp_meta, backend, leased_session_id)
-        }
+        release_opt_session_lease(move session_lease, acp_meta)
         if has_tools {
             std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
         }
@@ -887,9 +997,7 @@ priv fn run_live_acp_attempt(
     let prompt_json = encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images)
     if !acp.send_line(prompt_json) {
         let err_msg = acp.with_stderr_context("Failed to send ACP session/prompt")
-        if !leased_session_id.is_empty() {
-            release_acp_session_lease(acp_meta, backend, leased_session_id)
-        }
+        release_opt_session_lease(move session_lease, acp_meta)
         if has_tools {
             std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
         }
@@ -969,24 +1077,7 @@ priv fn run_live_acp_attempt(
                     break
                 }
 
-                let pending_calls: Vec<PendingToolCall> = []
-                for bi in 0u64..batch.len() {
-                    let ptc = PendingToolCall {
-                        call_id: batch[bi].call_id.clone(),
-                        name: batch[bi].tool_name.clone(),
-                        args_json: batch[bi].args_json.clone(),
-                        is_custom: batch[bi].is_custom,
-                        exec_id: 0u32,
-                        exec_id_str: batch[bi].call_id.clone(),
-                        reply_kind: .Mcp,
-                    }
-                    counters.record_tool_call(ptc)
-                    let _ = ev_tx.try_send(.ToolCall(ptc.clone()))
-                    pending_calls.push(ptc)
-                }
-                counters.emitted_output = true
-                let pause_usage = counters.usage.take_step_usage()
-                let _ = ev_tx.try_send(.StepPaused { pending: pending_calls, usage: pause_usage, checkpoint: [] })
+                emit_acp_tool_pause_batch(batch, ev_tx, mut counters)
 
                 // Park until Turn 2 delivers `RunCommand.Continue` or `Abort` with adaptive poll backoff.
                 let hold_start = acp_monotonic_ms()
@@ -1003,47 +1094,12 @@ priv fn run_live_acp_attempt(
                                     break
                                 },
                                 .Continue { response_id: next_response_id, outputs, replays_history } => {
-                                    counters.history.response_id = next_response_id.clone()
-                                    counters.history.full = counters.history.full || replays_history
-                                    let cur_batch = std.mem.replace(mut batch, Vec.new_linear())
-                                    let remaining_pending: Vec<PendingToolCall> = []
-                                    Vec.drain_with(move cur_batch) { move inv =>
-                                        let matched: Option<str> = for oi in 0..outputs.len() {
-                                            if outputs[oi].call_id == inv.call_id {
-                                                break .Some(outputs[oi].output.clone())
-                                            }
-                                        } else {
-                                            .None
-                                        }
-                                        match matched {
-                                            .Some(out_s) => {
-                                                counters.history.append("user", "[Tool result for ${inv.call_id}]\n${out_s}")
-                                                let is_err = is_tool_error_output(out_s)
-                                                McpToolInvocation.reply_and_release(move inv, out_s, is_err)
-                                            },
-                                            .None => {
-                                                remaining_pending.push(PendingToolCall {
-                                                    call_id: inv.call_id.clone(),
-                                                    name: inv.tool_name.clone(),
-                                                    args_json: inv.args_json.clone(),
-                                                    is_custom: inv.is_custom,
-                                                    exec_id: 0u32,
-                                                    exec_id_str: inv.call_id.clone(),
-                                                    reply_kind: .Mcp,
-                                                })
-                                                Vec.push_linear(mut batch, move inv)
-                                            },
-                                        }
-                                    }
-                                    if !batch.is_empty() {
-                                        hold_start = acp_monotonic_ms()
-                                        counters.last_activity_ms = hold_start
-                                        let _ = ev_tx.try_send(.StepPaused { pending: remaining_pending, usage: TurnUsage {}, checkpoint: [] })
+                                    if !apply_acp_continue_outputs(mut batch, next_response_id, outputs, replays_history, ev_tx, mut counters) {
+                                        hold_start = counters.last_activity_ms
                                         continue
                                     }
                                     abort_all_pending_invocations(move batch, "completed")
                                     resumed = true
-                                    counters.last_activity_ms = acp_monotonic_ms()
                                     break
                                 },
                             }
@@ -1129,7 +1185,7 @@ priv fn run_live_acp_attempt(
 
         // 2. Check for abort or closed client channel while streaming.
         match cmd_rx.try_recv() {
-            .Ok(.Abort { .. }) => {
+            .Ok(.Abort) => {
                 let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
                 break
             },
@@ -1224,7 +1280,7 @@ priv fn run_live_acp_attempt(
         }
     }
 
-    if clean_finish && !concurrent_collision && !leased_session_id.is_empty() {
+    if clean_finish && !concurrent_collision && session_lease.is_some() {
         acp.history = counters.history.clone()
         if backend is .Antigravity && acp.cache_key is .Some(pck) {
             save_acp_saved_session(acp_meta, backend, pck, AcpSavedSession {
@@ -1238,9 +1294,7 @@ priv fn run_live_acp_attempt(
         }
     }
     finish = counters.finish.clone()
-    if !leased_session_id.is_empty() {
-        release_acp_session_lease(acp_meta, backend, leased_session_id)
-    }
+    release_opt_session_lease(move session_lease, acp_meta)
     if has_tools {
         std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
     }
@@ -1285,12 +1339,13 @@ pub fn run_live_acp_worker(
     acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let SpawnAcpRunRequest { backend, req, response_id, conversation_id: _, cursor_token, cmd_rx, ev_tx } = move spawn
-    let claimed_key: Option<str> = if req.prompt_cache_key is .Some(key) {
-        if try_acquire_acp_cache_lease(acp_meta, backend, key) {
-            .Some(key.clone())
-        } else {
-            req.prompt_cache_key = .None
-            .None
+    let cache_lease: Option<AcpCacheLease> = if req.prompt_cache_key is .Some(key) {
+        match try_acquire_acp_cache_lease(acp_meta, backend, key) {
+            .Some(l) => .Some(move l),
+            .None => {
+                req.prompt_cache_key = .None
+                .None
+            },
         }
     } else {
         .None
@@ -1405,7 +1460,7 @@ pub fn run_live_acp_worker(
         },
     }
 
-    if claimed_key is .Some(key) { release_acp_cache_lease(acp_meta, backend, key) }
+    release_opt_cache_lease(move cache_lease, acp_meta)
     if finish is .Some(event) { let _ = ev_tx.try_send(event) }
     std.sync.Channel.close(cmd_rx)
     std.sync.Channel.release(move cmd_rx)
@@ -1452,7 +1507,7 @@ pub fn execute_acp_responses_turn(
     backend: BackendKind,
     req: ResponsesRequest,
     handles: view ProxyHandles,
-    on_event: |ResponsesEvent| -> bool,
+    on_event: ResponsesEvent -> bool,
 ) -> Result<str, HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let now_ms = wall_epoch_ms()

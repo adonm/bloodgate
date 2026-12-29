@@ -22,8 +22,7 @@ pub fn parse_retry_after_ms(retry_after_ms_hdr: Option<str>, retry_after_hdr: Op
     if retry_after_ms_hdr is .Some(raw_ms) {
         let trimmed = raw_ms.trim()
         if !trimmed.is_empty() {
-            let ms_opt: Option<u64> = try { Option.Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
-            if ms_opt is .Some(ms) {
+            if parse_u64_opt(trimmed) is .Some(ms) {
                 return .Some(ms)
             }
         }
@@ -31,8 +30,7 @@ pub fn parse_retry_after_ms(retry_after_ms_hdr: Option<str>, retry_after_hdr: Op
     if retry_after_hdr is .Some(raw_s) {
         let trimmed = raw_s.trim()
         if !trimmed.is_empty() {
-            let secs_opt: Option<u64> = try { Option.Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
-            if secs_opt is .Some(secs) {
+            if parse_u64_opt(trimmed) is .Some(secs) {
                 let cap_secs = std.u64.MAX / 1_000u64
                 let safe_secs = std.num.min<u64>(secs, cap_secs)
                 return .Some(safe_secs * 1_000u64)
@@ -80,7 +78,7 @@ pub fn normalize_agent_origin(raw: str) -> Option<str> {
     } else {
         "https://$trimmed"
     }
-    let u = try { http.parse_url(with_scheme)? } catch { _ => return .None }
+    let u = try { http.parse_url(with_scheme)? } catch { http.BadUrl => return .None }
     if !(u.scheme is .Https) { return .None }
     if !is_allowed_agent_host(u.host) { return .None }
     if u.port == 443u16 {
@@ -129,7 +127,7 @@ pub fn unary_connect_json(
     }
     let retry_after_ms = parse_retry_after_ms(resp.header("retry-after-ms"), resp.header("retry-after"))
     let text = try { std.text.from_utf8(resp.body)? } catch {
-        _ => fail .Connect { detail: "unary response is not valid UTF-8" },
+        std.Malformed => fail .Connect { detail: "unary response is not valid UTF-8" },
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         let cur = std.json.Cursor.new(text)
@@ -161,12 +159,12 @@ pub fn fetch_agent_url(api_base: str, token: str, ids: DeviceIds) -> str
         10_000u64,
     )?
     let cur = std.json.Cursor.new(raw)
-    let cfg = try { cur.opt_field("agentUrlConfig")? } catch { _ => .None }
+    let cfg = json_opt_field(cur, "agentUrlConfig")
     let .Some(c) = cfg else {
         fail .Connect { detail: "GetServerConfig missing agentUrlConfig" }
     }
-    let a = try { c.opt_str("agentnUrl")? } catch { _ => .None }
-    let b = try { c.opt_str("agentUrl")? } catch { _ => .None }
+    let a = json_opt_str(c, "agentnUrl")
+    let b = json_opt_str(c, "agentUrl")
     let raw_url: str = match a {
         .Some(s) => s,
         .None => b ?? "",
@@ -316,9 +314,9 @@ pub enum BidiEvent {
 
 priv fn parse_h2_header_str(headers: Vec<http.H2Field>, target_lower: str) -> Option<str> {
     for i in 0..headers.len() {
-        let name = try { std.text.from_utf8_slice(headers[i].name.view_of())? } catch { _ => continue }
+        let name = try { std.text.from_utf8_slice(headers[i].name.view_of())? } catch { std.Malformed => continue }
         if std.text.ascii_lower_str(name) == target_lower {
-            let val = try { std.text.from_utf8_slice(headers[i].value.view_of())? } catch { _ => continue }
+            let val = try { std.text.from_utf8_slice(headers[i].value.view_of())? } catch { std.Malformed => continue }
             return .Some(val)
         }
     }
@@ -327,7 +325,7 @@ priv fn parse_h2_header_str(headers: Vec<http.H2Field>, target_lower: str) -> Op
 
 priv fn parse_h2_status(headers: Vec<http.H2Field>) -> u16 {
     if parse_h2_header_str(headers, ":status") is .Some(val) {
-        return try { std.num.parse_u64(val)?.to_u16() } catch { _ => 0u16 }
+        return (parse_u64_opt(val) ?? 0u64).to_u16()
     }
     0u16
 }
@@ -386,8 +384,7 @@ priv fn percent_decode_grpc_message(raw: str) -> str {
 
 priv fn parse_grpc_error_trailers(fields: Vec<http.H2Field>) -> Option<EndStreamError> {
     let .Some(status_raw) = parse_h2_header_str(fields, "grpc-status") else { return .None }
-    let code_num_opt: Option<u64> = try { Option.Some(std.num.parse_u64(status_raw.trim())?) } catch { _ => .None }
-    let .Some(code_num) = code_num_opt else { return .None }
+    let .Some(code_num) = parse_u64_opt(status_raw.trim()) else { return .None }
     if code_num == 0u64 { return .None }
     let code = grpc_status_to_connect_code(code_num)
     let raw_msg = parse_h2_header_str(fields, "grpc-message") ?? ""
@@ -468,7 +465,7 @@ pub fn BidiRunClient.open_with_cache(
     let allow_insecure_local = opts.allow_insecure_local
     let connect_timeout_ms = opts.connect_timeout_ms
     let url = try { http.parse_url(origin)? } catch {
-        _ => {
+        http.BadUrl => {
             match move pooled_socket {
                 .Some(s) => http.H2Socket.close(move s),
                 .None => (),
@@ -485,16 +482,14 @@ pub fn BidiRunClient.open_with_cache(
     match move pooled_socket {
         .Some(reused_sock) => {
             let pooled_deadline = http.read_deadline(std.sys.Clock.now(), connect_timeout_ms)
-            let reused_res: Option<BidiRunClient> = try {
-                .Some(open_stream_on_socket(
-                    move reused_sock,
-                    target,
-                    ids,
-                    compress,
-                    pooled_deadline,
-                    true,
-                )?)
-            } catch { _ => .None }
+            let reused_res: Option<BidiRunClient> = (try open_stream_on_socket(
+                move reused_sock,
+                target,
+                ids,
+                compress,
+                pooled_deadline,
+                true,
+            )).ok()
             match move reused_res {
                 .Some(c) => return move c,
                 .None => (),
@@ -631,7 +626,7 @@ priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent)
                     if c.unreleased_bytes >= 32_768u64 {
                         let rel = c.unreleased_bytes
                         c.unreleased_bytes = 0u64
-                        let _ = try { c.socket.release_stream_capacity(stream, rel)? } catch { _ => () }
+                        let _ = try { c.socket.release_stream_capacity(stream, rel)?; true } catch { http.H2Error => false }
                         c.has_pending_write = true
                     }
                 }
@@ -665,18 +660,18 @@ priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent)
         .Reset { stream, code } => {
             if stream != c.stream_id { return }
             if !is_non200_status(c) {
-                let _ = try { drain_frames_into_pending(mut c)? } catch { _ => () }
+                let _ = (try drain_frames_into_pending(mut c)).is_ok()
             }
             c.remote_closed = true
             c.pending_events.push(.Reset { code })
         },
-        .GoAway { .. } => {
+        .GoAway => {
             c.saw_goaway = true
             if c.remote_closed {
                 c.pending_events.push(.EndOfStream)
             }
         },
-        .Informational { .. } => (),
+        .Informational => (),
     }
 }
 
@@ -737,26 +732,16 @@ pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_m
     }
 }
 
-/// Half-close the client side of the Run stream (END_STREAM on empty DATA).
-pub fn BidiRunClient.finish_send(mut c: BidiRunClient, timeout_ms: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
-    let _ = try { c.socket.send_data(c.stream_id, b"", true)? } catch { _ => () }
-    c.has_pending_write = true
-    let flushed = try { c.socket.flush(deadline)?; true } catch { _ => false }
-    if flushed { c.has_pending_write = false }
-}
-
 /// Drain and return the HTTP/2 DATA body on a non-200 response (up to 64 KiB within `timeout_ms`).
 pub fn read_non200_error_body(mut c: BidiRunClient, timeout_ms: u64) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     while !c.remote_closed && c.raw_error_body.len() < MAX_NON200_ERROR_BODY_BYTES {
         if c.has_pending_write || c.socket.queued_out(c.stream_id) > 0u64 {
-            let flushed = try { c.socket.flush(deadline)?; true } catch { _ => false }
+            let flushed = (try c.socket.flush(deadline)).is_ok()
             if flushed { c.has_pending_write = false } else { break }
         }
-        let step_opt: Option<http.H2Poll> = try { Option.Some(c.socket.poll_stream(deadline)?) } catch { _ => .None }
+        let step_opt: Option<http.H2Poll> = try c.socket.poll_stream(deadline)
         let .Some(step) = step_opt else { break }
         match step {
             .Timeout => break,
@@ -795,7 +780,7 @@ pub fn read_non200_error_body(mut c: BidiRunClient, timeout_ms: u64) -> str
                         c.remote_closed = true
                         break
                     },
-                    .GoAway { .. } => {
+                    .GoAway => {
                         c.saw_goaway = true
                     },
                     _ => (),
@@ -871,7 +856,7 @@ pub fn BidiRunClient.cancel_and_close(move c: BidiRunClient)
     let BidiRunClient { socket, stream_id, .. } = move c
     socket.reset(stream_id, http.H2Code.Cancel)
     let dl = http.read_deadline(std.sys.Clock.now(), 500u64)
-    let _ = try { socket.flush(dl)? } catch { _ => () }
+    let _ = (try socket.flush(dl)).is_ok()
     http.H2Socket.close(move socket)
 }
 
@@ -891,11 +876,12 @@ pub fn BidiRunClient.into_reusable_socket(move c: BidiRunClient) -> Option<(str,
         return .None
     }
     let dl = http.read_deadline(std.sys.Clock.now(), 1_000u64)
-    let ok = try {
+    let ok_opt: Option<bool> = try {
         socket.send_data(stream_id, b"", true)?
         socket.flush(dl)?
         true
-    } catch { _ => false }
+    }
+    let ok = ok_opt ?? false
     if ok && !socket.draining() && socket.active() == 0u64 {
         return .Some((origin, move socket))
     }
