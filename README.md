@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/adonm/bloodgate.svg)](https://bloodpkg.org/pkg/adonm/bloodgate/)
+
 <p align="center">
   <img src="docs/assets/hero.svg" alt="bloodgate — Local multi-backend OpenAI Responses API gateway in pure Blood" width="100%" />
 </p>
