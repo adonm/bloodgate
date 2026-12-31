@@ -1,6 +1,6 @@
 ---
 title: Blood 0.0.28 Alignment
-description: Package graph, explicit tls.Tls capability wiring, linear types, pkg/verify formal suites, and the 2-package workspace roadmap.
+description: Package graph, explicit tls.Tls capability wiring, linear types, pkg/verify formal suites, and the 4-package workspace roadmap.
 icon: code
 ---
 
@@ -32,7 +32,7 @@ Live OS handles, leases, and pools are modeled with Blood's `linear` types so fo
 
 ## Formal Verification & Static Analysis
 
-- **Test suite (`130` tests across `51` `.blood` files):** `47` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/bloodgate-core`) + `83` native tests (`blood test pkg/bloodgate`, including `3` in-process service-layer tests in `services_tests.blood`, `7` `Stdio.Capture` CLI & `--help` drift-sync tests in `cli_stdio_tests.blood`, and `23` `@tag("slow")` E2E tests: `14` in `mock_cursor_tests.blood`, `9` in `mock_acp_tests.blood`).
+- **Test suite (`130` tests across `51` `.blood` files):** `47` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core`) + `83` native tests (`blood test pkg/bloodgate`, including `3` in-process service-layer tests in `services_tests.blood`, `7` `Stdio.Capture` CLI & `--help` drift-sync tests in `cli_stdio_tests.blood`, and `23` `@tag("slow")` E2E tests: `14` in `mock_cursor_tests.blood`, `9` in `mock_acp_tests.blood`).
 - **Property, budget & perf verification:** `14` `verify.property` suites (`11` pure VM + `3` runtime), `6` `@budget` allocation/copy guards (`ResponseStreamBuilder`, `FrameBuffer`, `AcpUsageTracker`, `cursor_proto`, `format_sse_event`, `http_codec`), `8` native `blood bench` microbenchmarks, `29` `@cold` slow-path annotations, lock-free `Shared<ProxyConfig>` + `CachePadded<Atomic<u64>>` (`GatewayAtomics`), and CI `blood profile --prove` + `--alloc --heap-live --save/--compare` gates.
 - **Stateful `pkg/verify` suites:** `8` stateful `Model`/`Sut` specs (`AccountPoolState`, `ResponseStreamBuilder`, and `AcpUsageTracker` in pure VM core; `HeldRunPool`, `McpBridgeRegistry`, `AcpMuxHost`, `AcpIdlePool`, and `H2ConnPool` in runtime shell) with `30` `verify.breaks()` mutation gates.
 - **App-level `service`/`layer` seams & fake test layers:** `AuthStore` (`Live` / `Memory`), `Upstream` (`Live` / `Stub`), and `AcpRuntime` (`Live` / `Stub`) in `pkg/bloodgate/services.blood` plus stdlib `MemFs`, `Clock.Test`, `Env.Fixed`, `Env.Test`, `Random.Fixed`, `http.Client.Stub`, and linear `TempDir` isolate unit tests without sockets or subprocesses.

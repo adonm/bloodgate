@@ -19,7 +19,7 @@ blood check --all-errors
 blood lint --dead
 
 # Run all 47 pure core tests on the Blood VM (zero OS caps)
-BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
+BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
 
 # Run all 83 native runtime, service-layer, CLI & loopback E2E tests
 blood test pkg/bloodgate
@@ -48,7 +48,7 @@ Use Blood's cohort filters while iterating:
 blood test --skip-tag slow
 
 # Run only formal pkg/verify property & state-machine suites
-BLOOD_TEST_VM=1 blood test pkg/bloodgate-core/protocol_pbt_tests.blood pkg/bloodgate-core/state_machine_verify_tests.blood
+BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core/protocol_pbt_tests.blood pkg/bloodgate-core/state_machine_verify_tests.blood
 blood test pkg/bloodgate/runtime_pbt_tests.blood pkg/bloodgate/state_machine_verify_tests.blood
 
 # Re-run only previously failing tests

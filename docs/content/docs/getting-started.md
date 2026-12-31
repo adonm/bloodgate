@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | s
 Pin a release tag or custom install directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.3.4 --dir ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.4.0 --dir ~/.local/bin
 ```
 
 `install.sh` also installs `SKILL.md` to `~/.config/opencode/skills/bloodgate/SKILL.md` automatically (pass `--no-skill` to skip or `--skill-dir DIR` to customize).
@@ -43,7 +43,7 @@ git clone https://github.com/adonm/bloodgate.git
 cd bloodgate
 blood pkg fetch
 blood check --all-errors
-BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
+BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
 blood test pkg/bloodgate
 blood build pkg/bloodgate -o bloodgate
 install -m 0755 bloodgate ~/.local/bin/bloodgate

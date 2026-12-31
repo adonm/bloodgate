@@ -73,34 +73,34 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
 
 ---
 
-## Wave 5 — Ecosystem Extraction, Official & BloodPkg Adoptions, Module Decomposition & `v0.4.0` Release (In Progress)
+## Wave 5 — Ecosystem Extraction, Official & BloodPkg Adoptions, Module Decomposition & `v0.4.0` Release (Complete)
 
 All Waves 1–5 ship together in **`v0.4.0`** (first Blood `0.0.28` workspace release, flipping BloodPkg from `watch` to `ok` across all 4 workspace packages).
 
 ### Track 5A — Reusable `caps: []` Workspace Sub-Packages & BloodPkg Hygiene
-- [ ] **Extract `pkg/connect-rpc` (`connect_rpc`, `caps: []`):** Move Connect-RPC 5-byte streaming envelope codec, gzip/image sniff, `FrameBuffer`, and `EndStreamError` / protobuf `ErrorDetails` decoder out of `pkg/bloodgate-core/framing.blood` into a clean reusable workspace package.
-- [ ] **Extract `pkg/openai-responses` (`openai_responses`, `caps: []`):** Move OpenAI Responses API request parser (with `pkg/pdf` text extraction), `ResponseStreamBuilder` state machine, and SSE serializer out of `pkg/bloodgate-core/responses.blood` into a decomposed reusable workspace package (`types.blood`, `parse.blood`, `stream.blood`, `sse.blood`, tests).
-- [ ] **Workspace, Bandage & BloodPkg hygiene:** Add `pkg/connect-rpc` and `pkg/openai-responses` to `workspace.blood`, `bandage.toml` (`public_packages` + `[[boundary]]` rules), `.github/workflows/ci.yml`, add `///` package doc comments to every `package.blood` (including `pkg/bloodgate`), and add root `.bloodpkg.json` metadata.
+- [x] **Extract `pkg/connect-rpc` (`connect_rpc`, `caps: []`):** Move Connect-RPC 5-byte streaming envelope codec, gzip/image sniff, `FrameBuffer`, and `EndStreamError` / protobuf `ErrorDetails` decoder out of `pkg/bloodgate-core/framing.blood` into a clean reusable workspace package.
+- [x] **Extract `pkg/openai-responses` (`openai_responses`, `caps: []`):** Move OpenAI Responses API request parser (with `pkg/pdf` text extraction), `ResponseStreamBuilder` state machine, and SSE serializer out of `pkg/bloodgate-core/responses.blood` into a decomposed reusable workspace package (`types.blood`, `parse.blood`, `stream.blood`, `sse.blood`, tests).
+- [x] **Workspace, Bandage & BloodPkg hygiene:** Add `pkg/connect-rpc` and `pkg/openai-responses` to `workspace.blood`, `bandage.toml` (`public_packages` + `[[boundary]]` rules), `.github/workflows/ci.yml`, add `///` package doc comments to every `package.blood` (including `pkg/bloodgate`), and add root `.bloodpkg.json` metadata.
 
 ### Track 5B — Official Blood `0.0.28` Package Adoptions
-- [ ] **`pkg/pool` (`KeyedPool<K, T: ?Discard>`):** Replace hand-rolled linear `H2ConnPool` in `transport.blood` (retiring redundant custom pool planner/verify suite) and adopt/evaluate for `AcpIdlePool` in `acp_pool.blood`.
-- [ ] **`std.cli` (`@derive(cli.Command)`):** Replace ~350 LOC hand-rolled `parse_cli` and `print_usage` in `main.blood`, preserving `--config-file` precedence (`defaults < config.json < env < CLI flags`) and keeping the `Stdio.Capture` `--help` drift-sync test green.
-- [ ] **`pkg/otel` + `pkg/otel.http`:** Add opt-in OTLP/HTTP trace span export (`--otel-endpoint` / `OTEL_EXPORTER_OTLP_ENDPOINT` / `config.json` `otel_endpoint`) bridged from `tracing.blood` / `observability.blood` with non-blocking delivery and graceful drain.
-- [ ] **`pkg/ratelimit` (`AtomicLimiter` / `KeyedLimiter`):** Add opt-in inbound gateway rate limiting (`--rate-limit-rps` / `--rate-limit-burst` / `config.json` `rate_limit_rps`/`rate_limit_burst`) returning OpenAI-shaped HTTP `429` + `Retry-After` + Prometheus metrics.
+- [x] **`pkg/pool` (`KeyedPool<K, T: ?Discard>`):** Replace hand-rolled linear `H2ConnPool` in `transport.blood` (retiring redundant custom pool planner/verify suite) and adopt/evaluate for `AcpIdlePool` in `acp_pool.blood`.
+- [x] **`std.cli` (`@derive(cli.Command)`):** Replace ~350 LOC hand-rolled `parse_cli` and `print_usage` in `main.blood`, preserving `--config-file` precedence (`defaults < config.json < env < CLI flags`) and keeping the `Stdio.Capture` `--help` drift-sync test green.
+- [x] **`pkg/otel` + `pkg/otel.http`:** Add opt-in OTLP/HTTP trace span export (`--otel-endpoint` / `OTEL_EXPORTER_OTLP_ENDPOINT` / `config.json` `otel_endpoint`) bridged from `tracing.blood` / `observability.blood` with non-blocking delivery and graceful drain.
+- [x] **`pkg/ratelimit` (`AtomicLimiter` / `KeyedLimiter`):** Add opt-in inbound gateway rate limiting (`--rate-limit-rps` / `--rate-limit-burst` / `config.json` `rate_limit_rps`/`rate_limit_burst`) returning OpenAI-shaped HTTP `429` + `Retry-After` + Prometheus metrics.
 
 ### Track 5C — Vetted `mark: ok` BloodPkg Community Library Adoptions
-- [ ] **`AnonJon/blood-jsonc` (`v0.1.0`, `caps: []`):** Replace ~367 LOC hand-rolled JSONC comment/comma parser and surgical editor in `pkg/bloodgate-core/setup.blood`.
-- [ ] **`Blood-Libs/acp` (`v0.2.0`, `caps: []`):** Adopt ACP v1 `LineFramer`, `encode_ndjson_line`, `ErrorCode`, and lossless wire primitives across `acp_proto.blood` / `acp_pool.blood` / `acp_mux.blood` while preserving `session/resume`, `session/close`, `_meta`, and `rawInput` compatibility.
-- [ ] **`thevilledev/blood-incantation#pkg/bpe` (`v0.3.0`, `caps: []`):** Wire BPE token-count fallback when ACP backends omit prompt/completion usage (using an embedded compact BPE vocabulary with optional `.tiktoken` override).
+- [x] **`AnonJon/blood-jsonc` (`v0.1.0`, `caps: []`):** Replace ~367 LOC hand-rolled JSONC comment/comma parser and surgical editor in `pkg/bloodgate-core/setup.blood`.
+- [x] **`Blood-Libs/acp` (`v0.2.0`, `caps: []`):** Adopt ACP v1 `LineFramer`, `encode_ndjson_line`, `ErrorCode`, and lossless wire primitives across `acp_proto.blood` / `acp_pool.blood` / `acp_mux.blood` while preserving `session/resume`, `session/close`, `_meta`, and `rawInput` compatibility.
+- [x] **`thevilledev/blood-incantation#pkg/bpe` (`v0.3.0`, `caps: []`):** Wire BPE token-count fallback when ACP backends omit prompt/completion usage (using an embedded compact BPE vocabulary with optional `.tiktoken` override).
 
 ### Track 5D — Full Module Decomposition (<800 LOC Target) & Zero Bandage Advice
-- [ ] **Split >1,300 LOC source & mock test files:** Decompose `run_manager.blood`, `acp.blood`, `cursor_proto.blood`, `acp_mux.blood`, `acp_proto.blood`, `models.blood`, `main.blood`, `server.blood`, `acp_pool.blood`, `auth.blood`, `mock_acp_tests.blood`, and `mock_cursor_tests.blood` into focused, cohesive modules (`0` Bandage errors/warnings, `0.0%` duplication, complexity ≤ 35).
-- [ ] **Burn down Bandage `advice` suggestions (`10` → `0`):** Clean up all `needless-clone` and `swappable-str-params` suggestions.
+- [x] **Split >1,300 LOC source & mock test files:** Decompose `run_manager.blood`, `acp.blood`, `cursor_proto.blood`, `acp_mux.blood`, `acp_proto.blood`, `models.blood`, `main.blood`, `server.blood`, `acp_pool.blood`, `auth.blood`, `mock_acp_tests.blood`, and `mock_cursor_tests.blood` into focused, cohesive modules (`0` Bandage errors/warnings, `0.0%` duplication, complexity ≤ 35).
+- [x] **Burn down Bandage `advice` suggestions (`10` → `0`):** Clean up all `needless-clone` and `swappable-str-params` suggestions.
 
 ### Track 5E — Docs, Full CI/Sanitizer Gate & `v0.4.0` Release
-- [ ] **Sync docs & rebuild Bloody site:** Update `ARCHITECTURE.md`, `CHANGELOG.md`, `README.md`, `AGENTS.md`, `skills/bloodgate/SKILL.md`, `docs/content/*`, `docs/assets/architecture.svg` (+ `docs/public/assets/architecture.svg`), and rebuild `docs/out` (`bloody build`).
-- [ ] **Full verification gate:** Pass `blood check --all-errors`, `blood lint --dead`, `bandage --fail-on warn`, `bandage complexity --fail-on warn`, `bandage arch`, `BLOOD_TEST_VM=1 blood test` on all pure packages, full + `--tag slow` `blood test pkg/bloodgate`, `--guard`/`--asan`/`--tsan`, `blood bench`, `blood profile --prove` & `--alloc --heap-live --save/--compare`, and `scripts/test_opencode_code_mode.py`.
-- [ ] **Cut & push `v0.4.0`:** Bump all 4 `package.blood` versions + `BLOODGATE_VERSION` to `0.4.0`, merge to `main`, push `main`, and push annotated tag `v0.4.0`.
+- [x] **Sync docs & rebuild Bloody site:** Update `ARCHITECTURE.md`, `CHANGELOG.md`, `README.md`, `AGENTS.md`, `skills/bloodgate/SKILL.md`, `docs/content/*`, `docs/assets/architecture.svg` (+ `docs/public/assets/architecture.svg`), and rebuild `docs/out` (`bloody build`).
+- [x] **Full verification gate:** Pass `blood check --all-errors`, `blood lint --dead`, `bandage --fail-on warn`, `bandage complexity --fail-on warn`, `bandage arch`, `BLOOD_TEST_VM=1 blood test` on all pure packages, full + `--tag slow` `blood test pkg/bloodgate`, `--guard`/`--asan`/`--tsan`, `blood bench`, `blood profile --prove` & `--alloc --heap-live --save/--compare`, and `scripts/test_opencode_code_mode.py`.
+- [x] **Cut & push `v0.4.0`:** Bump all 4 `package.blood` versions + `BLOODGATE_VERSION` to `0.4.0`, merge to `main`, push `main`, and push annotated tag `v0.4.0`.
 
 ---
 

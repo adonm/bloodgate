@@ -30,6 +30,9 @@ Configuration merges in order: **defaults** → **`~/.config/bloodgate/config.js
 | `--api-base <URL>` | `CURSOR_API_BASE` | `https://api2.cursor.sh` | Cursor API base URL |
 | `--agent-url <URL>` | — | *(via `GetServerConfig`)* | Override Cursor agent Run origin |
 | `--no-gzip` | — | *(gzip on)* | Disable gzip compression on Cursor Run frames |
+| `--otel-endpoint <URL>` | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(disabled)* | Opt-in OTLP/HTTP trace collector endpoint (`pkg/otel.http`) |
+| `--rate-limit-rps <N>` | `BLOODGATE_RATE_LIMIT_RPS` | `0` *(disabled)* | Opt-in inbound token-bucket rate limit requests/sec (`pkg/ratelimit`) |
+| `--rate-limit-burst <N>` | `BLOODGATE_RATE_LIMIT_BURST` | *(= rps)* | Opt-in inbound rate-limit burst capacity |
 | `--allow-insecure-local` | — | `false` | Allow plain HTTP and private-IP upstream targets (mock/local testing only) |
 | `--agy-bin <PATH>` | `BLOODGATE_AGY_BIN` | *(auto-detected `agy`)* | Override Antigravity CLI path |
 | `--agy-profile <PATH>` | `BLOODGATE_AGY_PROFILE` / `BLOODGATE_AGY_GEMINI_DIR` | *(isolated `--gemini-dir`)* | Override Antigravity profile dir (default isolates under `~/.cache/bloodgate/agy-gemini`; pass `user` to inherit `~/.gemini`) |

@@ -1,12 +1,12 @@
 ---
 title: Roadmap
-description: Completed v0.1.0–v0.3.4 milestones and Waves 1–4 toward a pure-core Blood workspace and v1.0.0.
+description: Completed v0.1.0–v0.4.0 milestones (Waves 1–5) and upstream Blood platform tracking toward v1.0.0.
 icon: check
 ---
 
 `0.x` tracks backend reliability, OpenCode V2 parity, and deep **Blood `0.0.28`** architectural alignment. **`1.0.0`** is reserved for a pure-core workspace split, zero Bandage baseline findings, full ACP/H2 formal verification, and audited TLS/crypto.
 
-## Completed Milestones (`v0.1.0` – `v0.3.4+`)
+## Completed Milestones (`v0.1.0` – `v0.4.0`)
 
 - **v0.1.0 – v0.2.2:** Native pure-Blood HTTP/2 Connect-RPC Cursor backend, official ACP backends (`antigravity`, `cursor-acp`, `grok`) with loopback HTTP MCP bridge and isolated `agy --gemini-dir`, held-run tool continuation, standalone Cursor OAuth PKCE & multi-account CLI, `bloodgate setup opencode`, and bundled `SKILL.md`.
 - **v0.2.3 – v0.2.4:** Security/conformance pass, structured `log_event`, `x-request-id` correlation, `SIGINT`/`SIGTERM` graceful shutdown draining, and Blood `0.0.23` upgrade.
@@ -41,6 +41,13 @@ icon: check
 - Refreshed `docs/assets/architecture.svg` (and synced `docs/public/assets/architecture.svg`) to show the Blood `0.0.28` two-package workspace, `AcpMuxHost`, `AcpIdlePool`, `AccountPoolState`, `custom_acp_backends`, `Upstream`/`AcpRuntime`/`AuthStore` services, W3C `traceparent`/`x-request-id` propagation, and `/health` + `/metrics`, and added `CHANGELOG.md` tracking `v0.1.0` onward.
 - Implemented pure W3C Trace Context Level 1 `traceparent` + `x-request-id` correlation in `pkg/bloodgate-core/tracing.blood` (`std.log.SpanContext`), propagating end-to-end across HTTP/SSE/WebSocket responses, structured `std.Log` events, loopback MCP bridge callbacks, ACP `session/prompt` `_meta`, and outbound Cursor H2/unary RPCs, plus `custom_acp_backends` health & usage diagnostics in `GET /health`, `bloodgate doctor`, `GET /<slug>/v1/usage`, and `bloodgate usage --backend <slug>`.
 - Audited all CLI flags and environment overrides (`--allow-insecure-local`, `--vscdb`, `BLOODGATE_CURSOR_VSCDB`, `BLOODGATE_LOG_FORMAT`, `BLOODGATE_SKILL_MD`, `CURSOR_*`, `OPENCODE_AUTH_CONTENT`) and added an automated `Stdio.Capture` test in `cli_stdio_tests.blood` verifying `--help` stays in sync with `CliAction`.
+
+### Wave 5 — Ecosystem Extraction, Official & BloodPkg Adoptions & Full Decomposition (`v0.4.0` — Complete)
+
+- [x] **Extracted reusable `caps: []` workspace packages:** `pkg/connect-rpc` (`connect_rpc`) and `pkg/openai-responses` (`openai_responses`) added to `workspace.blood`, `bandage.toml` (`public_packages` + `[[boundary]]`), CI, and root `.bloodpkg.json`.
+- [x] **Adopted official Blood `0.0.28` stdlib & packages:** `pkg/pool` (`KeyedPool` replacing custom linear `H2ConnPool`), `std.cli` (`@derive(cli.Command)` declarative CLI & auto-generated `--help`), `pkg/ratelimit` (`AtomicLimiter` HTTP `429` + `Retry-After`), and `pkg/otel` + `pkg/otel.http` (opt-in OTLP/HTTP trace export).
+- [x] **Adopted vetted `mark: ok` BloodPkg community libraries (`caps: []`):** `AnonJon/blood-jsonc` (`v0.1.0`), `Blood-Libs/acp` (`v0.2.0` `LineFramer` + NDJSON primitives), and `thevilledev/blood-incantation#pkg/bpe` (`v0.3.0` fallback token counting).
+- [x] **Full module decomposition & zero Bandage advice:** Decomposed all `>1,000` LOC monoliths so every file in the `93`-file workspace (`40.2k` LOC) is **≤ 787 LOC**, achieving **0 Bandage errors, 0 warnings, 0 advice, and 0.0% duplication**, with **133 passing tests** (`48` VM + `85` native), sanitizers, `0B` leaked heap at exit, and bubblewrap OpenCode Code Mode verification.
 
 ## Upstream Blood Platform Tracking
 

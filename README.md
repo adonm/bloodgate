@@ -85,7 +85,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | s
 Pin a release tag or custom install directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.3.4 --dir ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.4.0 --dir ~/.local/bin
 ```
 
 ### Via `mise`
@@ -102,14 +102,14 @@ mise x github:adonm/bloodgate -- bloodgate --port 8787
 
 ### From source (Blood `0.0.28`)
 
-`workspace.blood` pins `toolchain: "0.0.28"` across `pkg/bloodgate-core` (`caps: []`) and `pkg/bloodgate`, so `blood` selects or downloads the matching compiler automatically:
+`workspace.blood` pins `toolchain: "0.0.28"` across 4 workspace packages (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` — all `caps: []` — plus `pkg/bloodgate`), so `blood` selects or downloads the matching compiler automatically:
 
 ```sh
 git clone https://github.com/adonm/bloodgate.git
 cd bloodgate
 blood pkg fetch
 blood check --all-errors
-BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
+BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
 blood test pkg/bloodgate
 blood build pkg/bloodgate -o bloodgate
 install -m 0755 bloodgate ~/.local/bin/bloodgate

@@ -6,7 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
 ### Added
+- **Wave 5 — 4-Package Pure Workspace, Official & BloodPkg Adoptions, Full Decomposition (<800 LOC):**
+  - Extracted two reusable, zero-capability (`caps: []`) Blood `0.0.28` workspace packages: `pkg/connect-rpc` (`connect_rpc`: 5-byte streaming envelope codec, gzip/image sniff, `FrameBuffer`, `EndStreamError` protobuf decoder) and `pkg/openai-responses` (`openai_responses`: OpenAI Responses API parser with `pkg/pdf`, `ResponseStreamBuilder`, SSE serializer), enforced via `bandage.toml` `[[boundary]]` rules and root `.bloodpkg.json`.
+  - Adopted official Blood `0.0.28` stdlib/packages: `pkg/pool` (`KeyedPool<str, http.H2Socket>` replacing custom linear `H2ConnPool`), `std.cli` (`@derive(cli.Command)` declarative CLI & auto-generated `--help` in `pkg/bloodgate/cli.blood`), `pkg/ratelimit` (`AtomicLimiter` opt-in inbound rate limiting via `--rate-limit-rps` / `--rate-limit-burst` / `BLOODGATE_RATE_LIMIT_RPS` / `config.json` returning HTTP `429` + `Retry-After`), and `pkg/otel` + `pkg/otel.http` (opt-in OTLP/HTTP trace span export via `--otel-endpoint` / `OTEL_EXPORTER_OTLP_ENDPOINT` / `config.json`).
+  - Adopted vetted `mark: ok` BloodPkg community libraries (all `caps: []`): `AnonJon/blood-jsonc` (`v0.1.0`) replacing hand-rolled JSONC editing in `setup.blood`, `Blood-Libs/acp` (`v0.2.0`) `LineFramer` + NDJSON/error primitives across ACP framing, and `thevilledev/blood-incantation#pkg/bpe` (`v0.3.0`) for BPE fallback token estimation when ACP backends omit usage.
+  - Decomposed all `>1,000` LOC source and mock test monoliths so every single `.blood` file in the `93`-file workspace (`40.2k` LOC) is **≤ 787 LOC**, and burned down all Bandage `advice` findings to **0 errors, 0 warnings, 0 suggestions, 0.0% duplication** (complexity ≤ 35).
+  - Verified full gate: `133` tests (`48` VM pure tests + `85` native tests), `--guard`/`--asan`/`--tsan` sanitizers, `blood profile --alloc --heap-live` (**0B leaked at exit**, 243.4 KiB peak live heap), `blood bench` (2.45 ns `AcpUsageTracker`, 12.35 ns `FrameBuffer`, 24.9k req/s `/health`), and offline bubblewrap OpenCode Code Mode round-trip (Cursor 26 ms / Antigravity 105 ms).
 - **Wave 4 — End-to-End Distributed Tracing & Custom Backend Diagnostics:**
   - Pure zero-capability W3C Trace Context Level 1 (`traceparent`) + `x-request-id` correlation module (`pkg/bloodgate-core/tracing.blood`) built directly on `std.log.SpanContext`, `std.log.TraceId`, and `std.log.SpanId`.
   - End-to-end `traceparent` and `x-request-id` propagation across inbound HTTP/SSE/WebSocket requests and responses (including CORS `Access-Control-Allow-Headers` / `Access-Control-Expose-Headers`), structured `std.Log` events (`request_id`, `trace_id`, and `SpanContext`), loopback MCP bridge callbacks (`/_internal/mcp/*` and ACP `mcpServers[].headers`), ACP `session/prompt` `_meta`, and outbound Cursor HTTP/2 & unary Connect-RPC calls.

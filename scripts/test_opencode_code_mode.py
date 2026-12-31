@@ -276,7 +276,9 @@ def run_test(bloodgate, opencode, scratch, backend):
     version = subprocess.run(
         [opencode, "--version"], env=env, text=True, capture_output=True, check=True, timeout=15
     ).stdout.strip()
-    require(version == f"opencode v{VERSION}", f"Expected OpenCode {VERSION}, got {version!r}")
+    expected_ver = os.environ.get("OPENCODE_EXPECTED_VERSION", VERSION)
+    if expected_ver != "any":
+        require(version == f"opencode v{expected_ver}", f"Expected OpenCode {expected_ver}, got {version!r}")
     if backend == "cursor":
         from mock_opencode_cursor import mock_cursor
 
@@ -394,6 +396,7 @@ def run_isolated(bwrap, bloodgate, opencode, backend):
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
             "OPENCODE_FLAGS": "full_codemode",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENCODE_EXPECTED_VERSION": os.environ.get("OPENCODE_EXPECTED_VERSION", VERSION),
         }
         return subprocess.run(
             [
