@@ -178,177 +178,149 @@ pub fn fetch_agent_url(api_base: str, token: str, ids: bloodgate_core.DeviceIds)
 pub const H2_POOL_MAX_IDLE: u64 = 8u64
 pub const H2_POOL_IDLE_TTL_MS: u64 = 55_000u64
 
-/// Pure metadata snapshot of an idle HTTP/2 socket used by `H2ConnPool` checkout/checkin planners.
-@derive(Eq, Show)
-pub struct H2PoolEntryMeta {
-    pub origin: str,
-    pub idle_since_ms: u64 = 0u64,
-    pub draining: bool = false,
-    pub active_streams: u64 = 0u64,
-}
-
-/// Returns true when an idle HTTP/2 socket has exceeded `idle_ttl_ms`, is draining, or has active streams.
-pub fn h2_pool_entry_unhealthy(meta: H2PoolEntryMeta, now_ms: u64, idle_ttl_ms: u64) -> bool {
-    let expired = now_ms > 0u64 && meta.idle_since_ms > 0u64
-        && now_ms >= meta.idle_since_ms
-        && (now_ms - meta.idle_since_ms) > idle_ttl_ms
-    expired || meta.draining || meta.active_streams > 0u64
-}
-
-/// Plan an `H2ConnPool` checkout, returning `(matched_idx, drop_indices)` over `entries`.
-pub fn h2_pool_plan_checkout(
-    entries: Vec<H2PoolEntryMeta>,
-    origin: str,
-    now_ms: u64,
-    idle_ttl_ms: u64,
-) -> (Option<u64>, Vec<u64>) {
-    let drop_idxs: Vec<u64> = []
-    let found: Option<u64> = .None
-    for i in 0u64..entries.len() {
-        let e = entries[i]
-        if h2_pool_entry_unhealthy(e, now_ms, idle_ttl_ms) {
-            drop_idxs.push(i)
-        } else if found is .None && e.origin == origin {
-            found = .Some(i)
-        }
-    }
-    (found, drop_idxs)
-}
-
-/// Plan an `H2ConnPool` checkin, returning `(accept_incoming, drop_indices)` over existing `entries`.
-/// When `accept_incoming` is false, existing entries are untouched.
-pub fn h2_pool_plan_checkin(
-    entries: Vec<H2PoolEntryMeta>,
-    incoming_draining: bool,
-    incoming_active: u64,
-    now_ms: u64,
-    idle_ttl_ms: u64,
-    max_idle: u64,
-) -> (bool, Vec<u64>) {
-    if max_idle == 0u64 || incoming_draining || incoming_active > 0u64 {
-        return (false, [])
-    }
-    let drop_idxs: Vec<u64> = []
-    let healthy_idxs: Vec<u64> = []
-    for i in 0u64..entries.len() {
-        if h2_pool_entry_unhealthy(entries[i], now_ms, idle_ttl_ms) {
-            drop_idxs.push(i)
-        } else {
-            healthy_idxs.push(i)
-        }
-    }
-    let overflow: u64 = if healthy_idxs.len() >= max_idle {
-        (healthy_idxs.len() - max_idle) + 1u64
-    } else {
-        0u64
-    }
-    for j in 0u64..overflow {
-        drop_idxs.push(healthy_idxs[j])
-    }
-    (true, drop_idxs)
-}
-
-priv linear struct IdleH2Conn {
-    pub origin: str,
-    pub socket: http.H2Socket,
-    pub idle_since_ms: u64,
-}
-
-/// Bounded linear pool of idle HTTP/2 sockets keyed by origin so sequential Runs skip cold TCP + TLS 1.3 handshakes.
+/// Bounded linear pool of idle HTTP/2 sockets keyed by origin, backed by official `pkg/pool.KeyedPool`.
 pub linear struct H2ConnPool {
-    priv entries: Vec<IdleH2Conn>,
+    priv inner: pool.KeyedPool<str, http.H2Socket>,
+}
+
+priv fn close_h2_sockets(move sockets: Vec<http.H2Socket>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    Vec.drain_with(move sockets) { move s => http.H2Socket.close(move s) }
 }
 
 pub fn H2ConnPool.new() -> H2ConnPool {
-    H2ConnPool { entries: Vec.new_linear() }
-}
-
-priv fn h2_pool_snapshot_meta(entries: Vec<IdleH2Conn>) -> Vec<H2PoolEntryMeta> {
-    let out: Vec<H2PoolEntryMeta> = Vec.with_capacity(entries.len())
-    for i in 0u64..entries.len() {
-        out.push(H2PoolEntryMeta {
-            origin: entries[i].origin.clone(),
-            idle_since_ms: entries[i].idle_since_ms,
-            draining: entries[i].socket.draining(),
-            active_streams: entries[i].socket.active(),
-        })
+    let cfg = pool.Config {
+        max_size: 256u64,
+        idle_ttl_ns: H2_POOL_IDLE_TTL_MS * 1_000_000u64,
     }
-    out
-}
-
-priv fn replace_idle_conns(mut pool: H2ConnPool, move next: Vec<IdleH2Conn>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let prev = std.mem.replace(mut pool.entries, move next)
-    Vec.drain_with(move prev) { move entry =>
-        let IdleH2Conn { socket, .. } = move entry
-        http.H2Socket.close(move socket)
+    let inner = match (try pool.KeyedPool.new<str, http.H2Socket>(cfg, H2_POOL_MAX_IDLE)) {
+        .Ok(p) => move p,
+        .Err(_) => { assert false; return H2ConnPool.new() },
     }
+    H2ConnPool { inner: move inner }
 }
 
-pub fn H2ConnPool.checkout(mut pool: H2ConnPool, origin: str, now_ms: u64) -> Option<http.H2Socket>
+pub fn H2ConnPool.stats(p: H2ConnPool) -> pool.Stats {
+    p.inner.stats()
+}
+
+pub fn H2ConnPool.checkout(mut p: H2ConnPool, origin: str, now_ms: u64) -> Option<http.H2Socket>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    if pool.entries.is_empty() { return .None }
-    let meta = h2_pool_snapshot_meta(pool.entries)
-    let (matched_idx, drop_idxs) = h2_pool_plan_checkout(meta, origin, now_ms, H2_POOL_IDLE_TTL_MS)
-    let old = std.mem.replace(mut pool.entries, Vec.new_linear())
-    let kept: Vec<IdleH2Conn> = Vec.new_linear()
-    let found: Option<http.H2Socket> = .None
-    let idx: u64 = 0u64
-    Vec.drain_with(move old) { move entry =>
-        if matched_idx == .Some(idx) {
-            let IdleH2Conn { socket, .. } = move entry
-            let prev = std.mem.replace(mut found, .Some(move socket))
-            match move prev {
-                .Some(s) => http.H2Socket.close(move s),
-                .None => (),
-            }
-        } else if u64_vec_contains(drop_idxs, idx) {
-            let IdleH2Conn { socket, .. } = move entry
-            http.H2Socket.close(move socket)
-        } else {
-            Vec.push_linear(mut kept, move entry)
+    let now_ns = now_ms * 1_000_000u64
+    close_h2_sockets(p.inner.evict_expired(now_ns))
+    loop {
+        let outcome = match (try p.inner.acquire(origin.clone(), now_ns)) {
+            .Ok(o) => move o,
+            .Err(_) => {
+                close_h2_sockets(p.inner.drain_retired())
+                return .None
+            },
         }
-        idx += 1u64
+        close_h2_sockets(p.inner.drain_retired())
+        match move outcome {
+            .Reused { value, ticket } => {
+                p.inner.discard(move ticket)
+                if !value.draining() && value.active() == 0u64 {
+                    return .Some(move value)
+                }
+                http.H2Socket.close(move value)
+            },
+            .Create { ticket } => {
+                p.inner.discard(move ticket)
+                return .None
+            },
+        }
     }
-    replace_idle_conns(mut pool, move kept)
-    found
 }
 
-pub fn H2ConnPool.checkin(mut pool: H2ConnPool, origin: str, move socket: http.H2Socket, now_ms: u64)
+priv fn acquire_fresh_or_evicted_ticket(
+    mut inner: pool.KeyedPool<str, http.H2Socket>,
+    origin: str,
+    now_ns: u64,
+) -> Option<pool.KeyedTicket>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let meta = h2_pool_snapshot_meta(pool.entries)
-    let (accept, drop_idxs) = h2_pool_plan_checkin(
-        meta, socket.draining(), socket.active(), now_ms, H2_POOL_IDLE_TTL_MS, H2_POOL_MAX_IDLE,
-    )
-    if !accept {
+    let .Ok(out) = (try inner.acquire(origin.clone(), now_ns)) else { return .None }
+    match move out {
+        .Reused { value, ticket } => {
+            http.H2Socket.close(move value)
+            .Some(move ticket)
+        },
+        .Create { ticket } => .Some(move ticket),
+    }
+}
+
+priv fn restore_h2_idle_entries(
+    mut inner: pool.KeyedPool<str, http.H2Socket>,
+    move sockets: Vec<http.H2Socket>,
+    move tickets: Vec<pool.KeyedTicket>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    while !sockets.is_empty() && !tickets.is_empty() {
+        let s = try { Vec.pop_linear(mut sockets)? } catch { std.NotFound => break }
+        let t = try { Vec.pop_linear(mut tickets)? } catch {
+            std.NotFound => {
+                http.H2Socket.close(move s)
+                break
+            },
+        }
+        if inner.release(move t, move s, now_ns) is .Some(rejected) {
+            http.H2Socket.close(move rejected)
+        }
+    }
+    close_h2_sockets(move sockets)
+    Vec.drain_with(move tickets) { move t => inner.discard(move t) }
+}
+
+pub fn H2ConnPool.checkin(mut p: H2ConnPool, origin: str, move socket: http.H2Socket, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if socket.draining() || socket.active() > 0u64 || H2_POOL_MAX_IDLE == 0u64 {
         http.H2Socket.close(move socket)
         return
     }
-    if !drop_idxs.is_empty() {
-        let old = std.mem.replace(mut pool.entries, Vec.new_linear())
-        let kept: Vec<IdleH2Conn> = Vec.new_linear()
-        let idx: u64 = 0u64
-        Vec.drain_with(move old) { move entry =>
-            if u64_vec_contains(drop_idxs, idx) {
-                let IdleH2Conn { socket: s, .. } = move entry
-                http.H2Socket.close(move s)
-            } else {
-                Vec.push_linear(mut kept, move entry)
+    let now_ns = now_ms * 1_000_000u64
+    close_h2_sockets(p.inner.evict_expired(now_ns))
+    let kept_sockets: Vec<http.H2Socket> = Vec.new_linear()
+    let kept_tickets: Vec<pool.KeyedTicket> = Vec.new_linear()
+    let insert_ticket: Option<pool.KeyedTicket> = .None
+    let idle_cnt = p.inner.key_idle(origin)
+    if idle_cnt >= H2_POOL_MAX_IDLE {
+        let next = acquire_fresh_or_evicted_ticket(mut p.inner, origin, now_ns)
+        if std.mem.replace(mut insert_ticket, move next) is .Some(prev) { p.inner.discard(move prev) }
+    } else {
+        for _ in 0u64..idle_cnt {
+            let .Ok(out) = (try p.inner.acquire(origin.clone(), now_ns)) else { break }
+            match move out {
+                .Reused { value, ticket } => {
+                    Vec.push_linear(mut kept_sockets, move value)
+                    Vec.push_linear(mut kept_tickets, move ticket)
+                },
+                .Create { ticket } => {
+                    if std.mem.replace(mut insert_ticket, .Some(move ticket)) is .Some(prev) { p.inner.discard(move prev) }
+                    break
+                },
             }
-            idx += 1u64
         }
-        replace_idle_conns(mut pool, move kept)
+        if insert_ticket is .None {
+            let next = acquire_fresh_or_evicted_ticket(mut p.inner, origin, now_ns)
+            if std.mem.replace(mut insert_ticket, move next) is .Some(prev) { p.inner.discard(move prev) }
+        }
     }
-    Vec.push_linear(mut pool.entries, IdleH2Conn { origin: origin.clone(), socket: move socket, idle_since_ms: now_ms })
+    restore_h2_idle_entries(mut p.inner, move kept_sockets, move kept_tickets, now_ns)
+    match move insert_ticket {
+        .Some(t) => {
+            if p.inner.release_if_healthy(move t, move socket, true, now_ns) is .Some(rejected) {
+                http.H2Socket.close(move rejected)
+            }
+        },
+        .None => http.H2Socket.close(move socket),
+    }
+    close_h2_sockets(p.inner.drain_retired())
 }
 
-pub fn H2ConnPool.release_all(move pool: H2ConnPool)
+pub fn H2ConnPool.release_all(move p: H2ConnPool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let H2ConnPool { entries } = move pool
-    Vec.drain_with(move entries) { move entry =>
-        let IdleH2Conn { socket, .. } = move entry
-        http.H2Socket.close(move socket)
-    }
+    let H2ConnPool { inner } = move p
+    close_h2_sockets(inner.into_idle())
 }
 
 pub const MAX_NON200_ERROR_BODY_BYTES: u64 = 65_536u64
@@ -1090,3 +1062,21 @@ pub fn fetch_cursor_models(api_base: str, token: str, ids: bloodgate_core.Device
     bloodgate_core.parse_available_models_json(raw)
 }
 
+
+test "H2ConnPool wraps official pkg/pool KeyedPool cleanly" {
+    provide { tls.Unaudited, http.Client.Host } {
+        let p = H2ConnPool.new()
+        let st0 = p.stats()
+        assert st0.idle == 0u64
+        assert st0.in_use == 0u64
+        let miss = p.checkout("https://agentn.us.api5.cursor.sh", 1_000u64)
+        match move miss {
+            .None => (),
+            .Some(s) => {
+                http.H2Socket.close(move s)
+                assert false
+            },
+        }
+        H2ConnPool.release_all(move p)
+    }
+}

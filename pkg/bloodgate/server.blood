@@ -663,9 +663,25 @@ priv fn handle_post_responses(
     parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
     let metric_slug = handles.config.with { cfg => bloodgate_core.backend_slug_for_config(backend, cfg) }
     let turn_start_ns = std.sys.Clock.now()
+    let rl_retry: Option<u64> = handles.rate_limiter.with { lim => lim.check(turn_start_ns) }
+    if rl_retry is .Some(retry_secs) {
+        handles.metrics.record_request(metric_slug, 429u16)
+        let rl_err = openai_responses.HttpErrorResponse {
+            status: 429u16,
+            should_retry: true,
+            error_type: "rate_limit_error",
+            error_code: "gateway_rate_limited",
+            message: "Local gateway rate limit exceeded; retry after ${retry_secs}s",
+            retry_after_ms: .Some(retry_secs * 1_000u64),
+        }
+        return send_error_response(fd, rl_err, ka, trace) && ka
+    }
+    let span_start_unix_ns = std.time.wall_ns().to_u64()
 
     if parsed.stream {
-        return handle_post_responses_stream(fd, backend, parsed, metric_slug, turn_start_ns, ka, trace, handles, stop)
+        let keep_open = handle_post_responses_stream(fd, backend, parsed, metric_slug, turn_start_ns, ka, trace, handles, stop)
+        handles.otel.record_turn_span(trace, metric_slug, parsed.model, 200u16, span_start_unix_ns, std.time.wall_ns().to_u64())
+        return keep_open
     }
 
     let got_first_ev: bool = false
@@ -686,10 +702,12 @@ priv fn handle_post_responses(
     match turn_res {
         .Ok(resp_json) => {
             handles.metrics.record_request(metric_slug, 200u16)
+            handles.otel.record_turn_span(trace, metric_slug, parsed.model, 200u16, span_start_unix_ns, std.time.wall_ns().to_u64())
             send_json_response(fd, 200u16, resp_json, [], ka, trace) && ka
         },
         .Err(err) => {
             handles.metrics.record_request(metric_slug, err.status)
+            handles.otel.record_turn_span(trace, metric_slug, parsed.model, err.status, span_start_unix_ns, std.time.wall_ns().to_u64())
             log_event_traced(.Warn, "http", trace, "${metric_slug} turn failed status=${err.status} code=${err.error_code}")
             send_error_response(fd, err, ka, trace) && ka
         },
@@ -1182,6 +1200,8 @@ pub fn run_proxy_server_on_listener(
     let acp_mcp_shared = std.sync.Shared.new_mutex(McpBridgeRegistry.new(random_sip_key()))
     let acp_mux_state_shared = std.sync.Shared.new_mutex(AcpMuxState.new(random_sip_key()))
     let gateway_metrics = GatewayMetrics.new()
+    let rate_limiter_shared = std.sync.Shared.new(GatewayRateLimiter.from_config(config.rate_limit_rps, config.rate_limit_burst))
+    let otel_bridge = OtelSpanBridge.from_endpoint(config.otel_endpoint)
     let acp_mux_ch = std.sync.Channel.unbounded<AcpMuxCmd>()
     let acp_mux_tx = acp_mux_ch.sink()
     let spawn_ch = std.sync.Channel.unbounded<SpawnRunRequest>()
@@ -1270,6 +1290,8 @@ pub fn run_proxy_server_on_listener(
                     acp_mux_tx: std.sync.Sink.share(acp_mux_tx),
                     acp_mux_state: std.sync.Shared.share(acp_mux_state_shared),
                     metrics: gateway_metrics.share(),
+                    rate_limiter: std.sync.Shared.share(rate_limiter_shared),
+                    otel: otel_bridge.share(),
                 }
                 let stop_ref = std.sync.Shared.share(stop)
                 provide { AcpRuntime.Live } { conn_worker_loop(conn_ch, h_ref, allow_public_mcp, stop_ref) }
@@ -1343,6 +1365,7 @@ pub fn run_proxy_server_on_listener(
         // Close persist channel AFTER all client/run workers finish so every queued snapshot drains to disk.
         std.sync.Sink.close(persist_tx)
         std.tasks.Task.join_ok(move persist_task)
+        otel_bridge.shutdown_and_flush()
         log_event(.Info, "server", "shutdown complete")
     }
     }
@@ -1372,6 +1395,8 @@ pub fn run_proxy_server_on_listener(
     std.sync.Shared.release_mutex(move auth_shared)
     std.sync.Shared.release_mutex(move state_shared)
     std.sync.Shared.release(move atomics_shared)
+    OtelSpanBridge.release(move otel_bridge)
+    std.sync.Shared.release(move rate_limiter_shared)
     std.sync.Shared.release(move config_shared)
     gateway_metrics.close()
 }

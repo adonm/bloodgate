@@ -1,0 +1,199 @@
+namespace bloodgate
+
+// Optional inbound gateway rate limiting (`pkg/ratelimit`) and opt-in OTLP/HTTP trace export
+// (`pkg/otel` + `pkg/otel.http`), bridged directly from `bloodgate_core.TraceContext`.
+
+/// Lock-free optional inbound token-bucket rate limiter backed by official `pkg/ratelimit`.
+pub struct GatewayRateLimiter {
+    priv enabled: bool = false,
+    priv inner: ratelimit.AtomicLimiter,
+}
+
+pub fn GatewayRateLimiter.disabled() -> GatewayRateLimiter {
+    GatewayRateLimiter {
+        enabled: false,
+        inner: ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited()),
+    }
+}
+
+pub fn GatewayRateLimiter.from_config(rps: u64, burst: u64) -> GatewayRateLimiter {
+    if rps == 0u64 {
+        return GatewayRateLimiter.disabled()
+    }
+    let eff_burst = if burst > 0u64 { burst } else { rps }
+    let cfg = ratelimit.Config.per_second(rps, eff_burst)
+    GatewayRateLimiter {
+        enabled: true,
+        inner: ratelimit.AtomicLimiter.new(cfg),
+    }
+}
+
+/// Check whether one inbound request is permitted at monotonic timestamp `now_ns`.
+/// Returns `.None` if allowed (or rate limiting is disabled), or `.Some(retry_after_secs)` when denied.
+pub fn GatewayRateLimiter.check(lim: GatewayRateLimiter, now_ns: u64) -> Option<u64> {
+    if !lim.enabled { return .None }
+    match lim.inner.check(now_ns) {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => {
+            let secs = (retry_after_ns + 999_999_999u64) / 1_000_000_000u64
+            .Some(if secs == 0u64 { 1u64 } else { secs })
+        },
+        .ExceedsBurst => .Some(1u64),
+    }
+}
+
+/// Thread-safe optional OTLP/HTTP span exporter backed by `otel.SharedBatchProcessor` + `otel.http.Exporter`.
+pub struct OtelSpanBridge {
+    priv batch: Option<otel.SharedBatchProcessor> = .None,
+    priv http_cfg: Option<otel.http.Config> = .None,
+}
+
+pub fn OtelSpanBridge.disabled() -> OtelSpanBridge {
+    OtelSpanBridge { batch: .None, http_cfg: .None }
+}
+
+pub fn OtelSpanBridge.from_endpoint(endpoint_opt: Option<str>) -> OtelSpanBridge {
+    let .Some(raw) = endpoint_opt else { return OtelSpanBridge.disabled() }
+    let ep = raw.trim().clone()
+    if ep.is_empty() { return OtelSpanBridge.disabled() }
+    let endpoint = if ep.ends_with("/v1/traces") {
+        otel.http.Config.Endpoint.Exact(ep)
+    } else {
+        otel.http.Config.Endpoint.Base(ep)
+    }
+    let cfg = otel.http.Config {
+        endpoint,
+        protocol: .Protobuf,
+        timeout: std.time.millis(5_000),
+        max_retries: 1u32,
+    }
+    if (try otel.http.Config.validate(cfg)).is_err() {
+        return OtelSpanBridge.disabled()
+    }
+    let resource = otel.Resource.with_service_name("bloodgate")
+    let shared = otel.SharedBatchProcessor.new(move resource)
+    OtelSpanBridge {
+        batch: .Some(move shared),
+        http_cfg: .Some(move cfg),
+    }
+}
+
+pub fn OtelSpanBridge.is_enabled(b: OtelSpanBridge) -> bool {
+    b.batch is .Some(_) && b.http_cfg is .Some(_)
+}
+
+pub fn OtelSpanBridge.share(b: OtelSpanBridge) -> OtelSpanBridge {
+    match b.batch {
+        .Some(s) => OtelSpanBridge {
+            batch: .Some(s.share()),
+            http_cfg: b.http_cfg.clone(),
+        },
+        .None => OtelSpanBridge.disabled(),
+    }
+}
+
+pub fn OtelSpanBridge.release(move b: OtelSpanBridge) {
+    let OtelSpanBridge { batch, http_cfg: _ } = move b
+    match move batch {
+        .Some(s) => otel.SharedBatchProcessor.release(move s),
+        .None => (),
+    }
+}
+
+/// Record one completed/failed Responses API turn as an OpenTelemetry server span.
+pub fn OtelSpanBridge.record_turn_span(
+    b: OtelSpanBridge,
+    trace: bloodgate_core.TraceContext,
+    backend_slug: str,
+    model: str,
+    status_code: u16,
+    start_unix_ns: u64,
+    end_unix_ns: u64,
+) {
+    let .Some(shared) = b.batch else { return }
+    let .Some(span_ctx) = trace.span else { return }
+    let span_status: otel.SpanStatus = if status_code >= 500u16 {
+        .Error("HTTP ${status_code}")
+    } else if status_code >= 200u16 && status_code < 400u16 {
+        .Ok
+    } else {
+        .Unset
+    }
+    let attrs: Vec<otel.Attribute> = [
+        otel.Attribute.str("bloodgate.backend", backend_slug.clone()),
+        otel.Attribute.str("bloodgate.model", model.clone()),
+        otel.Attribute.str("bloodgate.request_id", trace.request_id.clone()),
+        otel.Attribute.int("http.response.status_code", status_code.to_i64()),
+    ]
+    let span = otel.SpanData {
+        context: otel.TraceContext { span: span_ctx },
+        name: "POST /${backend_slug}/v1/responses",
+        kind: .Server,
+        start_time_unix_nano: start_unix_ns,
+        end_time_unix_nano: if end_unix_ns >= start_unix_ns { end_unix_ns } else { start_unix_ns },
+        attributes: move attrs,
+        status: move span_status,
+        scope: otel.Scope.new("bloodgate", BLOODGATE_VERSION),
+    }
+    let _ = shared.on_end(move span)
+}
+
+/// Flush all queued OTel spans over OTLP/HTTP (best-effort, non-fatal on collector errors).
+pub fn OtelSpanBridge.flush_now(b: OtelSpanBridge) -> u64
+    needs { http.Client, std.sys.Clock } {
+    let .Some(shared) = b.batch else { return 0u64 }
+    let .Some(cfg) = b.http_cfg else { return 0u64 }
+    if shared.is_empty() { return 0u64 }
+    let exp = otel.http.Exporter.new(cfg.clone())
+    let stats_opt: Option<otel.BatchStats> = try exp.flush_shared_all(shared)
+    match stats_opt {
+        .Some(stats) => stats.exported,
+        .None => 0u64,
+    }
+}
+
+/// Drain and flush remaining spans during graceful shutdown.
+pub fn OtelSpanBridge.shutdown_and_flush(b: OtelSpanBridge)
+    needs { http.Client, std.sys.Clock } {
+    let _ = b.flush_now()
+    if b.batch is .Some(shared) {
+        let _ = shared.shutdown()
+    }
+}
+
+test "GatewayRateLimiter allows burst then denies with retry-after" {
+    let off = GatewayRateLimiter.disabled()
+    assert off.check(1_000_000_000u64) is .None
+
+    let lim = GatewayRateLimiter.from_config(2u64, 2u64)
+    assert lim.check(1_000_000_000u64) is .None
+    assert lim.check(1_000_000_000u64) is .None
+    let denied = lim.check(1_000_000_000u64)
+    assert denied is .Some(_)
+    if denied is .Some(s) { assert s >= 1u64 }
+    assert lim.check(2_000_000_000u64) is .None
+}
+
+test "OtelSpanBridge records W3C trace spans and exports over OTLP/HTTP stub" {
+    let off = OtelSpanBridge.disabled()
+    assert !off.is_enabled()
+    OtelSpanBridge.release(move off)
+
+    let bridge = OtelSpanBridge.from_endpoint(.Some("http://127.0.0.1:4318"))
+    assert bridge.is_enabled()
+    let trace = bloodgate_core.resolve_trace_context_from_headers(
+        [("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")],
+        "req-otel-test",
+        b"seed-trace-00001",
+        b"seed-span-00001",
+    )
+    bridge.record_turn_span(trace, "cursor", "claude-4.5-sonnet", 200u16, 1_000u64, 2_500u64)
+
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200u16, "")
+        let exported = bridge.flush_now()
+        assert exported == 1u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+    OtelSpanBridge.release(move bridge)
+}
