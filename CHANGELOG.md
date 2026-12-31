@@ -1,0 +1,116 @@
+# Changelog
+
+All notable changes to `bloodgate` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Wave 4 — End-to-End Distributed Tracing & Custom Backend Diagnostics:**
+  - Pure zero-capability W3C Trace Context Level 1 (`traceparent`) + `x-request-id` correlation module (`pkg/bloodgate-core/tracing.blood`) built directly on `std.log.SpanContext`, `std.log.TraceId`, and `std.log.SpanId`.
+  - End-to-end `traceparent` and `x-request-id` propagation across inbound HTTP/SSE/WebSocket requests and responses (including CORS `Access-Control-Allow-Headers` / `Access-Control-Expose-Headers`), structured `std.Log` events (`request_id`, `trace_id`, and `SpanContext`), loopback MCP bridge callbacks (`/_internal/mcp/*` and ACP `mcpServers[].headers`), ACP `session/prompt` `_meta`, and outbound Cursor HTTP/2 & unary Connect-RPC calls.
+  - Per-backend health and usage diagnostics for `custom_acp_backends` in `GET /health` (`custom_backends` array), `bloodgate doctor` (binary path, version, args count, `auth_method`, usage mode), `GET /<slug>/v1/usage`, and `bloodgate usage --backend <slug>`.
+  - Automated `Stdio.Capture` CLI `--help` drift-sync test verifying every `CliAction` subcommand and documented CLI flag stays aligned with `parse_cli`.
+  - Refreshed `docs/assets/architecture.svg` (and Bloody docs copy) illustrating the Blood `0.0.28` two-package workspace, `AcpMuxHost`, `AcpIdlePool`, `AccountPoolState`, `config.json` (`custom_acp_backends`), service seams, tracing, and `/health` + `/metrics`.
+- **Wave 3 — Verification, Performance & Structured Logging:**
+  - Adopted official `pkg/log` (`log.Stderr` + `log.Ring`) with `BLOODGATE_LOG_FORMAT` (`text | pretty | json | auto`) and `@inline`/`@cold` fast-path gating.
+  - Added lock-free `std.sync.CachePadded` `GatewayAtomics` counters and snapshot `Shared<ProxyConfig>` / `std.sys.Env.Snapshot` hot-path reads.
+  - Added `blood bench` microbenchmarks (`pkg/bloodgate-core/bench.blood`, `pkg/bloodgate/bench.blood`) and `blood profile --prove` / allocation profiling gates.
+  - Expanded formal `pkg/verify` property-based and state-machine suites (`protocol_pbt_tests.blood`, `state_machine_verify_tests.blood`, `runtime_pbt_tests.blood`) and deterministic `Stdio.Capture` CLI tests (`cli_stdio_tests.blood`).
+- **Wave 2 — Two-Package Workspace & Zero-Baseline Bandage:**
+  - Split `bloodgate` into a 2-package Blood `0.0.28` workspace (`workspace.blood`): pure zero-capability `pkg/bloodgate-core` (`caps: []`, runnable on `BLOOD_TEST_VM=1`) and capability-isolated `pkg/bloodgate` runtime shell enforced by `bandage.toml` `[[boundary]]` rules.
+  - Burned down the Bandage static analysis baseline to zero findings (`CC <= 35`, duplication `<= 2.0%`, `0` warnings/errors, `0` dead definitions).
+  - Introduced app-level service/layer seams (`AuthStore`, `Upstream`, `AcpRuntime`) with deterministic in-memory `.Stub` layers for offline testing.
+- **Wave 1 — Capability Pinning & Hardening:**
+  - Upgraded Blood toolchain and official packages to `0.0.28` with explicit per-dependency `caps` pinning.
+  - Hardened client- and upstream-keyed maps with `std.SecureMap` (runtime `SipKey` randomization), typed error enums (`AcpError`, `ConfigError`, `SetupError`, `AuthError`, `TransportError`, `FramingError`, `ParseRequestError`), `defer`/`errdefer` cleanup, scoped `std.mem.Arena` scratch regions, and `requires`/`ensures` contracts.
+  - Added `ARCHITECTURE.md`, `ROADMAP.md`, and the Bloody documentation site under `docs/`.
+
+### Changed
+- Audited and synchronized CLI flags and environment variable documentation across `--help`, `README.md`, `skill.blood`, and Bloody docs (`--allow-insecure-local`, `--vscdb`, `BLOODGATE_CURSOR_VSCDB`, `BLOODGATE_LOG_FORMAT`, `CURSOR_*` overrides, and `BLOODGATE_SKILL_MD`).
+
+## [0.3.4] - 2026-12-29
+
+### Added
+- Linear ACP session and cache leases (`AcpSessionLease`, `AcpCacheLease`) and formal `pkg/verify` verification suites.
+- BloodPkg badge and package metadata.
+
+### Changed
+- Upgraded Blood toolchain and packages to `0.0.26` and eliminated all `blood lint` suppressions.
+
+## [0.3.3] - 2026-12-28
+
+### Added
+- Official Blood `0.0.25` package adoptions: `pkg/http`, `pkg/cache`, `pkg/metrics`, and `pkg/jsonrpc`.
+
+### Fixed
+- OpenCode Code Mode continuations and ACP conversation history reuse across tool-call turns.
+
+## [0.3.2] - 2026-12-27
+
+### Added
+- Expanded `/health`, `/metrics`, and `bloodgate doctor` runtime stats (including `acp_mux_*` counters and daemon version-drift warning).
+
+### Fixed
+- Eliminated loopback MCP 503 worker starvation under concurrent multiplexed sessions.
+- Hardened `AcpMuxHost` and `HeldRunPool` lifecycle cleanup and upgraded Blood toolchain to `0.0.24`.
+
+## [0.3.1] - 2026-12-26
+
+### Added
+- Shared multiplexed Antigravity ACP host (`AcpMuxHost`) hosting concurrent sessions in one persistent `agy` process (`--no-acp-multiplex` to opt out).
+- Raised default ACP idle/stream timeouts and pinned Linux `x86_64` release runner to `ubuntu-24.04`.
+
+## [0.3.0] - 2026-12-26
+
+### Added
+- Multi-account Cursor pool routing (`sticky`, `round-robin`, `fill-first`), windowed quota cooldown failover, WebSocket `1012` rotation, and `bloodgate login --import-cursor` (`state.vscdb` via `pkg/bsqlite`).
+- Declarative `~/.config/bloodgate/config.json` and `custom_acp_backends` registry (`AcpBackendSpec`).
+- Cross-restart ACP response/transcript disk persistence (`acp-resp-*.json`).
+- Prometheus `GET /metrics`, `bloodgate doctor`, `bloodgate bench`, `x-request-id` correlation, and structured `log_event`.
+- Split ACP TTFT vs. stream-idle timeouts, coalesced chunked keep-alive SSE, configurable `--acp-max-idle`, and `session/close` warm child recycling.
+
+### Changed
+- Decomposed `server.blood` and `run_manager.blood` along clean layer boundaries and gated zero high-signal `blood lint` findings in CI.
+
+## [0.2.4] - 2026-12-26
+
+### Added
+- Graceful `SIGINT`/`SIGTERM` shutdown draining, expanded observability, and ACP parity improvements on Blood `0.0.23`.
+
+## [0.2.3] - 2026-12-25
+
+### Fixed
+- Full conformance, security, and performance hardening pass across HTTP, SSE, WebSocket, and ACP transports.
+
+## [0.2.2] - 2026-12-25
+
+### Fixed
+- Isolated parallel subagent sessions across ACP and Cursor via `x-opencode-session-id` preference over shared `prompt_cache_key`.
+
+## [0.2.1] - 2026-12-24
+
+### Added
+- Dedicated loopback MCP HTTP listener/worker pool, isolated `agy --gemini-dir` sandboxing, ACP `session/resume`, and 15 s SSE `: keepalive` heartbeats.
+
+## [0.2.0] - 2026-12-24
+
+### Added
+- Multi-backend ACP support (`antigravity`, `cursor-acp`, `grok`) alongside native Cursor HTTP/2 with per-backend lazy endpoints (`/<backend>/v1`).
+- Accurate ACP per-step token usage delta tracking and updated architecture/flow diagrams.
+
+## [0.1.2] - 2026-12-24
+
+### Changed
+- Upgraded Blood toolchain to `0.0.22` and added Apache-2.0 `LICENSE`.
+
+## [0.1.1] - 2026-12-24
+
+### Added
+- Normalized token usage accounting, private (`0600`) atomic disk session cache, and HTTP/2 connection pooling (`H2ConnPool`).
+
+## [0.1.0] - 2026-12-24
+
+### Added
+- Initial pure-Blood OpenAI Responses API gateway for Cursor (`api2.cursor.sh` / `agentn.*.cursor.sh` bidirectional HTTP/2 Connect-RPC) with OpenCode V2 autodiscovery (`/models`, `/model/info`), held-run tool continuations, standalone auth/usage CLI, and `bloodgate skill install`.

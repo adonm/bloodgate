@@ -19,11 +19,11 @@ icon: terminal
 | `bloodgate auth status [--json]` | Show active Cursor credential source and saved accounts (never prints tokens) |
 | `bloodgate auth use <NAME>` | Switch active Cursor account (running daemon hot-reloads automatically) |
 | `bloodgate auth logout [<NAME>]` | Remove a saved Cursor account (defaults to active) |
-| `bloodgate usage [--backend NAME] [--json]` | Fetch live quota / allowance for `cursor`, `antigravity`, `cursor-acp`, or `grok` |
-| `bloodgate doctor [--json]` | Check daemon `/health`, CLI versions, auth expiry, isolated `--gemini-dir`, and cache dir |
+| `bloodgate usage [--backend NAME] [--json]` | Fetch live quota / allowance for `cursor`, `antigravity`, `cursor-acp`, `grok`, or a `custom_acp_backends` slug |
+| `bloodgate doctor [--json]` | Check daemon `/health`, CLI versions, custom ACP backends, auth expiry, isolated `--gemini-dir`, and cache dir |
 | `bloodgate bench [--requests N] [--json]` | Run reproducible in-process mock benchmark (`p50`/`p99`, `req/s`, cold start, RSS) |
-| `bloodgate skill install [--dir PATH]` | Install or update the `bloodgate` agent skill (`SKILL.md`) |
-| `bloodgate --spike [--backend NAME]` | Run live backend smoke test (`cursor`, `antigravity`, `cursor-acp`, `grok`) and exit |
+| `bloodgate skill install [--dir PATH]` | Install or update the `bloodgate` agent skill (`SKILL.md`, rendered from `BLOODGATE_SKILL_MD`) |
+| `bloodgate --spike [--backend NAME]` | Run live backend smoke test (`cursor`, `antigravity`, `cursor-acp`, `grok`, or custom slug) and exit |
 
 ## Multi-Account Cursor Workflows
 
@@ -68,6 +68,7 @@ OAuth tokens renew automatically via `POST /oauth/token` under a serialized mute
 bloodgate usage                        # Cursor live allowance
 bloodgate usage --backend antigravity
 bloodgate usage --backend grok --json
-bloodgate doctor                       # Daemon health, CLI versions, auth expiry, sandbox profile
+bloodgate usage --backend my-agent     # Diagnostics for a custom_acp_backends entry
+bloodgate doctor                       # Daemon health, CLI versions, custom backends, auth expiry, sandbox profile
 bloodgate doctor --json
 ```

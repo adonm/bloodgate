@@ -65,11 +65,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
 
 ---
 
-## Wave 4 — Observability, Documentation & Ecosystem Polish (`v0.7` → `v1.0`)
+## Wave 4 — Observability, Documentation & Ecosystem Polish (`v0.7.0` — Complete)
 
-- [ ] **Refresh `docs/assets/architecture.svg` & add `CHANGELOG.md`:** Update the architecture diagram to show `AcpMuxHost`, `AccountPoolState`, `config.json` (`custom_acp_backends`), and `/metrics`; add a release `CHANGELOG.md` tracking `v0.1.0` onward.
-- [ ] **End-to-end distributed tracing & custom backend diagnostics:** Propagate `traceparent` / `x-request-id` across HTTP → loopback MCP → ACP/H2 turns and add per-backend health/usage checks for `custom_acp_backends` in `bloodgate doctor` and `/health`.
-- [ ] **Keep CLI/env docs drift-free:** Document all flags and env overrides (`--allow-insecure-local`, `--vscdb`, `BLOODGATE_CURSOR_VSCDB`, `BLOODGATE_SKILL_MD`, `CURSOR_*` overrides) and add a test verifying `--help` stays in sync with `CliAction`.
+- [x] **Refresh `docs/assets/architecture.svg` & add `CHANGELOG.md`:** Refreshed `docs/assets/architecture.svg` (and synced `docs/public/assets/architecture.svg`) to illustrate the Blood `0.0.28` two-package workspace (`pkg/bloodgate-core` `caps: []` + `pkg/bloodgate` shell), `AcpMuxHost`, `AcpIdlePool`, `AccountPoolState`, `config.json` (`custom_acp_backends`), `Upstream`/`AcpRuntime`/`AuthStore` services, W3C `traceparent`/`x-request-id` propagation, and `/health` + `/metrics`; added root [`CHANGELOG.md`](CHANGELOG.md) tracking `v0.1.0` through `Unreleased`.
+- [x] **End-to-end distributed tracing & custom backend diagnostics:** Added pure zero-capability W3C Trace Context Level 1 `traceparent` + `x-request-id` correlation in `pkg/bloodgate-core/tracing.blood` (built on `std.log.SpanContext`), propagating across inbound HTTP/SSE/WebSocket responses, structured `std.Log` events (`request_id`, `trace_id`, `SpanContext`), loopback MCP bridge callbacks (`/_internal/mcp/*` and ACP `mcpServers[].headers`), ACP `session/prompt` `_meta`, and outbound Cursor HTTP/2 & unary Connect-RPC calls; added `custom_acp_backends` health & usage diagnostics across `GET /health` (`custom_backends`), `bloodgate doctor`, `GET /<slug>/v1/usage`, and `bloodgate usage --backend <slug>`.
+- [x] **Keep CLI/env docs drift-free:** Audited and synchronized all CLI flags and environment overrides (`--allow-insecure-local`, `--vscdb`, `BLOODGATE_CURSOR_VSCDB`, `BLOODGATE_LOG_FORMAT`, `BLOODGATE_SKILL_MD`, `CURSOR_*`, `OPENCODE_AUTH_CONTENT`) across `--help`, `README.md`, `skill.blood`, and Bloody docs, guarded by an automated `Stdio.Capture` `--help` drift-sync test in `pkg/bloodgate/cli_stdio_tests.blood`.
 
 ---
 

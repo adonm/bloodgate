@@ -18,10 +18,10 @@ blood check --all-errors
 # Zero-suppression lint & dead-code check
 blood lint --dead
 
-# Run all 44 pure core tests on the Blood VM (zero OS caps)
+# Run all 47 pure core tests on the Blood VM (zero OS caps)
 BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
 
-# Run all 80 native runtime, service-layer, CLI & loopback E2E tests
+# Run all 83 native runtime, service-layer, CLI & loopback E2E tests
 blood test pkg/bloodgate
 
 # Native microbenchmarks & profiling

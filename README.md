@@ -21,7 +21,8 @@
   <a href="#configuration">Configuration</a> ·
   <a href="docs/">Docs (Bloody)</a> ·
   <a href="ARCHITECTURE.md">ARCHITECTURE.md</a> ·
-  <a href="ROADMAP.md">ROADMAP.md</a>
+  <a href="ROADMAP.md">ROADMAP.md</a> ·
+  <a href="CHANGELOG.md">CHANGELOG.md</a>
 </p>
 
 ---
@@ -288,7 +289,7 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Daemon status, version, active `backends`, per-backend `endpoints` map, and live `runtime` pool/cache stats (zero spawns) |
+| `GET` | `/health` | Daemon status, version, active `backends`, per-backend `endpoints` map, configured `custom_backends` diagnostics, and live `runtime` pool/cache stats (zero spawns) |
 | `GET` | `/metrics` | Prometheus text exposition (`bloodgate_requests_total`, `bloodgate_ttft_milliseconds` histogram, pool/cache gauges, quota failovers) |
 | `GET` | `/<backend>/v1/models` | OpenAI / OpenRouter discovery catalog (`context_length`, `top_provider`, `architecture`, `reasoning.supported_efforts`, `default_effort`, `pricing`) |
 | `GET` | `/<backend>/v1/models/<id>` | Retrieve a single published model object by ID |
@@ -299,9 +300,11 @@ Every backend (`cursor`, `antigravity`, `cursor-acp`, `grok`) is mounted on its 
 | `GET` | `/<backend>/v1/responses/<id>/input_items` | List input items for a stored response object |
 | `POST` | `/<backend>/v1/responses/<id>/cancel` | Abort an active held run for `<id>` on `<backend>` |
 | `DELETE` | `/<backend>/v1/responses/<id>` | Delete a backend-scoped stored response and abort any active held run |
-| `GET` | `/<backend>/v1/usage` | Live backend quota / allowance snapshot (15 s TTL cache) |
+| `GET` | `/<backend>/v1/usage` | Live backend quota / allowance snapshot (15 s TTL cache), or custom ACP backend health/usage diagnostics |
 
 Recent duplicate tool-result submissions return `409 continuation_already_submitted`. If a held run is gone and the submission lacks the history needed to replay it, the gateway returns `previous_response_not_found` so clients can retry with the full conversation and tool results.
+
+All HTTP, SSE, WebSocket upgrade, and internal loopback MCP responses propagate W3C `traceparent` and `x-request-id` headers end-to-end (preserving inbound `trace-id` with a fresh local child `span-id`, or minting a valid W3C root span when absent), attaching `request_id`, `trace_id`, and `SpanContext` to structured `std.Log` events and forwarding trace headers to loopback MCP callbacks, ACP `session/prompt` `_meta`, and outbound Cursor HTTP/2 & unary Connect-RPC calls.
 
 `bloodgate_turn_events_total` counts continuation resumes, misses, duplicate submissions, held-run evictions, and stream outcomes by backend. `bloodgate_continuation_wait_milliseconds` measures time from parking the run to accepting tool results, including the time spent executing the tool in the client.
 
@@ -309,10 +312,11 @@ Recent duplicate tool-result submissions return `409 continuation_already_submit
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| `--host <ADDR>` | `BLOODGATE_HOST` | `127.0.0.1` | Bind address (IPv4/IPv6; keep on loopback) |
-| `--port <PORT>` | `BLOODGATE_PORT` | `8787` | Bind port |
+| `--host <ADDR>` | `BLOODGATE_HOST` / `CURSOR_PROXY_HOST` | `127.0.0.1` | Bind address (IPv4/IPv6; keep on loopback) |
+| `--port <PORT>` | `BLOODGATE_PORT` / `CURSOR_PROXY_PORT` | `8787` | Bind port |
 | — | `BLOODGATE_LOG` | `warn` | Structured stderr log level (`off`, `error`, `warn`, `info`, `debug`) |
-| `--account <NAME>` | `BLOODGATE_ACCOUNT` | *(active)* | Named Cursor account in `auth.json` (pins single account) |
+| — | `BLOODGATE_LOG_FORMAT` | `text` | Structured stderr log format (`text`, `pretty`, `json`, `auto`) via `pkg/log` |
+| `-a, --account <NAME>` | `BLOODGATE_ACCOUNT` | *(active)* | Named Cursor account in `auth.json` (pins single account) |
 | `--account-routing <STRATEGY>` | `BLOODGATE_ACCOUNT_ROUTING` | `sticky` | Multi-account Cursor pool strategy (`sticky`, `round-robin`, `fill-first`) with windowed quota cooldown failover & WS `1012` |
 | `--config-file <PATH>` | `BLOODGATE_CONFIG_FILE` | `~/.config/bloodgate/config.json` | Optional declarative JSON config (supports `custom_acp_backends` registry for any ACP CLI) |
 | `--auth-file <PATH>` | `BLOODGATE_AUTH_FILE` | `~/.config/bloodgate/auth.json` | Cursor credential store override |
@@ -328,10 +332,16 @@ Recent duplicate tool-result submissions return `409 continuation_already_submit
 | `--api-base <URL>` | `CURSOR_API_BASE` | `https://api2.cursor.sh` | Cursor API base URL |
 | `--agent-url <URL>` | — | *(via `GetServerConfig`)* | Override Cursor agent Run origin |
 | `--no-gzip` | — | *(gzip on)* | Disable gzip compression on Cursor Run frames |
+| `--allow-insecure-local` | — | `false` | Allow plain HTTP and private-IP upstream targets (mock/local testing only) |
+| `--vscdb <PATH>` | `BLOODGATE_CURSOR_VSCDB` | *(auto-detected)* | Explicit Cursor `state.vscdb` path for `bloodgate login --import-cursor` |
+| — | `CURSOR_ACCESS_TOKEN` / `CURSOR_API_KEY` | *(unset)* | Inline Cursor OAuth access token or API key override (skips `auth.json`) |
+| — | `OPENCODE_AUTH_CONTENT` | *(unset)* | Inline JSON override for OpenCode `auth.json` credential fallback |
 | `--agy-bin <PATH>` | `BLOODGATE_AGY_BIN` | *(auto-detected `agy`)* | Override Antigravity CLI path |
-| `--agy-profile <PATH>` | `BLOODGATE_AGY_PROFILE` | *(isolated `--gemini-dir`)* | Override Antigravity `--app-data-dir` (default isolates under `~/.cache/bloodgate/agy-gemini` via `BLOODGATE_AGY_GEMINI_DIR`; pass `user` to inherit `~/.gemini`) |
+| `--agy-profile <PATH>` | `BLOODGATE_AGY_PROFILE` / `BLOODGATE_AGY_GEMINI_DIR` | *(isolated `--gemini-dir`)* | Override Antigravity profile dir (default isolates under `~/.cache/bloodgate/agy-gemini`; pass `user` to inherit `~/.gemini`) |
 | `--cursor-acp-bin <PATH>` | `BLOODGATE_CURSOR_ACP_BIN` | *(auto-detected `cursor-agent`)* | Override Cursor Agent CLI path |
 | `--grok-bin <PATH>` | `BLOODGATE_GROK_BIN` | *(auto-detected `grok`)* | Override Grok Build CLI path |
+| `--dir <PATH>` | — | `~/.config/opencode/skills/bloodgate` | Destination directory for `bloodgate skill install` (writes bundled `BLOODGATE_SKILL_MD`) |
+| `--requests <N>` | — | `100` | Request count for `bloodgate bench` (`1..5000`) |
 | `--no-cursor` / `--no-antigravity` / `--no-cursor-acp` / `--no-grok` | `BLOODGATE_NO_<BACKEND>` | `false` | Disable individual backends |
 
 ## Benchmarks

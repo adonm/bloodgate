@@ -36,11 +36,11 @@ icon: check
 - [x] **Concurrency, microbenchmarks & `blood profile` (Track B5 — Complete):** Moved immutable `ProxyConfig` reads onto lock-free `std.sync.Shared<ProxyConfig>`, added `GatewayAtomics` (`std.sync.CachePadded<Atomic<u64>>` hot counters, verified under `--tsan`), annotated `29` error/retry/refresh/timeout/disconnect helpers with `@cold`, expanded native `blood bench` to `8` benchmarks (`7` core + `1` `http_codec`) and `@budget` contracts to `6`, and gated CI with `blood profile --prove` and `blood profile --alloc --heap-live --save/--compare`.
 - [x] **Official `.Blood` package adoption (Track B5 — Complete):** Adopted `pkg/log` (`std.Log` with `log.Stderr` / `log.Memory`) for structured gateway logging; evaluated `pkg/pool` (non-linear), `pkg/schedule` (cron scheduler), `pkg/otel` (deferred to Wave 4), and `pkg/watch` (not needed).
 
-## Wave 4 — Observability, Documentation & Ecosystem Polish (`v0.7` → `v1.0`)
+## Wave 4 — Observability, Documentation & Ecosystem Polish (`v0.7.0` — Complete)
 
-- Refresh `docs/assets/architecture.svg` to show `AcpMuxHost`, `AccountPoolState`, `custom_acp_backends`, and `/metrics`, and add `CHANGELOG.md`.
-- Propagate `traceparent` / `x-request-id` end-to-end across HTTP → loopback MCP → ACP/H2 turns and add custom backend diagnostics in `bloodgate doctor` and `/health`.
-- Add an automated test verifying `--help` stays in sync with `CliAction`.
+- Refreshed `docs/assets/architecture.svg` (and synced `docs/public/assets/architecture.svg`) to show the Blood `0.0.28` two-package workspace, `AcpMuxHost`, `AcpIdlePool`, `AccountPoolState`, `custom_acp_backends`, `Upstream`/`AcpRuntime`/`AuthStore` services, W3C `traceparent`/`x-request-id` propagation, and `/health` + `/metrics`, and added `CHANGELOG.md` tracking `v0.1.0` onward.
+- Implemented pure W3C Trace Context Level 1 `traceparent` + `x-request-id` correlation in `pkg/bloodgate-core/tracing.blood` (`std.log.SpanContext`), propagating end-to-end across HTTP/SSE/WebSocket responses, structured `std.Log` events, loopback MCP bridge callbacks, ACP `session/prompt` `_meta`, and outbound Cursor H2/unary RPCs, plus `custom_acp_backends` health & usage diagnostics in `GET /health`, `bloodgate doctor`, `GET /<slug>/v1/usage`, and `bloodgate usage --backend <slug>`.
+- Audited all CLI flags and environment overrides (`--allow-insecure-local`, `--vscdb`, `BLOODGATE_CURSOR_VSCDB`, `BLOODGATE_LOG_FORMAT`, `BLOODGATE_SKILL_MD`, `CURSOR_*`, `OPENCODE_AUTH_CONTENT`) and added an automated `Stdio.Capture` test in `cli_stdio_tests.blood` verifying `--help` stays in sync with `CliAction`.
 
 ## Upstream Blood Platform Tracking
 

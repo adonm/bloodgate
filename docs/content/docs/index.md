@@ -30,7 +30,7 @@ Each backend mounts on its own isolated `/<backend>/v1` prefix and **lazy-loads 
 - **Held-Run tool continuation:** Parks live Cursor HTTP/2 Runs (3 s exec heartbeats, KV blobs) and suspends ACP MCP tool calls (dedicated loopback MCP listener/worker pool, 15 s SSE `: keepalive`) across multi-step tool loops, including OpenCode Code Mode continuations with `store: false`.
 - **Accurate token accounting:** Decodes Cursor `Checkpoint` field `#5` (`ConversationTokenDetails`) and diffs cumulative ACP `_meta.antigravity.turnUsage` / `result.usage` per step (`AcpUsageTracker`) so `cached_tokens` never clamps `input_tokens` to `0`.
 - **Restart-resilient cache & multi-account failover:** Persists `0600` atomic `.pb.gz` snapshots, KV blobs, and `acp-resp-*.json` transcripts under `~/.cache/bloodgate/sessions/`, with sticky / round-robin / fill-first Cursor account pools and automatic cooldown failover.
-- **Pure Blood `0.0.28` architecture:** `34.0k` LOC across `35` `.blood` files, `17` `linear` resource types, zero `blood lint` suppressions, `101` tests including `pkg/verify` property and state-machine suites, and Prometheus `/metrics`.
+- **Pure Blood `0.0.28` architecture:** `40.3k` LOC across `51` `.blood` files in a 2-package workspace (`pkg/bloodgate-core` `caps: []` + `pkg/bloodgate` shell), `17` `linear` resource types, zero `blood lint` suppressions, zero Bandage baseline findings, `130` tests including `pkg/verify` property/state-machine suites, W3C `traceparent` tracing, and Prometheus `/metrics`.
 
 ## Explore the Docs
 

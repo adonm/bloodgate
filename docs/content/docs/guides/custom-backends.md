@@ -78,4 +78,12 @@ Point an OpenCode V2 provider at `http://127.0.0.1:8787/<slug>/v1`:
 }
 ```
 
-Custom ACP backends share the warm `AcpIdlePool`, dedicated loopback HTTP MCP listener/worker pool, held-run tool continuation, and `acp-resp-*.json` disk persistence automatically.
+Custom ACP backends share the warm `AcpIdlePool`, dedicated loopback HTTP MCP listener/worker pool, held-run tool continuation, W3C `traceparent` / `x-request-id` propagation, and `acp-resp-*.json` disk persistence automatically.
+
+## Health & Usage Diagnostics
+
+Configured `custom_acp_backends` are diagnosed across both the daemon HTTP surface and the CLI:
+
+- **`GET /health`:** Includes a `custom_backends` array listing every configured custom backend with `slug`, `display_name`, `enabled`, `ready`, `status` (`"ok" | "missing_binary" | "disabled"`), `binary`, `resolved_binary`, `auth_method`, and `endpoint` (zero child spawns).
+- **`bloodgate doctor [--json]`:** Probes each enabled custom backend binary via `AcpRuntime`, reporting resolved binary path, version, configured `args` count, `auth_method`, and `usage=per-turn`.
+- **`GET /<slug>/v1/usage` & `bloodgate usage --backend <slug> [--json]`:** Return structured health and usage metadata for the custom backend (noting that custom ACP backends report per-turn token usage on responses rather than exposing a provider quota API).

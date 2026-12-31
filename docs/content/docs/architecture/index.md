@@ -4,7 +4,7 @@ description: Core Blood-native principles, worker-pool topology, and the 2-packa
 icon: layers
 ---
 
-`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** organized as a **2-package Blood `0.0.28` workspace** (`workspace.blood`: `pkg/bloodgate-core` [`caps: []`, `11.7k` LOC] + `pkg/bloodgate` [`24.8k` LOC]; `36.6k` LOC total across `46` `.blood` files, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage warnings/baseline**). It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only.
+`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** organized as a **2-package Blood `0.0.28` workspace** (`workspace.blood`: `pkg/bloodgate-core` [`caps: []`, `12.6k` LOC] + `pkg/bloodgate` [`27.7k` LOC]; `40.3k` LOC total across `51` `.blood` files, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage warnings/baseline**). It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only.
 
 ## Core Blood-Native Design Principles
 
@@ -54,9 +54,9 @@ flowchart TB
 
 ## 2-Package Workspace & Module Map
 
-Root `workspace.blood` splits `bloodgate` into a strictly pure `caps: []` core package and a capability-gated runtime shell (`46` `.blood` files, `36,573` LOC):
+Root `workspace.blood` splits `bloodgate` into a strictly pure `caps: []` core package and a capability-gated runtime shell (`51` `.blood` files, `40,326` LOC):
 
 | Package | Caps & Role | Key Modules | LOC | Tests |
 | --- | --- | --- | ---: | ---: |
-| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` (strictly pure; `proto`, `pdf`, `cache`, `jsonrpc`, test `verify`) | `types`, `json_helpers`, `errors`, `headers`, `framing`, `blobs`, `cursor_proto`, `responses`, `models`, `acp_proto`, `auth_pool`, `config`, `setup`, `usage_codec`, `protocol_pbt_tests`, `state_machine_verify_tests` | 11,740 | `43` (VM) |
-| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | `main`, `server`, `ws_channel`, `http_codec`, `run_manager`, `held_runs`, `cursor_exec`, `transport`, `auth`, `cache_store`, `usage`, `host_helpers`, `config_io`, `acp_cli`, `acp`, `acp_mux`, `acp_pool`, `acp_mcp`, `observability`, `services`, `skill`, `bench`, `services_tests`, `runtime_pbt_tests`, `state_machine_verify_tests`, `mock_cursor_tests`, `mock_acp_tests` | 24,825 | `67` (native) |
+| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` (strictly pure; `proto`, `pdf`, `cache`, `jsonrpc`, test `verify`) | `types`, `tracing`, `json_helpers`, `errors`, `headers`, `framing`, `blobs`, `cursor_proto`, `responses`, `models`, `acp_proto`, `auth_pool`, `config`, `setup`, `usage_codec`, `bench`, `protocol_pbt_tests`, `state_machine_verify_tests`, `acp_usage_verify_tests` | 12,583 | `47` (VM) |
+| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | `main`, `server`, `ws_channel`, `http_codec`, `run_manager`, `held_runs`, `cursor_exec`, `transport`, `auth`, `cache_store`, `usage`, `host_helpers`, `config_io`, `acp_cli`, `acp`, `acp_mux`, `acp_pool`, `acp_mcp`, `observability`, `services`, `skill`, `bench`, `services_tests`, `cli_stdio_tests`, `runtime_pbt_tests`, `state_machine_verify_tests`, `acp_verify_tests`, `h2_pool_verify_tests`, `mock_cursor_tests`, `mock_acp_tests` | 27,743 | `83` (native) |
