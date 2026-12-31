@@ -414,3 +414,40 @@ priv fn acp_test_http_body(raw: str) -> str {
     let .Some(sep) = bloodgate_core.str_find_opt(raw, "\r\n\r\n") else { return "" }
     raw[(sep + 4u64)..raw.len()].clone()
 }
+
+@inline
+priv fn with_acp_test_proxy(
+    cfg_in: bloodgate_core.ProxyConfig,
+    run_body: (u16) -> (),
+) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls, Upstream, std.r#test.Asserts } {
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stop)
+    let port_ch = std.sync.Channel.unbounded<u16>()
+    defer std.sync.Channel.release(move port_ch)
+    let port_tx = port_ch.sink()
+    defer std.sync.Sink.release(move port_tx)
+    provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = acp_test_local_port(listener)
+                        let cfg = cfg_in.clone()
+                        cfg.port = actual_port
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+            let p = acp_test_recv_u16(port_ch)
+            assert p > 0u16
+            run_body(p)
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+    }
+}

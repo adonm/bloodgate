@@ -320,24 +320,8 @@ for line in sys.stdin:
         chmod_cmd.args = ["+x", ag_bin.clone()]
         let _ = std.sys.Process.run(chmod_cmd)?
 
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move port_ch)
-        let port_tx = port_ch.sink()
-        defer std.sync.Sink.release(move port_tx)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let srv_task = fork {
-                let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
-                match move listener_opt {
-                    .Some(listener) => {
-                        let actual_port = acp_test_local_port(listener)
-                        let cfg = bloodgate_core.ProxyConfig {
+        with_acp_test_proxy(bloodgate_core.ProxyConfig {
                             host: "127.0.0.1",
-                            port: actual_port,
                             auth_file_override: .Some("${dir}/no-auth.json"),
                             cache_dir_override: .Some("${dir}/cache"),
                             allow_insecure_local: true,
@@ -350,17 +334,7 @@ for line in sys.stdin:
                             agy_bin_override: .Some(ag_bin.clone()),
                             acp_workers: 4u64,
                             acp_idle_ttl_ms: 30_000u64,
-                        }
-                        let _ = port_tx.try_send(actual_port)
-                        run_proxy_server_on_listener(move listener, cfg, st_stop)
-                    },
-                    .None => { let _ = port_tx.try_send(0u16) },
-                }
-                std.sync.Shared.release_atomic(move st_stop)
-            }
-
-            let p = acp_test_recv_u16(port_ch)
-            assert p > 0u16
+                        }, { p =>
 
             // 1. SSE streaming with reasoning chunk + array content blocks
             let sse_think = acp_test_http_post(p, "/antigravity/v1/responses", r#"{
@@ -488,10 +462,7 @@ for line in sys.stdin:
             let mcp_del = acp_test_http_delete(mcp_port, "/_internal/mcp/foo")
             assert mcp_del.starts_with("HTTP/1.1 204 ")
 
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move srv_task)
-        }
-        }
+        })
     }
 }
 
@@ -583,12 +554,6 @@ for line in sys.stdin:
         chmod_cmd.args = ["+x", ag_bin.clone()]
         let _ = std.sys.Process.run(chmod_cmd)?
 
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move port_ch)
-        let port_tx = port_ch.sink()
-        defer std.sync.Sink.release(move port_tx)
         let res_ch_a = std.sync.Channel.unbounded<str>()
         defer std.sync.Channel.release(move res_ch_a)
         let res_tx_a = res_ch_a.sink()
@@ -597,18 +562,8 @@ for line in sys.stdin:
         defer std.sync.Channel.release(move res_ch_b)
         let res_tx_b = res_ch_b.sink()
         defer std.sync.Sink.release(move res_tx_b)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let srv_task = fork {
-                let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
-                match move listener_opt {
-                    .Some(listener) => {
-                        let actual_port = acp_test_local_port(listener)
-                        let cfg = bloodgate_core.ProxyConfig {
+        with_acp_test_proxy(bloodgate_core.ProxyConfig {
                             host: "127.0.0.1",
-                            port: actual_port,
                             auth_file_override: .Some("${dir}/no-auth.json"),
                             cache_dir_override: .Some("${dir}/cache"),
                             allow_insecure_local: true,
@@ -622,17 +577,7 @@ for line in sys.stdin:
                             acp_workers: 4u64,
                             acp_idle_ttl_ms: 500u64,
                             held_run_ttl_ms: 30_000u64,
-                        }
-                        let _ = port_tx.try_send(actual_port)
-                        run_proxy_server_on_listener(move listener, cfg, st_stop)
-                    },
-                    .None => { let _ = port_tx.try_send(0u16) },
-                }
-                std.sync.Shared.release_atomic(move st_stop)
-            }
-
-            let p = acp_test_recv_u16(port_ch)
-            assert p > 0u16
+                        }, { p =>
 
             // 1. Truly concurrent dual-attach lease guard: two overlapping POSTs with the SAME prompt_cache_key
             //    and NO x-opencode-session-id must receive two distinct sessionIds!
@@ -645,26 +590,28 @@ for line in sys.stdin:
             let sid_seed = acp_test_extract_sid(seed_body)
             assert sid_seed.starts_with("race-")
 
-            let task_a = fork {
-                let body_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                    "model": "gemini-4-neon",
-                    "stream": false,
-                    "prompt_cache_key": "dup_race",
-                    "input": [{"role":"user","content":"SLOW_TURN A"}]
-                }"#))
-                let _ = res_tx_a.try_send(body_a)
+            scope {
+                let task_a = fork {
+                    let body_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                        "model": "gemini-4-neon",
+                        "stream": false,
+                        "prompt_cache_key": "dup_race",
+                        "input": [{"role":"user","content":"SLOW_TURN A"}]
+                    }"#))
+                    let _ = res_tx_a.try_send(body_a)
+                }
+                let task_b = fork {
+                    let body_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                        "model": "gemini-4-neon",
+                        "stream": false,
+                        "prompt_cache_key": "dup_race",
+                        "input": [{"role":"user","content":"SLOW_TURN B"}]
+                    }"#))
+                    let _ = res_tx_b.try_send(body_b)
+                }
+                std.tasks.Task.join_ok(move task_a)
+                std.tasks.Task.join_ok(move task_b)
             }
-            let task_b = fork {
-                let body_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                    "model": "gemini-4-neon",
-                    "stream": false,
-                    "prompt_cache_key": "dup_race",
-                    "input": [{"role":"user","content":"SLOW_TURN B"}]
-                }"#))
-                let _ = res_tx_b.try_send(body_b)
-            }
-            std.tasks.Task.join_ok(move task_a)
-            std.tasks.Task.join_ok(move task_b)
             let race_a = acp_test_recv_str(res_ch_a)
             let race_b = acp_test_recv_str(res_ch_b)
             let sid_a = acp_test_extract_sid(race_a)
@@ -742,9 +689,6 @@ for line in sys.stdin:
             assert crash_follow.starts_with("HTTP/1.1 400 ")
             assert crash_follow.contains("previous_response_not_found")
 
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move srv_task)
-        }
-        }
+        })
     }
 }

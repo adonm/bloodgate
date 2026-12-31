@@ -3,52 +3,17 @@ namespace bloodgate
 @tag("slow")
 test "e2e streaming responses SSE with reasoning, text, KV blobs, and usage" {
     provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-sse-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let auth_path = make_fake_auth_file(tmp.path())
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let mock_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move mock_port_ch)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let mock_task = fork { run_mock_sse_server(mock_port_ch) }
-            let mock_port = mock_recv_port(mock_port_ch)
-
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
-
-            let body = r#"{"model":"claude-4.5-sonnet","stream":true,"prompt_cache_key":"sess-1","reasoning":{"effort":"high"},"input":"Hi!"}"#
-            let raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", body))
-
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move mock_task)
-            std.tasks.Task.join_ok(move proxy_task)
-
-            assert mock_port > 0u16
-            assert proxy_port > 0u16
-            assert raw.contains("HTTP/1.1 200 OK")
-            assert raw.contains("text/event-stream")
-            assert raw.contains("event: response.created")
-            assert raw.contains("event: response.reasoning_summary_text.delta")
-            assert raw.contains("step by step")
-            assert raw.contains("event: response.output_text.delta")
-            assert raw.contains("Hello from Blood!")
-            assert raw.contains("event: response.completed")
-            assert raw.contains("\"input_tokens\":100")
-            assert raw.contains("\"cached_tokens\":42")
-            assert raw.contains("\"output_tokens\":25")
-            assert raw.contains("\"reasoning_tokens\":17")
-            assert raw.contains("\"total_tokens\":125")
-        }
-        }
+    with_cursor_test_proxy("bcp-e2e-sse-", { ch => run_mock_sse_server(ch) }, { proxy_port =>
+        let body = r#"{"model":"claude-4.5-sonnet","stream":true,"prompt_cache_key":"sess-1","reasoning":{"effort":"high"},"input":"Hi!"}"#
+        let raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", body))
+        assert raw.contains("HTTP/1.1 200 OK") && raw.contains("text/event-stream")
+        assert raw.contains("event: response.created") && raw.contains("event: response.reasoning_summary_text.delta")
+        assert raw.contains("step by step") && raw.contains("event: response.output_text.delta")
+        assert raw.contains("Hello from Blood!") && raw.contains("event: response.completed")
+        assert raw.contains("\"input_tokens\":100") && raw.contains("\"cached_tokens\":42")
+        assert raw.contains("\"output_tokens\":25") && raw.contains("\"reasoning_tokens\":17")
+        assert raw.contains("\"total_tokens\":125")
+    })?
     }
 }
 
@@ -166,39 +131,10 @@ test "e2e store=false read-only isolation preserves sticky checkpoint" {
 @tag("slow")
 test "e2e error mapping x-should-retry false on content refusal" {
     provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-err-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let auth_path = make_fake_auth_file(tmp.path())
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let mock_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move mock_port_ch)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let mock_task = fork { run_mock_refusal_server(mock_port_ch) }
-            let mock_port = mock_recv_port(mock_port_ch)
-
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
-
+        with_cursor_test_proxy("bcp-e2e-err-", { ch => run_mock_refusal_server(ch) }, { proxy_port =>
             let raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", r#"{"model":"m","stream":true,"input":"blocked"}"#))
-
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move mock_task)
-            std.tasks.Task.join_ok(move proxy_task)
-
-            assert raw.contains("HTTP/1.1 400 Bad Request")
-            assert raw.contains("x-should-retry: false")
-            assert raw.contains("content_filter")
-        }
-        }
+            assert raw.contains("HTTP/1.1 400 Bad Request") && raw.contains("x-should-retry: false") && raw.contains("content_filter")
+        })?
     }
 }
 
@@ -263,41 +199,11 @@ priv fn run_ws_client_session(proxy_port: u16) -> (str, str, str, str) needs { s
 @tag("slow")
 test "e2e websocket responses channel incremental previous_response_id continuation" {
     provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-ws-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let auth_path = make_fake_auth_file(tmp.path())
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let mock_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move mock_port_ch)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let mock_task = fork { run_mock_ws_server(mock_port_ch) }
-            let mock_port = mock_recv_port(mock_port_ch)
-
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
-
+        with_cursor_test_proxy("bcp-e2e-ws-", { ch => run_mock_ws_server(ch) }, { proxy_port =>
             let (hs_text, resp1_id, t1_all, t2_all) = run_ws_client_session(proxy_port)
-
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move mock_task)
-            std.tasks.Task.join_ok(move proxy_task)
-
-            assert hs_text.contains("101 Switching Protocols")
-            assert hs_text.contains("OpenAI-Beta: responses_websockets=2026-02-06")
-            assert t1_all.contains("WS reply 0")
-            assert resp1_id.starts_with("resp_")
-            assert t2_all.contains("WS reply 1")
-        }
-        }
+            assert hs_text.contains("101 Switching Protocols") && hs_text.contains("OpenAI-Beta: responses_websockets=2026-02-06")
+            assert t1_all.contains("WS reply 0") && resp1_id.starts_with("resp_") && t2_all.contains("WS reply 1")
+        })?
     }
 }
 
@@ -547,47 +453,15 @@ priv fn run_mock_occupancy_server(port_tx: view std.sync.Channel<u16>)
 @tag("slow")
 test "e2e checkpoint occupancy normalizes multi-step TurnEnded and reports StepPaused tokens" {
     provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-occ-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let auth_path = make_fake_auth_file(tmp.path())
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let mock_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move mock_port_ch)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let mock_task = fork { run_mock_occupancy_server(mock_port_ch) }
-            let mock_port = mock_recv_port(mock_port_ch)
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
-
-            let req1 = r#"{"model":"gemini-4-neon","stream":true,"store":false,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":"Read a.blood"}"#
-            let raw1 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req1))
-            let req2 = r#"{"model":"gemini-4-neon","stream":true,"store":false,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Read a.blood"}]},{"type":"function_call","call_id":"call_occ_1","name":"read_file","arguments":"{\"path\":\"a.blood\"}"},{"type":"function_call_output","call_id":"call_occ_1","output":"ok"}]}"#
-            let raw2 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req2))
-
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move mock_task)
-            std.tasks.Task.join_ok(move proxy_task)
-
-            // StepPaused reports real checkpoint occupancy (54000 total, 53999 input, 1 output)
-            assert raw1.contains("\"input_tokens\":53999")
-            assert raw1.contains("\"output_tokens\":1")
-            assert raw1.contains("\"total_tokens\":54000")
-            // TurnDone normalizes 1.41M aggregate into 61000 real occupancy (57844 input + 3156 output)
-            assert raw2.contains("Occupancy verified!")
-            assert raw2.contains("\"input_tokens\":57844")
-            assert raw2.contains("\"output_tokens\":3156")
-            assert raw2.contains("\"total_tokens\":61000")
-            assert !raw2.contains("1411976")
-        }
-        }
+    with_cursor_test_proxy("bcp-e2e-occ-", { ch => run_mock_occupancy_server(ch) }, { proxy_port =>
+        let req1 = r#"{"model":"gemini-4-neon","stream":true,"store":false,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":"Read a.blood"}"#
+        let raw1 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req1))
+        let req2 = r#"{"model":"gemini-4-neon","stream":true,"store":false,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Read a.blood"}]},{"type":"function_call","call_id":"call_occ_1","name":"read_file","arguments":"{\"path\":\"a.blood\"}"},{"type":"function_call_output","call_id":"call_occ_1","output":"ok"}]}"#
+        let raw2 = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", req2))
+        assert raw1.contains("\"input_tokens\":53999") && raw1.contains("\"output_tokens\":1") && raw1.contains("\"total_tokens\":54000")
+        assert raw2.contains("Occupancy verified!") && raw2.contains("\"input_tokens\":57844")
+        assert raw2.contains("\"output_tokens\":3156") && raw2.contains("\"total_tokens\":61000")
+        assert !raw2.contains("1411976")
+    })?
     }
 }

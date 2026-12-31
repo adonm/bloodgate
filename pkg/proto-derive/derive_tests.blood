@@ -5,7 +5,7 @@ namespace proto_derive
 
 // ── Test fixtures ────────────────────────────────────────────────────────────────────────────
 
-@derive(Eq, Show, proto_derive.Message)
+@derive(Copy, Eq, Show, proto_derive.Message)
 priv struct EmptyMsg {}
 
 @derive(Eq, Show, proto_derive.Message)
@@ -106,7 +106,7 @@ priv struct ContainersMsg {
     pub direct_inner: InnerMsg,
 }
 
-@derive(Eq, Show, std.Default)
+@derive(Copy, Eq, Show, std.Default)
 priv struct LocalMeta {
     pub tag: u32 = 7u32,
 }
@@ -220,6 +220,57 @@ priv struct DeepMid {
     pub leaf: Option<InnerMsg> = .None,
 }
 
+@derive(Eq, Show, proto_derive.Message)
+priv enum PresenceChoice {
+    @proto_derive.Message(tag: 1)
+    OmitZero(u32),
+    @proto_derive.Message(tag: 2, present: true)
+    KeepZero(u32),
+    @proto_derive.Message(tag: 3)
+    Wrapped {
+        @proto_derive.Message(tag: 1)
+        inner_code: u32,
+    },
+    @proto_derive.Message(tag: 4)
+    RichInline {
+        @proto_derive.Message(tag: 1)
+        opt_s: Option<str>,
+        @proto_derive.Message(tag: 2, raw: true)
+        raw_p: Vec<u8>,
+        @proto_derive.Message(tag: 3)
+        nested: InnerMsg,
+        @proto_derive.Message(skip: true)
+        meta: LocalMeta,
+        @proto_derive.Message(unknown: true)
+        extra: proto.UnknownFields,
+    },
+    @proto_derive.Message(fallback: true)
+    None,
+}
+
+@derive(Eq, Show, proto_derive.Message)
+priv struct NestedEnumHolder {
+    @proto_derive.Message(tag: 1)
+    pub direct_ev: StreamEvent = .Ignored,
+    @proto_derive.Message(tag: 2)
+    pub opt_ev: Option<StreamEvent> = .None,
+    @proto_derive.Message(tag: 3)
+    pub rep_ev: Vec<StreamEvent> = [],
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_zero_alloc_helper(
+    msg: AllScalars,
+    empty_nested: ContainersMsg,
+    nonempty_nested: ContainersMsg,
+    ev: StreamEvent,
+    mut w: proto.Writer,
+) {
+    msg.encode_to(mut w)
+    empty_nested.encode_to(mut w)
+    nonempty_nested.encode_to(mut w)
+    ev.encode_to(mut w)
+}
 // ── 1. Golden wire bytes & scalar tests ──────────────────────────────────────────────────────
 
 test "scalars golden wire bytes match proto.Writer byte-for-byte" {
@@ -240,7 +291,7 @@ test "scalars golden wire bytes match proto.Writer byte-for-byte" {
 
     let w = proto.Writer.new()
     w.string(1u32, "hello")
-    w.bytes(2u32, [1u8, 2u8, 3u8].view_of())
+    w.bytes(2u32, [1u8, 2u8, 3u8])
     w.bool(3u32, true)
     w.uint32(4u32, 42u32)
     w.uint64(5u32, 9_000_000_000u64)
@@ -294,9 +345,9 @@ test "raw: true writes w.message and decodes payload bytes" {
 
     let w = proto.Writer.new()
     w.message(1u32, b"")
-    w.message(2u32, [0x08u8, 0x01u8].view_of())
+    w.message(2u32, [0x08u8, 0x01u8])
     w.message(3u32, b"")
-    w.message(3u32, [0x10u8, 0x02u8].view_of())
+    w.message(3u32, [0x10u8, 0x02u8])
     assert got == w.finish()
 
     let back: RawStruct = try { decode<RawStruct>(got.view_of())? } catch { proto.Error => { assert false; RawStruct {} } }
@@ -374,7 +425,7 @@ test "empty struct drains wire and rejects malformed input" {
 
     // Truncated varint fails even for empty struct.
     let bad_err = try {
-        let _ = decode<EmptyMsg>([0x08u8].view_of())?
+        let _ = decode<EmptyMsg>([0x08u8])?
         false
     } catch {
         proto.Error => true,
@@ -558,7 +609,7 @@ test "flattened oneof: true inside structs (non-optional, tracking fallback, and
 
 // ── 3. verify.property randomized roundtrip tests ────────────────────────────────────────────
 
-priv fn gen_ascii(mut t: verify.Tape, min_len: u64, max_len: u64) -> str {
+priv fn gen_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
     let n: u64 = t.uint_span(min_len, max_len)
     let s: str = ""
     let alpha: str = "abcdefghijklmnopqrstuvwxyz0123456789_- "
@@ -569,7 +620,7 @@ priv fn gen_ascii(mut t: verify.Tape, min_len: u64, max_len: u64) -> str {
     s
 }
 
-priv fn gen_bytes(mut t: verify.Tape, max_len: u64) -> Vec<u8> {
+priv fn gen_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
     let n: u64 = t.uint_span(0u64, max_len)
     let out: Vec<u8> = Vec.with_capacity(n)
     for _ in 0u64..n {
@@ -667,7 +718,6 @@ priv fn synthetic_uses() -> (Vec<std.meta.DefInfo>, Vec<std.meta.Def>) {
         "std.Option",
         "std.Default",
         "proto.Reader",
-        "proto.Field",
         "proto.UnknownFields",
         "proto.Writer.bool",
         "proto.Writer.present_bool",
@@ -723,11 +773,11 @@ priv fn synthetic_uses() -> (Vec<std.meta.DefInfo>, Vec<std.meta.Def>) {
         let name: str = names[i]
         defs.push(std.meta.DefInfo {
             name: name.clone(),
-            type_params: 0u32,
+            has_origin: false,
             shape: .Other,
-            module: "",
-            path: name,
-            pkg: "",
+            path: name.clone(),
+            generic_path: "",
+            type_args: [],
         })
         if i > 0u64 {
             uses.push(std.meta.Def { id: i })
@@ -740,8 +790,8 @@ priv fn mk_field(name: str, ty_id: u64, attrs: Vec<std.meta.AttrArg>) -> std.met
     std.meta.Field {
         name: name.clone(),
         ty: std.meta.Ty { id: ty_id },
-        born: name,
-        attrs,
+        born: name.clone(),
+        attrs: attrs.clone(),
         refined: .None,
         default: .Required,
     }
@@ -752,7 +802,7 @@ priv fn tag_attr(tag: i64) -> std.meta.AttrArg {
 }
 
 priv fn bool_attr(key: str) -> std.meta.AttrArg {
-    std.meta.AttrArg { key, value: .Bool { value: true } }
+    std.meta.AttrArg { key: key.clone(), value: .Bool { value: true } }
 }
 
 priv fn make_schema(
@@ -764,20 +814,20 @@ priv fn make_schema(
     let target_id: u64 = defs.len()
     defs.push(std.meta.DefInfo {
         name: "Target",
-        type_params: 0u32,
-        shape: target_shape,
-        module: "test",
+        has_origin: false,
+        shape: target_shape.clone(),
         path: "test.Target",
-        pkg: "test",
+        generic_path: "",
+        type_args: [],
     })
     for ed in extra_defs {
-        defs.push(ed)
+        defs.push(ed.clone())
     }
     std.meta.Schema {
         target: std.meta.Def { id: target_id },
         trait_def: std.meta.Def { id: 0u64 },
         defs,
-        types,
+        types: types.clone(),
         implemented: [],
         uses,
     }
@@ -911,11 +961,11 @@ test "compile-time refusals: linear types, invalid tags, duplicate tags, unsuppo
     let lin_id: u64 = base_defs.len() + 1u64
     let lin_def = std.meta.DefInfo {
         name: "LinHandle",
-        type_params: 0u32,
+        has_origin: false,
         shape: .Struct { linear: true, fields: [] },
-        module: "test",
         path: "test.LinHandle",
-        pkg: "test",
+        generic_path: "",
+        type_args: [],
     }
     assert_refused(
         make_schema(
@@ -929,14 +979,14 @@ test "compile-time refusals: linear types, invalid tags, duplicate tags, unsuppo
     let enum_id: u64 = base_defs.len() + 1u64
     let oneof_def = std.meta.DefInfo {
         name: "ClashEnum",
-        type_params: 0u32,
+        has_origin: false,
         shape: .Enum {
             linear: false,
             variants: [std.meta.Variant { name: "Hit", fields: [], attrs: [tag_attr(5i64)] }],
         },
-        module: "test",
         path: "test.ClashEnum",
-        pkg: "test",
+        generic_path: "",
+        type_args: [],
     }
     assert_refused(
         make_schema(
@@ -949,6 +999,178 @@ test "compile-time refusals: linear types, invalid tags, duplicate tags, unsuppo
             },
             [oneof_def],
             [.Str, .Named { def: std.meta.Def { id: enum_id }, args: [] }],
+        ),
+        "duplicate protobuf tag",
+    )
+}
+test "variant presence, single-field inline submessage, rich inline variant, and nested enum fields" {
+    // OmitZero(0) omits wire bytes (present: false), KeepZero(0) writes [0x10, 0x00].
+    assert encode(PresenceChoice.OmitZero(0u32)).is_empty()
+    let kept = encode(PresenceChoice.KeepZero(0u32))
+    assert kept == [0x10u8, 0x00u8]
+    let back_kept = try { decode<PresenceChoice>(kept.view_of())? } catch { proto.Error => PresenceChoice.None }
+    assert back_kept == PresenceChoice.KeepZero(0u32)
+
+    // Single named field with inner @proto_derive.Message(tag: 1) encodes as inline submessage.
+    let wrapped = PresenceChoice.Wrapped { inner_code: 9u32 }
+    let ww = proto.Writer.new()
+    let lp = ww.begin_message(3u32)
+    ww.uint32(1u32, 9u32)
+    ww.end_message(3u32, lp)
+    assert encode(wrapped) == ww.finish()
+    let back_w = try { decode<PresenceChoice>(encode(wrapped).view_of())? } catch { proto.Error => PresenceChoice.None }
+    assert back_w == wrapped
+
+    // Rich inline submessage with Option, raw, nested Message, skip, and UnknownFields.
+    let rich = PresenceChoice.RichInline {
+        opt_s: .Some("hi"),
+        raw_p: [0x08u8, 0x05u8],
+        nested: InnerMsg { label: "in", count: 2u32 },
+        meta: LocalMeta { tag: 7u32 },
+        extra: proto.UnknownFields.empty(),
+    }
+    let back_rich = try { decode<PresenceChoice>(encode(rich).view_of())? } catch { proto.Error => PresenceChoice.None }
+    assert back_rich == rich
+
+    // Nested enum under explicit tag (submessage, NOT flattened oneof).
+    let holder = NestedEnumHolder {
+        direct_ev: StreamEvent.Text("direct"),
+        opt_ev: .Some(StreamEvent.Ping),
+        rep_ev: [StreamEvent.Code(1u32), StreamEvent.Code(2u32)],
+    }
+    let back_h = try { decode<NestedEnumHolder>(encode(holder).view_of())? } catch { proto.Error => NestedEnumHolder {} }
+    assert back_h == holder
+}
+
+test "encode_to into pre-allocated Writer makes zero intermediate heap allocations" {
+    let w = proto.Writer.with_capacity(512u64)
+    let msg = AllScalars { s: "abc", flag: true, u32_v: 7u32 }
+    let empty_nested = ContainersMsg { direct_inner: InnerMsg {} }
+    let nonempty_nested = ContainersMsg { direct_inner: InnerMsg { label: "nested", count: 3u32 } }
+    let ev = StreamEvent.Detail { code: 1u32, msg: "ok", tags: ["a"] }
+    encode_zero_alloc_helper(msg, empty_nested, nonempty_nested, ev, mut w)
+    assert w.len() > 0u64
+
+    // Direct decode_from over Reader works identically to decode().
+    let single_w = proto.Writer.with_capacity(128u64)
+    msg.encode_to(mut single_w)
+    let buf: Vec<u8> = single_w.finish()
+    let r = try { proto.Reader.new(buf.view_of(), proto.Options {})? } catch { proto.Error => { assert false; return } }
+    let back = try { AllScalars.decode_from(mut r, buf.view_of())? } catch { proto.Error => { assert false; AllScalars {} } }
+    assert back == msg
+}
+
+test "compile-time refusals: header attr, empty enum, multi unknown/fallback, oneof non-enum, inline dupes" {
+    // 15. Header attribute on struct target.
+    let s_hdr = make_schema(.Struct { linear: false, fields: [] }, [], [])
+    let hdr_attrs: Vec<Vec<std.meta.AttrArg>> = []
+    for _ in 0u64..s_hdr.defs.len() { hdr_attrs.push([]) }
+    hdr_attrs[s_hdr.target.id] = [tag_attr(1i64)]
+    s_hdr.def_attrs = hdr_attrs
+    assert_refused(s_hdr, "not on the type header")
+
+    // 16. Empty enum.
+    assert_refused(
+        make_schema(.Enum { linear: false, variants: [] }, [], []),
+        "at least one variant",
+    )
+
+    // 17. Multiple unknown: true fields.
+    let unk_id: u64 = 4u64
+    assert_refused(
+        make_schema(
+            .Struct {
+                linear: false,
+                fields: [
+                    mk_field("u1", 0u64, [bool_attr("unknown")]),
+                    mk_field("u2", 0u64, [bool_attr("unknown")]),
+                ],
+            },
+            [],
+            [.Named { def: std.meta.Def { id: unk_id }, args: [] }],
+        ),
+        "at most one `unknown` field",
+    )
+
+    // 18. Multiple fallback: true variants.
+    assert_refused(
+        make_schema(
+            .Enum {
+                linear: false,
+                variants: [
+                    std.meta.Variant { name: "F1", fields: [], attrs: [bool_attr("fallback")] },
+                    std.meta.Variant { name: "F2", fields: [], attrs: [bool_attr("fallback")] },
+                ],
+            },
+            [],
+            [],
+        ),
+        "at most one `fallback` variant",
+    )
+
+    // 19. fallback: true combined with tag.
+    assert_refused(
+        make_schema(
+            .Enum {
+                linear: false,
+                variants: [
+                    std.meta.Variant { name: "F", fields: [], attrs: [bool_attr("fallback"), tag_attr(1i64)] },
+                ],
+            },
+            [],
+            [],
+        ),
+        "`fallback` cannot be combined",
+    )
+
+    // 20. skip: true combined with tag.
+    assert_refused(
+        make_schema(
+            .Struct { linear: false, fields: [mk_field("x", 0u64, [bool_attr("skip"), tag_attr(1i64)])] },
+            [],
+            [.Str],
+        ),
+        "`skip` cannot be combined",
+    )
+
+    // 21. oneof: true on a struct (not an enum).
+    let (bd2, _) = synthetic_uses()
+    let struct_id: u64 = bd2.len() + 1u64
+    let not_enum = std.meta.DefInfo {
+        name: "NotAnEnum",
+        has_origin: false,
+        shape: .Struct { linear: false, fields: [] },
+        path: "test.NotAnEnum",
+        generic_path: "",
+        type_args: [],
+    }
+    assert_refused(
+        make_schema(
+            .Struct { linear: false, fields: [mk_field("ev", 0u64, [bool_attr("oneof")])] },
+            [not_enum],
+            [.Named { def: std.meta.Def { id: struct_id }, args: [] }],
+        ),
+        "`oneof` requires an enum type",
+    )
+
+    // 22. Duplicate tags inside a multi-field inline submessage variant.
+    assert_refused(
+        make_schema(
+            .Enum {
+                linear: false,
+                variants: [
+                    std.meta.Variant {
+                        name: "BadSub",
+                        fields: [
+                            mk_field("a", 0u64, [tag_attr(2i64)]),
+                            mk_field("b", 0u64, [tag_attr(2i64)]),
+                        ],
+                        attrs: [tag_attr(1i64)],
+                    },
+                ],
+            },
+            [],
+            [.Str],
         ),
         "duplicate protobuf tag",
     )

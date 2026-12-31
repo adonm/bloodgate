@@ -98,27 +98,8 @@ for line in sys.stdin:
         chmod_c.args = ["+x", ag_bin.clone()]
         let _ = std.sys.Process.run(chmod_c)?
 
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        let port_ch = std.sync.Channel.unbounded<u16>()
-        let port_tx = port_ch.sink()
-        defer {
-            std.sync.Sink.release(move port_tx)
-            std.sync.Channel.close(port_ch)
-            std.sync.Channel.release(move port_ch)
-            std.sync.Shared.release_atomic(move stop)
-        }
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let srv_task = fork {
-                let st_stop = std.sync.Shared.share(stop)
-                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
-                match move listener_opt {
-                    .Some(listener) => {
-                        let actual_port = acp_test_local_port(listener)
-                        let cfg = bloodgate_core.ProxyConfig {
+        with_acp_test_proxy(bloodgate_core.ProxyConfig {
                             host: "127.0.0.1",
-                            port: actual_port,
                             auth_file_override: .Some("${dir}/no-auth.json"),
                             cache_dir_override: .Some("${dir}/cache"),
                             allow_insecure_local: true,
@@ -131,16 +112,7 @@ for line in sys.stdin:
                             acp_workers: 6u64,
                             acp_idle_ttl_ms: 700u64,
                             acp_multiplex: true,
-                        }
-                        let _ = port_tx.try_send(actual_port)
-                        run_proxy_server_on_listener(move listener, cfg, st_stop)
-                    },
-                    .None => { let _ = port_tx.try_send(0u16) },
-                }
-                std.sync.Shared.release_atomic(move st_stop)
-            }
-            let p = acp_test_recv_u16(port_ch)
-            assert p > 0u16
+                        }, { p =>
 
             // 1. Zero spawns on startup!
             assert !acp_test_fs_exists(log_path, true)
@@ -286,10 +258,8 @@ for line in sys.stdin:
 
             acp_test_history_rebase(p)
 
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move srv_task)
-
-            let ev2 = fs_read_text_opt(log_path) ?? ""
+        })
+        let ev2 = fs_read_text_opt(log_path) ?? ""
             let spawns2: u64 = 0u64
             let resumes2: u64 = 0u64
             let l2 = ev2.lines()
@@ -299,8 +269,6 @@ for line in sys.stdin:
             }
             assert spawns2 == 2u64
             assert resumes2 == 1u64
-        }
-        }
     }
     }
 }
