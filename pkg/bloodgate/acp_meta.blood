@@ -251,6 +251,21 @@ priv fn unlink_acp_saved_session_disk(cache_dir_override: Option<str>, mkey: str
     }
 }
 
+@derive(std.Json)
+priv struct AcpSavedSessionWire {
+    session_id: str = "",
+    cwd: str = "",
+    updated_ms: u64 = 0u64,
+    @std.Json(omit_empty: true) tools_hash: Option<u64> = .None,
+    @std.Json(omit_empty: true) instructions_hash: Option<u64> = .None,
+    history_version: u64 = 0u64,
+    history_len: Option<u64> = .None,
+    history_digest: str = "",
+    history_known: u64 = 0u64,
+    history_full: u64 = 0u64,
+    response_id: str = "",
+}
+
 pub fn load_acp_saved_session(
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     backend: bloodgate_core.BackendKind,
@@ -277,16 +292,18 @@ pub fn load_acp_saved_session(
         let _ = fs_remove_quiet(path)
         return .None
     }
-    let cur = std.json.Cursor.new(raw)
-    let sid = bloodgate_core.json_str(cur, "session_id", "")
-    if sid.is_empty() {
+    let wire = try { std.json.decode<AcpSavedSessionWire>(raw)? } catch {
+        std.json.Bad => {
+            let _ = fs_remove_quiet(path)
+            return .None
+        },
+    }
+    if wire.session_id.is_empty() {
         let _ = fs_remove_quiet(path)
         return .None
     }
-    let cwd = bloodgate_core.json_str(cur, "cwd", "")
-    let updated_ms = bloodgate_core.json_opt_u64(cur, "updated_ms") ?? 0u64
-    let elapsed_ms: u64 = if now_ms > 0u64 && updated_ms > 0u64 {
-        std.u64.saturating_sub(now_ms, updated_ms)
+    let elapsed_ms: u64 = if now_ms > 0u64 && wire.updated_ms > 0u64 {
+        std.u64.saturating_sub(now_ms, wire.updated_ms)
     } else {
         0u64
     }
@@ -295,27 +312,25 @@ pub fn load_acp_saved_session(
         return .None
     }
     let rem_ttl_ns = acp_ms_to_ns(bloodgate_core.CONVERSATION_TTL_MS - elapsed_ms)
-    let history = if bloodgate_core.json_opt_u64(cur, "history_version") == .Some(1u64) {
-        let digest = bloodgate_core.json_str(cur, "history_digest", "")
-        let history_len = bloodgate_core.json_opt_u64(cur, "history_len")
-        let len = history_len ?? 0u64
+    let history = if wire.history_version == 1u64 {
+        let len = wire.history_len ?? 0u64
         bloodgate_core.AcpHistoryPrefix {
-            known: history_len.is_some() && bloodgate_core.json_opt_u64(cur, "history_known") == .Some(1u64)
-                && (if len == 0u64 { digest.is_empty() } else { digest.len() == 64u64 }),
-            full: bloodgate_core.json_opt_u64(cur, "history_full") == .Some(1u64),
+            known: wire.history_len.is_some() && wire.history_known == 1u64
+                && (if len == 0u64 { wire.history_digest.is_empty() } else { wire.history_digest.len() == 64u64 }),
+            full: wire.history_full == 1u64,
             len,
-            digest,
-            response_id: bloodgate_core.json_str(cur, "response_id", ""),
+            digest: wire.history_digest,
+            response_id: wire.response_id,
         }
     } else {
         bloodgate_core.AcpHistoryPrefix {}
     }
     let saved = AcpSavedSession {
-        session_id: sid,
-        cwd,
-        updated_ms,
-        tools_hash: bloodgate_core.json_opt_u64(cur, "tools_hash"),
-        instructions_hash: bloodgate_core.json_opt_u64(cur, "instructions_hash"),
+        session_id: wire.session_id,
+        cwd: wire.cwd,
+        updated_ms: wire.updated_ms,
+        tools_hash: wire.tools_hash,
+        instructions_hash: wire.instructions_hash,
         history,
     }
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
@@ -339,34 +354,21 @@ pub fn save_acp_saved_session(
     }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
     if !ensure_private_cache_dir(dir) { return }
-    let out = std.bytes.Bytes.with_capacity(384u64 + saved.session_id.len() + saved.cwd.len())
-    out.push_str(r#"{"session_id":"#)
-    std.json.push_str(mut out, saved.session_id)
-    out.push_str(r#","cwd":"#)
-    std.json.push_str(mut out, saved.cwd)
-    out.push_str(r#","updated_ms":"#)
-    out.push_u64(saved.updated_ms)
-    if saved.tools_hash is .Some(hash) {
-        out.push_str(r#","tools_hash":"#)
-        out.push_u64(hash)
-    }
-    if saved.instructions_hash is .Some(hash) {
-        out.push_str(r#","instructions_hash":"#)
-        out.push_u64(hash)
-    }
-    out.push_str(r#","history_version":1,"history_len":"#)
-    out.push_u64(saved.history.len)
-    out.push_str(r#","history_digest":"#)
-    std.json.push_str(mut out, saved.history.digest)
-    out.push_str(r#","history_known":"#)
-    out.push_u64(if saved.history.known { 1u64 } else { 0u64 })
-    out.push_str(r#","history_full":"#)
-    out.push_u64(if saved.history.full { 1u64 } else { 0u64 })
-    out.push_str(r#","response_id":"#)
-    std.json.push_str(mut out, saved.history.response_id)
-    out.push_byte('}')
+    let enc = std.json.encode<AcpSavedSessionWire>(AcpSavedSessionWire {
+        session_id: saved.session_id.clone(),
+        cwd: saved.cwd.clone(),
+        updated_ms: saved.updated_ms,
+        tools_hash: saved.tools_hash,
+        instructions_hash: saved.instructions_hash,
+        history_version: 1u64,
+        history_len: .Some(saved.history.len),
+        history_digest: saved.history.digest.clone(),
+        history_known: if saved.history.known { 1u64 } else { 0u64 },
+        history_full: if saved.history.full { 1u64 } else { 0u64 },
+        response_id: saved.history.response_id.clone(),
+    })
     let path = acp_saved_session_disk_path(dir, mkey)
-    let _ = write_private_atomic_quiet(path, out.view_of())
+    let _ = write_private_atomic_quiet(path, enc)
 }
 
 pub fn forget_acp_saved_session(

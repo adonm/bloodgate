@@ -322,24 +322,28 @@ test "pbt: checksum obfuscation, cursor checksum header, virtual iface filter, a
 
 // ── 7. Transport Origin, Retry-After, and gRPC Trailers PBT (replaces transport.blood inline tests) ──
 
-test "pbt: usage push_f64 finite/non-finite safety, event token sums, and snapshot JSON" {
-    verify.property(name: "usage_f64_and_events", seed: 113u64, trials: 80u64) { mut t =>
-        // Finite floats always emit valid JSON numbers; NaN/Inf emit 0
-        let whole = t.int_span(-10_000i64, 10_000i64)
-        let frac = t.uint_span(0u64, 99u64)
-        let fval = whole.to_f64() + (frac.to_f64() / 100.0)
-        let buf = std.bytes.Bytes.new()
-        buf.push_byte('[')
-        push_f64(mut buf, fval)
-        buf.push_byte(',')
-        push_f64(mut buf, std.f64.NAN)
-        buf.push_byte(',')
-        push_f64(mut buf, std.f64.INFINITY)
-        buf.push_byte(',')
-        push_f64(mut buf, std.f64.NEG_INFINITY)
-        buf.push_byte(']')
-        let enc = bytes_into_str_or(move buf, "")
-        if !json_is_valid(enc) || !enc.ends_with(",0,0,0]") { return false }
+test "pbt: usage snapshot std.Json roundtrip and event token sums" {
+    verify.property(name: "usage_json_and_events", seed: 113u64, trials: 80u64) { mut t =>
+        // CursorUsageSnapshot roundtrips cleanly through @derive(std.Json)
+        let pct = t.uint_span(0u64, 100u64).to_f64()
+        let spent = t.uint_span(0u64, 50_000u64).to_f64() / 100.0
+        let lim = t.uint_span(1u64, 100_000u64).to_f64() / 100.0
+        let snap = CursorUsageSnapshot {
+            fetched_at_ms: t.uint_span(1u64, 2_000_000_000_000u64),
+            window_start_ms: if t.bool() { .Some(1_700_000_000_000u64) } else { .None },
+            resets_at_ms: if t.bool() { .Some(1_702_592_000_000u64) } else { .None },
+            lanes: [UsageLane { id: "total", label: "Total", used_percent: pct, spent_usd: .Some(spent), limit_usd: .Some(lim) }],
+            extra: if t.bool() { .Some(UsageExtra { used_usd: spent, limit_usd: .Some(lim), pooled: t.bool() }) } else { .None },
+            plan: if t.bool() { .Some(UsagePlan { name: "Pro", price: .Some("$20/mo"), included_usd: .Some(20.0) }) } else { .None },
+            message: if t.bool() { .Some("ok") } else { .None },
+            spend: if t.bool() { .Some(UsageSpend { days: 7u64, since_ms: 1_700_000_000_000u64, metered_usd: .Some(1.25), cost_usd: .Some(2.5), tokens: 42u64, requests: 3u64 }) } else { .None },
+        }
+        let enc = encode_usage_snapshot_json(snap)
+        let dec_ok = match (try std.json.decode<CursorUsageSnapshot>(enc)) {
+            .Ok(got) => got == snap,
+            .Err(_) => false,
+        }
+        if !dec_ok { return false }
 
         // parse_usage_event sums input + output + cache_write + cache_read exactly
         let i_tok = t.uint_span(0u64, 100_000u64)

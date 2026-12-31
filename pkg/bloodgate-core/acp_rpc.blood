@@ -58,37 +58,53 @@ pub fn jsonrpc_encode_error(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
     bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#)
 }
 
-priv fn push_acp_mcp_trace_headers(mut out: std.bytes.Bytes, trace: TraceContext) {
-    let wrote: bool = false
-    if !trace.request_id.is_empty() {
-        out.push_str(r#"{"name":"x-request-id","value":"#)
-        std.json.push_str(mut out, trace.request_id)
-        out.push_byte('}')
-        wrote = true
-    }
-    if trace.traceparent() is .Some(tp) {
-        if wrote { out.push_byte(',') }
-        out.push_str(r#"{"name":"traceparent","value":"#)
-        std.json.push_str(mut out, tp)
-        out.push_byte('}')
-    }
+@derive(std.Json)
+priv struct AcpMcpHeader { name: str, value: str }
+
+@derive(std.Json)
+priv struct AcpMcpServer { @std.Json(rename: "type") kind: str = "http", name: str, url: str, headers: Vec<AcpMcpHeader> }
+
+@derive(std.Json)
+priv struct AcpSystemPromptAppend { append: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AcpAntigravityMeta {
+    @std.Json(omit_empty: true) eager_mcp_servers: Vec<str> = [],
+    @std.Json(omit_empty: true) system_prompt: Option<AcpSystemPromptAppend> = .None,
 }
 
-priv fn push_acp_prompt_trace_meta(mut out: std.bytes.Bytes, trace: TraceContext) {
-    if trace.is_empty() { return }
-    out.push_str(r#","_meta":{"#)
-    let wrote: bool = false
-    if !trace.request_id.is_empty() {
-        out.push_str(r#""x-request-id":"#)
-        std.json.push_str(mut out, trace.request_id)
-        wrote = true
-    }
-    if trace.traceparent() is .Some(tp) {
-        if wrote { out.push_byte(',') }
-        out.push_str(r#""traceparent":"#)
-        std.json.push_str(mut out, tp)
-    }
-    out.push_byte('}')
+@derive(std.Json)
+priv struct AcpSessionOpenMeta { antigravity: AcpAntigravityMeta }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AcpSessionOpenParams {
+    @std.Json(omit_empty: true) session_id: Option<str> = .None,
+    cwd: str,
+    mcp_servers: Vec<AcpMcpServer>,
+    @std.Json(rename: "_meta", omit_empty: true) meta: Option<AcpSessionOpenMeta> = .None,
+}
+
+@derive(std.Json)
+@std.Json(tag: "type")
+priv enum AcpPromptPart {
+    @std.Json(rename: "image") Image { data: str, @std.Json(rename: "mimeType") mime_type: str },
+    @std.Json(rename: "text") Text { text: str },
+}
+
+@derive(std.Json)
+priv struct AcpTraceMeta {
+    @std.Json(rename: "x-request-id", omit_empty: true) request_id: str = "",
+    @std.Json(omit_empty: true) traceparent: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AcpPromptParams {
+    session_id: str,
+    prompt: Vec<AcpPromptPart>,
+    @std.Json(rename: "_meta", omit_empty: true) meta: Option<AcpTraceMeta> = .None,
 }
 
 priv fn encode_acp_session_open_json(
@@ -102,35 +118,19 @@ priv fn encode_acp_session_open_json(
     has_tools: bool,
     trace: TraceContext = TraceContext {},
 ) -> str {
-    let params = std.bytes.Bytes.new()
-    params.push_byte('{')
-    if session_id_opt is .Some(sid) {
-        params.push_str(r#""sessionId":"#)
-        std.json.push_str(mut params, sid)
-        params.push_byte(',')
-    }
-    params.push_str(r#""cwd":"#)
-    std.json.push_str(mut params, cwd)
-    params.push_str(r#","mcpServers":["#)
+    let mcp_servers: Vec<AcpMcpServer> = []
     if mcp_url_opt is .Some(murl) {
-        params.push_str(r#"{"type":"http","name":"#)
-        std.json.push_str(mut params, ACP_MCP_SERVER_NAME)
-        params.push_str(r#","url":"#)
-        std.json.push_str(mut params, murl)
-        params.push_str(r#","headers":["#)
-        push_acp_mcp_trace_headers(mut params, trace)
-        params.push_str(r#"]}"#)
-    }
-    params.push_byte(']')
-    if backend is .Antigravity {
-        params.push_str(r#","_meta":{"antigravity":{"#)
-        let wrote_meta: bool = false
-        if mcp_url_opt.is_some() {
-            params.push_str(r#""eagerMcpServers":["#)
-            std.json.push_str(mut params, ACP_MCP_SERVER_NAME)
-            params.push_str(r#"]"#)
-            wrote_meta = true
+        let headers: Vec<AcpMcpHeader> = []
+        if !trace.request_id.is_empty() {
+            headers.push(AcpMcpHeader { name: "x-request-id", value: trace.request_id.clone() })
         }
+        if trace.traceparent() is .Some(tp) {
+            headers.push(AcpMcpHeader { name: "traceparent", value: tp })
+        }
+        mcp_servers.push(AcpMcpServer { name: ACP_MCP_SERVER_NAME, url: murl.clone(), headers: move headers })
+    }
+    let meta: Option<AcpSessionOpenMeta> = if backend is .Antigravity {
+        let eager: Vec<str> = if mcp_url_opt.is_some() { [ACP_MCP_SERVER_NAME] } else { [] }
         let sys_buf = std.bytes.Bytes.new()
         if session_id_opt.is_none() && !instructions.trim().is_empty() {
             sys_buf.push_str(instructions.trim())
@@ -140,16 +140,21 @@ priv fn encode_acp_session_open_json(
             sys_buf.push_str("IMPORTANT: When tools are needed, always call the provided mcp_bloodgate_* tools rather than built-in filesystem or shell tools.")
         }
         let sys_str = bytes_into_str_or(move sys_buf, "")
-        if !sys_str.is_empty() {
-            if wrote_meta { params.push_byte(',') }
-            params.push_str(r#""systemPrompt":{"append":"#)
-            std.json.push_str(mut params, sys_str)
-            params.push_byte('}')
+        let system_prompt: Option<AcpSystemPromptAppend> = if !sys_str.is_empty() {
+            .Some(AcpSystemPromptAppend { append: move sys_str })
+        } else {
+            .None
         }
-        params.push_str(r#"}}"#)
+        .Some(AcpSessionOpenMeta { antigravity: AcpAntigravityMeta { eager_mcp_servers: move eager, system_prompt } })
+    } else {
+        .None
     }
-    params.push_byte('}')
-    jsonrpc_encode_request_raw(req_id, method, bytes_into_str_or(move params, "{}"))
+    jsonrpc_encode_request_typed(req_id, method, AcpSessionOpenParams {
+        session_id: session_id_opt.clone(),
+        cwd: cwd.clone(),
+        mcp_servers: move mcp_servers,
+        meta,
+    })
 }
 
 pub fn encode_acp_session_new_json(
@@ -218,38 +223,27 @@ pub fn encode_acp_prompt_json(
     images: Vec<openai_responses.ImageAttachment>,
     trace: TraceContext = TraceContext {},
 ) -> str {
-    let est: u64 = 128u64 + session_id.len() + text.len()
+    let prompt: Vec<AcpPromptPart> = Vec.with_capacity(images.len() + 1u64)
     for i in 0u64..images.len() {
-        est += 64u64 + ((images[i].data.len() * 4u64) / 3u64) + images[i].mime_type.len()
-    }
-    let out = std.bytes.Bytes.with_capacity(est)
-    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
-    out.push_u64(req_id)
-    out.push_str(r#","method":"session/prompt","params":{"sessionId":"#)
-    std.json.push_str(mut out, session_id)
-    out.push_str(r#","prompt":["#)
-    let first: bool = true
-    for i in 0..images.len() {
-        if !first { out.push_byte(',') }
-        first = false
         let img = images[i]
-        let b64 = std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard)
-        out.push_str(r#"{"type":"image","data":""#)
-        out.push_str(b64)
-        out.push_str(r#"","mimeType":"#)
-        std.json.push_str(mut out, img.mime_type)
-        out.push_byte('}')
+        prompt.push(.Image {
+            data: std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard),
+            mime_type: img.mime_type.clone(),
+        })
     }
-    if !text.is_empty() || first {
-        if !first { out.push_byte(',') }
-        out.push_str(r#"{"type":"text","text":"#)
-        std.json.push_str(mut out, text)
-        out.push_byte('}')
+    if !text.is_empty() || prompt.is_empty() {
+        prompt.push(.Text { text: text.clone() })
     }
-    out.push_byte(']')
-    push_acp_prompt_trace_meta(mut out, trace)
-    out.push_str("}}")
-    bytes_into_str_or(move out, "{}")
+    let meta: Option<AcpTraceMeta> = if trace.is_empty() {
+        .None
+    } else {
+        .Some(AcpTraceMeta { request_id: trace.request_id.clone(), traceparent: trace.traceparent() })
+    }
+    jsonrpc_encode_request_typed(req_id, "session/prompt", AcpPromptParams {
+        session_id: session_id.clone(),
+        prompt: move prompt,
+        meta,
+    })
 }
 
 priv fn acp_msg_has_http_status(lower: str, code: str) -> bool {
@@ -386,101 +380,77 @@ pub fn classify_acp_error(backend: BackendKind, msg: str) -> openai_responses.Ht
 
 // ── Antigravity & Grok Usage + CLI Login / Spike Helpers ──
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct AntigravityQuotaBucket {
     pub id: str,
     pub name: str,
     pub window: str,
     pub remaining_pct: u64,
-    pub reset_time: Option<str> = .None,
+    @std.Json(omit_empty: true) pub reset_time: Option<str> = .None,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct AntigravityQuotaGroup {
     pub name: str,
     pub description: str = "",
     pub buckets: Vec<AntigravityQuotaBucket> = [],
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct AntigravityUsageSnapshot {
     pub status: str = "UNKNOWN",
     pub groups: Vec<AntigravityQuotaGroup> = [],
 }
 
+@derive(std.Json)
+priv struct AgyRawBucketJson { id: str = "", name: str = "", window: str = "", remaining_fraction: f64 = 0.0, reset_time: Option<str> = .None }
+@derive(std.Json)
+priv struct AgyRawGroupJson { name: str = "", description: str = "", buckets: Vec<AgyRawBucketJson> = [] }
+@derive(std.Json)
+priv struct AgyRawDataJson { groups: Vec<AgyRawGroupJson> = [] }
+@derive(std.Json)
+priv struct AgyRawCmdJson { data: Option<AgyRawDataJson> = .None }
+@derive(std.Json)
+priv struct AgyRawUsageJson { status: str = "UNKNOWN", command: Option<AgyRawCmdJson> = .None }
+
 pub fn parse_agy_usage_json(raw: str) -> AntigravityUsageSnapshot {
-    let cur = std.json.Cursor.new(raw)
-    let status = json_str(cur, "status", "UNKNOWN")
+    let parsed = try { std.json.decode<AgyRawUsageJson>(raw)? } catch { std.json.Bad => return AntigravityUsageSnapshot {} }
     let groups: Vec<AntigravityQuotaGroup> = []
-    if json_opt_field(cur, "command") is .Some(cc) {
-        if json_opt_field(cc, "data") is .Some(dc) {
-            if json_opt_field(dc, "groups") is .Some(gc) {
-                let giter = gc
-                while json_next_elem(mut giter) is .Some(gitem) {
-                    let gname = json_str(gitem, "name", "")
-                    let gdesc = json_str(gitem, "description", "")
-                    let buckets: Vec<AntigravityQuotaBucket> = []
-                    if json_opt_field(gitem, "buckets") is .Some(bc) {
-                        let biter = bc
-                        while json_next_elem(mut biter) is .Some(bitem) {
-                            let bid = json_str(bitem, "id", "")
-                            let bname = json_str(bitem, "name", "")
-                            let bwin = json_str(bitem, "window", "")
-                            let frac = json_opt_f64(bitem, "remaining_fraction") ?? 0.0
-                            let pct_f = (frac * 100.0) + 0.5
-                            let pct: u64 = if pct_f <= 0.0 { 0u64 } else if pct_f >= 100.0 { 100u64 } else { pct_f.to_u64() }
-                            let reset = json_opt_str(bitem, "reset_time")
-                            buckets.push(AntigravityQuotaBucket {
-                                id: bid,
-                                name: bname,
-                                window: bwin,
-                                remaining_pct: pct,
-                                reset_time: reset,
-                            })
-                        }
-                    }
-                    groups.push(AntigravityQuotaGroup { name: gname, description: gdesc, buckets })
-                }
+    if parsed.command is .Some(cmd) && cmd.data is .Some(data) {
+        for gi in 0u64..data.groups.len() {
+            let g = data.groups[gi]
+            let buckets: Vec<AntigravityQuotaBucket> = Vec.with_capacity(g.buckets.len())
+            for bi in 0u64..g.buckets.len() {
+                let b = g.buckets[bi]
+                let pct_f = (b.remaining_fraction * 100.0) + 0.5
+                let pct: u64 = if pct_f <= 0.0 { 0u64 } else if pct_f >= 100.0 { 100u64 } else { pct_f.to_u64() }
+                buckets.push(AntigravityQuotaBucket {
+                    id: b.id.clone(),
+                    name: b.name.clone(),
+                    window: b.window.clone(),
+                    remaining_pct: pct,
+                    reset_time: b.reset_time.clone(),
+                })
             }
+            groups.push(AntigravityQuotaGroup { name: g.name.clone(), description: g.description.clone(), buckets: move buckets })
         }
     }
-    AntigravityUsageSnapshot { status, groups }
+    AntigravityUsageSnapshot { status: parsed.status, groups: move groups }
+}
+
+@derive(std.Json)
+priv struct AntigravityUsageEnvelope {
+    backend: str = "antigravity",
+    status: str,
+    groups: Vec<AntigravityQuotaGroup>,
 }
 
 pub fn encode_antigravity_usage_json(snap: AntigravityUsageSnapshot) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"backend":"antigravity","status":"#)
-    std.json.push_str(mut out, snap.status)
-    out.push_str(r#","groups":["#)
-    for gi in 0..snap.groups.len() {
-        if gi > 0u64 { out.push_byte(',') }
-        let g = snap.groups[gi]
-        out.push_str(r#"{"name":"#)
-        std.json.push_str(mut out, g.name)
-        out.push_str(r#","description":"#)
-        std.json.push_str(mut out, g.description)
-        out.push_str(r#","buckets":["#)
-        for bi in 0..g.buckets.len() {
-            if bi > 0u64 { out.push_byte(',') }
-            let b = g.buckets[bi]
-            out.push_str(r#"{"id":"#)
-            std.json.push_str(mut out, b.id)
-            out.push_str(r#","name":"#)
-            std.json.push_str(mut out, b.name)
-            out.push_str(r#","window":"#)
-            std.json.push_str(mut out, b.window)
-            out.push_str(r#","remainingPct":"#)
-            out.push_u64(b.remaining_pct)
-            if b.reset_time is .Some(rt) {
-                out.push_str(r#","resetTime":"#)
-                std.json.push_str(mut out, rt)
-            }
-            out.push_byte('}')
-        }
-        out.push_str("]}")
-    }
-    out.push_str("]}")
-    bytes_into_str_or(move out, "{}")
+    std.json.encode<AntigravityUsageEnvelope>(AntigravityUsageEnvelope {
+        status: snap.status.clone(),
+        groups: snap.groups.clone(),
+    })
 }
 
 pub fn format_antigravity_usage_text(snap: AntigravityUsageSnapshot, bin: str) -> str {

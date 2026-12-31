@@ -471,51 +471,90 @@ pub fn build_published_models(models: Vec<ModelCatalogEntry>) -> Vec<PublishedMo
     out
 }
 
-pub fn push_standard_model_json(mut out: std.bytes.Bytes, m: PublishedModelEntry, created_s: u64) {
-    out.push_str(r#"{"id":"#)
-    std.json.push_str(mut out, m.id)
-    out.push_str(r#","object":"model","created":"#)
-    out.push_u64(created_s)
-    out.push_str(r#","owned_by":"#)
-    std.json.push_str(mut out, m.owned_by)
-    out.push_str(r#","name":"#)
-    std.json.push_str(mut out, m.name)
-    out.push_str(r#","context_length":"#)
-    out.push_u64(m.context_length)
-    out.push_str(r#","max_input_tokens":"#)
-    out.push_u64(m.context_length)
-    out.push_str(r#","max_output_tokens":"#)
-    out.push_u64(m.max_output_tokens)
-    out.push_str(r#","architecture":{"input_modalities":["text","image","file"],"output_modalities":["text"]}"#)
-    out.push_str(r#","top_provider":{"context_length":"#)
-    out.push_u64(m.context_length)
-    out.push_str(r#","max_completion_tokens":"#)
-    out.push_u64(m.max_output_tokens)
-    out.push_str(r#"},"supported_parameters":["#)
-    if m.supports_reasoning || !m.efforts.is_empty() {
-        out.push_str(r#""tools","tool_choice","reasoning","reasoning_effort""#)
+@derive(std.Json)
+priv struct ModelArchJson { input_modalities: Vec<str>, output_modalities: Vec<str> }
+@derive(std.Json)
+priv struct ModelTopProviderJson { context_length: u64, max_completion_tokens: u64 }
+@derive(std.Json)
+priv struct ModelReasoningJson {
+    @std.Json(omit_empty: true) supported_efforts: Vec<str> = [],
+    @std.Json(omit_empty: true) default_effort: Option<str> = .None,
+}
+@derive(std.Json)
+priv struct ModelPricingJson { prompt: str = "0", completion: str = "0", input_cache_read: str = "0", input_cache_write: str = "0" }
+@derive(std.Json)
+priv struct OpenAiModelItemJson {
+    id: str,
+    object: str = "model",
+    created: u64,
+    owned_by: str,
+    name: str,
+    context_length: u64,
+    max_input_tokens: u64,
+    max_output_tokens: u64,
+    architecture: ModelArchJson,
+    top_provider: ModelTopProviderJson,
+    supported_parameters: Vec<str>,
+    @std.Json(omit_empty: true) reasoning: Option<ModelReasoningJson> = .None,
+    pricing: ModelPricingJson,
+}
+@derive(std.Json)
+priv struct OpenAiModelsListJson { object: str = "list", data: Vec<OpenAiModelItemJson> }
+@derive(std.Json)
+priv struct LiteLlmParamsJson { model: str }
+@derive(std.Json)
+priv struct LiteLlmModelInfoBody {
+    id: str,
+    base_model: str,
+    mode: str = "chat",
+    max_input_tokens: u64,
+    max_output_tokens: u64,
+    supports_function_calling: bool = true,
+    supports_vision: bool = true,
+    supports_pdf_input: bool = true,
+    supports_reasoning: bool,
+    @std.Json(omit_empty: true) reasoning_effort_levels: Vec<str> = [],
+    @std.Json(omit_empty: true) default_reasoning_effort: Option<str> = .None,
+    input_cost_per_token: u64 = 0u64,
+    output_cost_per_token: u64 = 0u64,
+    cache_read_input_token_cost: u64 = 0u64,
+    cache_creation_input_token_cost: u64 = 0u64,
+}
+@derive(std.Json)
+priv struct LiteLlmModelItemJson { model_name: str, litellm_params: LiteLlmParamsJson, model_info: LiteLlmModelInfoBody }
+@derive(std.Json)
+priv struct LiteLlmModelListJson { data: Vec<LiteLlmModelItemJson> }
+
+priv fn build_openai_model_item(m: PublishedModelEntry, created_s: u64) -> OpenAiModelItemJson {
+    let has_reasoning = m.supports_reasoning || !m.efforts.is_empty()
+    let supported_parameters: Vec<str> = if has_reasoning {
+        ["tools", "tool_choice", "reasoning", "reasoning_effort"]
     } else {
-        out.push_str(r#""tools","tool_choice""#)
+        ["tools", "tool_choice"]
     }
-    out.push_byte(']')
-    if !m.efforts.is_empty() {
-        out.push_str(r#","reasoning":{"supported_efforts":["#)
-        for ei in 0..m.efforts.len() {
-            if ei > 0u64 { out.push_byte(',') }
-            std.json.push_str(mut out, m.efforts[ei])
-        }
-        out.push_byte(']')
-        if m.default_effort is .Some(de) {
-            out.push_str(r#","default_effort":"#)
-            std.json.push_str(mut out, de)
-        }
-        out.push_byte('}')
-    } else if m.default_effort is .Some(de) {
-        out.push_str(r#","reasoning":{"default_effort":"#)
-        std.json.push_str(mut out, de)
-        out.push_byte('}')
+    let reasoning: Option<ModelReasoningJson> = if !m.efforts.is_empty() || m.default_effort.is_some() {
+        .Some(ModelReasoningJson { supported_efforts: m.efforts.clone(), default_effort: m.default_effort.clone() })
+    } else {
+        .None
     }
-    out.push_str(r#","pricing":{"prompt":"0","completion":"0","input_cache_read":"0","input_cache_write":"0"}}"#)
+    OpenAiModelItemJson {
+        id: m.id.clone(),
+        created: created_s,
+        owned_by: m.owned_by.clone(),
+        name: m.name.clone(),
+        context_length: m.context_length,
+        max_input_tokens: m.context_length,
+        max_output_tokens: m.max_output_tokens,
+        architecture: ModelArchJson { input_modalities: ["text", "image", "file"], output_modalities: ["text"] },
+        top_provider: ModelTopProviderJson { context_length: m.context_length, max_completion_tokens: m.max_output_tokens },
+        supported_parameters: move supported_parameters,
+        reasoning,
+        pricing: ModelPricingJson {},
+    }
+}
+
+pub fn push_standard_model_json(mut out: std.bytes.Bytes, m: PublishedModelEntry, created_s: u64) {
+    out.push_str(std.json.encode<OpenAiModelItemJson>(build_openai_model_item(m, created_s)))
 }
 
 /// Format standard OpenAI + OpenRouter-compatible `GET /v1/models` JSON across all active backends.
@@ -526,64 +565,37 @@ pub fn format_openai_models_json_with_extra(
 ) -> str {
     let created_s: u64 = now_ms / 1_000u64
     let published = build_published_models(models)
-    for ei in 0..extra_published.len() {
-        published.push(extra_published[ei].clone())
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"object":"list","data":["#)
-    for i in 0..published.len() {
-        if i > 0u64 { out.push_byte(',') }
-        push_standard_model_json(mut out, published[i], created_s)
-    }
-    out.push_str(r#"]}"#)
-    bytes_to_str_or(out, r#"{"object":"list","data":[]}"#)
+    for ei in 0..extra_published.len() { published.push(extra_published[ei].clone()) }
+    let data: Vec<OpenAiModelItemJson> = Vec.with_capacity(published.len())
+    for i in 0..published.len() { data.push(build_openai_model_item(published[i], created_s)) }
+    std.json.encode<OpenAiModelsListJson>(OpenAiModelsListJson { data: move data })
 }
 
-/// Format standard OpenAI + OpenRouter-compatible `GET /v1/models` JSON.
 /// Format standard LiteLLM-compatible `GET /v1/model/info` JSON across all active backends.
 pub fn format_litellm_model_info_json_with_extra(
     models: Vec<ModelCatalogEntry>,
     extra_published: Vec<PublishedModelEntry>,
 ) -> str {
     let published = build_published_models(models)
-    for ei in 0..extra_published.len() {
-        published.push(extra_published[ei].clone())
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"data":["#)
+    for ei in 0..extra_published.len() { published.push(extra_published[ei].clone()) }
+    let data: Vec<LiteLlmModelItemJson> = Vec.with_capacity(published.len())
     for i in 0..published.len() {
-        if i > 0u64 { out.push_byte(',') }
         let m = published[i]
-        out.push_str(r#"{"model_name":"#)
-        std.json.push_str(mut out, m.id)
-        out.push_str(r#","litellm_params":{"model":"#)
-        std.json.push_str(mut out, m.id)
-        out.push_str(r#"},"model_info":{"id":"#)
-        std.json.push_str(mut out, m.id)
-        out.push_str(r#","base_model":"#)
-        std.json.push_str(mut out, m.base_id)
-        out.push_str(r#","mode":"chat","max_input_tokens":"#)
-        out.push_u64(m.context_length)
-        out.push_str(r#","max_output_tokens":"#)
-        out.push_u64(m.max_output_tokens)
-        out.push_str(r#","supports_function_calling":true,"supports_vision":true,"supports_pdf_input":true,"supports_reasoning":"#)
-        out.push_str(if m.supports_reasoning || !m.efforts.is_empty() { "true" } else { "false" })
-        if !m.efforts.is_empty() {
-            out.push_str(r#","reasoning_effort_levels":["#)
-            for ei in 0..m.efforts.len() {
-                if ei > 0u64 { out.push_byte(',') }
-                std.json.push_str(mut out, m.efforts[ei])
-            }
-            out.push_byte(']')
-        }
-        if m.default_effort is .Some(de) {
-            out.push_str(r#","default_reasoning_effort":"#)
-            std.json.push_str(mut out, de)
-        }
-        out.push_str(r#","input_cost_per_token":0,"output_cost_per_token":0,"cache_read_input_token_cost":0,"cache_creation_input_token_cost":0}}"#)
+        data.push(LiteLlmModelItemJson {
+            model_name: m.id.clone(),
+            litellm_params: LiteLlmParamsJson { model: m.id.clone() },
+            model_info: LiteLlmModelInfoBody {
+                id: m.id.clone(),
+                base_model: m.base_id.clone(),
+                max_input_tokens: m.context_length,
+                max_output_tokens: m.max_output_tokens,
+                supports_reasoning: m.supports_reasoning || !m.efforts.is_empty(),
+                reasoning_effort_levels: m.efforts.clone(),
+                default_reasoning_effort: m.default_effort.clone(),
+            },
+        })
     }
-    out.push_str(r#"]}"#)
-    bytes_to_str_or(out, r#"{"data":[]}"#)
+    std.json.encode<LiteLlmModelListJson>(LiteLlmModelListJson { data: move data })
 }
 
 /// Format standard OpenAI + OpenRouter-compatible `GET /<backend>/v1/models` JSON from published entries.

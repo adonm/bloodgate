@@ -172,15 +172,42 @@ priv fn cred_status_label(cred: StoredCredential, now_ms: u64) -> str {
     }
 }
 
-priv fn push_cred_json_fields(mut out: std.bytes.Bytes, cred: StoredCredential, now_ms: u64) {
-    out.push_str(r#","type":"#)
-    std.json.push_str(mut out, cred_kind_label(cred))
-    if cred_sub_opt(cred) is .Some(sub) {
-        out.push_str(r#","sub":"#)
-        std.json.push_str(mut out, sub)
+@derive(std.Json)
+priv struct CredStatusFieldsJson {
+    @std.Json(rename: "type") kind: str,
+    @std.Json(omit_empty: true) sub: Option<str> = .None,
+    status: str,
+}
+
+@derive(std.Json)
+priv struct ResolvedAuthJson {
+    source: str,
+    @std.Json(omit_empty: true) account: Option<str> = .None,
+    @std.Json(flatten: true) cred: CredStatusFieldsJson,
+}
+
+@derive(std.Json)
+priv struct AuthAccountStatusJson {
+    name: str,
+    active: bool,
+    @std.Json(flatten: true) cred: CredStatusFieldsJson,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuthStatusReportJson {
+    store_path: str,
+    active_account: Option<str> = .None,
+    resolved: Option<ResolvedAuthJson> = .None,
+    accounts: Vec<AuthAccountStatusJson>,
+}
+
+priv fn cred_status_fields(cred: StoredCredential, now_ms: u64) -> CredStatusFieldsJson {
+    CredStatusFieldsJson {
+        kind: cred_kind_label(cred),
+        sub: cred_sub_opt(cred),
+        status: cred_status_label(cred, now_ms),
     }
-    out.push_str(r#","status":"#)
-    std.json.push_str(mut out, cred_status_label(cred, now_ms))
 }
 
 priv fn format_auth_status_json(
@@ -189,45 +216,32 @@ priv fn format_auth_status_json(
     resolved: Option<LoadedCredential>,
     now_ms: u64,
 ) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"storePath":"#)
-    std.json.push_str(mut out, store_path)
-    if store.active is .Some(a) {
-        out.push_str(r#","activeAccount":"#)
-        std.json.push_str(mut out, a)
-    } else {
-        out.push_str(r#","activeAccount":null"#)
+    let resolved_json: Option<ResolvedAuthJson> = match resolved {
+        .Some(r) => .Some(ResolvedAuthJson {
+            source: r.source.clone(),
+            account: r.account.clone(),
+            cred: cred_status_fields(r.cred, now_ms),
+        }),
+        .None => .None,
     }
-    match resolved {
-        .Some(r) => {
-            out.push_str(r#","resolved":{"source":"#)
-            std.json.push_str(mut out, r.source)
-            if r.account is .Some(ra) {
-                out.push_str(r#","account":"#)
-                std.json.push_str(mut out, ra)
-            }
-            push_cred_json_fields(mut out, r.cred, now_ms)
-            out.push_str(r#"}"#)
-        },
-        .None => out.push_str(r#","resolved":null"#),
-    }
-    out.push_str(r#","accounts":["#)
+    let accounts: Vec<AuthAccountStatusJson> = []
     let keys = store.accounts.keys_view()
     for i in 0..keys.len {
         let name = keys[i]
         let .Some(cred) = store.accounts.lookup(name) else { continue }
-        if i > 0u64 { out.push_byte(',') }
         let is_act = match store.active { .Some(a) => a == name, .None => false }
-        out.push_str(r#"{"name":"#)
-        std.json.push_str(mut out, name)
-        out.push_str(r#","active":"#)
-        out.push_str(if is_act { "true" } else { "false" })
-        push_cred_json_fields(mut out, cred, now_ms)
-        out.push_byte('}')
+        accounts.push(AuthAccountStatusJson {
+            name: name.clone(),
+            active: is_act,
+            cred: cred_status_fields(cred, now_ms),
+        })
     }
-    out.push_str("]}")
-    let compact = bloodgate_core.bytes_into_str_or(move out, "{}")
-    try { std.json.format_pretty(compact)? } catch { std.json.Bad => compact }
+    std.json.encode_pretty<AuthStatusReportJson>(AuthStatusReportJson {
+        store_path: store_path.clone(),
+        active_account: store.active.clone(),
+        resolved: move resolved_json,
+        accounts: move accounts,
+    })
 }
 
 priv fn print_auth_status_text(

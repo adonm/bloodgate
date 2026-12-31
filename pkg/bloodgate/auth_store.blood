@@ -195,56 +195,49 @@ pub fn parse_bloodgate_auth_store(raw: str) -> BloodgateAuthStore {
     store
 }
 
-priv fn push_stored_credential_json(mut out: std.bytes.Bytes, cred: StoredCredential) {
-    match cred {
-        .OAuth { access, refresh, expires_ms } => {
-            out.push_str(r#"{"type":"oauth","access":"#)
-            std.json.push_str(mut out, access)
-            out.push_str(r#","refresh":"#)
-            std.json.push_str(mut out, refresh)
-            out.push_str(r#","expires":"#)
-            out.push_u64(expires_ms)
-            if decode_jwt_sub(access) is .Some(sub) {
-                out.push_str(r#","sub":"#)
-                std.json.push_str(mut out, sub)
-            }
-            out.push_byte('}')
-        },
-        .ApiKey { key } => {
-            out.push_str(r#"{"type":"api","key":"#)
-            std.json.push_str(mut out, key)
-            out.push_byte('}')
-        },
-        .AccessToken { access } => {
-            out.push_str(r#"{"type":"api","key":"#)
-            std.json.push_str(mut out, access)
-            out.push_byte('}')
-        },
-    }
+@derive(std.Json)
+@std.Json(tag: "type")
+priv enum StoredCredWire {
+    @std.Json(rename: "oauth")
+    OAuth {
+        access: str,
+        refresh: str,
+        @std.Json(rename: "expires") expires_ms: u64,
+        @std.Json(omit_empty: true) sub: Option<str> = .None,
+    },
+    @std.Json(rename: "api")
+    Api { key: str },
+}
+
+@derive(std.Json)
+priv struct BloodgateAuthStoreWire {
+    @std.Json(omit_empty: true) active: Option<str> = .None,
+    accounts: Map<str, StoredCredWire>,
 }
 
 /// Serialize `BloodgateAuthStore` as formatted JSON.
 pub fn encode_bloodgate_auth_store(store: BloodgateAuthStore) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('{')
-    if store.active is .Some(act) {
-        out.push_str(r#""active":"#)
-        std.json.push_str(mut out, act)
-        out.push_byte(',')
-    }
-    out.push_str(r#""accounts":{"#)
+    let accounts: Map<str, StoredCredWire> = Map.new()
     let keys = store.accounts.keys_view()
     for i in 0..keys.len {
         let name = keys[i]
         let .Some(cred) = store.accounts.lookup(name) else { continue }
-        if i > 0u64 { out.push_byte(',') }
-        std.json.push_str(mut out, name)
-        out.push_byte(':')
-        push_stored_credential_json(mut out, cred)
+        let wire: StoredCredWire = match cred {
+            .OAuth { access, refresh, expires_ms } => .OAuth {
+                sub: decode_jwt_sub(access),
+                access: access.clone(),
+                refresh: refresh.clone(),
+                expires_ms,
+            },
+            .ApiKey { key } => .Api { key: key.clone() },
+            .AccessToken { access } => .Api { key: access.clone() },
+        }
+        accounts.insert(name.clone(), move wire)
     }
-    out.push_str("}}")
-    let compact = bloodgate_core.bytes_into_str_or(move out, r#"{"accounts":{}}"#)
-    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad => compact }
+    let pretty = std.json.encode_pretty<BloodgateAuthStoreWire>(BloodgateAuthStoreWire {
+        active: store.active.clone(),
+        accounts: move accounts,
+    })
     "${pretty}\n"
 }
 

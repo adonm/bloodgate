@@ -395,43 +395,52 @@ priv fn negotiate_mcp_protocol_version(params_opt: Option<str>) -> str {
     "2025-11-25"
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct McpToolDefJson { name: str, description: str, @std.Json(raw: true) input_schema: str }
+@derive(std.Json)
+priv struct McpToolsListJson { tools: Vec<McpToolDefJson> }
+@derive(std.Json)
+priv struct McpTextContentJson { @std.Json(rename: "type") kind: str = "text", text: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct McpToolResultJson { content: Vec<McpTextContentJson>, is_error: bool }
+@derive(std.Json)
+priv struct McpServerInfoJson { name: str = "bloodgate", version: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct McpInitResultJson {
+    protocol_version: str,
+    @std.Json(raw: true) capabilities: str = r#"{"tools":{}}"#,
+    server_info: McpServerInfoJson,
+}
+
 priv fn format_mcp_tools_list_json(id: jsonrpc.Id, tools: Vec<openai_responses.ToolSpec>) -> str {
-    let res = std.bytes.Bytes.with_capacity(64u64 + tools.len() * 192u64)
-    res.push_str(r#"{"tools":["#)
+    let out_tools: Vec<McpToolDefJson> = Vec.with_capacity(tools.len())
     for i in 0..tools.len() {
-        if i > 0u64 { res.push_byte(',') }
         let t = tools[i]
-        res.push_str(r#"{"name":"#)
-        std.json.push_str(mut res, t.name)
-        res.push_str(r#","description":"#)
-        let desc = if t.description.is_empty() { "Client tool ${t.name}" } else { t.description }
-        std.json.push_str(mut res, desc)
-        res.push_str(r#","inputSchema":"#)
-        if t.is_custom {
-            res.push_str(r#"{"type":"object","properties":{"input":{"type":"string","description":"Freeform tool input"}},"required":["input"]}"#)
+        let desc = if t.description.is_empty() { "Client tool ${t.name}" } else { t.description.clone() }
+        let input_schema: str = if t.is_custom {
+            r#"{"type":"object","properties":{"input":{"type":"string","description":"Freeform tool input"}},"required":["input"]}"#
         } else {
             let trimmed = t.parameters_json.trim()
             if trimmed.starts_with("{") && trimmed.ends_with("}")
                 && (try jsonrpc.validate_json_value_bytes(trimmed)) is .Ok(_) {
-                res.push_str(trimmed)
+                trimmed.clone()
             } else {
-                res.push_str(r#"{"type":"object","properties":{}}"#)
+                r#"{"type":"object","properties":{}}"#
             }
         }
-        res.push_byte('}')
+        out_tools.push(McpToolDefJson { name: t.name.clone(), description: desc, input_schema })
     }
-    res.push_str(r#"]}"#)
-    bloodgate_core.jsonrpc_encode_result_raw(id, bloodgate_core.bytes_into_str_or(move res, r#"{"tools":[]}"#))
+    bloodgate_core.jsonrpc_encode_result_raw(id, std.json.encode<McpToolsListJson>(McpToolsListJson { tools: move out_tools }))
 }
 
 priv fn format_mcp_tool_result_json(id: jsonrpc.Id, output: str, is_error: bool) -> str {
-    let res = std.bytes.Bytes.with_capacity(64u64 + output.len())
-    res.push_str(r#"{"content":[{"type":"text","text":"#)
-    std.json.push_str(mut res, output)
-    res.push_str(r#"}],"isError":"#)
-    res.push_str(if is_error { "true" } else { "false" })
-    res.push_byte('}')
-    bloodgate_core.jsonrpc_encode_result_raw(id, bloodgate_core.bytes_into_str_or(move res, r#"{"content":[],"isError":true}"#))
+    bloodgate_core.jsonrpc_encode_result_raw(id, std.json.encode<McpToolResultJson>(McpToolResultJson {
+        content: [McpTextContentJson { text: output.clone() }],
+        is_error,
+    }))
 }
 
 /// Handle a loopback HTTP MCP JSON-RPC request from any ACP child (`POST /_internal/mcp/<bridge_id>`).
@@ -654,13 +663,10 @@ priv fn handle_internal_mcp_request_inner(
 
     if req.method == "initialize" || req.method == "server/discover" {
         let proto_ver = negotiate_mcp_protocol_version(req.params)
-        let res = std.bytes.Bytes.with_capacity(144u64 + proto_ver.len())
-        res.push_str(r#"{"protocolVersion":"#)
-        std.json.push_str(mut res, proto_ver)
-        res.push_str(r#","capabilities":{"tools":{}},"serverInfo":{"name":"bloodgate","version":"#)
-        std.json.push_str(mut res, BLOODGATE_VERSION)
-        res.push_str(r#"}}"#)
-        return (200u16, bloodgate_core.jsonrpc_encode_result_raw(req.id, bloodgate_core.bytes_into_str_or(move res, "{}")))
+        return (200u16, bloodgate_core.jsonrpc_encode_result_raw(req.id, std.json.encode<McpInitResultJson>(McpInitResultJson {
+            protocol_version: proto_ver,
+            server_info: McpServerInfoJson { version: BLOODGATE_VERSION },
+        })))
     }
 
     if req.method == "ping" {

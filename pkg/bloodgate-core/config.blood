@@ -1,36 +1,39 @@
 namespace bloodgate_core
 
-// Declarative configuration file (`~/.config/bloodgate/config.json`) and
-// data-driven `AcpBackendSpec` registry for built-in and user-defined ACP CLIs.
+// Declarative JSON configuration loader (`~/.config/bloodgate/config.json`)
+// and custom ACP backend registry (`BackendKind.Custom(idx)`).
 
 @derive(Eq, Show)
 pub enum ConfigError {
     Empty,
-    MalformedJson { detail: str },
     NotObject,
+    MalformedJson { detail: str },
     ReadFailed { path: str, detail: str },
 }
 
 pub fn ConfigError.message(err: ConfigError) -> str {
     match err {
-        .Empty => "file is empty (expected JSON object)",
-        .MalformedJson { detail } => "malformed JSON ($detail)",
-        .NotObject => "expected top-level JSON object",
-        .ReadFailed { path, detail } => "failed to read $path ($detail)",
+        .Empty => "config file is empty",
+        .NotObject => "config file must contain a JSON object",
+        .MalformedJson { detail } => "config file contains invalid JSON: $detail",
+        .ReadFailed { path, detail } => "failed to read config file $path: $detail",
     }
 }
 
-/// Validate that `raw` is a non-empty top-level JSON object for `config.json`.
+/// Validate raw config JSON syntax and top-level object shape before applying fields.
 pub fn validate_config_json(raw: str) -> () fails { ConfigError } {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         fail .Empty
     }
-    let val = try { std.json.Value.parse(trimmed)? } catch {
-        e => fail .MalformedJson { detail: e.format() },
+    let cur = std.json.Cursor.new(raw)
+    let k = try { cur.kind()? } catch {
+        std.json.Bad => fail .MalformedJson { detail: "syntax error near start of file" },
     }
-    if !(val is .Object) {
+    if !(k is .Object) {
         fail .NotObject
+    }
+    if !json_is_valid(raw) {
+        fail .MalformedJson { detail: "invalid JSON document" }
     }
 }
 
@@ -39,7 +42,7 @@ pub struct AcpBackendSpec {
     pub slug: str,
     pub display_name: str,
     pub binary: str,
-    pub args: Vec<str>,
+    pub args: Vec<str> = ["acp"],
     pub auth_method: Option<str> = .None,
     pub enabled: bool = true,
 }
@@ -47,107 +50,77 @@ pub struct AcpBackendSpec {
 pub fn is_valid_backend_slug(raw: str) -> bool {
     let s = raw.trim()
     if s.is_empty() || s.len() > 32u64 { return false }
-    if s == "health" || s == "metrics" || s == "v1" || s == "_internal" { return false }
     for i in 0u64..s.len() {
         let b = s.byte(i)
         let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
         if !ok { return false }
+        if i == 0u64 && !(b >= 'a' && b <= 'z') { return false }
     }
     true
 }
 
-priv fn json_non_empty_str(cur: std.json.Cursor, key: str) -> Option<str> {
-    let .Some(raw) = json_opt_str(cur, key) else { return .None }
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return .None }
-    .Some(trimmed.clone())
+@derive(std.Json)
+priv struct BackendsToggleJson {
+    cursor: Option<bool> = .None,
+    antigravity: Option<bool> = .None,
+    @std.Json(rename: "cursor-acp") cursor_acp: Option<bool> = .None,
+    grok: Option<bool> = .None,
 }
 
-priv fn json_u64_in_range(cur: std.json.Cursor, key: str, min_v: u64, max_v: u64) -> Option<u64> {
-    let .Some(v) = json_opt_u64(cur, key) else { return .None }
-    if v >= min_v && v <= max_v { .Some(v) } else { .None }
+@derive(std.Json)
+priv struct CustomAcpBackendJson {
+    slug: str = "",
+    display_name: str = "",
+    binary: str = "",
+    args: Vec<str> = [],
+    auth_method: str = "",
+    enabled: bool = true,
 }
 
-priv fn apply_core_config_fields(mut cfg: ProxyConfig, cur: std.json.Cursor) {
-    if json_non_empty_str(cur, "host") is .Some(h) { cfg.host = h }
-    if json_u64_in_range(cur, "port", 0u64, 65_535u64) is .Some(p) { cfg.port = p.to_u16() }
-    if json_non_empty_str(cur, "api_base") is .Some(b) { cfg.api_base = b }
-    if json_non_empty_str(cur, "agent_url") is .Some(u) { cfg.agent_origin_override = .Some(u) }
-    if json_non_empty_str(cur, "auth_file") is .Some(p) { cfg.auth_file_override = .Some(p) }
-    if json_non_empty_str(cur, "account") is .Some(a) { cfg.account_override = .Some(a) }
-    if json_opt_str(cur, "account_routing") is .Some(r) {
-        if parse_account_routing_strategy(r) is .Some(strat) {
-            cfg.account_routing = strat
-        }
-    }
-    if json_non_empty_str(cur, "cache_dir") is .Some(d) { cfg.cache_dir_override = .Some(d) }
-    if json_opt_bool(cur, "compress_runs") is .Some(v) { cfg.compress_runs = v }
+@derive(std.Json)
+priv struct ConfigFileJson {
+    host: Option<str> = .None,
+    port: Option<u64> = .None,
+    api_base: Option<str> = .None,
+    agent_url: Option<str> = .None,
+    auth_file: Option<str> = .None,
+    account: Option<str> = .None,
+    account_routing: Option<str> = .None,
+    cache_dir: Option<str> = .None,
+    compress_runs: Option<bool> = .None,
+    run_workers: Option<u64> = .None,
+    conn_workers: Option<u64> = .None,
+    acp_workers: Option<u64> = .None,
+    acp_max_idle: Option<u64> = .None,
+    acp_idle_secs: Option<u64> = .None,
+    acp_ttft_timeout_secs: Option<u64> = .None,
+    acp_timeout_secs: Option<u64> = .None,
+    acp_multiplex: Option<bool> = .None,
+    agy_bin: Option<str> = .None,
+    agy_profile: Option<str> = .None,
+    cursor_acp_bin: Option<str> = .None,
+    grok_bin: Option<str> = .None,
+    backends: Option<BackendsToggleJson> = .None,
+    custom_acp_backends: Vec<CustomAcpBackendJson> = [],
+    otel_endpoint: Option<str> = .None,
+    rate_limit_rps: Option<u64> = .None,
+    rate_limit_burst: Option<u64> = .None,
 }
 
-priv fn apply_worker_and_acp_fields(mut cfg: ProxyConfig, cur: std.json.Cursor) {
-    if json_u64_in_range(cur, "run_workers", 4u64, 256u64) is .Some(w) { cfg.run_workers = w }
-    if json_u64_in_range(cur, "conn_workers", 4u64, 512u64) is .Some(w) { cfg.conn_workers = w }
-    if json_u64_in_range(cur, "acp_workers", 1u64, 64u64) is .Some(w) { cfg.acp_workers = w }
-    if json_u64_in_range(cur, "acp_max_idle", 0u64, 32u64) is .Some(m) { cfg.acp_max_idle_per_backend = m }
-    if json_u64_in_range(cur, "acp_idle_secs", 5u64, 86_400u64) is .Some(s) { cfg.acp_idle_ttl_ms = s * 1_000u64 }
-    if json_u64_in_range(cur, "acp_ttft_timeout_secs", 5u64, 3_600u64) is .Some(s) { cfg.acp_ttft_timeout_ms = s * 1_000u64 }
-    if json_u64_in_range(cur, "acp_timeout_secs", 15u64, 3_600u64) is .Some(s) { cfg.acp_prompt_timeout_ms = s * 1_000u64 }
-    if json_opt_bool(cur, "acp_multiplex") is .Some(v) { cfg.acp_multiplex = v }
-    if json_non_empty_str(cur, "agy_bin") is .Some(p) { cfg.agy_bin_override = .Some(p) }
-    if json_non_empty_str(cur, "agy_profile") is .Some(p) { cfg.agy_profile_override = .Some(p) }
-    if json_non_empty_str(cur, "cursor_acp_bin") is .Some(p) { cfg.cursor_acp_bin_override = .Some(p) }
-    if json_non_empty_str(cur, "grok_bin") is .Some(p) { cfg.grok_bin_override = .Some(p) }
+priv fn non_empty_opt(s: Option<str>) -> Option<str> {
+    let .Some(v) = s else { return .None }
+    let t = v.trim()
+    if t.is_empty() { .None } else { .Some(t.clone()) }
 }
 
-priv fn apply_backend_toggles(mut cfg: ProxyConfig, cur: std.json.Cursor) {
-    let .Some(bc) = json_opt_field(cur, "backends") else { return }
-    if json_opt_bool(bc, "cursor") is .Some(v) { cfg.cursor_enabled = v }
-    if json_opt_bool(bc, "antigravity") is .Some(v) { cfg.antigravity_enabled = v }
-    if json_opt_bool(bc, "cursor-acp") is .Some(v) { cfg.cursor_acp_enabled = v }
-    if json_opt_bool(bc, "grok") is .Some(v) { cfg.grok_enabled = v }
-}
-
-priv fn parse_custom_acp_args(el: std.json.Cursor) -> Vec<str> {
-    let args: Vec<str> = []
-    if json_opt_field(el, "args") is .Some(ac) {
-        let ait = ac
-        while json_next_elem(mut ait) is .Some(av) {
-            if json_as_str(av) is .Some(arg_s) {
-                args.push(arg_s)
-            }
-        }
-    }
-    if args.is_empty() { args.push("acp") }
-    args
-}
-
-priv fn parse_custom_acp_backend(el: std.json.Cursor) -> Option<AcpBackendSpec> {
-    let slug = std.text.ascii_lower_str(json_str(el, "slug", "").trim())
-    let binary = json_str(el, "binary", "").trim().clone()
-    if !is_valid_backend_slug(slug) || binary.is_empty() { return .None }
-    if parse_backend_name(slug).is_some() { return .None }
-    let display_raw = json_str(el, "display_name", "").trim().clone()
-    let display_name = if display_raw.is_empty() { slug.clone() } else { display_raw }
-    let args = parse_custom_acp_args(el)
-    let auth_raw = json_str(el, "auth_method", "").trim().clone()
-    let auth_method: Option<str> = if auth_raw.is_empty() { .None } else { .Some(auth_raw) }
-    let enabled = json_opt_bool(el, "enabled") ?? true
-    .Some(AcpBackendSpec {
-        slug,
-        display_name,
-        binary,
-        args,
-        auth_method,
-        enabled,
-    })
+priv fn in_range_opt(v: Option<u64>, min_v: u64, max_v: u64) -> Option<u64> {
+    let .Some(n) = v else { return .None }
+    if n >= min_v && n <= max_v { .Some(n) } else { .None }
 }
 
 priv fn upsert_custom_acp_backend(mut cfg: ProxyConfig, move spec: AcpBackendSpec) {
-    // Replace existing custom entry with same slug if re-specified.
     let existing_idx: Option<u64> = for idx in 0u64..cfg.custom_acp_backends.len() {
-        if cfg.custom_acp_backends[idx].slug == spec.slug {
-            break .Some(idx)
-        }
+        if cfg.custom_acp_backends[idx].slug == spec.slug { break .Some(idx) }
     } else {
         .None
     }
@@ -160,13 +133,27 @@ priv fn upsert_custom_acp_backend(mut cfg: ProxyConfig, move spec: AcpBackendSpe
     }
 }
 
-priv fn apply_custom_acp_backends(mut cfg: ProxyConfig, cur: std.json.Cursor) {
-    let .Some(arr) = json_opt_field(cur, "custom_acp_backends") else { return }
-    let it = arr
-    while json_next_elem(mut it) is .Some(el) {
-        if parse_custom_acp_backend(el) is .Some(spec) {
-            upsert_custom_acp_backend(mut cfg, move spec)
+priv fn apply_custom_acp_entries(mut cfg: ProxyConfig, items: Vec<CustomAcpBackendJson>) {
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let slug = std.text.ascii_lower_str(item.slug.trim())
+        let binary = item.binary.trim().clone()
+        if !is_valid_backend_slug(slug) || binary.is_empty() || parse_backend_name(slug).is_some() {
+            continue
         }
+        let display_raw = item.display_name.trim().clone()
+        let display_name = if display_raw.is_empty() { slug.clone() } else { display_raw }
+        let args: Vec<str> = if item.args.is_empty() { ["acp"] } else { item.args.clone() }
+        let auth_raw = item.auth_method.trim().clone()
+        let auth_method: Option<str> = if auth_raw.is_empty() { .None } else { .Some(auth_raw) }
+        upsert_custom_acp_backend(mut cfg, AcpBackendSpec {
+            slug,
+            display_name,
+            binary,
+            args,
+            auth_method,
+            enabled: item.enabled,
+        })
     }
 }
 
@@ -174,21 +161,42 @@ priv fn apply_custom_acp_backends(mut cfg: ProxyConfig, cur: std.json.Cursor) {
 /// applied afterwards naturally take precedence over config.json).
 pub fn apply_config_json(mut cfg: ProxyConfig, raw_json: str) -> () fails { ConfigError } {
     validate_config_json(raw_json)?
-    let cur = std.json.Cursor.new(raw_json)
-    apply_core_config_fields(mut cfg, cur)
-    apply_worker_and_acp_fields(mut cfg, cur)
-    apply_backend_toggles(mut cfg, cur)
-    apply_custom_acp_backends(mut cfg, cur)
-    if json_opt_str(cur, "otel_endpoint") is .Some(ep) {
-        let trimmed = ep.trim()
-        if !trimmed.is_empty() { cfg.otel_endpoint = .Some(trimmed.clone()) }
+    let doc = try { std.json.decode<ConfigFileJson>(raw_json)? } catch {
+        std.json.Bad => fail .MalformedJson { detail: "invalid field type in config JSON" },
     }
-    if json_opt_u64(cur, "rate_limit_rps") is .Some(rps) {
-        cfg.rate_limit_rps = rps
+    if non_empty_opt(doc.host) is .Some(h) { cfg.host = h }
+    if in_range_opt(doc.port, 0u64, 65_535u64) is .Some(p) { cfg.port = p.to_u16() }
+    if non_empty_opt(doc.api_base) is .Some(b) { cfg.api_base = b }
+    if non_empty_opt(doc.agent_url) is .Some(u) { cfg.agent_origin_override = .Some(u) }
+    if non_empty_opt(doc.auth_file) is .Some(p) { cfg.auth_file_override = .Some(p) }
+    if non_empty_opt(doc.account) is .Some(a) { cfg.account_override = .Some(a) }
+    if doc.account_routing is .Some(r) {
+        if parse_account_routing_strategy(r) is .Some(strat) { cfg.account_routing = strat }
     }
-    if json_opt_u64(cur, "rate_limit_burst") is .Some(burst) {
-        cfg.rate_limit_burst = burst
+    if non_empty_opt(doc.cache_dir) is .Some(d) { cfg.cache_dir_override = .Some(d) }
+    if doc.compress_runs is .Some(v) { cfg.compress_runs = v }
+    if in_range_opt(doc.run_workers, 4u64, 256u64) is .Some(w) { cfg.run_workers = w }
+    if in_range_opt(doc.conn_workers, 4u64, 512u64) is .Some(w) { cfg.conn_workers = w }
+    if in_range_opt(doc.acp_workers, 1u64, 64u64) is .Some(w) { cfg.acp_workers = w }
+    if in_range_opt(doc.acp_max_idle, 0u64, 32u64) is .Some(m) { cfg.acp_max_idle_per_backend = m }
+    if in_range_opt(doc.acp_idle_secs, 5u64, 86_400u64) is .Some(s) { cfg.acp_idle_ttl_ms = s * 1_000u64 }
+    if in_range_opt(doc.acp_ttft_timeout_secs, 5u64, 3_600u64) is .Some(s) { cfg.acp_ttft_timeout_ms = s * 1_000u64 }
+    if in_range_opt(doc.acp_timeout_secs, 15u64, 3_600u64) is .Some(s) { cfg.acp_prompt_timeout_ms = s * 1_000u64 }
+    if doc.acp_multiplex is .Some(v) { cfg.acp_multiplex = v }
+    if non_empty_opt(doc.agy_bin) is .Some(p) { cfg.agy_bin_override = .Some(p) }
+    if non_empty_opt(doc.agy_profile) is .Some(p) { cfg.agy_profile_override = .Some(p) }
+    if non_empty_opt(doc.cursor_acp_bin) is .Some(p) { cfg.cursor_acp_bin_override = .Some(p) }
+    if non_empty_opt(doc.grok_bin) is .Some(p) { cfg.grok_bin_override = .Some(p) }
+    if doc.backends is .Some(bc) {
+        if bc.cursor is .Some(v) { cfg.cursor_enabled = v }
+        if bc.antigravity is .Some(v) { cfg.antigravity_enabled = v }
+        if bc.cursor_acp is .Some(v) { cfg.cursor_acp_enabled = v }
+        if bc.grok is .Some(v) { cfg.grok_enabled = v }
     }
+    apply_custom_acp_entries(mut cfg, doc.custom_acp_backends)
+    if non_empty_opt(doc.otel_endpoint) is .Some(ep) { cfg.otel_endpoint = .Some(ep) }
+    if doc.rate_limit_rps is .Some(rps) { cfg.rate_limit_rps = rps }
+    if doc.rate_limit_burst is .Some(burst) { cfg.rate_limit_burst = burst }
 }
 
 /// Look up a custom ACP backend spec by `BackendKind.Custom(idx)`.
@@ -196,11 +204,7 @@ pub fn custom_acp_spec(backend: BackendKind, cfg: ProxyConfig) -> Option<AcpBack
     match backend {
         .Custom(idx) => {
             let i = idx.to_u64()
-            if i < cfg.custom_acp_backends.len() {
-                .Some(cfg.custom_acp_backends[i].clone())
-            } else {
-                .None
-            }
+            if i < cfg.custom_acp_backends.len() { .Some(cfg.custom_acp_backends[i].clone()) } else { .None }
         },
         _ => .None,
     }
@@ -208,32 +212,22 @@ pub fn custom_acp_spec(backend: BackendKind, cfg: ProxyConfig) -> Option<AcpBack
 
 /// Resolve a custom backend name against `cfg.custom_acp_backends`.
 pub fn parse_backend_name_with_config(raw: str, cfg: ProxyConfig) -> Option<BackendKind> {
-    if parse_backend_name(raw) is .Some(b) {
-        return .Some(b)
-    }
+    if parse_backend_name(raw) is .Some(b) { return .Some(b) }
     let lower = std.text.ascii_lower_str(raw.trim())
     for i in 0u64..cfg.custom_acp_backends.len() {
-        if cfg.custom_acp_backends[i].slug == lower {
-            return .Some(.Custom(i.to_u16()))
-        }
+        if cfg.custom_acp_backends[i].slug == lower { return .Some(.Custom(i.to_u16())) }
     }
     .None
 }
 
 /// Return the canonical route slug for `backend`, resolving `BackendKind.Custom(idx)` via `cfg`.
 pub fn backend_slug_for_config(backend: BackendKind, cfg: ProxyConfig) -> str {
-    match custom_acp_spec(backend, cfg) {
-        .Some(spec) => spec.slug,
-        .None => backend.slug(),
-    }
+    match custom_acp_spec(backend, cfg) { .Some(spec) => spec.slug, .None => backend.slug() }
 }
 
 /// Return the display name for `backend`, resolving `BackendKind.Custom(idx)` via `cfg`.
 pub fn backend_display_name_for_config(backend: BackendKind, cfg: ProxyConfig) -> str {
-    match custom_acp_spec(backend, cfg) {
-        .Some(spec) => spec.display_name,
-        .None => backend.display_name(),
-    }
+    match custom_acp_spec(backend, cfg) { .Some(spec) => spec.display_name, .None => backend.display_name() }
 }
 
 /// Parse `/<backend>/v1/...` or `/<backend>/...` supporting both built-in and custom ACP backends.
@@ -264,17 +258,11 @@ test "declarative config.json parsing and custom AcpBackendSpec registry" {
         ]
     }"#
     apply_config_json(mut cfg, raw)?
-    assert cfg.port == 9191u16
-    assert cfg.account_routing == .RoundRobin
-    assert cfg.acp_max_idle_per_backend == 3u64
-    assert cfg.acp_ttft_timeout_ms == 30_000u64
-    assert !cfg.grok_enabled
+    assert cfg.port == 9191u16 && cfg.account_routing == .RoundRobin
+    assert cfg.acp_max_idle_per_backend == 3u64 && cfg.acp_ttft_timeout_ms == 30_000u64 && !cfg.grok_enabled
     assert cfg.custom_acp_backends.len() == 1u64
-    assert cfg.custom_acp_backends[0].slug == "kiro"
-    assert cfg.custom_acp_backends[0].auth_method == .Some("aws_sso")
-
-    let parsed_b = parse_backend_name_with_config("kiro", cfg)
-    assert parsed_b == .Some(.Custom(0u16))
+    assert cfg.custom_acp_backends[0].slug == "kiro" && cfg.custom_acp_backends[0].auth_method == .Some("aws_sso")
+    assert parse_backend_name_with_config("kiro", cfg) == .Some(.Custom(0u16))
     assert backend_slug_for_config(.Custom(0u16), cfg) == "kiro"
     assert backend_display_name_for_config(.Custom(0u16), cfg) == "Kiro CLI"
     assert parse_backend_route_with_config("/kiro/v1/responses", cfg) == .Some((.Custom(0u16), "/responses"))
@@ -290,5 +278,4 @@ test "typed ConfigError variants and load_config_file_into validation" {
     assert ConfigError.NotObject.message().contains("JSON object")
     assert ConfigError.MalformedJson { detail: "eof" }.message().contains("eof")
     assert ConfigError.ReadFailed { path: "/no/such", detail: "unreadable" }.message().contains("/no/such")
-
 }

@@ -1,13 +1,13 @@
 namespace bloodgate
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct DoctorCheck {
     pub name: str,
     pub status: str, // "ok" | "warn" | "error" | "info"
     pub detail: str,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct DoctorReport {
     pub version: str,
     pub daemon_url: str,
@@ -90,19 +90,22 @@ priv fn probe_daemon_health(host: str, port: u16) -> Option<str> needs { std.sys
     extract_http_200_body(move buf)
 }
 
+@derive(std.Json)
+priv struct DaemonHealthProbeJson {
+    version: str = "unknown",
+    runtime: Option<HealthRuntimeStats> = .None,
+}
+
 priv fn build_daemon_health_check(daemon_url: str, body: str) -> DoctorCheck {
-    let cur = std.json.Cursor.new(body)
-    let ver = bloodgate_core.json_str(cur, "version", "unknown")
-    let rt_suffix = std.bytes.Bytes.new()
-    if bloodgate_core.json_opt_field(cur, "runtime") is .Some(rc) {
-        let mux_alive = bloodgate_core.json_opt_bool(rc, "acp_mux_alive") ?? false
-        let mux_res = bloodgate_core.json_opt_u64(rc, "acp_mux_resident_sessions") ?? 0u64
-        let held = bloodgate_core.json_opt_u64(rc, "held_runs") ?? 0u64
-        let acp_active = bloodgate_core.json_opt_u64(rc, "acp_active_sessions") ?? 0u64
-        let mux_str = if mux_alive { "true" } else { "false" }
-        rt_suffix.push_str("acp_mux_alive=${mux_str}, acp_mux_resident_sessions=${mux_res}, held_runs=${held}, acp_active_sessions=${acp_active}")
+    let probe = try { std.json.decode<DaemonHealthProbeJson>(body)? } catch { std.json.Bad => DaemonHealthProbeJson {} }
+    let ver = if probe.version.is_empty() { "unknown" } else { probe.version }
+    let rt_str = match probe.runtime {
+        .Some(rt) => {
+            let mux_str = if rt.acp_mux_alive { "true" } else { "false" }
+            "acp_mux_alive=${mux_str}, acp_mux_resident_sessions=${rt.acp_mux_resident_sessions}, held_runs=${rt.held_runs}, acp_active_sessions=${rt.acp_active_sessions}"
+        },
+        .None => "",
     }
-    let rt_str = bloodgate_core.bytes_into_str_or(move rt_suffix, "")
     if ver != BLOODGATE_VERSION {
         let extra = if rt_str.is_empty() { "" } else { "; ${rt_str}" }
         DoctorCheck {
@@ -395,26 +398,5 @@ pub fn format_doctor_text(rep: DoctorReport) -> str {
 }
 
 pub fn format_doctor_json(rep: DoctorReport) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"version":"#)
-    std.json.push_str(mut out, rep.version)
-    out.push_str(r#","daemon_url":"#)
-    std.json.push_str(mut out, rep.daemon_url)
-    out.push_str(r#","daemon_running":"#)
-    out.push_str(if rep.daemon_running { "true" } else { "false" })
-    out.push_str(r#","ready_backends":"#)
-    out.push_u64(rep.ready_backends)
-    out.push_str(r#","checks":["#)
-    for i in 0u64..rep.checks.len() {
-        if i > 0u64 { out.push_byte(',') }
-        out.push_str(r#"{"name":"#)
-        std.json.push_str(mut out, rep.checks[i].name)
-        out.push_str(r#","status":"#)
-        std.json.push_str(mut out, rep.checks[i].status)
-        out.push_str(r#","detail":"#)
-        std.json.push_str(mut out, rep.checks[i].detail)
-        out.push_byte('}')
-    }
-    out.push_str("]}")
-    bloodgate_core.bytes_into_str_or(move out, "{}")
+    std.json.encode<DoctorReport>(rep)
 }
