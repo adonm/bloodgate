@@ -1,0 +1,507 @@
+namespace bloodgate
+
+// Declarative CLI specification and parser backed by official `std.cli` (`@derive(cli.Command)`),
+// preserving `defaults < config.json < env vars < CLI flags` precedence and drift-free `--help`.
+
+@derive(Eq, Show)
+pub enum CliAction {
+    Serve,
+    Spike { backend: bloodgate_core.BackendKind },
+    Help,
+    Version,
+    Login { backend: bloodgate_core.BackendKind, account: str, api_key: Option<str>, open_browser: bool, import_cursor: bool, vscdb_path: Option<str> },
+    Logout { account: Option<str> },
+    AuthStatus { json: bool },
+    AuthUse { account: str },
+    Usage { backend: bloodgate_core.BackendKind, json: bool },
+    Doctor { json: bool },
+    Bench { requests: u64, json: bool },
+    SetupOpencode { backends_spec: str, config_path: Option<str>, discovery_format: str, dry_run: bool },
+    SkillInstall { dir: Option<str> },
+    CliError { message: str },
+}
+
+/// bloodgate — Standalone local multi-backend OpenAI Responses API gateway
+@derive(cli.Command)
+priv struct BloodgateCli {
+    @cli.Command(long: "host", value_name: "ADDR", help: "Bind host (default: 127.0.0.1, or BLOODGATE_HOST)")
+    host: Option<str>,
+    @cli.Command(long: "port", value_name: "PORT", help: "Bind port (default: 8787, or BLOODGATE_PORT)")
+    port: Option<str>,
+    @cli.Command(short: "b", long: "backend", value_name: "NAME", help: "Target backend for login/usage/--spike (cursor | antigravity | cursor-acp | grok)")
+    backend: Option<str>,
+    @cli.Command(long: "backends", value_name: "LIST", help: "Backends for 'setup opencode' (auto | all | comma-separated list)")
+    backends: Option<str>,
+    @cli.Command(long: "config", value_name: "PATH", help: "Target opencode.jsonc path for 'setup opencode'")
+    config: Option<str>,
+    @cli.Command(long: "config-file", value_name: "PATH", help: "Declarative bloodgate config JSON (default: ~/.config/bloodgate/config.json, or BLOODGATE_CONFIG_FILE)")
+    config_file: Option<str>,
+    @cli.Command(long: "format", value_name: "FMT", help: "Discovery format for 'setup opencode' (openrouter | litellm)")
+    format: Option<str>,
+    @cli.Command(long: "print", alias: "dry-run", help: "Print merged opencode.jsonc without writing (--print / --dry-run)")
+    dry_run: bool,
+    @cli.Command(short: "a", long: "account", value_name: "NAME", help: "Named Cursor account in ~/.config/bloodgate/auth.json (or BLOODGATE_ACCOUNT)")
+    account: Option<str>,
+    @cli.Command(long: "account-routing", value_name: "S", help: "Multi-account Cursor routing: sticky | round-robin | fill-first (default: sticky, or BLOODGATE_ACCOUNT_ROUTING)")
+    account_routing: Option<str>,
+    @cli.Command(long: "import-cursor", help: "Import Cursor Desktop token from state.vscdb during 'bloodgate login'")
+    import_cursor: bool,
+    @cli.Command(long: "vscdb", value_name: "PATH", help: "Explicit Cursor state.vscdb path for '--import-cursor' (or BLOODGATE_CURSOR_VSCDB)")
+    vscdb: Option<str>,
+    @cli.Command(long: "auth-file", value_name: "PATH", help: "Override auth.json path")
+    auth_file: Option<str>,
+    @cli.Command(long: "cache-dir", value_name: "DIR", help: "Override disk session cache directory")
+    cache_dir: Option<str>,
+    @cli.Command(long: "agy-bin", value_name: "PATH", help: "Override Antigravity CLI path (or BLOODGATE_AGY_BIN)")
+    agy_bin: Option<str>,
+    @cli.Command(long: "agy-profile", value_name: "DIR", help: "Override isolated Antigravity profile dir (or BLOODGATE_AGY_PROFILE)")
+    agy_profile: Option<str>,
+    @cli.Command(long: "cursor-acp-bin", value_name: "PATH", help: "Override Cursor Agent CLI path (or BLOODGATE_CURSOR_ACP_BIN)")
+    cursor_acp_bin: Option<str>,
+    @cli.Command(long: "grok-bin", value_name: "PATH", help: "Override Grok Build CLI path (or BLOODGATE_GROK_BIN)")
+    grok_bin: Option<str>,
+    @cli.Command(long: "acp-idle-secs", value_name: "SECS", help: "Idle timeout before reaping warm ACP children (default: 3600, or BLOODGATE_ACP_IDLE_SECS)")
+    acp_idle_secs: Option<str>,
+    @cli.Command(long: "acp-max-idle", value_name: "N", help: "Max warm idle ACP children per backend (default: 6, 0=disable, or BLOODGATE_ACP_MAX_IDLE)")
+    acp_max_idle: Option<str>,
+    @cli.Command(long: "acp-ttft-timeout-secs", value_name: "S", help: "First-event (TTFT) timeout per ACP turn (default: 60, or BLOODGATE_ACP_TTFT_TIMEOUT_SECS)")
+    acp_ttft_timeout_secs: Option<str>,
+    @cli.Command(long: "acp-timeout-secs", value_name: "S", help: "Mid-stream idle timeout per ACP prompt (default: 600, or BLOODGATE_ACP_TIMEOUT_SECS)")
+    acp_timeout_secs: Option<str>,
+    @cli.Command(long: "no-acp-multiplex", help: "Disable shared multiplexed Antigravity host (or BLOODGATE_ACP_MULTIPLEX=0)")
+    no_acp_multiplex: bool,
+    @cli.Command(long: "acp-workers", value_name: "N", help: "ACP worker pool size (default: 16, or BLOODGATE_ACP_WORKERS)")
+    acp_workers: Option<str>,
+    @cli.Command(long: "no-cursor", help: "Disable Cursor native HTTP/2 backend (or BLOODGATE_NO_CURSOR=1)")
+    no_cursor: bool,
+    @cli.Command(long: "no-antigravity", help: "Disable Antigravity ACP backend (or BLOODGATE_NO_ANTIGRAVITY=1)")
+    no_antigravity: bool,
+    @cli.Command(long: "no-cursor-acp", help: "Disable Cursor ACP backend (or BLOODGATE_NO_CURSOR_ACP=1)")
+    no_cursor_acp: bool,
+    @cli.Command(long: "no-grok", help: "Disable Grok Build ACP backend (or BLOODGATE_NO_GROK=1)")
+    no_grok: bool,
+    @cli.Command(long: "otel-endpoint", value_name: "URL", help: "Opt-in OTLP/HTTP trace collector endpoint (or OTEL_EXPORTER_OTLP_ENDPOINT)")
+    otel_endpoint: Option<str>,
+    @cli.Command(long: "rate-limit-rps", value_name: "N", help: "Opt-in inbound rate limit requests/sec (0=disabled, or BLOODGATE_RATE_LIMIT_RPS)")
+    rate_limit_rps: Option<str>,
+    @cli.Command(long: "rate-limit-burst", value_name: "N", help: "Opt-in inbound rate limit burst capacity (default: rps, or BLOODGATE_RATE_LIMIT_BURST)")
+    rate_limit_burst: Option<str>,
+    @cli.Command(long: "api-key", value_name: "KEY|-", allow_hyphen_values: true, help: "API key for Cursor 'login' ('-' reads from stdin)")
+    api_key: Option<str>,
+    @cli.Command(long: "no-open", help: "Print login URL without opening a browser")
+    no_open: bool,
+    @cli.Command(long: "json", help: "JSON output for 'usage', 'auth status', 'doctor', and 'bench'")
+    json: bool,
+    @cli.Command(long: "requests", value_name: "N", help: "Number of requests for 'bloodgate bench' (1..5000, default: 100)")
+    requests: Option<str>,
+    @cli.Command(long: "dir", value_name: "PATH", help: "Destination directory for 'bloodgate skill install'")
+    dir: Option<str>,
+    @cli.Command(long: "api-base", value_name: "URL", help: "Cursor API base URL (default: https://api2.cursor.sh, or CURSOR_API_BASE)")
+    api_base: Option<str>,
+    @cli.Command(long: "agent-url", value_name: "URL", help: "Override Cursor agent Run URL (default: via GetServerConfig)")
+    agent_url: Option<str>,
+    @cli.Command(long: "no-gzip", help: "Disable gzip compression on Cursor Run frames")
+    no_gzip: bool,
+    @cli.Command(long: "allow-insecure-local", help: "Allow plain HTTP and private-IP upstream targets (mock/local testing only)")
+    allow_insecure_local: bool,
+    @cli.Command(long: "spike", help: "Run live backend smoke test (--backend cursor|antigravity|cursor-acp|grok|<custom>) and exit")
+    spike: bool,
+    @cli.Command(positional: true, help: "Optional command and arguments (serve, setup opencode, login, logout, auth, usage, doctor, bench, skill install)")
+    pos: Vec<str>,
+}
+
+priv fn build_cli_spec() -> cli.Spec {
+    let base = cli.describe<BloodgateCli>("bloodgate")
+    let versioned = cli.with_version(move base, BLOODGATE_VERSION)
+    cli.with_wrap(move versioned, 120u64)
+}
+
+pub fn print_usage() needs { std.sys.Stdio } {
+    let spec = build_cli_spec()
+    let generated_opts = cli.help(spec, cli.ROOT_CMD, .Long)
+    std.sys.Stdio.eprintln("""
+bloodgate — Standalone local multi-backend OpenAI Responses API gateway
+
+Active backends (lazy-loaded on first request):
+  cursor       Cursor native bidirectional HTTP/2 Connect-RPC (/cursor/v1)
+  antigravity  Official Antigravity CLI (`agy acp`) + MCP bridge (/antigravity/v1)
+  cursor-acp   Official Cursor Agent CLI (`cursor-agent acp`) + MCP bridge (/cursor-acp/v1)
+  grok         Official Grok Build CLI (`grok agent stdio`) + MCP bridge (/grok/v1)
+
+Quick start:
+  bloodgate login                         Sign in to Cursor (saves to ~/.config/bloodgate/auth.json)
+  bloodgate login --backend antigravity   Sign in to Antigravity via `agy acp --login`
+  bloodgate setup opencode                Configure per-backend providers in ~/.config/opencode/opencode.jsonc
+  bloodgate                               Start gateway on http://127.0.0.1:8787
+
+Commands:
+  bloodgate [serve] [OPTIONS]             Start the local gateway server
+  bloodgate setup opencode [OPTIONS]      Add/update per-backend providers in opencode.jsonc (--backends, --config, --format, --print)
+  bloodgate login [OPTIONS]               Sign in (--backend cursor|antigravity|cursor-acp|grok, or --api-key <KEY|->)
+  bloodgate logout [<NAME>]               Remove a saved Cursor account (default: active)
+  bloodgate auth status [--json]          Show active Cursor credential & saved accounts
+  bloodgate auth use <NAME>               Switch active Cursor account (hot-reloads daemon)
+  bloodgate auth login [OPTIONS]          Alias for 'bloodgate login'
+  bloodgate auth logout [<NAME>]          Alias for 'bloodgate logout'
+  bloodgate usage [--json]                Fetch live allowance (--backend cursor|antigravity|cursor-acp|grok)
+  bloodgate doctor [--json]               Check daemon health, CLI versions, auth expiry, and isolated profile status
+  bloodgate bench [--requests N] [--json] Run reproducible in-process mock gateway benchmark (p50/p99, req/s, RSS)
+  bloodgate skill install [--dir DIR]     Install the bloodgate agent skill (SKILL.md)
+
+${generated_opts}
+Endpoints (when serving — per-backend, lazy-loaded on first request; propagates x-request-id & traceparent):
+  GET    /health                        Health check + active backends, custom_backends diagnostics & runtime stats
+  GET    /metrics                       Prometheus metrics (requests, TTFT histogram, pools, cache, failovers)
+  GET    /<backend>/v1/models           OpenAI / OpenRouter model catalog for <backend>
+  GET    /<backend>/v1/models/<id>      Retrieve a single published model object by ID
+  GET    /<backend>/v1/model/info       LiteLLM model metadata catalog for <backend>
+  POST   /<backend>/v1/responses        OpenAI Responses API (SSE streaming + JSON)
+  GET    /<backend>/v1/responses        Responses WebSocket channel (OpenAI-Beta: responses_websockets=2026-02-06)
+  GET    /<backend>/v1/responses/<id>   Retrieve a stored response object by ID
+  GET    /<backend>/v1/responses/<id>/input_items  List input items for a stored response
+  POST   /<backend>/v1/responses/<id>/cancel       Abort an active held run for <id>
+  DELETE /<backend>/v1/responses/<id>   Delete a stored response and abort any active held run
+  GET    /<backend>/v1/usage            Live quota / usage snapshot (or custom ACP backend diagnostics)
+
+Environment:
+  BLOODGATE_LOG=warn              Stderr log level (off | error | warn | info | debug)
+  BLOODGATE_LOG_FORMAT=text       Stderr log format (text | pretty | json | auto)
+  BLOODGATE_RUN_WORKERS=24        Cursor live Run worker pool size (4..256)
+  BLOODGATE_CONN_WORKERS=64       Inbound HTTP/SSE/WS worker pool size (4..512)
+  BLOODGATE_AGY_GEMINI_DIR        Relative/absolute isolated Antigravity profile dir (default: .cache/bloodgate/agy-gemini)
+  BLOODGATE_CURSOR_VSCDB          Override Cursor Desktop state.vscdb path for '--import-cursor'
+  BLOODGATE_RATE_LIMIT_RPS        Opt-in inbound rate limit requests/sec (0=disabled)
+  BLOODGATE_RATE_LIMIT_BURST      Opt-in inbound rate limit burst capacity
+  OTEL_EXPORTER_OTLP_ENDPOINT     Opt-in OTLP/HTTP trace collector endpoint (e.g. http://127.0.0.1:4318)
+  CURSOR_ACCESS_TOKEN             Inline Cursor OAuth access token override (skips auth.json)
+  CURSOR_API_KEY                  Inline Cursor API key override (skips auth.json)
+  CURSOR_API_BASE                 Override Cursor API base URL (default: https://api2.cursor.sh)
+  CURSOR_PROXY_HOST / PORT        Legacy aliases for BLOODGATE_HOST / BLOODGATE_PORT
+  OPENCODE_AUTH_CONTENT           Inline JSON override for OpenCode auth.json fallback
+
+Note: Blood pkg/tls is pre-alpha and unaudited. Bind on 127.0.0.1 only.
+""")
+}
+
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    let trimmed = v.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn env_u64_in(name: str, min: u64, max: u64) -> Option<u64> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    let .Some(parsed) = bloodgate_core.parse_u64_opt(v.trim()) else { return .None }
+    if parsed >= min && parsed <= max { .Some(parsed) } else { .None }
+}
+
+priv fn env_bool_flag(name: str) -> Option<bool> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    let lv = std.text.ascii_lower_str(v.trim())
+    if lv == "1" || lv == "true" || lv == "yes" { return .Some(true) }
+    if lv == "0" || lv == "false" || lv == "no" { return .Some(false) }
+    .None
+}
+
+priv fn env_is_truthy(name: str) -> bool needs { std.sys.Env } {
+    match env_bool_flag(name) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+priv fn apply_core_env_overrides(mut cfg: bloodgate_core.ProxyConfig) needs { std.sys.Env } {
+    let env_host = std.sys.Env.var("BLOODGATE_HOST") ?? (std.sys.Env.var("CURSOR_PROXY_HOST") ?? "")
+    if !env_host.trim().is_empty() { cfg.host = env_host.trim() }
+    let env_port = std.sys.Env.var("BLOODGATE_PORT") ?? (std.sys.Env.var("CURSOR_PROXY_PORT") ?? "")
+    if !env_port.trim().is_empty() {
+        if bloodgate_core.parse_u64_opt(env_port.trim()) is .Some(parsed) {
+            if parsed <= 65_535u64 { cfg.port = parsed.to_u16() }
+        }
+    }
+    if env_nonempty("CURSOR_API_BASE") is .Some(b) { cfg.api_base = b }
+    if env_nonempty("BLOODGATE_ACCOUNT") is .Some(a) { cfg.account_override = .Some(a) }
+    if std.sys.Env.var("BLOODGATE_ACCOUNT_ROUTING") is .Some(s) {
+        if bloodgate_core.parse_account_routing_strategy(s) is .Some(strat) {
+            cfg.account_routing = strat
+        }
+    }
+    if env_u64_in("BLOODGATE_RUN_WORKERS", 4u64, 256u64) is .Some(w) { cfg.run_workers = w }
+    if env_u64_in("BLOODGATE_CONN_WORKERS", 4u64, 512u64) is .Some(w) { cfg.conn_workers = w }
+    if env_nonempty("OTEL_EXPORTER_OTLP_ENDPOINT") is .Some(ep) { cfg.otel_endpoint = .Some(ep) }
+    if env_u64_in("BLOODGATE_RATE_LIMIT_RPS", 0u64, 1_000_000u64) is .Some(rps) { cfg.rate_limit_rps = rps }
+    if env_u64_in("BLOODGATE_RATE_LIMIT_BURST", 0u64, 1_000_000u64) is .Some(b) { cfg.rate_limit_burst = b }
+}
+
+priv fn apply_acp_env_overrides(mut cfg: bloodgate_core.ProxyConfig) needs { std.sys.Env } {
+    if env_nonempty("BLOODGATE_AGY_BIN") is .Some(p) { cfg.agy_bin_override = .Some(p) }
+    if env_nonempty("BLOODGATE_AGY_PROFILE") is .Some(p) { cfg.agy_profile_override = .Some(p) }
+    if env_nonempty("BLOODGATE_CURSOR_ACP_BIN") is .Some(p) { cfg.cursor_acp_bin_override = .Some(p) }
+    if env_nonempty("BLOODGATE_GROK_BIN") is .Some(p) { cfg.grok_bin_override = .Some(p) }
+    if env_u64_in("BLOODGATE_ACP_WORKERS", 1u64, 64u64) is .Some(w) { cfg.acp_workers = w }
+    if env_u64_in("BLOODGATE_ACP_MAX_IDLE", 0u64, 32u64) is .Some(m) { cfg.acp_max_idle_per_backend = m }
+    if env_u64_in("BLOODGATE_ACP_IDLE_SECS", 5u64, 86_400u64) is .Some(s) { cfg.acp_idle_ttl_ms = s * 1_000u64 }
+    if env_u64_in("BLOODGATE_ACP_TTFT_TIMEOUT_SECS", 5u64, 3_600u64) is .Some(s) { cfg.acp_ttft_timeout_ms = s * 1_000u64 }
+    if env_u64_in("BLOODGATE_ACP_TIMEOUT_SECS", 15u64, 3_600u64) is .Some(s) { cfg.acp_prompt_timeout_ms = s * 1_000u64 }
+    if env_bool_flag("BLOODGATE_ACP_MULTIPLEX") is .Some(b) { cfg.acp_multiplex = b }
+    if env_is_truthy("BLOODGATE_NO_CURSOR") { cfg.cursor_enabled = false }
+    if env_is_truthy("BLOODGATE_NO_ANTIGRAVITY") { cfg.antigravity_enabled = false }
+    if env_is_truthy("BLOODGATE_NO_CURSOR_ACP") { cfg.cursor_acp_enabled = false }
+    if env_is_truthy("BLOODGATE_NO_GROK") { cfg.grok_enabled = false }
+}
+
+priv fn parse_u64_flag(flag: str, val: str, min: u64, max: u64) -> Result<u64, str> {
+    let .Some(parsed) = bloodgate_core.parse_u64_opt(val.trim()) else {
+        return .Err("invalid ${flag} value '${val}' (expected integer ${min}..${max})")
+    }
+    if parsed < min || parsed > max {
+        return .Err("invalid ${flag} value '${val}' (expected integer ${min}..${max})")
+    }
+    .Ok(parsed)
+}
+
+priv fn apply_cli_core_flags(parsed: BloodgateCli, mut cfg: bloodgate_core.ProxyConfig) -> Option<str> {
+    if parsed.host is .Some(h) { cfg.host = h.clone() }
+    if parsed.port is .Some(p) {
+        match parse_u64_flag("--port", p, 0u64, 65_535u64) {
+            .Ok(v) => cfg.port = v.to_u16(),
+            .Err(e) => return .Some(e),
+        }
+    }
+    if parsed.api_base is .Some(v) { cfg.api_base = v.clone() }
+    if parsed.agent_url is .Some(v) { cfg.agent_origin_override = .Some(v.clone()) }
+    if parsed.auth_file is .Some(v) { cfg.auth_file_override = .Some(v.clone()) }
+    if parsed.cache_dir is .Some(v) { cfg.cache_dir_override = .Some(v.clone()) }
+    if parsed.account is .Some(v) { cfg.account_override = .Some(v.clone()) }
+    if parsed.account_routing is .Some(v) {
+        let .Some(strat) = bloodgate_core.parse_account_routing_strategy(v) else {
+            return .Some("invalid --account-routing '${v}' (expected: sticky | round-robin | fill-first)")
+        }
+        cfg.account_routing = strat
+    }
+    if parsed.otel_endpoint is .Some(v) {
+        let t = v.trim()
+        cfg.otel_endpoint = if t.is_empty() { .None } else { .Some(t.clone()) }
+    }
+    if parsed.rate_limit_rps is .Some(v) {
+        match parse_u64_flag("--rate-limit-rps", v, 0u64, 1_000_000u64) {
+            .Ok(n) => cfg.rate_limit_rps = n,
+            .Err(e) => return .Some(e),
+        }
+    }
+    if parsed.rate_limit_burst is .Some(v) {
+        match parse_u64_flag("--rate-limit-burst", v, 0u64, 1_000_000u64) {
+            .Ok(n) => cfg.rate_limit_burst = n,
+            .Err(e) => return .Some(e),
+        }
+    }
+    if parsed.no_gzip { cfg.compress_runs = false }
+    if parsed.no_cursor { cfg.cursor_enabled = false }
+    if parsed.no_antigravity { cfg.antigravity_enabled = false }
+    if parsed.no_cursor_acp { cfg.cursor_acp_enabled = false }
+    if parsed.no_grok { cfg.grok_enabled = false }
+    if parsed.no_acp_multiplex { cfg.acp_multiplex = false }
+    if parsed.allow_insecure_local { cfg.allow_insecure_local = true }
+    .None
+}
+
+priv fn apply_cli_acp_flags(parsed: BloodgateCli, mut cfg: bloodgate_core.ProxyConfig) -> Option<str> {
+    if parsed.agy_bin is .Some(v) { cfg.agy_bin_override = .Some(v.clone()) }
+    if parsed.agy_profile is .Some(v) { cfg.agy_profile_override = .Some(v.clone()) }
+    if parsed.cursor_acp_bin is .Some(v) { cfg.cursor_acp_bin_override = .Some(v.clone()) }
+    if parsed.grok_bin is .Some(v) { cfg.grok_bin_override = .Some(v.clone()) }
+    if parsed.acp_workers is .Some(v) {
+        match parse_u64_flag("--acp-workers", v, 1u64, 64u64) {
+            .Ok(n) => cfg.acp_workers = n,
+            .Err(e) => return .Some(e),
+        }
+    }
+    if parsed.acp_max_idle is .Some(v) {
+        match parse_u64_flag("--acp-max-idle", v, 0u64, 32u64) {
+            .Ok(n) => cfg.acp_max_idle_per_backend = n,
+            .Err(e) => return .Some(e),
+        }
+    }
+    if parsed.acp_idle_secs is .Some(v) {
+        match parse_u64_flag("--acp-idle-secs", v, 5u64, 86_400u64) {
+            .Ok(n) => cfg.acp_idle_ttl_ms = n * 1_000u64,
+            .Err(e) => return .Some(e),
+        }
+    }
+    if parsed.acp_ttft_timeout_secs is .Some(v) {
+        match parse_u64_flag("--acp-ttft-timeout-secs", v, 5u64, 3_600u64) {
+            .Ok(n) => cfg.acp_ttft_timeout_ms = n * 1_000u64,
+            .Err(e) => return .Some(e),
+        }
+    }
+    if parsed.acp_timeout_secs is .Some(v) {
+        match parse_u64_flag("--acp-timeout-secs", v, 15u64, 3_600u64) {
+            .Ok(n) => cfg.acp_prompt_timeout_ms = n * 1_000u64,
+            .Err(e) => return .Some(e),
+        }
+    }
+    .None
+}
+
+priv fn cursor_only_auth_error(cmd_label: str, backend_explicit: bool, parsed_backend: bloodgate_core.BackendKind) -> Option<CliAction> {
+    if backend_explicit && !(parsed_backend is .Cursor) {
+        return .Some(.CliError { message: "'$cmd_label' only manages Cursor accounts (--backend ${parsed_backend.slug()} uses its own CLI auth)" })
+    }
+    .None
+}
+
+priv fn resolve_cli_auth_use(
+    sub: str,
+    backend_explicit: bool,
+    parsed_backend: bloodgate_core.BackendKind,
+    acct_opt: Option<str>,
+) -> CliAction {
+    if cursor_only_auth_error("auth $sub", backend_explicit, parsed_backend) is .Some(err) { return err }
+    let acct = acct_opt.clone() ?? ""
+    if acct.is_empty() {
+        return .CliError { message: "usage: bloodgate auth use <account-name>" }
+    }
+    .AuthUse { account: acct }
+}
+
+priv fn resolve_cli_auth_action(
+    parsed: BloodgateCli,
+    backend_explicit: bool,
+    parsed_backend: bloodgate_core.BackendKind,
+) -> CliAction {
+    if parsed.pos.len() < 2u64 {
+        return .CliError { message: "usage: bloodgate auth <login|status|use|logout>" }
+    }
+    let sub = parsed.pos[1]
+    let third_pos: Option<str> = if parsed.pos.len() >= 3u64 { .Some(parsed.pos[2].clone()) } else { .None }
+    let acct_opt: Option<str> = match parsed.account {
+        .Some(n) => .Some(n.clone()),
+        .None => third_pos,
+    }
+    match sub {
+        "status" | "list" | "ls" => cursor_only_auth_error("auth $sub", backend_explicit, parsed_backend) ?? .AuthStatus { json: parsed.json },
+        "login" => .Login {
+            backend: parsed_backend,
+            account: acct_opt ?? "default",
+            api_key: parsed.api_key.clone(),
+            open_browser: !parsed.no_open,
+            import_cursor: parsed.import_cursor,
+            vscdb_path: parsed.vscdb.clone(),
+        },
+        "logout" | "rm" | "remove" => cursor_only_auth_error("auth $sub", backend_explicit, parsed_backend) ?? .Logout { account: acct_opt },
+        "use" | "switch" => resolve_cli_auth_use(sub, backend_explicit, parsed_backend, acct_opt),
+        _ => .CliError { message: "unknown auth subcommand '$sub' (expected: login, status, use, logout)" },
+    }
+}
+
+priv fn resolve_cli_action(parsed: BloodgateCli, cfg: bloodgate_core.ProxyConfig) -> CliAction {
+    let backend_explicit = parsed.backend is .Some(_)
+    let backend_flag = match parsed.backend {
+        .Some(b) => std.text.ascii_lower_str(b.trim()),
+        .None => "cursor",
+    }
+    let parsed_backend = match bloodgate_core.parse_backend_name_with_config(backend_flag, cfg) {
+        .Some(bk) => bk,
+        .None => return .CliError { message: "unknown backend '${backend_flag}' (expected: cursor, antigravity, cursor-acp, grok, or a custom_acp_backends slug)" },
+    }
+    let bench_requests: u64 = match parsed.requests {
+        .Some(v) => match parse_u64_flag("--requests", v, 1u64, 5_000u64) {
+            .Ok(n) => n,
+            .Err(e) => return .CliError { message: e },
+        },
+        .None => 100u64,
+    }
+    if parsed.spike { return .Spike { backend: parsed_backend } }
+    if parsed.pos.is_empty() { return .Serve }
+
+    let cmd = parsed.pos[0]
+    match cmd {
+        "serve" => .Serve,
+        "help" => .Help,
+        "usage" => .Usage { backend: parsed_backend, json: parsed.json },
+        "doctor" => .Doctor { json: parsed.json },
+        "bench" => .Bench { requests: bench_requests, json: parsed.json },
+        "login" => {
+            let acct = match parsed.account {
+                .Some(n) => n.clone(),
+                .None => if parsed.pos.len() >= 2u64 { parsed.pos[1].clone() } else { "default" },
+            }
+            .Login {
+                backend: parsed_backend,
+                account: acct,
+                api_key: parsed.api_key.clone(),
+                open_browser: !parsed.no_open,
+                import_cursor: parsed.import_cursor,
+                vscdb_path: parsed.vscdb.clone(),
+            }
+        },
+        "setup" => {
+            if parsed.pos.len() >= 2u64 && parsed.pos[1] == "opencode" {
+                let raw_fmt = match parsed.format {
+                    .Some(f) => std.text.ascii_lower_str(f.trim()),
+                    .None => "openrouter",
+                }
+                let valid_fmt = try { bloodgate_core.parse_discovery_format(raw_fmt)? } catch {
+                    err => return .CliError { message: err.message() },
+                }
+                .SetupOpencode {
+                    backends_spec: parsed.backends.clone() ?? "auto",
+                    config_path: parsed.config.clone(),
+                    discovery_format: valid_fmt,
+                    dry_run: parsed.dry_run,
+                }
+            } else {
+                .CliError { message: "usage: bloodgate setup opencode [--backends auto|all|cursor,antigravity,...] [--config <path>] [--format openrouter|litellm] [--print]" }
+            }
+        },
+        "logout" => {
+            if cursor_only_auth_error("logout", backend_explicit, parsed_backend) is .Some(err) { return err }
+            let acct: Option<str> = match parsed.account {
+                .Some(n) => .Some(n.clone()),
+                .None => if parsed.pos.len() >= 2u64 { .Some(parsed.pos[1].clone()) } else { .None },
+            }
+            .Logout { account: acct }
+        },
+        "auth" => resolve_cli_auth_action(parsed, backend_explicit, parsed_backend),
+        "skill" => {
+            if parsed.pos.len() >= 2u64 && parsed.pos[1] == "install" {
+                .SkillInstall { dir: parsed.dir.clone() }
+            } else {
+                .CliError { message: "usage: bloodgate skill install [--dir <path>]" }
+            }
+        },
+        _ => .CliError { message: "unknown command '$cmd' (run 'bloodgate --help')" },
+    }
+}
+
+pub fn parse_cli(args: Vec<str>) -> (bloodgate_core.ProxyConfig, CliAction) needs { std.sys.Env, std.sys.Fs } {
+    let cfg = bloodgate_core.ProxyConfig {}
+    let parsed = try {
+        cli.parse_spec<BloodgateCli>(build_cli_spec(), args.view_of())?
+    } catch {
+        u => {
+            match u.kind {
+                .Help { .. } => return (cfg, .Help),
+                .Version => return (cfg, .Version),
+                _ => {
+                    let msg = if u.message.is_empty() { cli.show(move u) } else { u.message.clone() }
+                    return (cfg, .CliError { message: msg })
+                },
+            }
+        },
+    }
+    // Load declarative `~/.config/bloodgate/config.json` first using `--config-file` if given,
+    // then layer env vars, then explicit CLI flags (precedence: defaults < config.json < env < CLI).
+    let _ = load_config_file_into(mut cfg, parsed.config_file) ?? false
+    apply_core_env_overrides(mut cfg)
+    apply_acp_env_overrides(mut cfg)
+
+    if apply_cli_core_flags(parsed, mut cfg) is .Some(err_msg) {
+        return (cfg, .CliError { message: err_msg })
+    }
+    if apply_cli_acp_flags(parsed, mut cfg) is .Some(err_msg) {
+        return (cfg, .CliError { message: err_msg })
+    }
+    let action = resolve_cli_action(parsed, cfg)
+    (cfg, action)
+}
