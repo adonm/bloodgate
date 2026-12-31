@@ -4,7 +4,7 @@ description: Build bloodgate with Blood 0.0.28, run fast and E2E test suites, ch
 icon: code
 ---
 
-`bloodgate` pins **Blood `0.0.28`** in `workspace.blood` (`pkg/bloodgate-core` [`caps: []`] + `pkg/bloodgate`) and builds natively with zero external C dependencies.
+`bloodgate` pins **Blood `0.0.28`** in `workspace.blood` (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` [all `caps: []`] + `pkg/bloodgate`) and builds natively with zero external C dependencies.
 
 ## Build & Verification Loop
 
@@ -12,16 +12,16 @@ icon: code
 # Fetch locked official .Blood dependencies
 blood pkg fetch
 
-# Fast compile + type + capability check across the 2-package workspace
+# Fast compile + type + capability check across the 4-package workspace
 blood check --all-errors
 
 # Zero-suppression lint & dead-code check
 blood lint --dead
 
-# Run all 47 pure core tests on the Blood VM (zero OS caps)
+# Run all 32 pure core tests on the Blood VM (zero OS caps)
 BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
 
-# Run all 83 native runtime, service-layer, CLI & loopback E2E tests
+# Run all 72 native runtime, service-layer, CLI & loopback E2E tests
 blood test pkg/bloodgate
 
 # Native microbenchmarks & profiling

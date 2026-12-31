@@ -4,7 +4,7 @@ description: Core Blood-native principles, worker-pool topology, and the 4-packa
 icon: layers
 ---
 
-`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** organized as a **4-package Blood `0.0.28` workspace** (`workspace.blood`: `pkg/connect-rpc` [`caps: []`, `630` LOC] + `pkg/openai-responses` [`caps: []`, `2.5k` LOC] + `pkg/bloodgate-core` [`caps: []`, `9.4k` LOC] + `pkg/bloodgate` [`27.7k` LOC]; `40.2k` LOC total across `93` `.blood` files — **every file ≤ 787 LOC**, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage errors/warnings/advice**). It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only.
+`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** organized as a **4-package Blood `0.0.28` workspace** (`workspace.blood`: `pkg/connect-rpc` [`caps: []`, `333` LOC] + `pkg/openai-responses` [`caps: []`, `1.0k` LOC] + `pkg/bloodgate-core` [`caps: []`, `4.7k` LOC] + `pkg/bloodgate` [`13.3k` LOC]; `19.3k` LOC total across `91` `.blood` files — **every file ≤ 537 LOC**, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage errors/warnings/advice**). It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only.
 
 ## Core Blood-Native Design Principles
 
@@ -52,13 +52,13 @@ flowchart TB
 6. **Async persistence & GC worker (`cache_store.blood`)**: writes `0600` atomic `.pb.gz` snapshots, KV blobs, and `acp-resp-*.json` transcripts to `~/.cache/bloodgate/sessions/` with a 24 h disk TTL.
 7. **Periodic maintenance reaper**: evicts expired held runs, reaps idle ACP children and idle mux sessions, and prunes stale in-memory LRU+TTL entries.
 
-## 2-Package Workspace & Module Map
+## 4-Package Workspace & Module Map
 
-Root `workspace.blood` splits `bloodgate` into a strictly pure `caps: []` core package and a capability-gated runtime shell (`51` `.blood` files, `40,326` LOC):
+Root `workspace.blood` splits `bloodgate` into three strictly pure `caps: []` packages and a capability-gated runtime shell (`91` `.blood` files, `19,340` LOC):
 
 | Package | Caps & Role | Key Modules | LOC | Tests |
 | --- | --- | --- | ---: | ---: |
-| **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` | `framing`, `framing_tests` | 630 | pure VM |
-| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` | `types`, `parse`, `stream`, `sse`, `parse_tests`, `stream_verify_tests`, `pbt_tests` | 2,525 | pure VM |
-| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 25 decomposed modules (≤ 713 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `bpe_tokens`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 9,444 | `48` total (VM) |
-| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 57 decomposed modules (≤ 787 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 27,650 | `85` (native) |
+| **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` | `framing`, `framing_tests` | 333 | pure VM |
+| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` | `types`, `parse`, `stream`, `sse`, `parse_tests`, `stream_verify_tests` | 1,016 | pure VM |
+| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 25 decomposed modules (≤ 385 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `bpe_tokens`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 4,691 | `32` total (VM) |
+| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 55 decomposed modules (≤ 537 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 13,288 | `72` (native) |

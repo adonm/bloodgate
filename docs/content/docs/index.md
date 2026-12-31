@@ -30,7 +30,7 @@ Each backend mounts on its own isolated `/<backend>/v1` prefix and **lazy-loads 
 - **Held-Run tool continuation:** Parks live Cursor HTTP/2 Runs (3 s exec heartbeats, KV blobs) and suspends ACP MCP tool calls (dedicated loopback MCP listener/worker pool, 15 s SSE `: keepalive`) across multi-step tool loops, including OpenCode Code Mode continuations with `store: false`.
 - **Accurate token accounting:** Decodes Cursor `Checkpoint` field `#5` (`ConversationTokenDetails`) and diffs cumulative ACP `_meta.antigravity.turnUsage` / `result.usage` per step (`AcpUsageTracker`) so `cached_tokens` never clamps `input_tokens` to `0`.
 - **Restart-resilient cache & multi-account failover:** Persists `0600` atomic `.pb.gz` snapshots, KV blobs, and `acp-resp-*.json` transcripts under `~/.cache/bloodgate/sessions/`, with sticky / round-robin / fill-first Cursor account pools and automatic cooldown failover.
-- **Pure Blood `0.0.28` architecture:** `40.2k` LOC across `93` `.blood` files (**every file ≤ 787 LOC**) in a 4-package workspace (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` — all `caps: []` — plus `pkg/bloodgate` shell), zero `blood lint` suppressions, zero Bandage errors/warnings/advice, `133` tests including `pkg/verify` property/state-machine suites, W3C `traceparent` + opt-in OTLP/HTTP export, opt-in rate limiting, and Prometheus `/metrics`.
+- **Pure Blood `0.0.28` architecture:** `19.3k` LOC across `91` `.blood` files (**every file ≤ 537 LOC**) in a 4-package workspace (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` — all `caps: []` — plus `pkg/bloodgate` shell), zero `blood lint` suppressions, zero Bandage errors/warnings/advice, `104` tests including `pkg/verify` property/state-machine suites, W3C `traceparent` + opt-in OTLP/HTTP export, opt-in rate limiting, and Prometheus `/metrics`.
 
 ## Explore the Docs
 
@@ -38,7 +38,7 @@ Each backend mounts on its own isolated `/<backend>/v1` prefix and **lazy-loads 
 ::card[Getting Started](./getting-started.md){icon=rocket}
 Install `bloodgate`, sign in to your backends, start the daemon, and wire OpenCode V2 in minutes.
 ::card[Architecture Overview](./architecture/index.md){icon=layers}
-Worker-pool topology, zero-unsafe Blood principles, and the 35-file module map.
+Worker-pool topology, zero-unsafe Blood principles, and the 4-package module map.
 ::card[Backends & Routing](./architecture/backends.md){icon=cpu}
 Native Cursor HTTP/2, multiplexed Antigravity `AcpMuxHost`, warm ACP pools, and model tier normalization.
 ::card[OpenCode V2 Setup](./guides/opencode.md){icon=globe}
