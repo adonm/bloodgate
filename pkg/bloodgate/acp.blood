@@ -872,7 +872,7 @@ priv fn acp_try_resume_saved_session(
     let res_id = acp.next_id
     acp.next_id += 1u64
     let res_json_req = bloodgate_core.encode_acp_session_resume_json(
-        backend, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools,
+        backend, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools, req.trace,
     )
     let res_opt: Option<str> = if acp.send_line(res_json_req) {
         try { Option.Some(acp_wait_for_response(mut acp, res_id, 25_000u64)?) } catch {
@@ -932,7 +932,7 @@ priv fn acp_open_fresh_session(
 ) -> (Option<AcpChild>, Option<AcpSessionLease>, AcpAttemptOutcome) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
     let new_id = acp.next_id
     acp.next_id += 1u64
-    let new_json = bloodgate_core.encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
+    let new_json = bloodgate_core.encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools, req.trace)
     if !acp.send_line(new_json) {
         let err_msg = acp.with_stderr_context("Failed to send ACP session/new")
         AcpChild.abort(move acp)
@@ -1133,6 +1133,7 @@ priv fn acp_poll_stream_step(
     mut acp: AcpChild,
     prompt_id: u64,
     registered_tools: Vec<bloodgate_core.ToolSpec>,
+    trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     has_tools: bool,
     can_retry_warm: bool,
@@ -1148,13 +1149,13 @@ priv fn acp_poll_stream_step(
     let deadline_base_ms = if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms }
     if now_p >= deadline_base_ms && (now_p - deadline_base_ms) >= effective_timeout_ms {
         if !counters.emitted_output && can_retry_warm {
-            log_event(.Warn, "acp", "${backend.slug()} warm child exceeded TTFT timeout (${effective_timeout_ms}ms); retrying fresh")
+            log_event_traced(.Warn, "acp", trace, "${backend.slug()} warm child exceeded TTFT timeout (${effective_timeout_ms}ms); retrying fresh")
             should_retry_fresh = true
             return false
         }
         let kind_label = if counters.emitted_output { "stream" } else { "TTFT" }
         let msg = acp.with_stderr_context("${backend.display_name()} ACP ${kind_label} timed out after ${effective_timeout_ms}ms")
-        log_event(.Warn, "acp", "${backend.slug()} ${kind_label} timed out after ${effective_timeout_ms}ms")
+        log_event_traced(.Warn, "acp", trace, "${backend.slug()} ${kind_label} timed out after ${effective_timeout_ms}ms")
         let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
         return false
     }
@@ -1168,11 +1169,11 @@ priv fn acp_poll_stream_step(
         .Eof => {
             let msg = acp.with_stderr_context("${backend.display_name()} ACP process exited during prompt")
             if can_retry_warm && !counters.emitted_output && bloodgate_core.classify_acp_error(backend, msg).should_retry {
-                log_event(.Warn, "acp", "${backend.slug()} warm child exited before output; retrying fresh")
+                log_event_traced(.Warn, "acp", trace, "${backend.slug()} warm child exited before output; retrying fresh")
                 should_retry_fresh = true
                 return false
             }
-            log_event(.Warn, "acp", "${backend.slug()} child EOF during prompt: ${msg}")
+            log_event_traced(.Warn, "acp", trace, "${backend.slug()} child EOF during prompt: ${msg}")
             let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
             false
         },
@@ -1343,7 +1344,7 @@ priv fn acp_run_prompt_loop(
             break
         }
         if !acp_poll_stream_step(
-            backend, mut acp, prompt_id, req.tools, cfg, has_tools, can_retry_warm, turn_start_ms,
+            backend, mut acp, prompt_id, req.tools, req.trace, cfg, has_tools, can_retry_warm, turn_start_ms,
             ev_tx, mut counters, mut idle_polls, mut clean_finish, mut should_retry_fresh,
         ) {
             break
@@ -1398,7 +1399,7 @@ priv fn run_live_acp_attempt(
     } else {
         new_uuid_v4()
     }
-    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp)
+    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp, req.trace)
     let invoke_close_reason: str = "turn ended"
     defer {
         if has_tools {
@@ -1447,7 +1448,7 @@ priv fn run_live_acp_attempt(
     let prompt_id = acp.next_id
     acp.next_id += 1u64
     let prompt_text = bloodgate_core.build_acp_prompt_text(backend, prompt_req, is_fresh_session, .Some(replay_from))
-    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images)
+    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images, req.trace)
     if !acp.send_line(prompt_json) {
         let err_msg = acp.with_stderr_context("Failed to send ACP session/prompt")
         release_opt_session_lease(move session_lease, acp_meta)

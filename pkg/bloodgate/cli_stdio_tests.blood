@@ -283,3 +283,198 @@ test "cli: doctor text/json output and ready vs unready exit codes via Stdio.Cap
         }
     }
 }
+test "cli: --help stays in sync with CliAction subcommands, flags, and env overrides" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        print_usage()
+        let help = std.sys.Stdio.Capture.stderr_text()?
+
+        // Every top-level CliAction subcommand must be documented in --help
+        let expected_commands: Vec<str> = [
+            "serve",
+            "setup opencode",
+            "login",
+            "logout",
+            "auth status",
+            "auth use",
+            "auth login",
+            "auth logout",
+            "usage",
+            "doctor",
+            "bench",
+            "skill install",
+        ]
+        for i in 0u64..expected_commands.len() {
+            assert help.contains(expected_commands[i])
+        }
+
+        // Every boolean flag accepted by apply_bool_flag must be documented in --help & parsed cleanly
+        let bool_flags: Vec<str> = [
+            "-h", "--help", "-V", "--version", "--spike", "--json", "--no-open",
+            "--import-cursor", "--print", "--dry-run", "--no-gzip", "--no-cursor",
+            "--no-antigravity", "--no-cursor-acp", "--no-grok", "--no-acp-multiplex",
+            "--allow-insecure-local",
+        ]
+        for i in 0u64..bool_flags.len() {
+            let fl = bool_flags[i]
+            assert help.contains(fl)
+            let (_, act) = parse_cli([fl.clone()])
+            assert !(act is .CliError)
+        }
+
+        // Every value flag accepted by is_value_flag must be documented in --help & parsed cleanly
+        let value_flags: Vec<(str, str)> = [
+            ("--host", "127.0.0.1"),
+            ("--port", "8787"),
+            ("--api-base", "https://api2.cursor.sh"),
+            ("--agent-url", "https://agentn.api5.cursor.sh"),
+            ("--auth-file", "/virtual/auth.json"),
+            ("--cache-dir", "/virtual/cache"),
+            ("--agy-bin", "/usr/bin/agy"),
+            ("--agy-profile", "user"),
+            ("--cursor-acp-bin", "/usr/bin/cursor-agent"),
+            ("--grok-bin", "/usr/bin/grok"),
+            ("--acp-workers", "8"),
+            ("--acp-max-idle", "4"),
+            ("--acp-idle-secs", "120"),
+            ("--acp-ttft-timeout-secs", "30"),
+            ("--acp-timeout-secs", "120"),
+            ("--backend", "cursor"),
+            ("-b", "cursor"),
+            ("--backends", "cursor"),
+            ("--config", "/virtual/opencode.jsonc"),
+            ("--config-file", "/virtual/config.json"),
+            ("--format", "openrouter"),
+            ("--account", "work"),
+            ("-a", "work"),
+            ("--account-routing", "round-robin"),
+            ("--vscdb", "/virtual/state.vscdb"),
+            ("--api-key", "test-key"),
+            ("--requests", "10"),
+            ("--dir", "/virtual/skills"),
+        ]
+        for i in 0u64..value_flags.len() {
+            let (fl, val) = value_flags[i]
+            assert help.contains(fl)
+            let (_, act) = parse_cli([fl.clone(), val.clone()])
+            assert !(act is .CliError)
+        }
+
+        // Critical environment overrides must be documented in --help
+        let expected_envs: Vec<str> = [
+            "BLOODGATE_HOST",
+            "BLOODGATE_PORT",
+            "BLOODGATE_LOG",
+            "BLOODGATE_LOG_FORMAT",
+            "BLOODGATE_CURSOR_VSCDB",
+            "BLOODGATE_AGY_GEMINI_DIR",
+            "BLOODGATE_RUN_WORKERS",
+            "BLOODGATE_CONN_WORKERS",
+            "CURSOR_API_BASE",
+            "CURSOR_ACCESS_TOKEN",
+            "CURSOR_API_KEY",
+            "CURSOR_PROXY_HOST",
+            "OPENCODE_AUTH_CONTENT",
+        ]
+        for i in 0u64..expected_envs.len() {
+            assert help.contains(expected_envs[i])
+        }
+    }
+}
+
+test "cli: custom_acp_backends diagnostics in doctor and usage via Stdio.Capture" {
+    provide { std.sys.Host } {
+        let bins: Map<str, str> = Map.new()
+        bins.insert("kiro", "/usr/local/bin/kiro-cli")
+        let vers: Map<str, str> = Map.new()
+        vers.insert("/usr/local/bin/kiro-cli", "kiro-cli 1.9.0")
+        let acp_stub = AcpRuntimeStubConfig {
+            bins,
+            versions: vers,
+            agy_usage: .Err(.Usage { detail: "unused" }),
+            grok_usage_raw: .Err(.Usage { detail: "unused" }),
+        }
+        let cfg = bloodgate_core.ProxyConfig {
+            host: "offline.invalid",
+            port: 8787u16,
+            auth_file_override: .Some("/virtual/custom-doc/auth.json"),
+            cache_dir_override: .Some("/virtual/custom-doc/cache"),
+            agy_profile_override: .Some("/virtual/custom-doc/agy"),
+            cursor_enabled: false,
+            antigravity_enabled: false,
+            cursor_acp_enabled: false,
+            grok_enabled: false,
+            custom_acp_backends: [
+                bloodgate_core.AcpBackendSpec {
+                    slug: "kiro",
+                    display_name: "Kiro CLI",
+                    binary: "kiro-cli",
+                    args: ["acp", "--stdio"],
+                    auth_method: .Some("aws_sso"),
+                    enabled: true,
+                },
+                bloodgate_core.AcpBackendSpec {
+                    slug: "missing-acp",
+                    display_name: "Missing ACP",
+                    binary: "missing-acp",
+                    args: [],
+                    enabled: true,
+                },
+            ],
+        }
+
+        provide {
+            std.sys.MemFs(),
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Stdio.Capture,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            AuthStore.Live,
+            Upstream.Stub(UpstreamStubConfig {}),
+            AcpRuntime.Stub(acp_stub),
+        } {
+            // 1. Doctor text & JSON include rich custom ACP backend diagnostics
+            assert run_cli_doctor(cfg, false) == 0u8
+            let doc_txt = std.sys.Stdio.Capture.stdout_text()?
+            assert doc_txt.contains("[OK]   backend.kiro:")
+            assert doc_txt.contains("kiro-cli 1.9.0")
+            assert doc_txt.contains("auth=aws_sso")
+            assert doc_txt.contains("usage=per-turn")
+            assert doc_txt.contains("[WARN] backend.missing-acp:")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli_doctor(cfg, true) == 0u8
+            let doc_json = std.sys.Stdio.Capture.stdout_text()?
+            assert doc_json.contains(r#""name":"backend.kiro","status":"ok""#)
+            assert doc_json.contains(r#""ready_backends":1"#)
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // 2. `bloodgate usage --backend kiro` reports custom backend status in text & JSON
+            assert run_cli_backend_usage(cfg, .Custom(0u16), false) == 0u8
+            let u_txt = std.sys.Stdio.Capture.stdout_text()?
+            assert u_txt.contains("Kiro CLI (kiro, custom ACP)")
+            assert u_txt.contains("kiro-cli 1.9.0")
+            assert u_txt.contains("aws_sso")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli_backend_usage(cfg, .Custom(0u16), true) == 0u8
+            let u_json = std.sys.Stdio.Capture.stdout_text()?
+            assert u_json.contains(r#""backend": "kiro""#)
+            assert u_json.contains(r#""ready": true"#)
+            assert u_json.contains(r#""usage_mode": "per_turn_response""#)
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // Missing binary custom backend exits 1 with structured JSON
+            assert run_cli_backend_usage(cfg, .Custom(1u16), true) == 1u8
+            let u_miss = std.sys.Stdio.Capture.stdout_text()?
+            assert u_miss.contains(r#""status": "missing_binary""#)
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // 3. parse_cli resolves custom backend slugs from config.json
+            std.sys.Fs.make_dir_all("/virtual")?
+            let cfg_file = "/virtual/custom-config.json"
+            std.sys.Fs.write_atomic(cfg_file, std.bytes.of_str(r#"{"custom_acp_backends":[{"slug":"kiro","binary":"kiro-cli"}]}"#).view_of())?
+            let (_, act_custom) = parse_cli(["--config-file", cfg_file, "usage", "--backend", "kiro", "--json"])
+            assert act_custom == .Usage { backend: .Custom(0u16), json: true }
+        }
+    }
+}

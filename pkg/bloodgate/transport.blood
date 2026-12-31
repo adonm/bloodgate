@@ -94,6 +94,7 @@ pub struct UnaryRpcCall {
     pub procedure: str,
     pub body_json: str,
     pub token: str,
+    pub trace: Option<bloodgate_core.TraceContext> = .None,
 }
 
 /// Run a Connect unary JSON RPC on `api_base` over `http.Client`.
@@ -111,7 +112,7 @@ pub fn unary_connect_json(
     let base = if api_base.ends_with("/") { api_base[0u64..(api_base.len() - 1u64)].clone() } else { api_base.clone() }
     let proc_path = if procedure.starts_with("/") { procedure.clone() } else { "/${procedure}" }
     let url = "${base}${proc_path}"
-    let headers = try { build_unary_headers(token, ids)? } catch {
+    let headers = try { build_unary_headers(token, ids, call.trace)? } catch {
         e => fail .Connect { detail: "invalid unary headers: ${std.text.show(e)}" },
     }
     let req = try {
@@ -476,11 +477,12 @@ priv fn make_synthetic_end_stream_frame(err: bloodgate_core.EndStreamError) -> b
     bloodgate_core.ConnectFrame { flags: bloodgate_core.FLAG_END_STREAM, payload: std.bytes.Bytes.into_vec(move out) }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct RunClientOptions {
     pub compress: bool = true,
     pub allow_insecure_local: bool = false,
     pub connect_timeout_ms: u64 = 15_000u64,
+    pub trace: Option<bloodgate_core.TraceContext> = .None,
 }
 
 priv struct OpenStreamTarget {
@@ -495,13 +497,14 @@ priv fn open_stream_on_socket(
     target: OpenStreamTarget,
     ids: bloodgate_core.DeviceIds,
     compress: bool,
+    trace_opt: Option<bloodgate_core.TraceContext>,
     deadline: u64,
     reused_conn: bool,
 ) -> BidiRunClient
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { TransportError } {
     errdefer http.H2Socket.close(move socket)
-    let headers = build_run_h2_headers(target.scheme, target.authority, target.token, ids, compress)
+    let headers = build_run_h2_headers(target.scheme, target.authority, target.token, ids, compress, trace_opt)
     let stream_id = try { socket.open_stream(move headers, false)? } catch {
         e => fail .H2 { detail: "open_stream failed: ${std.text.show(e)}" },
     }
@@ -556,6 +559,7 @@ pub fn BidiRunClient.open_with_cache(
                 target,
                 ids,
                 compress,
+                opts.trace,
                 pooled_deadline,
                 true,
             )).ok()
@@ -593,7 +597,7 @@ pub fn BidiRunClient.open_with_cache(
     let socket = try { http.H2Socket.connect(url, policy, roots, cfg, fresh_deadline)? } catch {
         e => fail .Connect { detail: "H2 connect to $origin failed: ${std.text.show(e)}" },
     }
-    open_stream_on_socket(move socket, target, ids, compress, fresh_deadline, false)?
+    open_stream_on_socket(move socket, target, ids, compress, opts.trace, fresh_deadline, false)?
 }
 
 /// Open a full-duplex HTTP/2 Connect-RPC stream to `<origin>/agent.v1.AgentService/Run`.

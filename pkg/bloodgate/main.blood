@@ -525,6 +525,25 @@ priv fn run_cli_usage(cfg: bloodgate_core.ProxyConfig, json_out: bool) -> u8
 
 pub fn run_cli_backend_usage(cfg: bloodgate_core.ProxyConfig, backend: bloodgate_core.BackendKind, json_out: bool) -> u8
     needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    if backend is .Custom(_) {
+        let .Some(spec) = bloodgate_core.custom_acp_spec(backend, cfg) else {
+            std.sys.Stdio.eprintln("bloodgate: custom ACP backend not found in config")
+            return 1u8
+        }
+        let resolved: Option<str> = if spec.enabled { AcpRuntime.resolve_bin(backend, cfg) } else { .None }
+        let ver: Option<str> = match resolved.clone() {
+            .Some(bin) => .Some(AcpRuntime.probe_version(bin)),
+            .None => .None,
+        }
+        if json_out {
+            let raw = build_custom_backend_usage_json(spec, resolved, ver)
+            let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
+            write_stdout_line(pretty)
+        } else {
+            write_stdout_raw(format_custom_backend_usage_text(spec, resolved, ver))
+        }
+        return if spec.enabled && resolved.is_some() { 0u8 } else { 1u8 }
+    }
     if backend is .Cursor || backend is .CursorAcp {
         return run_cli_usage(cfg, json_out)
     }
@@ -689,7 +708,7 @@ Options:
   --config-file <PATH>    Declarative bloodgate config JSON (default: ~/.config/bloodgate/config.json, or BLOODGATE_CONFIG_FILE)
   --format <FMT>          Discovery format for 'setup opencode' (openrouter | litellm)
   --print, --dry-run      Print merged opencode.jsonc without writing
-  --account <NAME>        Named Cursor account in ~/.config/bloodgate/auth.json (or BLOODGATE_ACCOUNT)
+  -a, --account <NAME>    Named Cursor account in ~/.config/bloodgate/auth.json (or BLOODGATE_ACCOUNT)
   --account-routing <S>   Multi-account Cursor routing: sticky | round-robin | fill-first (default: sticky, or BLOODGATE_ACCOUNT_ROUTING)
   --import-cursor         Import Cursor Desktop token from state.vscdb during 'bloodgate login'
   --vscdb <PATH>          Explicit Cursor state.vscdb path for '--import-cursor' (or BLOODGATE_CURSOR_VSCDB)
@@ -703,7 +722,7 @@ Options:
   --acp-max-idle <N>      Max warm idle ACP children per backend (default: 6, 0=disable, or BLOODGATE_ACP_MAX_IDLE)
   --acp-ttft-timeout-secs <S> First-event (TTFT) timeout per ACP turn (default: 60, or BLOODGATE_ACP_TTFT_TIMEOUT_SECS)
   --acp-timeout-secs <S>  Mid-stream idle timeout per ACP prompt (default: 600, or BLOODGATE_ACP_TIMEOUT_SECS)
-  --no-acp-multiplex      Disable shared multiplexed Antigravity host (fall back to one agy process per session)
+  --no-acp-multiplex      Disable shared multiplexed Antigravity host (or BLOODGATE_ACP_MULTIPLEX=0)
   --acp-workers <N>       ACP worker pool size (default: 16, or BLOODGATE_ACP_WORKERS)
   --no-cursor             Disable Cursor native HTTP/2 backend (or BLOODGATE_NO_CURSOR=1)
   --no-antigravity        Disable Antigravity ACP backend (or BLOODGATE_NO_ANTIGRAVITY=1)
@@ -711,16 +730,19 @@ Options:
   --no-grok               Disable Grok Build ACP backend (or BLOODGATE_NO_GROK=1)
   --api-key <KEY|->       API key for Cursor 'login' ('-' reads from stdin)
   --no-open               Print login URL without opening a browser
-  --json                  JSON output for 'usage' and 'auth status'
-  --api-base <URL>        Cursor API base URL (default: https://api2.cursor.sh)
+  --json                  JSON output for 'usage', 'auth status', 'doctor', and 'bench'
+  --requests <N>          Number of requests for 'bloodgate bench' (1..5000, default: 100)
+  --dir <PATH>            Destination directory for 'bloodgate skill install'
+  --api-base <URL>        Cursor API base URL (default: https://api2.cursor.sh, or CURSOR_API_BASE)
   --agent-url <URL>       Override Cursor agent Run URL (default: via GetServerConfig)
   --no-gzip               Disable gzip compression on Cursor Run frames
-  --spike                 Run live backend smoke test (--backend cursor|antigravity|cursor-acp|grok) and exit
+  --allow-insecure-local  Allow plain HTTP and private-IP upstream targets (mock/local testing only)
+  --spike                 Run live backend smoke test (--backend cursor|antigravity|cursor-acp|grok|<custom>) and exit
   -V, --version           Show version and exit
   -h, --help              Show this help
 
-Endpoints (when serving — per-backend, lazy-loaded on first request):
-  GET    /health                        Health check + active backends, endpoints & live runtime stats
+Endpoints (when serving — per-backend, lazy-loaded on first request; propagates x-request-id & traceparent):
+  GET    /health                        Health check + active backends, custom_backends diagnostics & runtime stats
   GET    /metrics                       Prometheus metrics (requests, TTFT histogram, pools, cache, failovers)
   GET    /<backend>/v1/models           OpenAI / OpenRouter model catalog for <backend>
   GET    /<backend>/v1/models/<id>      Retrieve a single published model object by ID
@@ -731,11 +753,20 @@ Endpoints (when serving — per-backend, lazy-loaded on first request):
   GET    /<backend>/v1/responses/<id>/input_items  List input items for a stored response
   POST   /<backend>/v1/responses/<id>/cancel       Abort an active held run for <id>
   DELETE /<backend>/v1/responses/<id>   Delete a stored response and abort any active held run
-  GET    /<backend>/v1/usage            Live quota / usage snapshot for <backend>
+  GET    /<backend>/v1/usage            Live quota / usage snapshot (or custom ACP backend diagnostics)
 
 Environment:
-  BLOODGATE_LOG=warn      Stderr log level (off | error | warn | info | debug)
+  BLOODGATE_LOG=warn         Stderr log level (off | error | warn | info | debug)
   BLOODGATE_LOG_FORMAT=text  Stderr log format (text | pretty | json | auto)
+  BLOODGATE_RUN_WORKERS=24   Cursor live Run worker pool size (4..256)
+  BLOODGATE_CONN_WORKERS=64  Inbound HTTP/SSE/WS worker pool size (4..512)
+  BLOODGATE_AGY_GEMINI_DIR   Relative/absolute isolated Antigravity profile dir (default: .cache/bloodgate/agy-gemini)
+  BLOODGATE_CURSOR_VSCDB     Override Cursor Desktop state.vscdb path for '--import-cursor'
+  CURSOR_ACCESS_TOKEN        Inline Cursor OAuth access token override (skips auth.json)
+  CURSOR_API_KEY             Inline Cursor API key override (skips auth.json)
+  CURSOR_API_BASE            Override Cursor API base URL (default: https://api2.cursor.sh)
+  CURSOR_PROXY_HOST / PORT   Legacy aliases for BLOODGATE_HOST / BLOODGATE_PORT
+  OPENCODE_AUTH_CONTENT      Inline JSON override for OpenCode auth.json fallback
 
 Note: Blood pkg/tls is pre-alpha and unaudited. Bind on 127.0.0.1 only.
 """)
@@ -1038,10 +1069,10 @@ priv fn resolve_cli_auth_action(move st: CliParseState, parsed_backend: bloodgat
     }
 }
 
-priv fn resolve_cli_action(move st: CliParseState) -> CliAction {
-    let parsed_backend = match bloodgate_core.parse_backend_name(st.backend_flag) {
+priv fn resolve_cli_action(move st: CliParseState, cfg: bloodgate_core.ProxyConfig) -> CliAction {
+    let parsed_backend = match bloodgate_core.parse_backend_name_with_config(st.backend_flag, cfg) {
         .Some(bk) => bk,
-        .None => return .CliError { message: "unknown backend '${st.backend_flag}' (expected: cursor, antigravity, cursor-acp, grok)" },
+        .None => return .CliError { message: "unknown backend '${st.backend_flag}' (expected: cursor, antigravity, cursor-acp, grok, or a custom_acp_backends slug)" },
     }
     if st.show_version { return .Version }
     if st.show_help { return .Help }
@@ -1156,7 +1187,8 @@ pub fn parse_cli(args: Vec<str>) -> (bloodgate_core.ProxyConfig, CliAction) need
         i += 1u64
     }
 
-    (cfg, resolve_cli_action(move st))
+    let action = resolve_cli_action(move st, cfg)
+    (cfg, action)
 }
 
 priv fn log_serve_banner(cfg: bloodgate_core.ProxyConfig, actual_port: u16) needs { AcpRuntime, std.sys.Stdio } {

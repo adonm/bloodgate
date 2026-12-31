@@ -14,6 +14,7 @@ priv fn load_cursor_catalog_cache(
     handles: view ProxyHandles,
     cfg: bloodgate_core.ProxyConfig,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
 ) -> Result<bloodgate_core.ModelCatalogCache, bool>
     needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
     if !cfg.cursor_enabled {
@@ -23,15 +24,15 @@ priv fn load_cursor_catalog_cache(
             error_type: "server_error",
             error_code: "cursor_disabled",
             message: "Cursor native backend is disabled",
-        }, ka) && ka)
+        }, ka, trace) && ka)
     }
     let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
-        e => return .Err(send_error_response(fd, e, ka) && ka),
+        e => return .Err(send_error_response(fd, e, ka, trace) && ka),
     }
     try {
         .Ok(resolve_proxy_catalog_cache(handles, tok)?)
     } catch {
-        e => .Err(send_error_response(fd, e, ka) && ka),
+        e => .Err(send_error_response(fd, e, ka, trace) && ka),
     }
 }
 
@@ -52,40 +53,43 @@ priv fn find_published_model_json(published: Vec<bloodgate_core.PublishedModelEn
 priv fn handle_public_mcp_route(
     fd: std.os.Fd,
     req: HttpInboundRequest,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
     allow_public_mcp: bool,
-) -> bool needs { std.Log, std.sys.Net, std.sys.Random } {
+) -> bool needs { std.Log, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let ka = req.keep_alive
     if !allow_public_mcp {
-        log_event(.Warn, "http", "[${req_id}] rejected public request to internal MCP route ${req.path}")
+        log_event_traced(.Warn, "http", trace, "rejected public request to internal MCP route ${req.path}")
         return send_error_response(fd, bloodgate_core.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
             error_code: "not_found",
             message: "Not found",
-        }, ka, req_id) && ka
+        }, ka, trace) && ka
     }
     if req.method is .Post {
         let bridge_id = req.path[15u64..req.path.len()]
+        let bridge_trace = std.sync.Shared.with_mutex(handles.acp_mcp) { mut reg => reg.trace_for_bridge(bridge_id) }
+        let mcp_trace = merge_mcp_trace_context(req.headers, if bridge_trace.is_empty() { trace } else { bridge_trace })
+        log_event_traced(.Debug, "mcp", mcp_trace, "POST /_internal/mcp/${bridge_id}")
         let (status, resp_json) = handle_internal_mcp_request(bridge_id, req.body.view_of(), handles.acp_mcp)
         if status == 202u16 || resp_json.is_empty() {
-            let _ = send_empty_response(fd, status, false)
+            let _ = send_empty_response(fd, status, false, mcp_trace)
             return false
         }
-        let _ = send_json_response(fd, status, resp_json, [], false)
+        let _ = send_json_response(fd, status, resp_json, [], false, mcp_trace)
         return false
     }
     if req.method is .Get {
-        let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false)
+        let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false, trace)
         return false
     }
     if req.method is .Delete {
-        let _ = send_empty_response(fd, 204u16, false)
+        let _ = send_empty_response(fd, 204u16, false, trace)
         return false
     }
-    send_empty_response(fd, 405u16, false) && false
+    send_empty_response(fd, 405u16, false, trace) && false
 }
 
 priv fn collect_health_runtime_stats(
@@ -139,25 +143,25 @@ priv fn collect_health_runtime_stats(
 priv fn handle_health_get(
     fd: std.os.Fd,
     ka: bool,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { AcpRuntime, std.sys.Net } {
     let (runtime_stats, cfg, bind_host, bound_port, _, _) = collect_health_runtime_stats(handles, 0u64)
     let body = build_health_json(cfg, BLOODGATE_VERSION, bind_host, bound_port, .Some(runtime_stats))
-    send_json_response(fd, 200u16, body, [], ka, req_id) && ka
+    send_json_response(fd, 200u16, body, [], ka, trace) && ka
 }
 
 priv fn handle_metrics_get(
     fd: std.os.Fd,
     ka: bool,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { std.sys.Net, std.sys.Clock } {
     let now_ms = wall_epoch_ms()
     let (runtime_stats, _, _, _, cooling_accts, started_ms) = collect_health_runtime_stats(handles, now_ms)
     let uptime_s: u64 = if started_ms > 0u64 && now_ms >= started_ms { (now_ms - started_ms) / 1_000u64 } else { 0u64 }
     let body = format_prometheus_metrics(runtime_stats, handles.metrics, cooling_accts, uptime_s)
-    send_text_response(fd, 200u16, metrics.CONTENT_TYPE_PROMETHEUS, body, ka, req_id) && ka
+    send_text_response(fd, 200u16, metrics.CONTENT_TYPE_PROMETHEUS, body, ka, trace) && ka
 }
 
 priv fn send_published_model_lookup(
@@ -166,16 +170,17 @@ priv fn send_published_model_lookup(
     want_id: str,
     created_s: u64,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
 ) -> bool needs { std.sys.Net } {
     match find_published_model_json(published, want_id, created_s) {
-        .Some(body) => send_json_response(fd, 200u16, body, [], ka) && ka,
+        .Some(body) => send_json_response(fd, 200u16, body, [], ka, trace) && ka,
         .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
             error_code: "model_not_found",
             message: "Model '${want_id}' not found",
-        }, ka) && ka,
+        }, ka, trace) && ka,
     }
 }
 
@@ -184,16 +189,17 @@ priv fn handle_get_models(
     backend: bloodgate_core.BackendKind,
     sub: str,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
     let cfg = handles.config.with { c => c.clone() }
     if backend is .Cursor {
-        let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
+        let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka, trace) {
             .Ok(c) => c,
             .Err(keep) => return keep,
         }
         let json = if sub == "/models" { cat_cache.models_json } else { cat_cache.model_info_json }
-        return send_json_response(fd, 200u16, json, [], ka) && ka
+        return send_json_response(fd, 200u16, json, [], ka, trace) && ka
     }
 
     // Lazy ACP backend catalog discovery (only touches THIS backend's CLI).
@@ -204,9 +210,9 @@ priv fn handle_get_models(
             } else {
                 bloodgate_core.format_published_models_litellm_json(published)
             }
-            send_json_response(fd, 200u16, json, [], ka) && ka
+            send_json_response(fd, 200u16, json, [], ka, trace) && ka
         },
-        .Err(err) => send_error_response(fd, err, ka) && ka,
+        .Err(err) => send_error_response(fd, err, ka, trace) && ka,
     }
 }
 
@@ -215,20 +221,21 @@ priv fn handle_get_model_by_id(
     backend: bloodgate_core.BackendKind,
     want_id: str,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
     let cfg = handles.config.with { c => c.clone() }
     let created_s: u64 = wall_epoch_ms() / 1_000u64
     if backend is .Cursor {
-        let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
+        let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka, trace) {
             .Ok(c) => c,
             .Err(keep) => return keep,
         }
-        return send_published_model_lookup(fd, cat_cache.published, want_id, created_s, ka)
+        return send_published_model_lookup(fd, cat_cache.published, want_id, created_s, ka, trace)
     }
     match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle, handles.acp_mux_tx, handles.acp_mux_state) {
-        .Ok(published) => send_published_model_lookup(fd, published, want_id, created_s, ka),
-        .Err(err) => send_error_response(fd, err, ka) && ka,
+        .Ok(published) => send_published_model_lookup(fd, published, want_id, created_s, ka, trace),
+        .Err(err) => send_error_response(fd, err, ka, trace) && ka,
     }
 }
 
@@ -236,11 +243,12 @@ priv fn handle_get_cursor_usage(
     fd: std.os.Fd,
     usage_key: str,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
     // `.Cursor` and `.CursorAcp` both share Cursor's account usage RPC.
     let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
-        e => return send_error_response(fd, e, ka) && ka,
+        e => return send_error_response(fd, e, ka, trace) && ka,
     }
     let (api_base, web_base) = handles.config.with { c => (c.api_base.clone(), c.website_base.clone()) }
     let ids = std.sync.Shared.with_mutex(handles.state) { mut st => st.device_ids.clone() }
@@ -254,13 +262,13 @@ priv fn handle_get_cursor_usage(
             }
             if is_401 {
                 let tok2 = try { resolve_proxy_token(handles.auth, true)? } catch {
-                    e2 => return send_error_response(fd, e2, ka) && ka,
+                    e2 => return send_error_response(fd, e2, ka, trace) && ka,
                 }
                 try { fetch_cursor_usage(api_base, web_base, tok2, ids)? } catch {
-                    e2 => return send_error_response(fd, classify_transport_rpc_error(e2), ka) && ka,
+                    e2 => return send_error_response(fd, classify_transport_rpc_error(e2), ka, trace) && ka,
                 }
             } else {
-                return send_error_response(fd, classify_transport_rpc_error(e), ka) && ka
+                return send_error_response(fd, classify_transport_rpc_error(e), ka, trace) && ka
             }
         },
     }
@@ -269,23 +277,52 @@ priv fn handle_get_cursor_usage(
     std.sync.Shared.with_mutex(handles.state) { mut st =>
         let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
     }
-    send_json_response(fd, 200u16, body, [], ka) && ka
+    send_json_response(fd, 200u16, body, [], ka, trace) && ka
+}
+
+priv fn handle_get_custom_usage(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    cfg: bloodgate_core.ProxyConfig,
+    ka: bool,
+    trace: bloodgate_core.TraceContext,
+) -> bool needs { AcpRuntime, std.sys.Net } {
+    let .Some(spec) = bloodgate_core.custom_acp_spec(backend, cfg) else {
+        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "backend_not_found",
+            message: "Custom ACP backend is not configured",
+        }, ka, trace) && ka
+    }
+    let resolved: Option<str> = if spec.enabled { AcpRuntime.resolve_bin(backend, cfg) } else { .None }
+    let ver: Option<str> = match resolved.clone() {
+        .Some(bin) => .Some(AcpRuntime.probe_version(bin)),
+        .None => .None,
+    }
+    let body = build_custom_backend_usage_json(spec, resolved, ver)
+    send_json_response(fd, 200u16, body, [], ka, trace) && ka
 }
 
 priv fn handle_get_usage(
     fd: std.os.Fd,
     backend: bloodgate_core.BackendKind,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
     let now_ns = wall_epoch_ms() * 1_000_000u64
-    let usage_key: str = if backend is .Cursor || backend is .CursorAcp { "cursor" } else { backend.slug() }
     let cfg = handles.config.with { c => c.clone() }
+    if backend is .Custom(_) {
+        return handle_get_custom_usage(fd, backend, cfg, ka, trace)
+    }
+    let usage_key: str = if backend is .Cursor || backend is .CursorAcp { "cursor" } else { backend.slug() }
     let cached_usage = std.sync.Shared.with_mutex(handles.state) { mut st =>
         st.usage_cache.peek_at(usage_key, now_ns)
     }
     if cached_usage is .Some(body) {
-        return send_json_response(fd, 200u16, body, [], ka) && ka
+        return send_json_response(fd, 200u16, body, [], ka, trace) && ka
     }
     if backend is .Antigravity {
         let .Some(bin) = AcpRuntime.resolve_bin(.Antigravity, cfg) else {
@@ -295,7 +332,7 @@ priv fn handle_get_usage(
                 error_type: "server_error",
                 error_code: "antigravity_not_installed",
                 message: "Antigravity CLI ('agy') not found on PATH or ~/.local/bin/agy",
-            }, ka) && ka
+            }, ka, trace) && ka
         }
         return try {
             let snap = AcpRuntime.fetch_antigravity_usage(bin, cfg.agy_profile_override)?
@@ -304,9 +341,9 @@ priv fn handle_get_usage(
             std.sync.Shared.with_mutex(handles.state) { mut st =>
                 let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
             }
-            send_json_response(fd, 200u16, body, [], ka) && ka
+            send_json_response(fd, 200u16, body, [], ka, trace) && ka
         } catch {
-            err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Antigravity, err), ka) && ka,
+            err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Antigravity, err), ka, trace) && ka,
         }
     }
     if backend is .Grok {
@@ -317,7 +354,7 @@ priv fn handle_get_usage(
                 error_type: "server_error",
                 error_code: "grok_not_installed",
                 message: "Grok Build CLI ('grok') not found on PATH or ~/.local/bin/grok",
-            }, ka) && ka
+            }, ka, trace) && ka
         }
         return try {
             let raw_json = AcpRuntime.fetch_grok_usage_raw(bin)?
@@ -325,12 +362,12 @@ priv fn handle_get_usage(
             std.sync.Shared.with_mutex(handles.state) { mut st =>
                 let _ = st.usage_cache.put_at(usage_key.clone(), raw_json.clone(), ts_ns)
             }
-            send_json_response(fd, 200u16, raw_json, [], ka) && ka
+            send_json_response(fd, 200u16, raw_json, [], ka, trace) && ka
         } catch {
-            err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Grok, err), ka) && ka,
+            err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Grok, err), ka, trace) && ka,
         }
     }
-    handle_get_cursor_usage(fd, usage_key, ka, handles)
+    handle_get_cursor_usage(fd, usage_key, ka, trace, handles)
 }
 
 priv fn handle_get_response_input_items(
@@ -338,7 +375,7 @@ priv fn handle_get_response_input_items(
     backend: bloodgate_core.BackendKind,
     rid: str,
     ka: bool,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let now_ms = wall_epoch_ms()
@@ -354,7 +391,7 @@ priv fn handle_get_response_input_items(
     let exists = exists_mem
         || (backend.is_acp() && load_acp_response_disk(cache_dir_opt, backend.slug(), rid, now_ms, bloodgate_core.RESPONSE_TTL_MS).is_some())
     if exists {
-        return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka, req_id) && ka
+        return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka, trace) && ka
     }
     send_error_response(fd, bloodgate_core.HttpErrorResponse {
         status: 404u16,
@@ -362,7 +399,7 @@ priv fn handle_get_response_input_items(
         error_type: "invalid_request_error",
         error_code: "not_found",
         message: "Response '${rid}' not found",
-    }, ka, req_id) && ka
+    }, ka, trace) && ka
 }
 
 priv fn handle_get_response_by_id(
@@ -370,7 +407,7 @@ priv fn handle_get_response_by_id(
     backend: bloodgate_core.BackendKind,
     rid: str,
     ka: bool,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let now_ms = wall_epoch_ms()
@@ -399,14 +436,14 @@ priv fn handle_get_response_by_id(
         },
     }
     match found_json {
-        .Some(body) => send_json_response(fd, 200u16, body, [], ka, req_id) && ka,
+        .Some(body) => send_json_response(fd, 200u16, body, [], ka, trace) && ka,
         .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
             error_code: "not_found",
             message: "Response '${rid}' not found",
-        }, ka, req_id) && ka,
+        }, ka, trace) && ka,
     }
 }
 
@@ -416,23 +453,23 @@ priv fn handle_backend_get_route(
     backend: bloodgate_core.BackendKind,
     sub: str,
     ka: bool,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
     if sub == "/models" || sub == "/model/info" {
-        return handle_get_models(fd, backend, sub, ka, handles)
+        return handle_get_models(fd, backend, sub, ka, trace, handles)
     }
     if sub.starts_with("/models/") && sub.len() > 8u64 {
-        return handle_get_model_by_id(fd, backend, sub[8u64..sub.len()], ka, handles)
+        return handle_get_model_by_id(fd, backend, sub[8u64..sub.len()], ka, trace, handles)
     }
     if sub == "/usage" {
-        return handle_get_usage(fd, backend, ka, handles)
+        return handle_get_usage(fd, backend, ka, trace, handles)
     }
     if sub.starts_with("/responses/") && sub.ends_with("/input_items") && sub.len() > 23u64 {
-        return handle_get_response_input_items(fd, backend, sub[11u64..(sub.len() - 12u64)], ka, req_id, handles)
+        return handle_get_response_input_items(fd, backend, sub[11u64..(sub.len() - 12u64)], ka, trace, handles)
     }
     if sub.starts_with("/responses/") && sub.len() > 11u64 {
-        return handle_get_response_by_id(fd, backend, sub[11u64..sub.len()], ka, req_id, handles)
+        return handle_get_response_by_id(fd, backend, sub[11u64..sub.len()], ka, trace, handles)
     }
     send_error_response(fd, bloodgate_core.HttpErrorResponse {
         status: 405u16,
@@ -440,7 +477,7 @@ priv fn handle_backend_get_route(
         error_type: "invalid_request_error",
         error_code: "method_not_allowed",
         message: "Method not allowed for ${req_path}",
-    }, ka) && ka
+    }, ka, trace) && ka
 }
 
 priv fn handle_delete_response(
@@ -448,6 +485,7 @@ priv fn handle_delete_response(
     backend: bloodgate_core.BackendKind,
     rid: str,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let now_ns = wall_epoch_ms() * 1_000_000u64
@@ -486,13 +524,13 @@ priv fn handle_delete_response(
             error_type: "invalid_request_error",
             error_code: "not_found",
             message: "Response '${rid}' not found",
-        }, ka) && ka
+        }, ka, trace) && ka
     }
     let out = std.bytes.Bytes.new()
     out.push_str(r#"{"id":"#)
     std.json.push_str(mut out, rid)
     out.push_str(r#","object":"response","deleted":true}"#)
-    send_json_response(fd, 200u16, bloodgate_core.bytes_into_str_or(move out, r#"{"object":"response","deleted":true}"#), [], ka) && ka
+    send_json_response(fd, 200u16, bloodgate_core.bytes_into_str_or(move out, r#"{"object":"response","deleted":true}"#), [], ka, trace) && ka
 }
 
 priv fn handle_cancel_response(
@@ -500,6 +538,7 @@ priv fn handle_cancel_response(
     backend: bloodgate_core.BackendKind,
     rid: str,
     ka: bool,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
 ) -> bool needs { std.sys.Net, std.sys.Clock } {
     let held_opt = std.sync.Shared.with_mutex(handles.held) { mut pool =>
@@ -531,7 +570,7 @@ priv fn handle_cancel_response(
             error_type: "invalid_request_error",
             error_code: "not_found",
             message: "Response '${rid}' not found",
-        }, ka) && ka
+        }, ka, trace) && ka
     }
     let resp_body = match stored_json {
         .Some(j) => j,
@@ -543,7 +582,7 @@ priv fn handle_cancel_response(
             bloodgate_core.bytes_into_str_or(move out, r#"{"object":"response","status":"cancelled"}"#)
         },
     }
-    send_json_response(fd, 200u16, resp_body, [], ka) && ka
+    send_json_response(fd, 200u16, resp_body, [], ka, trace) && ka
 }
 
 priv fn handle_post_responses_stream(
@@ -553,7 +592,7 @@ priv fn handle_post_responses_stream(
     metric_slug: str,
     turn_start_ns: u64,
     ka: bool,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
@@ -571,7 +610,7 @@ priv fn handle_post_responses_stream(
             sent_head = true
             let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
             handles.metrics.record_ttft(metric_slug, ttft_ms)
-            if !send_sse_first_frame(fd, frame, ka, req_id) {
+            if !send_sse_first_frame(fd, frame, ka, trace) {
                 write_ok = false
                 return false
             }
@@ -593,9 +632,9 @@ priv fn handle_post_responses_stream(
         },
         .Err(err) => {
             handles.metrics.record_request(metric_slug, err.status)
-            log_event(.Warn, "http", "[${req_id}] ${metric_slug} stream failed status=${err.status} code=${err.error_code}")
+            log_event_traced(.Warn, "http", trace, "${metric_slug} stream failed status=${err.status} code=${err.error_code}")
             if !sent_head {
-                return send_error_response(fd, err, ka, req_id) && ka
+                return send_error_response(fd, err, ka, trace) && ka
             }
             if ka && write_ok {
                 let _ = send_sse_chunked_end(fd)
@@ -610,23 +649,24 @@ priv fn handle_post_responses(
     req: HttpInboundRequest,
     backend: bloodgate_core.BackendKind,
     ka: bool,
-    req_id: str,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let body_str = try { std.text.from_utf8(req.body)? } catch {
-        std.Malformed => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_utf8", "Request body is not valid UTF-8"), ka) && ka,
+        std.Malformed => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_utf8", "Request body is not valid UTF-8"), ka, trace) && ka,
     }
     let parsed = try { bloodgate_core.parse_responses_request(body_str)? } catch {
-        e => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_request", e.message), ka) && ka,
+        e => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_request", e.message), ka, trace) && ka,
     }
     // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
     parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
+    parsed.trace = trace.clone()
     let metric_slug = handles.config.with { cfg => bloodgate_core.backend_slug_for_config(backend, cfg) }
     let turn_start_ns = std.sys.Clock.now()
 
     if parsed.stream {
-        return handle_post_responses_stream(fd, backend, parsed, metric_slug, turn_start_ns, ka, req_id, handles, stop)
+        return handle_post_responses_stream(fd, backend, parsed, metric_slug, turn_start_ns, ka, trace, handles, stop)
     }
 
     let got_first_ev: bool = false
@@ -647,12 +687,12 @@ priv fn handle_post_responses(
     match turn_res {
         .Ok(resp_json) => {
             handles.metrics.record_request(metric_slug, 200u16)
-            send_json_response(fd, 200u16, resp_json, [], ka, req_id) && ka
+            send_json_response(fd, 200u16, resp_json, [], ka, trace) && ka
         },
         .Err(err) => {
             handles.metrics.record_request(metric_slug, err.status)
-            log_event(.Warn, "http", "[${req_id}] ${metric_slug} turn failed status=${err.status} code=${err.error_code}")
-            send_error_response(fd, err, ka, req_id) && ka
+            log_event_traced(.Warn, "http", trace, "${metric_slug} turn failed status=${err.status} code=${err.error_code}")
+            send_error_response(fd, err, ka, trace) && ka
         },
     }
 }
@@ -668,26 +708,26 @@ priv fn dispatch_http_request(
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     let ka = req.keep_alive
-    let req_id = resolve_request_id(req.headers)
-    log_event(.Debug, "http", "[${req_id}] ${std.text.show(req.method)} ${req.path}")
+    let trace = resolve_trace_context(req.headers)
+    log_event_traced(.Debug, "http", trace, "${std.text.show(req.method)} ${req.path}")
     if req.method is .Options {
-        return send_cors_preflight(fd, ka, req_id) && ka
+        return send_cors_preflight(fd, ka, trace) && ka
     }
 
     // Security: ONLY serve `/_internal/mcp/` on the public listener when the dedicated loopback MCP
     // listener failed to bind (`allow_public_mcp == true`); otherwise reject with 404.
     if req.path.starts_with("/_internal/mcp/") {
-        return handle_public_mcp_route(fd, req, req_id, handles, allow_public_mcp)
+        return handle_public_mcp_route(fd, req, trace, handles, allow_public_mcp)
     }
 
     // Health check + per-backend endpoint directory + live runtime stats (zero-spawn, lazy!)
     if req.method is .Get && (req.path == "/health" || req.path == "/") {
-        return handle_health_get(fd, ka, req_id, handles)
+        return handle_health_get(fd, ka, trace, handles)
     }
 
     // Prometheus metrics exposition (`GET /metrics`)
     if req.method is .Get && req.path == "/metrics" {
-        return handle_metrics_get(fd, ka, req_id, handles)
+        return handle_metrics_get(fd, ka, trace, handles)
     }
 
     // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
@@ -699,26 +739,26 @@ priv fn dispatch_http_request(
             error_type: "invalid_request_error",
             error_code: "not_found",
             message: "Unknown endpoint '${req.path}'. Use a per-backend base URL such as /cursor/v1, /antigravity/v1, /cursor-acp/v1, or /grok/v1 (run 'bloodgate setup opencode' to configure).",
-        }, ka, req_id) && ka
+        }, ka, trace) && ka
     }
 
     // WebSocket upgrade on `/<backend>/v1/responses`
     if req.upgrade && sub == "/responses" {
-        handle_ws_responses(fd, req, leftover, mut poller_opt, mut poll_events, backend, handles, stop)
+        handle_ws_responses(fd, req, leftover, mut poller_opt, mut poll_events, backend, trace, handles, stop)
         return false
     }
 
     if req.method is .Get {
-        return handle_backend_get_route(fd, req.path, backend, sub, ka, req_id, handles)
+        return handle_backend_get_route(fd, req.path, backend, sub, ka, trace, handles)
     }
     if req.method is .Delete && sub.starts_with("/responses/") && sub.len() > 11u64 {
-        return handle_delete_response(fd, backend, sub[11u64..sub.len()], ka, handles)
+        return handle_delete_response(fd, backend, sub[11u64..sub.len()], ka, trace, handles)
     }
     if req.method is .Post && sub.starts_with("/responses/") && sub.ends_with("/cancel") && sub.len() > 18u64 {
-        return handle_cancel_response(fd, backend, sub[11u64..(sub.len() - 7u64)], ka, handles)
+        return handle_cancel_response(fd, backend, sub[11u64..(sub.len() - 7u64)], ka, trace, handles)
     }
     if req.method is .Post && sub == "/responses" {
-        return handle_post_responses(fd, req, backend, ka, req_id, handles, stop)
+        return handle_post_responses(fd, req, backend, ka, trace, handles, stop)
     }
 
     send_error_response(fd, bloodgate_core.HttpErrorResponse {
@@ -727,7 +767,7 @@ priv fn dispatch_http_request(
         error_type: "invalid_request_error",
         error_code: "method_not_allowed",
         message: "Method not allowed for ${req.path}",
-    }, ka) && ka
+    }, ka, trace) && ka
 }
 
 priv fn open_fd_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Poll } {
@@ -805,7 +845,7 @@ priv fn handle_mcp_connection(
     move fd: std.os.Fd,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     defer std.sys.Net.close_quiet(move fd)
 
     // Always close loopback `/_internal/mcp/*` sockets after each JSON-RPC exchange (`Connection: close`)
@@ -827,11 +867,14 @@ priv fn handle_mcp_connection(
             if req.path.starts_with("/_internal/mcp/") {
                 if req.method is .Post {
                     let bridge_id = req.path[15u64..req.path.len()]
+                    let bridge_trace = std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.trace_for_bridge(bridge_id) }
+                    let mcp_trace = merge_mcp_trace_context(req.headers, bridge_trace)
+                    log_event_traced(.Debug, "mcp", mcp_trace, "POST /_internal/mcp/${bridge_id}")
                     let (status, resp_json) = handle_internal_mcp_request_with_stop(bridge_id, req.body.view_of(), acp_mcp, stop)
                     if status == 202u16 || resp_json.is_empty() {
-                        let _ = send_empty_response(fd, status, false)
+                        let _ = send_empty_response(fd, status, false, mcp_trace)
                     } else {
-                        let _ = send_json_response(fd, status, resp_json, [], false)
+                        let _ = send_json_response(fd, status, resp_json, [], false, mcp_trace)
                     }
                 } else if req.method is .Get {
                     let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false)
@@ -862,7 +905,7 @@ priv fn mcp_conn_worker_loop(
     conn_rx: view std.sync.Channel<std.os.Fd>,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     loop {
         let fd = try { conn_rx.recv()? } catch { std.sync.ChannelClosed => break }
         handle_mcp_connection(move fd, acp_mcp, stop)

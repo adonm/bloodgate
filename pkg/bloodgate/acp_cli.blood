@@ -126,6 +126,50 @@ pub fn available_backends(cfg: bloodgate_core.ProxyConfig) -> Vec<bloodgate_core
     out
 }
 
+priv fn push_health_custom_backends_json(
+    mut out: std.bytes.Bytes,
+    cfg: bloodgate_core.ProxyConfig,
+    host: str,
+    bound_port: u16,
+) needs { AcpRuntime } {
+    if cfg.custom_acp_backends.is_empty() { return }
+    out.push_str(r#","custom_backends":["#)
+    for ci in 0u64..cfg.custom_acp_backends.len() {
+        if ci > 0u64 { out.push_byte(',') }
+        let spec = cfg.custom_acp_backends[ci]
+        let cb = bloodgate_core.BackendKind.Custom(ci.to_u16())
+        let resolved_opt: Option<str> = if spec.enabled { AcpRuntime.resolve_bin(cb, cfg) } else { .None }
+        let ready = spec.enabled && resolved_opt.is_some()
+        let status_str = if !spec.enabled { "disabled" } else if ready { "ok" } else { "missing_binary" }
+        out.push_str(r#"{"slug":"#)
+        std.json.push_str(mut out, spec.slug)
+        out.push_str(r#","display_name":"#)
+        std.json.push_str(mut out, spec.display_name)
+        out.push_str(r#","enabled":"#)
+        out.push_str(if spec.enabled { "true" } else { "false" })
+        out.push_str(r#","ready":"#)
+        out.push_str(if ready { "true" } else { "false" })
+        out.push_str(r#","status":"#)
+        std.json.push_str(mut out, status_str)
+        out.push_str(r#","binary":"#)
+        std.json.push_str(mut out, spec.binary)
+        out.push_str(r#","resolved_binary":"#)
+        match resolved_opt {
+            .Some(b) => std.json.push_str(mut out, b),
+            .None => out.push_str("null"),
+        }
+        out.push_str(r#","auth_method":"#)
+        match spec.auth_method {
+            .Some(m) => std.json.push_str(mut out, m),
+            .None => out.push_str("null"),
+        }
+        out.push_str(r#","endpoint":"#)
+        std.json.push_str(mut out, "http://${host}:${bound_port}/${spec.slug}/v1")
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
 pub fn build_health_json(
     cfg: bloodgate_core.ProxyConfig,
     version: str,
@@ -153,6 +197,7 @@ pub fn build_health_json(
         std.json.push_str(mut out, "http://${host}:${bound_port}/${slug}/v1")
     }
     out.push_byte('}')
+    push_health_custom_backends_json(mut out, cfg, host, bound_port)
     if stats is .Some(s) {
         out.push_str(r#","runtime":{"conversations":"#)
         out.push_u64(s.conversations)
@@ -188,6 +233,67 @@ pub fn build_health_json(
     }
     out.push_byte('}')
     bloodgate_core.bytes_into_str_or(move out, r#"{"status":"ok","service":"bloodgate"}"#)
+}
+
+/// Build JSON health & usage diagnostic metadata for a configured custom ACP backend.
+pub fn build_custom_backend_usage_json(
+    spec: bloodgate_core.AcpBackendSpec,
+    resolved_bin: Option<str>,
+    version: Option<str>,
+) -> str {
+    let ready = spec.enabled && resolved_bin.is_some()
+    let status_str = if !spec.enabled { "disabled" } else if ready { "ok" } else { "missing_binary" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"backend":"#)
+    std.json.push_str(mut out, spec.slug)
+    out.push_str(r#","display_name":"#)
+    std.json.push_str(mut out, spec.display_name)
+    out.push_str(r#","kind":"custom_acp","enabled":"#)
+    out.push_str(if spec.enabled { "true" } else { "false" })
+    out.push_str(r#","ready":"#)
+    out.push_str(if ready { "true" } else { "false" })
+    out.push_str(r#","status":"#)
+    std.json.push_str(mut out, status_str)
+    out.push_str(r#","binary":"#)
+    std.json.push_str(mut out, spec.binary)
+    out.push_str(r#","resolved_binary":"#)
+    match resolved_bin {
+        .Some(b) => std.json.push_str(mut out, b),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","version":"#)
+    match version {
+        .Some(v) => std.json.push_str(mut out, v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","auth_method":"#)
+    match spec.auth_method {
+        .Some(m) => std.json.push_str(mut out, m),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","usage_mode":"per_turn_response","note":"Custom ACP backends report token usage on each response rather than exposing an upstream quota API."}"#)
+    bloodgate_core.bytes_into_str_or(move out, "{}")
+}
+
+/// Format human-readable usage & diagnostic summary for a configured custom ACP backend.
+pub fn format_custom_backend_usage_text(
+    spec: bloodgate_core.AcpBackendSpec,
+    resolved_bin: Option<str>,
+    version: Option<str>,
+) -> str {
+    let status = if !spec.enabled { "disabled" } else if resolved_bin.is_some() { "ready" } else { "missing binary" }
+    let bin_line = match resolved_bin {
+        .Some(b) => match version {
+            .Some(v) => "${b} (${v})",
+            .None => b,
+        },
+        .None => "${spec.binary} (not found)",
+    }
+    let auth_line = match spec.auth_method {
+        .Some(m) => "\nAuth:    ${m}",
+        .None => "",
+    }
+    "${spec.display_name} (${spec.slug}, custom ACP)\nStatus:  ${status}\nBinary:  ${bin_line}${auth_line}\nUsage:   per-turn token usage reported on responses (no provider quota API)\n"
 }
 
 

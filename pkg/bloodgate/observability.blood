@@ -69,6 +69,35 @@ priv fn emit_log_event_cold(lvl: std.log.Level, component: str, message: str) ne
     std.Log.log(lvl, component, message)
 }
 
+@cold
+priv fn emit_log_event_traced_cold(
+    lvl: std.log.Level,
+    component: str,
+    trace: bloodgate_core.TraceContext,
+    message: str,
+) needs { std.Log } {
+    let trace_hex = trace.trace_id_hex()
+    if !trace.request_id.is_empty() && !trace_hex.is_empty() {
+        let fields: [std.log.Field; 2] = [
+            std.log.Field.Str("request_id", trace.request_id),
+            std.log.Field.Str("trace_id", trace_hex),
+        ]
+        std.Log.log(lvl, component, message, fields, trace.span)
+    } else if !trace.request_id.is_empty() {
+        let fields: [std.log.Field; 1] = [
+            std.log.Field.Str("request_id", trace.request_id),
+        ]
+        std.Log.log(lvl, component, message, fields, trace.span)
+    } else if !trace_hex.is_empty() {
+        let fields: [std.log.Field; 1] = [
+            std.log.Field.Str("trace_id", trace_hex),
+        ]
+        std.Log.log(lvl, component, message, fields, trace.span)
+    } else {
+        std.Log.log(lvl, component, message)
+    }
+}
+
 /// Emit a structured log event through `std.Log` (`pkg/log` `Stderr` at runtime, `Null`/`Ring` in tests).
 /// Fast path checks `std.Log.enabled` inline with zero env lookups; slow emission stays `@cold`.
 @inline
@@ -76,6 +105,19 @@ pub fn log_event(level: LogLevel, component: str, message: str) needs { std.Log 
     let .Some(lvl) = log_level_to_std(level) else { return }
     if !std.Log.enabled(lvl, component) { return }
     emit_log_event_cold(lvl, component, message)
+}
+
+/// Emit a structured log event correlated with `request_id`, `trace_id`, and `std.log.SpanContext`.
+@inline
+pub fn log_event_traced(
+    level: LogLevel,
+    component: str,
+    trace: bloodgate_core.TraceContext,
+    message: str,
+) needs { std.Log } {
+    let .Some(lvl) = log_level_to_std(level) else { return }
+    if !std.Log.enabled(lvl, component) { return }
+    emit_log_event_traced_cold(lvl, component, trace, message)
 }
 
 /// Cache-line padded hot atomic counters shared lock-free across HTTP/WS workers.
@@ -368,27 +410,43 @@ pub fn format_prometheus_metrics(
     }
 }
 
-/// Validate a caller-supplied `x-request-id` header value (printable ASCII, no CR/LF, <= 128 bytes).
-pub fn sanitize_request_id(raw: str) -> Option<str> {
-    let t = raw.trim()
-    if t.is_empty() || t.len() > 128u64 { return .None }
-    for i in 0u64..t.len() {
-        let b = t.byte(i)
-        if b < 0x21u8 || b > 0x7Eu8 { return .None }
+
+
+priv fn random_trace_seed(tag: str) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(48u64 + tag.len())
+    out.push_str(tag)
+    out.push_u64_be(std.sys.Clock.now())
+    let rnd: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(16u64)?) } catch { std.os.Errno => .None }
+    match rnd {
+        .Some(raw) => out.push_bytes(raw.view_of()),
+        .None => out.push_u64_be(std.time.wall_ns().to_u64()),
     }
-    .Some(t.clone())
+    std.bytes.Bytes.into_vec(move out)
 }
 
-/// Preserve a valid client `x-request-id` header or mint a fresh `req_<uuid>` correlation ID.
-pub fn resolve_request_id(headers: Vec<(str, str)>) -> str needs { std.sys.Random } {
-    for i in 0u64..headers.len() {
-        if headers[i].0 == "x-request-id" {
-            if sanitize_request_id(headers[i].1) is .Some(valid) {
-                return valid
-            }
-        }
-    }
-    "req_${new_uuid_v4()}"
+/// Resolve inbound `x-request-id` and W3C `traceparent` into a local `TraceContext`.
+pub fn resolve_trace_context(headers: Vec<(str, str)>) -> bloodgate_core.TraceContext
+    needs { std.sys.Random, std.sys.Clock } {
+    let fallback_id = "req_${new_uuid_v4()}"
+    let trace_seed = random_trace_seed("bg-trace:")
+    let span_seed = random_trace_seed("bg-span:")
+    bloodgate_core.resolve_trace_context_from_headers(headers, fallback_id, trace_seed.view_of(), span_seed.view_of())
+}
+
+/// Derive a child `TraceContext` (same `request_id` and `trace_id`, fresh `span_id`) for an outbound hop.
+pub fn child_trace_context(ctx: bloodgate_core.TraceContext) -> bloodgate_core.TraceContext
+    needs { std.sys.Random, std.sys.Clock } {
+    let seed = random_trace_seed("bg-child:")
+    ctx.child_from_seed(seed.view_of())
+}
+
+/// Correlate an inbound loopback MCP HTTP request with its parent turn's `TraceContext`.
+pub fn merge_mcp_trace_context(
+    headers: Vec<(str, str)>,
+    fallback: bloodgate_core.TraceContext,
+) -> bloodgate_core.TraceContext needs { std.sys.Random, std.sys.Clock } {
+    let seed = random_trace_seed("bg-mcp:")
+    bloodgate_core.merge_trace_context_with_headers(headers, fallback, seed.view_of())
 }
 
 @derive(Eq, Show)
@@ -640,15 +698,38 @@ priv fn doctor_check_acp_backends(
     }
     for ci in 0u64..cfg.custom_acp_backends.len() {
         let spec = cfg.custom_acp_backends[ci]
-        ready += doctor_check_single_acp(
-            .Custom(ci.to_u16()),
-            "backend.${spec.slug}",
-            spec.enabled,
-            "disabled (custom ACP)",
-            "custom ACP binary '${spec.binary}' not found on host",
-            cfg,
-            mut checks,
-        )
+        let kind = bloodgate_core.BackendKind.Custom(ci.to_u16())
+        let cname = "backend.${spec.slug}"
+        let auth_note = match spec.auth_method {
+            .Some(m) => ", auth=${m}",
+            .None => "",
+        }
+        if !spec.enabled {
+            checks.push(DoctorCheck {
+                name: cname,
+                status: "info",
+                detail: "disabled (custom ACP, binary='${spec.binary}'${auth_note})",
+            })
+            continue
+        }
+        match AcpRuntime.resolve_bin(kind, cfg) {
+            .Some(bin) => {
+                let ver = AcpRuntime.probe_version(bin)
+                checks.push(DoctorCheck {
+                    name: cname,
+                    status: "ok",
+                    detail: "${bin} (${ver}; custom ACP, args=${spec.args.len()}${auth_note}, usage=per-turn)",
+                })
+                ready += 1u64
+            },
+            .None => {
+                checks.push(DoctorCheck {
+                    name: cname,
+                    status: "warn",
+                    detail: "custom ACP binary '${spec.binary}' not found on host${auth_note}",
+                })
+            },
+        }
     }
     ready
 }
@@ -882,15 +963,17 @@ test "version, log level parsing, and health runtime stats json" {
         assert (try bloodgate_core.validate_config_json("[1, 2, 3]")) == .Err(.NotObject)
         assert (try bloodgate_core.validate_config_json("   ")) == .Err(.Empty)
 
-        // Request-ID sanitization & resolution
-        assert sanitize_request_id("  trace-abc_123  ") == .Some("trace-abc_123")
-        assert sanitize_request_id("bad\r\nid") is .None
-        assert sanitize_request_id("has space") is .None
-        assert sanitize_request_id("") is .None
-        let passthrough = resolve_request_id([("x-request-id", "client-req-99")])
-        assert passthrough == "client-req-99"
-        let minted = resolve_request_id([("content-type", "application/json")])
-        assert minted.starts_with("req_")
+        // Request-ID & traceparent sanitization & resolution
+        assert bloodgate_core.sanitize_request_id("  trace-abc_123  ") == .Some("trace-abc_123")
+        assert bloodgate_core.sanitize_request_id("bad\r\nid") is .None
+        assert bloodgate_core.sanitize_request_id("has space") is .None
+        assert bloodgate_core.sanitize_request_id("") is .None
+        let passthrough = resolve_trace_context([("x-request-id", "client-req-99")])
+        assert passthrough.request_id == "client-req-99"
+        assert passthrough.traceparent().is_some()
+        let minted = resolve_trace_context([("content-type", "application/json")])
+        assert minted.request_id.starts_with("req_")
+        assert minted.traceparent().is_some()
 
         // Doctor CLI parsing, custom ACP backend checks, & report formatting
         let (_, doc_act) = parse_cli(["doctor", "--json"])
@@ -991,4 +1074,118 @@ test "GatewayAtomics CachePadded counters track connections and requests lock-fr
     shared.with { a => a.end_request() }
     shared.with { a => a.dec_conn() }
     assert shared.with { a => a.snapshot() } == (0u64, 0u64, 2u64)
+}
+test "Wave 4: traced std.Log events, upstream H2/unary traceparent, MCP bridge trace, and custom_backends /health" {
+    let inbound_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    provide { std.sys.Host } { provide { std.sys.Env.Test, std.sys.Clock.Test, std.Log.Null } {
+        // 1. resolve_trace_context preserves inbound trace_id and x-request-id with local child span_id
+        let trace = resolve_trace_context([
+            ("x-request-id", "req-wave4-01"),
+            ("traceparent", inbound_tp),
+        ])
+        assert trace.request_id == "req-wave4-01"
+        assert trace.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert trace.span_id_hex() != "00f067aa0ba902b7"
+        assert trace.span_id_hex().len() == 16u64
+        let .Some(tp) = trace.traceparent() else { assert false; return }
+        assert tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+
+        // 2. log_event_traced attaches SpanContext + structured request_id & trace_id fields to pkg/log Ring
+        let buf = log.Ring.Buffer.with_min_level(16u64, .Debug)
+        defer buf.close()
+        provide { log.Ring(buf) } {
+            log_event_traced(.Info, "http", trace, "handled request")
+        }
+        let recs = buf.drain()
+        assert recs.len() == 1u64
+        assert recs[0].ctx == trace.span
+        assert recs[0].fields.len() == 2u64
+        assert recs[0].fields[0].key == "request_id"
+        assert recs[0].fields[1].key == "trace_id"
+
+        // 3. Outbound Cursor unary HTTP & H2 Run headers propagate x-request-id + traceparent
+        let ids = bloodgate_core.DeviceIds { machine_id: "m1", mac_machine_id: .Some("mm1") }
+        let child = child_trace_context(trace)
+        let .Some(child_tp) = child.traceparent() else { assert false; return }
+        let unary_hdrs = build_unary_headers("tok_test", ids, .Some(child.clone()))?
+        assert unary_hdrs.get("x-request-id") == .Some("req-wave4-01")
+        assert unary_hdrs.get("traceparent") == .Some(child_tp.clone())
+
+        let h2_hdrs = build_run_h2_headers("https", "agentn.api5.cursor.sh", "tok_test", ids, true, .Some(child))
+        let saw_h2_rid: bool = false
+        let saw_h2_tp: bool = false
+        for i in 0u64..h2_hdrs.len() {
+            let hn = bloodgate_core.utf8_slice_or(h2_hdrs[i].name.view_of(), "")
+            let hv = bloodgate_core.utf8_slice_or(h2_hdrs[i].value.view_of(), "")
+            if hn == "x-request-id" && hv == "req-wave4-01" { saw_h2_rid = true }
+            if hn == "traceparent" && hv == child_tp { saw_h2_tp = true }
+        }
+        assert saw_h2_rid && saw_h2_tp
+
+        // 4. Loopback MCP bridge slot stores parent turn TraceContext and correlates callbacks
+        let reg = McpBridgeRegistry.new()
+        let ch = std.sync.Channel.unbounded<McpToolInvocation>()
+        let tx = ch.sink()
+        reg.register("bridge-traced", [], move tx, trace)
+        let stored = reg.trace_for_bridge("bridge-traced")
+        assert stored.request_id == "req-wave4-01"
+        assert stored.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+        let mcp_ctx = merge_mcp_trace_context([("content-type", "application/json")], stored)
+        assert mcp_ctx.request_id == "req-wave4-01"
+        assert mcp_ctx.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert mcp_ctx.span_id_hex() != trace.span_id_hex()
+        McpBridgeRegistry.release_all(move reg)
+        std.sync.Channel.close_drain(move ch) { move inv => McpToolInvocation.abort_and_release(move inv, "test") }
+
+        // 5. build_health_json includes custom_backends diagnostics (ready, missing_binary, disabled)
+        let stub_bins: Map<str, str> = Map.new()
+        stub_bins.insert("kiro", "/usr/local/bin/kiro-cli")
+        let stub_vers: Map<str, str> = Map.new()
+        stub_vers.insert("/usr/local/bin/kiro-cli", "kiro-cli 1.4.0")
+        let acp_stub = AcpRuntimeStubConfig {
+            bins: stub_bins,
+            versions: stub_vers,
+            agy_usage: .Err(.Usage { detail: "unused" }),
+            grok_usage_raw: .Err(.Usage { detail: "unused" }),
+        }
+        let custom_cfg = bloodgate_core.ProxyConfig {
+            cursor_enabled: false,
+            antigravity_enabled: false,
+            cursor_acp_enabled: false,
+            grok_enabled: false,
+            custom_acp_backends: [
+                bloodgate_core.AcpBackendSpec {
+                    slug: "kiro",
+                    display_name: "Kiro CLI",
+                    binary: "kiro-cli",
+                    args: ["acp", "--stdio"],
+                    auth_method: .Some("aws_sso"),
+                    enabled: true,
+                },
+                bloodgate_core.AcpBackendSpec {
+                    slug: "missing-cli",
+                    display_name: "Missing CLI",
+                    binary: "missing-cli",
+                    args: [],
+                    enabled: true,
+                },
+                bloodgate_core.AcpBackendSpec {
+                    slug: "paused-cli",
+                    display_name: "Paused CLI",
+                    binary: "paused-cli",
+                    args: [],
+                    enabled: false,
+                },
+            ],
+        }
+        provide { AcpRuntime.Stub(acp_stub) } {
+            let hjson = build_health_json(custom_cfg, BLOODGATE_VERSION, "127.0.0.1", 8787u16)
+            assert hjson.contains(r#""backends":["kiro"]"#)
+            assert hjson.contains(r#""custom_backends":["#)
+            assert hjson.contains(r#""slug":"kiro","display_name":"Kiro CLI","enabled":true,"ready":true,"status":"ok""#)
+            assert hjson.contains(r#""resolved_binary":"/usr/local/bin/kiro-cli","auth_method":"aws_sso""#)
+            assert hjson.contains(r#""slug":"missing-cli","display_name":"Missing CLI","enabled":true,"ready":false,"status":"missing_binary""#)
+            assert hjson.contains(r#""slug":"paused-cli","display_name":"Paused CLI","enabled":false,"ready":false,"status":"disabled""#)
+        }
+    } }
 }

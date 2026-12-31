@@ -344,29 +344,38 @@ priv fn reason_phrase(status: u16) -> str {
     if !r.is_empty() { r } else if status == 499u16 { "Client Closed Request" } else { "Error" }
 }
 
+priv fn push_trace_headers_into(mut out: std.bytes.Bytes, trace: bloodgate_core.TraceContext) {
+    if !trace.request_id.is_empty() {
+        out.push_str("X-Request-Id: ")
+        out.push_str(trace.request_id)
+        out.push_str("\r\n")
+    }
+    if trace.traceparent() is .Some(tp) {
+        out.push_str("traceparent: ")
+        out.push_str(tp)
+        out.push_str("\r\n")
+    }
+}
+
 priv fn send_json_response(
     fd: std.os.Fd,
     status: u16,
     json_body: str,
     extra_headers: Vec<(str, str)>,
     keep_alive: bool,
-    req_id: str = "",
+    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
 ) -> bool needs { std.sys.Net } {
     let body_bytes = std.bytes.of_str(json_body)
-    let out = std.bytes.Bytes.with_capacity(288u64 + body_bytes.len())
+    let out = std.bytes.Bytes.with_capacity(360u64 + body_bytes.len())
     out.push_str("HTTP/1.1 ")
     out.push_u64(status.to_u64())
     out.push_byte(' ')
     out.push_str(reason_phrase(status))
     out.push_str("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
     out.push_u64(body_bytes.len())
-    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\nConnection: ")
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id, traceparent\r\nConnection: ")
     out.push_str(if keep_alive { "keep-alive\r\n" } else { "close\r\n" })
-    if !req_id.is_empty() {
-        out.push_str("X-Request-Id: ")
-        out.push_str(req_id)
-        out.push_str("\r\n")
-    }
+    push_trace_headers_into(mut out, trace)
     for i in 0..extra_headers.len() {
         out.push_str(extra_headers[i].0)
         out.push_str(": ")
@@ -379,30 +388,37 @@ priv fn send_json_response(
 }
 
 @cold
-priv fn send_error_response(fd: std.os.Fd, err: bloodgate_core.HttpErrorResponse, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
+priv fn send_error_response(
+    fd: std.os.Fd,
+    err: bloodgate_core.HttpErrorResponse,
+    keep_alive: bool,
+    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
+) -> bool needs { std.sys.Net } {
     let headers: Vec<(str, str)> = [
         ("x-should-retry", if err.should_retry { "true" } else { "false" }),
     ]
     if err.retry_after_ms is .Some(ms) {
         headers.push(("retry-after-ms", "${ms}"))
     }
-    send_json_response(fd, err.status, bloodgate_core.encode_openai_error_json(err), headers, keep_alive, req_id)
+    send_json_response(fd, err.status, bloodgate_core.encode_openai_error_json(err), headers, keep_alive, trace)
 }
 
-priv fn send_cors_preflight(fd: std.os.Fd, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
-    let conn = if keep_alive { "keep-alive" } else { "close" }
-    let rid_line = if req_id.is_empty() { "" } else { "X-Request-Id: ${req_id}\r\n" }
-    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id, x-opencode-session, x-session-affinity, x-session-id, x-request-id\r\nAccess-Control-Expose-Headers: x-request-id\r\n${rid_line}Content-Length: 0\r\nConnection: ${conn}\r\n\r\n"
-    try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
+priv fn send_cors_preflight(
+    fd: std.os.Fd,
+    keep_alive: bool,
+    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
+) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(420u64)
+    out.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, openai-beta, x-opencode-session-id, x-opencode-session, x-session-affinity, x-session-id, x-request-id, traceparent, tracestate\r\nAccess-Control-Expose-Headers: x-request-id, traceparent\r\n")
+    push_trace_headers_into(mut out, trace)
+    out.push_str("Content-Length: 0\r\nConnection: ")
+    out.push_str(if keep_alive { "keep-alive\r\n\r\n" } else { "close\r\n\r\n" })
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
-priv fn push_sse_headers_into(mut out: std.bytes.Bytes, chunked_keep_alive: bool, req_id: str) {
-    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\n")
-    if !req_id.is_empty() {
-        out.push_str("X-Request-Id: ")
-        out.push_str(req_id)
-        out.push_str("\r\n")
-    }
+priv fn push_sse_headers_into(mut out: std.bytes.Bytes, chunked_keep_alive: bool, trace: bloodgate_core.TraceContext) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id, traceparent\r\n")
+    push_trace_headers_into(mut out, trace)
     if chunked_keep_alive {
         out.push_str("Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n")
     } else {
@@ -410,10 +426,15 @@ priv fn push_sse_headers_into(mut out: std.bytes.Bytes, chunked_keep_alive: bool
     }
 }
 
-priv fn send_sse_first_frame(fd: std.os.Fd, frame: str, chunked_keep_alive: bool, req_id: str) -> bool needs { std.sys.Net } {
+priv fn send_sse_first_frame(
+    fd: std.os.Fd,
+    frame: str,
+    chunked_keep_alive: bool,
+    trace: bloodgate_core.TraceContext,
+) -> bool needs { std.sys.Net } {
     let payload = std.bytes.of_str(frame)
-    let out = std.bytes.Bytes.with_capacity(320u64 + payload.len())
-    push_sse_headers_into(mut out, chunked_keep_alive, req_id)
+    let out = std.bytes.Bytes.with_capacity(384u64 + payload.len())
+    push_sse_headers_into(mut out, chunked_keep_alive, trace)
     if chunked_keep_alive {
         http.encode_chunk(mut out, payload.view_of())
     } else {
@@ -440,10 +461,22 @@ priv fn send_sse_chunked_end(fd: std.os.Fd) -> bool needs { std.sys.Net } {
 }
 
 
-priv fn send_empty_response(fd: std.os.Fd, status: u16, keep_alive: bool) -> bool needs { std.sys.Net } {
-    let conn = if keep_alive { "keep-alive" } else { "close" }
-    let resp = "HTTP/1.1 ${status} ${reason_phrase(status)}\r\nContent-Length: 0\r\nConnection: ${conn}\r\n\r\n"
-    try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError => false }
+priv fn send_empty_response(
+    fd: std.os.Fd,
+    status: u16,
+    keep_alive: bool,
+    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
+) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(status))
+    out.push_str("\r\n")
+    push_trace_headers_into(mut out, trace)
+    out.push_str("Content-Length: 0\r\nConnection: ")
+    out.push_str(if keep_alive { "keep-alive\r\n\r\n" } else { "close\r\n\r\n" })
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn send_text_response(
@@ -452,10 +485,10 @@ priv fn send_text_response(
     content_type: str,
     body: str,
     keep_alive: bool,
-    req_id: str = "",
+    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
 ) -> bool needs { std.sys.Net } {
     let body_bytes = std.bytes.of_str(body)
-    let out = std.bytes.Bytes.with_capacity(256u64 + body_bytes.len())
+    let out = std.bytes.Bytes.with_capacity(320u64 + body_bytes.len())
     out.push_str("HTTP/1.1 ")
     out.push_u64(status.to_u64())
     out.push_byte(' ')
@@ -464,13 +497,9 @@ priv fn send_text_response(
     out.push_str(content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(body_bytes.len())
-    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id\r\nConnection: ")
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-request-id, traceparent\r\nConnection: ")
     out.push_str(if keep_alive { "keep-alive\r\n" } else { "close\r\n" })
-    if !req_id.is_empty() {
-        out.push_str("X-Request-Id: ")
-        out.push_str(req_id)
-        out.push_str("\r\n")
-    }
+    push_trace_headers_into(mut out, trace)
     out.push_str("\r\n")
     out.push_bytes(body_bytes.view_of())
     try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
@@ -554,7 +583,7 @@ pub fn bench_http_codec_parse_and_sse_frame(mut b: std.perf.Bencher) -> u64 {
             parse_headers_from_span(raw_req, head.headers).len()
         } catch { http.Rejected { .. } => 0u64 }
         out.clear()
-        push_sse_headers_into(mut out, true, "req_bench_01")
+        push_sse_headers_into(mut out, true, bloodgate_core.TraceContext { request_id: "req_bench_01" })
         http.encode_chunk(mut out, frame)
         acc = acc.wrapping_add(hdr_count).wrapping_add(out.len())
     }

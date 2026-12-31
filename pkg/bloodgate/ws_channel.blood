@@ -192,13 +192,17 @@ priv fn discard_undelivered_ws_event(ev: bloodgate_core.ResponsesEvent, backend:
     }
 }
 
-priv fn perform_ws_handshake(fd: std.os.Fd, req: HttpInboundRequest) -> bool needs { std.sys.Net } {
+priv fn perform_ws_handshake(
+    fd: std.os.Fd,
+    req: HttpInboundRequest,
+    trace: bloodgate_core.TraceContext,
+) -> bool needs { std.sys.Net } {
     let upgrade_ok: bool = match header_value(req.headers, "upgrade") {
         .Some(u) => std.text.ascii_lower_str(u.trim()).contains("websocket"),
         .None => false,
     }
     if !upgrade_ok {
-        let _ = send_error_response(fd, bloodgate_core.bad_request_error("invalid_websocket_upgrade", "Expected Upgrade: websocket header"), false)
+        let _ = send_error_response(fd, bloodgate_core.bad_request_error("invalid_websocket_upgrade", "Expected Upgrade: websocket header"), false, trace)
         return false
     }
     let version_ok: bool = match header_value(req.headers, "sec-websocket-version") {
@@ -206,14 +210,20 @@ priv fn perform_ws_handshake(fd: std.os.Fd, req: HttpInboundRequest) -> bool nee
         .None => false,
     }
     if !version_ok {
-        let _ = send_error_response(fd, bloodgate_core.bad_request_error("unsupported_websocket_version", "Expected Sec-WebSocket-Version: 13"), false)
+        let _ = send_error_response(fd, bloodgate_core.bad_request_error("unsupported_websocket_version", "Expected Sec-WebSocket-Version: 13"), false, trace)
         return false
     }
     let .Some(ws_key) = header_value(req.headers, "sec-websocket-key") else {
-        let _ = send_error_response(fd, bloodgate_core.bad_request_error("missing_websocket_key", "Missing Sec-WebSocket-Key header"), false)
+        let _ = send_error_response(fd, bloodgate_core.bad_request_error("missing_websocket_key", "Missing Sec-WebSocket-Key header"), false, trace)
         return false
     }
     let extra_headers = "OpenAI-Beta: responses_websockets=2026-02-06\r\n"
+    if !trace.request_id.is_empty() {
+        extra_headers.push("X-Request-Id: ${trace.request_id}\r\n")
+    }
+    if trace.traceparent() is .Some(tp) {
+        extra_headers.push("traceparent: ${tp}\r\n")
+    }
     if header_value(req.headers, "sec-websocket-protocol") is .Some(proto_hdr) {
         let first_proto = proto_hdr.split(",")[0].trim()
         if is_valid_ws_subprotocol(first_proto) {
@@ -222,7 +232,7 @@ priv fn perform_ws_handshake(fd: std.os.Fd, req: HttpInboundRequest) -> bool nee
     }
     let hs = std.bytes.Bytes.new()
     if !http.write_websocket_upgrade(mut hs, ws_key, extra_headers, b"") {
-        let _ = send_error_response(fd, bloodgate_core.bad_request_error("invalid_websocket_key", "Invalid Sec-WebSocket-Key header"), false)
+        let _ = send_error_response(fd, bloodgate_core.bad_request_error("invalid_websocket_key", "Invalid Sec-WebSocket-Key header"), false, trace)
         return false
     }
     try { std.sys.Net.send(fd, hs.view_of())?; true } catch { std.sys.IoError => false }
@@ -505,6 +515,7 @@ priv fn run_ws_response_create_turn(
         },
     }
     parsed.prompt_cache_key = resolve_session_cache_key(req_headers, parsed.prompt_cache_key)
+    parsed.trace = resolve_trace_context(req_headers)
     parsed.stream = true
 
     // Run the turn on a scoped worker task so the WS loop remains live for
@@ -735,10 +746,11 @@ priv fn handle_ws_responses(
     mut poller_opt: Option<std.sys.Poller>,
     mut poll_events: Vec<std.sys.PollEvent>,
     backend: bloodgate_core.BackendKind,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
-    if !perform_ws_handshake(fd, req) { return }
+    if !perform_ws_handshake(fd, req, trace) { return }
 
     let ws_buf = std.bytes.Bytes.with_capacity(leftover.len() + 4096u64)
     if !leftover.is_empty() {
