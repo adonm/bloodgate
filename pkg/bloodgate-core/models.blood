@@ -4,563 +4,259 @@ pub const MODEL_CATALOG_TTL_MS: u64 = 600_000u64
 
 @derive(Eq, Show)
 pub struct ModelVariantInfo {
-    pub key: str,
-    pub display_name: str,
-    pub parameters: Vec<ModelParam>,
-    pub is_default_non_max: bool = false,
-    pub is_default_max: bool = false,
-    pub is_max_mode: Option<bool> = .None,
+    pub key: str, pub display_name: str, pub parameters: Vec<ModelParam>,
+    pub is_default_non_max: bool = false, pub is_default_max: bool = false, pub is_max_mode: Option<bool> = .None,
 }
 
 @derive(Eq, Show)
 pub struct ModelCatalogEntry {
-    pub id: str,
-    pub display_name: str,
-    pub supports_thinking: bool = false,
-    pub supports_agent: bool = true,
-    pub supports_max_mode: bool = false,
-    pub supports_non_max_mode: bool = true,
-    pub context_limit: u64 = 0u64,
-    pub context_limit_max_mode: u64 = 0u64,
-    pub variants: Vec<ModelVariantInfo> = [],
+    pub id: str, pub display_name: str, pub supports_thinking: bool = false, pub supports_agent: bool = true,
+    pub supports_max_mode: bool = false, pub supports_non_max_mode: bool = true,
+    pub context_limit: u64 = 0u64, pub context_limit_max_mode: u64 = 0u64, pub variants: Vec<ModelVariantInfo> = [],
 }
 
 @derive(Eq, Show)
-pub struct ResolvedModelSelection {
-    pub wire_model_id: str,
-    pub max_mode: bool,
-    pub parameters: Vec<ModelParam>,
-}
+pub struct ResolvedModelSelection { pub wire_model_id: str, pub max_mode: bool, pub parameters: Vec<ModelParam> }
 
 @derive(Eq, Show)
 pub struct PublishedModelEntry {
-    pub id: str,
-    pub base_id: str,
-    pub name: str,
-    pub owned_by: str = "cursor",
-    pub context_length: u64,
-    pub max_output_tokens: u64,
-    pub supports_reasoning: bool,
-    pub efforts: Vec<str>,
-    pub default_effort: Option<str>,
+    pub id: str, pub base_id: str, pub name: str, pub owned_by: str = "cursor",
+    pub context_length: u64, pub max_output_tokens: u64, pub supports_reasoning: bool,
+    pub efforts: Vec<str>, pub default_effort: Option<str>,
 }
 
-pub struct ModelCatalog {
-    pub models: Vec<ModelCatalogEntry> = [],
-    pub fetched_at_ms: u64 = 0u64,
-}
-
-pub fn ModelCatalog.new() -> ModelCatalog {
-    ModelCatalog { models: [], fetched_at_ms: 0u64 }
-}
-
+pub struct ModelCatalog { pub models: Vec<ModelCatalogEntry> = [], pub fetched_at_ms: u64 = 0u64 }
+pub fn ModelCatalog.new() -> ModelCatalog { ModelCatalog {} }
 pub fn ModelCatalog.is_fresh(cat: ModelCatalog, now_ms: u64) -> bool {
     !cat.models.is_empty() && now_ms >= cat.fetched_at_ms && (now_ms - cat.fetched_at_ms) < MODEL_CATALOG_TTL_MS
 }
 
-pub fn is_effort_param_id(id: str) -> bool {
-    id == "effort" || id == "reasoning" || id == "reasoning_effort"
-}
-
+pub fn is_effort_param_id(id: str) -> bool { id == "effort" || id == "reasoning" || id == "reasoning_effort" }
 pub fn is_enabled_reasoning_value(value: str) -> bool {
-    let lower = std.text.ascii_lower_str(value.trim())
-    !(lower.is_empty() || lower == "none" || lower == "false" || lower == "off" || lower == "disabled")
+    match std.text.ascii_lower_str(value.trim()) { "" | "none" | "false" | "off" | "disabled" => false, _ => true }
 }
-
-/// Normalize Cursor effort strings (`extra-high` -> `xhigh`, lowercase) for OpenCode V2 standard effort IDs.
 pub fn normalize_effort_name(raw: str) -> str {
-    let lower = std.text.ascii_lower_str(raw.trim())
-    if lower == "extra-high" || lower == "extra high" || lower == "extra_high" {
-        return "xhigh"
-    }
-    lower
+    match std.text.ascii_lower_str(raw.trim()) { "extra-high" | "extra high" | "extra_high" => "xhigh", lower => lower }
 }
-
 priv fn effort_order_rank(norm: str) -> u64 {
-    match norm {
-        "none" => 0u64,
-        "minimal" => 1u64,
-        "low" => 2u64,
-        "medium" => 3u64,
-        "high" => 4u64,
-        "xhigh" => 5u64,
-        "max" => 6u64,
-        _ => 7u64,
-    }
+    match norm { "none" => 0u64, "minimal" => 1u64, "low" => 2u64, "medium" => 3u64, "high" => 4u64, "xhigh" => 5u64, "max" => 6u64, _ => 7u64 }
+}
+priv fn find_param(params: Vec<ModelParam>, id: str) -> Option<str> {
+    for i in 0u64..params.len() { if params[i].id == id { return .Some(params[i].value.clone()) } }
+    .None
 }
 
-priv fn unescape_basic_html_entities(s: str) -> str {
-    if !s.contains("&") { return s.clone() }
-    s.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-/// Strip HTML markup tags (e.g. Cursor `<span style="...">`), preserve unclosed `<`,
-/// unescape basic HTML entities, and collapse whitespace.
+/// Strip HTML markup tags (preserving unclosed `<`), collapse whitespace, and unescape basic HTML entities.
 pub fn clean_display_name(raw: str) -> str {
-    let stripped = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
-    let i: u64 = 0u64
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let (n, i, prev_space) = (raw.len(), 0u64, true)
     while i < n {
         let b = raw.byte(i)
         if b == '<' {
-            let j: u64 = i + 1u64
-            let closed: Option<u64> = .None
-            while j < n {
-                let cb = raw.byte(j)
-                if cb == '>' {
-                    closed = .Some(j)
-                    break
-                }
-                if cb == '<' { break }
-                j += 1u64
-            }
-            if closed is .Some(end_idx) {
-                i = end_idx + 1u64
-                continue
-            }
+            let j = i + 1u64
+            while j < n && raw.byte(j) != '>' && raw.byte(j) != '<' { j += 1u64 }
+            if j < n && raw.byte(j) == '>' { i = j + 1u64; continue }
         }
-        stripped.push_byte(b)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !prev_space { out.push_byte(' '); prev_space = true }
+        } else { out.push_byte(b); prev_space = false }
         i += 1u64
     }
-    let text = bytes_to_str_or(stripped, raw)
-    let unescaped = unescape_basic_html_entities(text)
-    let out = std.bytes.Bytes.with_capacity(unescaped.len())
-    let prev_space: bool = true
-    for k in 0..unescaped.len() {
-        let b = unescaped.byte(k)
-        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-            if !prev_space {
-                out.push_byte(' ')
-                prev_space = true
-            }
-        } else {
-            out.push_byte(b)
-            prev_space = false
-        }
-    }
-    let s = bytes_to_str_or(out, unescaped)
-    s.trim()
-}
-
-priv fn parse_scaled_tier(num_str: str, scale: u64) -> u64 {
-    if num_str.is_empty() { return 0u64 }
-    if str_find_opt(num_str, ".") is .Some(_) {
-        let f_opt: Option<f64> = try { Option.Some(std.num.parse_f64(num_str)?) } catch { std.Malformed => .None }
-        let .Some(f) = f_opt else { return 0u64 }
-        if !std.f64.is_finite(f) || f <= 0.0 { return 0u64 }
-        return std.f64.round(f * scale.to_f64()).to_u64()
-    }
-    let n = parse_u64_opt(num_str) ?? 0u64
-    n * scale
+    let s = bytes_into_str_or(move out, raw).trim()
+    if !s.contains("&") { return s }
+    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 pub fn parse_context_tier(raw: str) -> u64 {
     let lower = std.text.ascii_lower_str(raw.trim())
     if lower.is_empty() { return 0u64 }
-    if lower.ends_with("m") {
-        let num_str = lower[0..lower.len() - 1u64]
-        return parse_scaled_tier(num_str, 1_000_000u64)
+    let (num_str, scale): (str, u64) = if lower.ends_with("m") { (lower[0u64..(lower.len() - 1u64)].clone(), 1_000_000u64) }
+        else if lower.ends_with("k") { (lower[0u64..(lower.len() - 1u64)].clone(), 1_000u64) }
+        else { return parse_u64_opt(lower) ?? 0u64 }
+    if num_str.is_empty() { return 0u64 }
+    if str_find_opt(num_str, ".") is .Some(_) {
+        let f = try { std.num.parse_f64(num_str)? } catch { std.Malformed => return 0u64 }
+        return if std.f64.is_finite(f) && f > 0.0 { std.f64.round(f * scale.to_f64()).to_u64() } else { 0u64 }
     }
-    if lower.ends_with("k") {
-        let num_str = lower[0..lower.len() - 1u64]
-        return parse_scaled_tier(num_str, 1_000u64)
-    }
-    parse_u64_opt(lower) ?? 0u64
+    (parse_u64_opt(num_str) ?? 0u64) * scale
 }
 
-/// Format a token count as a Cursor/OpenCode tier suffix (`1000000` -> `"1m"`, `500000` -> `"500k"`).
-pub fn context_tier_suffix(tokens: u64) -> str {
-    if tokens >= 1_000_000u64 && tokens % 1_000_000u64 == 0u64 {
-        return "${tokens / 1_000_000u64}m"
-    }
-    if tokens >= 1_000u64 && tokens % 1_000u64 == 0u64 {
-        return "${tokens / 1_000u64}k"
-    }
-    "${tokens}"
+priv fn format_context_tier(tokens: u64, m_sfx: str, k_sfx: str) -> str {
+    if tokens >= 1_000_000u64 && tokens % 1_000_000u64 == 0u64 { "${tokens / 1_000_000u64}${m_sfx}" }
+    else if tokens >= 1_000u64 && tokens % 1_000u64 == 0u64 { "${tokens / 1_000u64}${k_sfx}" }
+    else { "${tokens}" }
 }
-
-priv fn context_tier_label(tokens: u64) -> str {
-    if tokens >= 1_000_000u64 && tokens % 1_000_000u64 == 0u64 {
-        return "${tokens / 1_000_000u64}M"
-    }
-    if tokens >= 1_000u64 && tokens % 1_000u64 == 0u64 {
-        return "${tokens / 1_000u64}K"
-    }
-    "${tokens}"
-}
+pub fn context_tier_suffix(tokens: u64) -> str { format_context_tier(tokens, "m", "k") }
+priv fn context_tier_label(tokens: u64) -> str { format_context_tier(tokens, "M", "K") }
 
 pub fn variant_context_tokens(v: ModelVariantInfo) -> u64 {
-    for i in 0..v.parameters.len() {
-        if v.parameters[i].id == "context" {
-            return parse_context_tier(v.parameters[i].value)
-        }
-    }
-    0u64
+    match find_param(v.parameters, "context") { .Some(val) => parse_context_tier(val), .None => 0u64 }
 }
+pub fn variant_is_fast(v: ModelVariantInfo) -> bool { find_param(v.parameters, "fast") == .Some("true") }
+pub fn variant_is_max(v: ModelVariantInfo) -> bool { v.is_max_mode ?? (variant_context_tokens(v) >= 1_000_000u64) }
 
-pub fn variant_is_fast(v: ModelVariantInfo) -> bool {
-    for i in 0..v.parameters.len() {
-        if v.parameters[i].id == "fast" && v.parameters[i].value == "true" {
-            return true
-        }
-    }
-    false
-}
-
-priv fn params_imply_max_mode(params: Vec<ModelParam>) -> bool {
-    for i in 0..params.len() {
-        if params[i].id == "context" && parse_context_tier(params[i].value) >= 1_000_000u64 {
-            return true
-        }
-    }
-    false
-}
-
-pub fn variant_is_max(v: ModelVariantInfo) -> bool {
-    match v.is_max_mode {
-        .Some(b) => b,
-        .None => params_imply_max_mode(v.parameters),
-    }
-}
-
-/// Collect distinct positive variant `context` token limits sorted descending
-/// (largest first, e.g. `[1_000_000, 300_000]` or `[500_000, 256_000]`).
 pub fn collect_variant_context_tiers(variants: Vec<ModelVariantInfo>) -> Vec<u64> {
     let tiers: Vec<u64> = []
-    for i in 0..variants.len() {
-        let c = variant_context_tokens(variants[i])
-        if c > 0u64 && !tiers.contains(c) {
-            tiers.push(c)
-        }
-    }
-    for i in 1u64..tiers.len() {
-        let key = tiers[i]
-        let j: u64 = i
-        while j > 0u64 && tiers[j - 1u64] < key {
-            tiers[j] = tiers[j - 1u64]
-            j -= 1u64
-        }
-        tiers[j] = key
-    }
+    for i in 0u64..variants.len() { let c = variant_context_tokens(variants[i]); if c > 0u64 && !tiers.contains(c) { tiers.push(c) } }
+    tiers.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
     tiers
 }
-
-/// Primary (unsuffixed) context tier for a model: the largest variant `context` window (e.g. `1m` or `500k`),
-/// or `0` when variants do not declare explicit `context` parameters.
 pub fn primary_context_tier(entry: ModelCatalogEntry) -> u64 {
     let tiers = collect_variant_context_tiers(entry.variants)
     if tiers.is_empty() { 0u64 } else { tiers[0] }
 }
 
-priv fn opt_str_any(cur: std.json.Cursor, a: str, b: str) -> Option<str> {
-    match json_opt_str(cur, a) {
-        .Some(v) => .Some(v),
-        .None => json_opt_str(cur, b),
-    }
+@derive(std.Json) priv struct ModelParamWire { id: Option<str> = .None, value: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ModelVariantWire {
+    key: Option<str> = .None,
+    @std.Json(alias: "display_name") display_name: Option<str> = .None,
+    @std.Json(alias: "parameter_values") parameter_values: Option<Vec<ModelParamWire>> = .None,
+    @std.Json(alias: "is_default_non_max_config") is_default_non_max_config: Option<bool> = .None,
+    is_default_non_max: Option<bool> = .None,
+    @std.Json(alias: "is_default_max_config") is_default_max_config: Option<bool> = .None,
+    is_default_max: Option<bool> = .None,
+    @std.Json(alias: "is_max_mode") is_max_mode: Option<bool> = .None,
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ModelEntryWire {
+    name: Option<str> = .None, id: Option<str> = .None,
+    @std.Json(alias: "client_display_name") client_display_name: Option<str> = .None,
+    @std.Json(alias: "display_name") display_name: Option<str> = .None,
+    @std.Json(alias: "supports_thinking") supports_thinking: Option<bool> = .None,
+    @std.Json(alias: "supports_agent") supports_agent: Option<bool> = .None,
+    @std.Json(alias: "supports_max_mode") supports_max_mode: Option<bool> = .None,
+    @std.Json(alias: "supports_non_max_mode") supports_non_max_mode: Option<bool> = .None,
+    @std.Json(alias: "context_token_limit") context_token_limit: Option<u64> = .None,
+    @std.Json(alias: "context_token_limit_for_max_mode") context_token_limit_for_max_mode: Option<u64> = .None,
+    variants: Option<Vec<ModelVariantWire>> = .None,
+}
+@derive(std.Json) priv struct AvailableModelsWire { models: Option<Vec<ModelEntryWire>> = .None }
+
+priv fn derive_variant_base_context(vs: Vec<ModelVariantInfo>) -> u64 {
+    for i in 0u64..vs.len() { if vs[i].is_default_non_max { let c = variant_context_tokens(vs[i]); if c > 0u64 { return c } } }
+    for i in 0u64..vs.len() { if !variant_is_max(vs[i]) { let c = variant_context_tokens(vs[i]); if c > 0u64 && c != 1_000_000u64 { return c } } }
+    for i in 0u64..vs.len() { let c = variant_context_tokens(vs[i]); if c > 0u64 { return c } }
+    0u64
+}
+priv fn derive_variant_max_context(vs: Vec<ModelVariantInfo>) -> u64 {
+    for i in 0u64..vs.len() { if vs[i].is_default_max { let c = variant_context_tokens(vs[i]); if c > 0u64 { return c } } }
+    for i in 0u64..vs.len() { if variant_is_max(vs[i]) { let c = variant_context_tokens(vs[i]); if c > 0u64 { return c } } }
+    0u64
 }
 
-priv fn opt_bool_any(cur: std.json.Cursor, a: str, b: str) -> Option<bool> {
-    match json_opt_bool(cur, a) {
-        .Some(v) => .Some(v),
-        .None => json_opt_bool(cur, b),
-    }
-}
-
-priv fn opt_u64_any(cur: std.json.Cursor, a: str, b: str) -> Option<u64> {
-    match json_opt_u64(cur, a) {
-        .Some(v) => .Some(v),
-        .None => json_opt_u64(cur, b),
-    }
-}
-
-priv fn parse_variant(cur: std.json.Cursor, fallback_id: str) -> Option<ModelVariantInfo> {
+priv fn convert_variant_wire(vw: ModelVariantWire, fallback_id: str) -> ModelVariantInfo {
     let params: Vec<ModelParam> = []
-    let pv_field: Option<std.json.Cursor> = match json_opt_field(cur, "parameterValues") {
-        .Some(c) => .Some(c),
-        .None => json_opt_field(cur, "parameter_values"),
-    }
-    if pv_field is .Some(arr) {
-        let it = arr
-        while json_next_elem(mut it) is .Some(elem) {
-            let pid = json_str(elem, "id", "")
-            let pval = json_str(elem, "value", "")
-            if !pid.is_empty() {
-                params.push(ModelParam { id: pid, value: pval })
-            }
+    if vw.parameter_values is .Some(pvs) {
+        for i in 0u64..pvs.len() {
+            let pid = (pvs[i].id ?? "").clone()
+            if !pid.is_empty() { params.push(ModelParam { id: pid, value: (pvs[i].value ?? "").clone() }) }
         }
     }
-    let key = json_str(cur, "key", fallback_id)
-    let display_name = opt_str_any(cur, "displayName", "display_name") ?? key.clone()
-    let is_def_non_max = opt_bool_any(cur, "isDefaultNonMaxConfig", "is_default_non_max_config")
-        ?? (json_opt_bool(cur, "isDefaultNonMax") ?? false)
-    let is_def_max = opt_bool_any(cur, "isDefaultMaxConfig", "is_default_max_config")
-        ?? (json_opt_bool(cur, "isDefaultMax") ?? false)
-    let is_max_mode = opt_bool_any(cur, "isMaxMode", "is_max_mode")
-    .Some(ModelVariantInfo {
-        key,
-        display_name,
-        parameters: params,
-        is_default_non_max: is_def_non_max,
-        is_default_max: is_def_max,
-        is_max_mode,
-    })
+    let key = (vw.key ?? fallback_id).clone()
+    ModelVariantInfo {
+        key: key.clone(), display_name: (vw.display_name ?? key).clone(), parameters: params,
+        is_default_non_max: vw.is_default_non_max_config ?? (vw.is_default_non_max ?? false),
+        is_default_max: vw.is_default_max_config ?? (vw.is_default_max ?? false), is_max_mode: vw.is_max_mode,
+    }
 }
 
-priv fn derive_variant_base_context(variants: Vec<ModelVariantInfo>) -> u64 {
-    // 1. Default non-max variant's `context` param.
-    for i in 0..variants.len() {
-        if variants[i].is_default_non_max {
-            let c = variant_context_tokens(variants[i])
-            if c > 0u64 { return c }
-        }
-    }
-    // 2. First non-max variant with a context tier below 1M.
-    for i in 0..variants.len() {
-        if !variant_is_max(variants[i]) {
-            let c = variant_context_tokens(variants[i])
-            if c > 0u64 && c != 1_000_000u64 { return c }
-        }
-    }
-    // 3. First variant declaring any `context` param.
-    for i in 0..variants.len() {
-        let c = variant_context_tokens(variants[i])
-        if c > 0u64 { return c }
-    }
-    0u64
-}
-
-priv fn derive_variant_max_context(variants: Vec<ModelVariantInfo>) -> u64 {
-    for i in 0..variants.len() {
-        if variants[i].is_default_max {
-            let c = variant_context_tokens(variants[i])
-            if c > 0u64 { return c }
-        }
-    }
-    for i in 0..variants.len() {
-        if variant_is_max(variants[i]) {
-            let c = variant_context_tokens(variants[i])
-            if c > 0u64 { return c }
-        }
-    }
-    0u64
-}
-
-/// Parse Cursor's `aiserver.v1.AiService/AvailableModels` JSON response.
-/// Derives base and max-mode context windows primarily from variant `context` parameters
-/// (e.g. `200k`, `256k`, `272k`, `300k`, `500k`, `1m`), falling back to proto token limit fields.
 pub fn parse_available_models_json(raw: str) -> Vec<ModelCatalogEntry> {
-    let cur = std.json.Cursor.new(raw)
-    let .Some(models_arr) = json_opt_field(cur, "models") else { return [] }
+    let .Some(wires) = (try { std.json.decode<AvailableModelsWire>(raw)? } catch { std.json.Bad => return [] }).models else { return [] }
     let out: Vec<ModelCatalogEntry> = []
-    let it = models_arr
-    while json_next_elem(mut it) is .Some(m) {
-        let id = opt_str_any(m, "name", "id") ?? ""
+    for i in 0u64..wires.len() {
+        let m = wires[i]
+        let id = (m.name ?? (m.id ?? "")).clone()
         if id.is_empty() { continue }
-        let raw_display = opt_str_any(m, "clientDisplayName", "client_display_name")
-            ?? (opt_str_any(m, "displayName", "display_name") ?? id.clone())
-        let display_name = clean_display_name(raw_display)
-        let supports_thinking = opt_bool_any(m, "supportsThinking", "supports_thinking") ?? false
-        let supports_agent = opt_bool_any(m, "supportsAgent", "supports_agent") ?? true
-        let supports_max_mode = opt_bool_any(m, "supportsMaxMode", "supports_max_mode") ?? false
-        let supports_non_max_mode = opt_bool_any(m, "supportsNonMaxMode", "supports_non_max_mode") ?? true
-        let proto_ctx = opt_u64_any(m, "contextTokenLimit", "context_token_limit") ?? 0u64
-        let proto_max_ctx = opt_u64_any(m, "contextTokenLimitForMaxMode", "context_token_limit_for_max_mode") ?? 0u64
+        let cleaned = clean_display_name((m.client_display_name ?? (m.display_name ?? id)).clone())
         let variants: Vec<ModelVariantInfo> = []
-        if json_opt_field(m, "variants") is .Some(v_arr) {
-            let vit = v_arr
-            while json_next_elem(mut vit) is .Some(vc) {
-                if parse_variant(vc, id) is .Some(v) {
-                    variants.push(move v)
-                }
-            }
-        }
-        let v_base_ctx = derive_variant_base_context(variants)
-        let v_max_ctx = derive_variant_max_context(variants)
-        let fallback_ctx: u64 = if id == "default" || id == "auto-smart" { 256_000u64 } else { 200_000u64 }
-        let context_limit: u64 = if v_base_ctx > 0u64 { v_base_ctx }
-            else if proto_ctx > 0u64 { proto_ctx }
-            else { fallback_ctx }
-        let context_limit_max_mode: u64 = if v_max_ctx > 0u64 { v_max_ctx } else { proto_max_ctx }
+        if m.variants is .Some(vs) { for vi in 0u64..vs.len() { variants.push(convert_variant_wire(vs[vi], id)) } }
+        let (v_base, v_max, proto_ctx) = (derive_variant_base_context(variants), derive_variant_max_context(variants), m.context_token_limit ?? 0u64)
         out.push(ModelCatalogEntry {
-            id,
-            display_name: if display_name.is_empty() { id.clone() } else { display_name },
-            supports_thinking,
-            supports_agent,
-            supports_max_mode,
-            supports_non_max_mode,
-            context_limit,
-            context_limit_max_mode,
+            id: id.clone(), display_name: if cleaned.is_empty() { id.clone() } else { cleaned },
+            supports_thinking: m.supports_thinking ?? false, supports_agent: m.supports_agent ?? true,
+            supports_max_mode: m.supports_max_mode ?? false, supports_non_max_mode: m.supports_non_max_mode ?? true,
+            context_limit: if v_base > 0u64 { v_base } else if proto_ctx > 0u64 { proto_ctx } else if id == "default" || id == "auto-smart" { 256_000u64 } else { 200_000u64 },
+            context_limit_max_mode: if v_max > 0u64 { v_max } else { m.context_token_limit_for_max_mode ?? 0u64 },
             variants,
         })
     }
     out
 }
 
-/// Extract the effort value from a variant's parameters, if any.
 pub fn variant_effort_value(v: ModelVariantInfo) -> Option<str> {
-    for i in 0..v.parameters.len() {
-        if is_effort_param_id(v.parameters[i].id) {
-            return .Some(v.parameters[i].value.clone())
-        }
-    }
+    for i in 0u64..v.parameters.len() { if is_effort_param_id(v.parameters[i].id) { return .Some(v.parameters[i].value.clone()) } }
     .None
 }
 
-/// Whether a slice of variants (selected by indices) exposes enabled reasoning choices.
 priv fn variants_support_reasoning_at(variants: Vec<ModelVariantInfo>, idxs: Vec<u64>) -> bool {
-    let publishes_thinking: bool = false
-    for ci in 0..idxs.len() {
-        let params = variants[idxs[ci]].parameters
-        for pi in 0..params.len() {
-            if params[pi].id == "thinking" { publishes_thinking = true }
-        }
+    let (pub_t, en_t, en_e) = (false, false, false)
+    for ci in 0u64..idxs.len() {
+        let v = variants[idxs[ci]]
+        if find_param(v.parameters, "thinking") is .Some(tv) { pub_t = true; if is_enabled_reasoning_value(tv) { en_t = true } }
+        if variant_effort_value(v) is .Some(eff) && is_enabled_reasoning_value(eff) { en_e = true }
     }
-    if publishes_thinking {
-        for ci in 0..idxs.len() {
-            let params = variants[idxs[ci]].parameters
-            for pi in 0..params.len() {
-                if params[pi].id == "thinking" && is_enabled_reasoning_value(params[pi].value) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-    for ci in 0..idxs.len() {
-        if variant_effort_value(variants[idxs[ci]]) is .Some(eff) {
-            if is_enabled_reasoning_value(eff) { return true }
-        }
-    }
-    false
+    if pub_t { en_t } else { en_e }
 }
 
-/// Return distinct normalized reasoning effort values in canonical order (`none` -> `max`)
-/// for the selected variant indices without cloning `ModelVariantInfo` structs.
 priv fn slice_effort_values_at(variants: Vec<ModelVariantInfo>, idxs: Vec<u64>) -> Vec<str> {
     let out: Vec<str> = []
-    for ci in 0..idxs.len() {
+    for ci in 0u64..idxs.len() {
         if variant_effort_value(variants[idxs[ci]]) is .Some(eff) {
             let norm = normalize_effort_name(eff)
-            if !norm.is_empty() && !out.contains(norm) {
-                out.push(move norm)
-            }
+            if !norm.is_empty() && !out.contains(norm) { out.push(move norm) }
         }
     }
-    for i in 1u64..out.len() {
-        let key = out[i].clone()
-        let key_rank = effort_order_rank(key)
-        let j: u64 = i
-        while j > 0u64 && effort_order_rank(out[j - 1u64]) > key_rank {
-            out[j] = out[j - 1u64].clone()
-            j -= 1u64
-        }
-        out[j] = key
-    }
+    out.sort_by { a, b => let (ra, rb) = (effort_order_rank(a), effort_order_rank(b)); if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal } }
     out
 }
 
-/// Non-cloning catalog membership check.
-pub fn has_model(models: Vec<ModelCatalogEntry>, id: str) -> bool {
-    for i in 0..models.len() {
-        if models[i].id == id { return true }
-    }
-    false
-}
-
 priv fn find_model_index(models: Vec<ModelCatalogEntry>, id: str) -> Option<u64> {
-    for i in 0..models.len() {
-        if models[i].id == id { return .Some(i) }
-    }
+    for i in 0u64..models.len() { if models[i].id == id { return .Some(i) } }
     .None
 }
+pub fn has_model(models: Vec<ModelCatalogEntry>, id: str) -> bool { find_model_index(models, id).is_some() }
 
 priv fn count_shared_params(a: Vec<ModelParam>, b: Vec<ModelParam>) -> u64 {
     let n: u64 = 0u64
-    for i in 0..a.len() {
-        for j in 0..b.len() {
-            if a[i].id == b[j].id && a[i].value == b[j].value {
-                n += 1u64
-                break
-            }
-        }
-    }
+    for i in 0u64..a.len() { for j in 0u64..b.len() { if a[i].id == b[j].id && a[i].value == b[j].value { n += 1u64; break } } }
     n
 }
 
 priv fn is_twin_ignoring(v: ModelVariantInfo, target: ModelVariantInfo, ignore_a: str, ignore_b: str) -> bool {
     if v.parameters.len() != target.parameters.len() { return false }
-    for i in 0..v.parameters.len() {
+    for i in 0u64..v.parameters.len() {
         let p = v.parameters[i]
         if p.id == ignore_a || p.id == ignore_b { continue }
-        let matched = for j in 0..target.parameters.len() {
-            if target.parameters[j].id == p.id && target.parameters[j].value == p.value {
-                break true
-            }
-        } else {
-            false
-        }
-        if !matched { return false }
+        let ok = for j in 0u64..target.parameters.len() { if target.parameters[j].id == p.id && target.parameters[j].value == p.value { break true } } else { false }
+        if !ok { return false }
     }
     true
 }
 
 priv fn find_tier_default_idx(entry: ModelCatalogEntry, cand_idxs: Vec<u64>, want_max: bool) -> Option<u64> {
-    // 1. Declared default inside candidates.
-    for ci in 0..cand_idxs.len() {
+    for ci in 0u64..cand_idxs.len() {
         let vi = cand_idxs[ci]
-        let is_def = if want_max { entry.variants[vi].is_default_max } else { entry.variants[vi].is_default_non_max }
-        if is_def { return .Some(vi) }
+        if (if want_max { entry.variants[vi].is_default_max } else { entry.variants[vi].is_default_non_max }) { return .Some(vi) }
     }
-    // 2. Find declared default across all model variants, then match speed/context twin inside candidates.
-    let declared_idx: Option<u64> = .None
-    for i in 0..entry.variants.len() {
-        let is_def = if want_max { entry.variants[i].is_default_max } else { entry.variants[i].is_default_non_max }
-        if is_def {
-            declared_idx = .Some(i)
-            break
-        }
+    let decl: Option<u64> = for i in 0u64..entry.variants.len() {
+        if (if want_max { entry.variants[i].is_default_max } else { entry.variants[i].is_default_non_max }) { break .Some(i) }
+    } else { .None }
+    if decl is .Some(di) {
+        for ci in 0u64..cand_idxs.len() { if is_twin_ignoring(entry.variants[cand_idxs[ci]], entry.variants[di], "fast", "") { return .Some(cand_idxs[ci]) } }
+        for ci in 0u64..cand_idxs.len() { if is_twin_ignoring(entry.variants[cand_idxs[ci]], entry.variants[di], "fast", "context") { return .Some(cand_idxs[ci]) } }
     }
-    if declared_idx is .Some(di) {
-        for ci in 0..cand_idxs.len() {
-            let vi = cand_idxs[ci]
-            if is_twin_ignoring(entry.variants[vi], entry.variants[di], "fast", "") {
-                return .Some(vi)
-            }
-        }
-        for ci in 0..cand_idxs.len() {
-            let vi = cand_idxs[ci]
-            if is_twin_ignoring(entry.variants[vi], entry.variants[di], "fast", "context") {
-                return .Some(vi)
-            }
-        }
-    }
-    if !cand_idxs.is_empty() { return .Some(cand_idxs[0]) }
-    .None
+    if !cand_idxs.is_empty() { .Some(cand_idxs[0]) } else { .None }
 }
 
-/// Try to strip a `-<context_tier>` suffix (e.g. `-1m`, `-1.5m`, `-500k`, `-300k`, `-272k`) from `id`
-/// if the prefix exists in `models`.
 priv fn split_context_suffix(models: Vec<ModelCatalogEntry>, id: str) -> Option<(str, u64)> {
-    // Search for the last '-' in `id`.
     let last_dash: Option<u64> = .None
-    for i in 0..id.len() {
-        if id.byte(i) == '-' { last_dash = .Some(i) }
-    }
-    let .Some(dash_idx) = last_dash else { return .None }
-    if dash_idx == 0u64 || dash_idx + 1u64 >= id.len() { return .None }
-    let lhs = id[0..dash_idx].clone()
-    let rhs = id[dash_idx + 1u64..id.len()].clone()
-    let rhs_lower = std.text.ascii_lower_str(rhs)
-    if !(rhs_lower.ends_with("m") || rhs_lower.ends_with("k")) { return .None }
-    let tokens = parse_context_tier(rhs_lower)
-    if tokens < 1_000u64 { return .None }
-    if has_model(models, lhs) {
-        return .Some((lhs, tokens))
-    }
-    .None
+    for i in 0u64..id.len() { if id.byte(i) == '-' { last_dash = .Some(i) } }
+    let .Some(dash) = last_dash else { return .None }
+    if dash == 0u64 || dash + 1u64 >= id.len() { return .None }
+    let (lhs, rhs) = (id[0u64..dash].clone(), std.text.ascii_lower_str(id[(dash + 1u64)..id.len()].clone()))
+    if !(rhs.ends_with("m") || rhs.ends_with("k")) { return .None }
+    let tokens = parse_context_tier(rhs)
+    if tokens >= 1_000u64 && has_model(models, lhs) { .Some((lhs, tokens)) } else { .None }
 }

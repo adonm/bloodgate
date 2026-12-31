@@ -2,306 +2,117 @@ namespace bloodgate_core
 
 priv const VERIFY_ACCT_TICK_MS: u64 = 15_000u64
 priv const VERIFY_ACCT_BASE_MS: u64 = 1_000_000u64
-priv const VERIFY_ACCT_MAX_LEVEL: u8 = 2u8 // Exercises 0->1 (30s = 2 ticks) and 1->2 (60s = 4 ticks)
+priv const VERIFY_ACCT_MAX_LEVEL: u8 = 2u8
 
-priv fn acct_name(id: u8) -> str {
-    if id == 0u8 { "a" } else { "b" }
-}
-
-priv fn acct_code(name: Option<str>) -> u8 {
-    match name {
-        .Some(n) => if n == "a" { 1u8 } else if n == "b" { 2u8 } else { 3u8 },
-        .None => 0u8,
-    }
-}
-
-priv fn sess_key(sess: u8) -> str {
-    if sess == 0u8 { "s0" } else { "s1" }
-}
+priv fn acct_name(id: u8) -> str { if id == 0u8 { "a" } else { "b" } }
+priv fn acct_code(name: Option<str>) -> u8 { match name { .Some("a") => 1u8, .Some("b") => 2u8, .Some(_) => 3u8, .None => 0u8 } }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct AccountPoolView {
-    a_rem: u8,     // remaining cooldown in 15s ticks (0..=4)
-    a_lvl: u8,     // backoff_level (0..=2)
-    b_rem: u8,
-    b_lvl: u8,
-    sticky_s0: u8, // 0 = None, 1 = "a", 2 = "b"
-    sticky_s1: u8,
-    rr_last: u8,   // 0 = None, 1 = "a", 2 = "b"
-    // Safety violation latches (always false in valid model and valid SUT):
-    backoff_violated: bool,
-    healthy_pref_violated: bool,
-    success_clear_violated: bool,
-}
-
-priv fn AccountPoolView.empty() -> AccountPoolView {
-    AccountPoolView {
-        a_rem: 0u8,
-        a_lvl: 0u8,
-        b_rem: 0u8,
-        b_lvl: 0u8,
-        sticky_s0: 0u8,
-        sticky_s1: 0u8,
-        rr_last: 0u8,
-        backoff_violated: false,
-        healthy_pref_violated: false,
-        success_clear_violated: false,
-    }
-}
-
-priv fn AccountPoolView.rem(s: AccountPoolView, acct: u8) -> u8 {
-    if acct == 0u8 { s.a_rem } else { s.b_rem }
-}
-
-priv fn AccountPoolView.lvl(s: AccountPoolView, acct: u8) -> u8 {
-    if acct == 0u8 { s.a_lvl } else { s.b_lvl }
-}
-
-priv fn AccountPoolView.set_acct(mut s: AccountPoolView, acct: u8, rem: u8, lvl: u8) {
-    if acct == 0u8 {
-        s.a_rem = rem
-        s.a_lvl = lvl
-    } else {
-        s.b_rem = rem
-        s.b_lvl = lvl
-    }
-}
-
-priv fn AccountPoolView.sticky_slot(s: AccountPoolView, sess: u8) -> u8 {
-    if sess == 0u8 { s.sticky_s0 } else { s.sticky_s1 }
-}
-
-priv fn AccountPoolView.set_sticky_slot(mut s: AccountPoolView, sess: u8, val: u8) {
-    if sess == 0u8 { s.sticky_s0 = val } else { s.sticky_s1 = val }
+    rem: [u8; 2] = [0u8, 0u8], lvl: [u8; 2] = [0u8, 0u8], sticky: [u8; 2] = [0u8, 0u8], rr_last: u8 = 0u8,
+    backoff_violated: bool = false, healthy_pref_violated: bool = false, success_clear_violated: bool = false,
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum AccountAction {
-    Pick { sess: u8 },
-    FailNoRa { acct: u8 },
-    FailRaShort { acct: u8 }, // 15s (1 tick): never shrinks a longer active window
-    FailRaLong { acct: u8 },  // 45s (3 ticks): fresh Retry-After when account is not cooling
-    RecordSuccess { acct: u8 },
-    Tick,
-}
+priv enum AccountAction { Pick { sess: u8 }, FailNoRa { acct: u8 }, FailRaShort { acct: u8 }, FailRaLong { acct: u8 }, RecordSuccess { acct: u8 }, Tick }
 
 @derive(Copy, Eq, Show)
 priv struct AccountPoolModel {
-    strategy: AccountRoutingStrategy,
-    bug_double_escalate_in_window: bool = false,
-    bug_shrink_retry_after: bool = false,
-    bug_reset_window_liveness: bool = false,
+    strategy: AccountRoutingStrategy, bug_double_escalate_in_window: bool = false,
+    bug_shrink_retry_after: bool = false, bug_reset_window_liveness: bool = false,
 }
 
 impl verify.Named<AccountAction> for AccountPoolModel {
     fn action_name(_m: Self, a: AccountAction) -> str {
-        match a {
-            .Pick { .. } => "pick",
-            .FailNoRa { .. } => "fail_no_ra",
-            .FailRaShort { .. } => "fail_ra_short",
-            .FailRaLong { .. } => "fail_ra_long",
-            .RecordSuccess { .. } => "record_success",
-            .Tick => "tick",
-        }
+        match a { .Pick { .. } => "pick", .FailNoRa { .. } => "fail_no_ra", .FailRaShort { .. } => "fail_ra_short", .FailRaLong { .. } => "fail_ra_long", .RecordSuccess { .. } => "record_success", .Tick => "tick" }
     }
 }
 
 impl verify.Model<AccountPoolView, AccountAction> for AccountPoolModel {
-    fn init(_m: Self, mut out: Vec<AccountPoolView>) {
-        out.push(AccountPoolView.empty())
-    }
-
+    fn init(_m: Self, mut out: Vec<AccountPoolView>) { out.push(AccountPoolView {}) }
     fn actions(m: Self, s: AccountPoolView, mut out: Vec<AccountAction>) {
         out.push(.Pick { sess: 0u8 })
-        if m.strategy is .Sticky {
-            out.push(.Pick { sess: 1u8 })
-        }
+        if m.strategy is .Sticky { out.push(.Pick { sess: 1u8 }) }
         for acct in 0u8..2u8 {
-            let r = s.rem(acct)
-            let l = s.lvl(acct)
-            // Allow in-window 429s at any level (proving no double-escalation) and out-of-window up to cap.
-            if r > 0u8 || l < VERIFY_ACCT_MAX_LEVEL {
-                out.push(.FailNoRa { acct })
-            }
-            // Short Retry-After (15s) allowed anytime (proving it never shrinks an existing window).
+            let (r, l) = (s.rem[acct.to_u64()], s.lvl[acct.to_u64()])
+            if r > 0u8 || l < VERIFY_ACCT_MAX_LEVEL { out.push(.FailNoRa { acct }) }
             out.push(.FailRaShort { acct })
-            // Long Retry-After (45s) on fresh (non-cooling) account.
-            if r == 0u8 {
-                out.push(.FailRaLong { acct })
-            }
-            if r > 0u8 || l > 0u8 {
-                out.push(.RecordSuccess { acct })
-            }
+            if r == 0u8 { out.push(.FailRaLong { acct }) }
+            if r > 0u8 || l > 0u8 { out.push(.RecordSuccess { acct }) }
         }
-        if s.a_rem > 0u8 || s.b_rem > 0u8 {
-            out.push(.Tick)
-        }
+        if s.rem[0] > 0u8 || s.rem[1] > 0u8 { out.push(.Tick) }
     }
-
     fn step(m: Self, s: AccountPoolView, a: AccountAction) -> Option<AccountPoolView> {
         let next = s
         match a {
             .Pick { sess } => {
-                let a_ok = next.a_rem == 0u8
-                let b_ok = next.b_rem == 0u8
-                if !a_ok && !b_ok {
-                    return .Some(next)
-                }
-                match m.strategy {
+                let (a_ok, b_ok) = (next.rem[0] == 0u8, next.rem[1] == 0u8)
+                if !a_ok && !b_ok { return .Some(next) }
+                let picked: u8 = match m.strategy {
                     .Sticky => {
-                        let bound = next.sticky_slot(sess)
-                        let picked: u8 = if bound == 1u8 && a_ok {
-                            1u8
-                        } else if bound == 2u8 && b_ok {
-                            2u8
-                        } else {
-                            // active_default: sess 0 prefers "a" (1), sess 1 prefers "b" (2).
-                            let def: u8 = if sess == 0u8 { 1u8 } else { 2u8 }
-                            if def == 1u8 && a_ok {
-                                1u8
-                            } else if def == 2u8 && b_ok {
-                                2u8
-                            } else if a_ok {
-                                1u8
-                            } else {
-                                2u8
-                            }
-                        }
-                        if (picked == 1u8 && !a_ok) || (picked == 2u8 && !b_ok) {
-                            next.healthy_pref_violated = true
-                        }
-                        next.set_sticky_slot(sess, picked)
+                        let (bound, def): (u8, u8) = (next.sticky[sess.to_u64()], if sess == 0u8 { 1u8 } else { 2u8 })
+                        let p: u8 = if bound == 1u8 && a_ok { 1u8 } else if bound == 2u8 && b_ok { 2u8 }
+                            else if def == 1u8 && a_ok { 1u8 } else if def == 2u8 && b_ok { 2u8 } else if a_ok { 1u8 } else { 2u8 }
+                        next.sticky[sess.to_u64()] = p; p
                     },
-                    .RoundRobin => {
-                        let picked: u8 = if next.rr_last == 1u8 {
-                            if b_ok { 2u8 } else { 1u8 }
-                        } else {
-                            if a_ok { 1u8 } else { 2u8 }
-                        }
-                        if (picked == 1u8 && !a_ok) || (picked == 2u8 && !b_ok) {
-                            next.healthy_pref_violated = true
-                        }
-                        next.rr_last = picked
-                    },
-                    .FillFirst => {
-                        let picked: u8 = if a_ok { 1u8 } else { 2u8 }
-                        if (picked == 1u8 && !a_ok) || (picked == 2u8 && !b_ok) {
-                            next.healthy_pref_violated = true
-                        }
-                    },
+                    .RoundRobin => { let p: u8 = if next.rr_last == 1u8 { if b_ok { 2u8 } else { 1u8 } } else { if a_ok { 1u8 } else { 2u8 } }; next.rr_last = p; p },
+                    .FillFirst => if a_ok { 1u8 } else { 2u8 },
                 }
+                if (picked == 1u8 && !a_ok) || (picked == 2u8 && !b_ok) { next.healthy_pref_violated = true }
                 .Some(next)
             },
             .FailNoRa { acct } => {
-                let r = next.rem(acct)
-                let l = next.lvl(acct)
+                let idx = acct.to_u64()
+                let (r, l) = (next.rem[idx], next.lvl[idx])
                 if r > 0u8 {
-                    // Window is still open: must NOT escalate level and must NOT shrink or reset window.
-                    if m.bug_double_escalate_in_window {
-                        let bad_l = if l < VERIFY_ACCT_MAX_LEVEL { l + 1u8 } else { l }
-                        next.set_acct(acct, r, bad_l)
-                        next.backoff_violated = true
-                    } else if m.bug_reset_window_liveness {
-                        // Intentional liveness mutant: resets remaining ticks to 2 on every in-window 429,
-                        // preventing cooldown expiry under weak fairness on Tick!
-                        next.set_acct(acct, 2u8, l)
-                    }
+                    if m.bug_double_escalate_in_window { next.lvl[idx] = std.num.min<u8>(l + 1u8, VERIFY_ACCT_MAX_LEVEL); next.backoff_violated = true }
+                    else if m.bug_reset_window_liveness { next.rem[idx] = 2u8 }
                     .Some(next)
-                } else {
-                    if l >= VERIFY_ACCT_MAX_LEVEL { return .None }
-                    let dur_ticks: u8 = if l == 0u8 { 2u8 } else { 4u8 } // 30s -> 60s
-                    next.set_acct(acct, dur_ticks, l + 1u8)
-                    .Some(next)
+                } else if l >= VERIFY_ACCT_MAX_LEVEL { .None } else {
+                    next.rem[idx] = if l == 0u8 { 2u8 } else { 4u8 }; next.lvl[idx] = l + 1u8; .Some(next)
                 }
             },
             .FailRaShort { acct } => {
-                let r = next.rem(acct)
-                let l = next.lvl(acct)
-                if m.bug_shrink_retry_after && r > 1u8 {
-                    next.set_acct(acct, 1u8, l)
-                    next.backoff_violated = true
-                } else {
-                    let new_r = if r > 1u8 { r } else { 1u8 }
-                    next.set_acct(acct, new_r, l)
-                }
+                let idx = acct.to_u64()
+                if m.bug_shrink_retry_after && next.rem[idx] > 1u8 { next.rem[idx] = 1u8; next.backoff_violated = true }
+                else if next.rem[idx] < 1u8 { next.rem[idx] = 1u8 }
                 .Some(next)
             },
             .FailRaLong { acct } => {
-                let r = next.rem(acct)
-                let l = next.lvl(acct)
-                if r > 0u8 { return .None }
-                next.set_acct(acct, 3u8, l)
-                .Some(next)
+                let idx = acct.to_u64()
+                if next.rem[idx] > 0u8 { .None } else { next.rem[idx] = 3u8; .Some(next) }
             },
-            .RecordSuccess { acct } => {
-                next.set_acct(acct, 0u8, 0u8)
-                .Some(next)
-            },
+            .RecordSuccess { acct } => { let idx = acct.to_u64(); next.rem[idx] = 0u8; next.lvl[idx] = 0u8; .Some(next) },
             .Tick => {
-                if next.a_rem == 0u8 && next.b_rem == 0u8 { return .None }
-                if next.a_rem > 0u8 { next.a_rem -= 1u8 }
-                if next.b_rem > 0u8 { next.b_rem -= 1u8 }
+                if next.rem[0] == 0u8 && next.rem[1] == 0u8 { return .None }
+                if next.rem[0] > 0u8 { next.rem[0] -= 1u8 }
+                if next.rem[1] > 0u8 { next.rem[1] -= 1u8 }
                 .Some(next)
             },
         }
     }
-
     fn check(_m: Self, s: AccountPoolView, mut broken: Vec<verify.FailureId>) {
-        if s.backoff_violated {
-            broken.push(verify.FailureId.invariant("account_backoff", .Custom("window_monotonicity_violated")))
-        }
-        if s.healthy_pref_violated {
-            broken.push(verify.FailureId.invariant("account_routing", .Custom("picked_cooling_account")))
-        }
-        if s.success_clear_violated {
-            broken.push(verify.FailureId.invariant("account_success", .Custom("cooldown_not_cleared")))
-        }
-        if s.a_lvl > VERIFY_ACCT_MAX_LEVEL || s.b_lvl > VERIFY_ACCT_MAX_LEVEL {
-            broken.push(verify.FailureId.invariant("account_backoff", .Custom("backoff_level_overflow")))
-        }
-        if s.a_rem > 4u8 || s.b_rem > 4u8 {
-            broken.push(verify.FailureId.invariant("account_backoff", .Custom("cooldown_exceeds_bound")))
-        }
+        if s.backoff_violated { broken.push(verify.FailureId.invariant("account_backoff", .Custom("window_monotonicity_violated"))) }
+        if s.healthy_pref_violated { broken.push(verify.FailureId.invariant("account_routing", .Custom("picked_cooling_account"))) }
+        if s.success_clear_violated { broken.push(verify.FailureId.invariant("account_success", .Custom("cooldown_not_cleared"))) }
+        if s.lvl[0] > VERIFY_ACCT_MAX_LEVEL || s.lvl[1] > VERIFY_ACCT_MAX_LEVEL { broken.push(verify.FailureId.invariant("account_backoff", .Custom("backoff_level_overflow"))) }
+        if s.rem[0] > 4u8 || s.rem[1] > 4u8 { broken.push(verify.FailureId.invariant("account_backoff", .Custom("cooldown_exceeds_bound"))) }
     }
 }
 
-// --- Temporal Liveness for AccountPoolState ---
-
-@derive(Copy, Eq, Hash, Show)
-priv enum AccountPred {
-    AccountACooling,
-    AccountAHealthy,
-    AccountBCooling,
-    AccountBHealthy,
-    AllCooling,
-    HasHealthyAccount,
-}
-
-@derive(Copy, Eq, Hash, Show)
-priv enum AccountLaw {
-    Tick,
-}
+@derive(Copy, Eq, Hash, Show) priv enum AccountPred { AccountACooling, AccountAHealthy, AccountBCooling, AccountBHealthy, AllCooling, HasHealthyAccount }
+@derive(Copy, Eq, Hash, Show) priv enum AccountLaw { Tick }
 
 impl verify.Temporal<AccountPoolView, AccountAction, AccountPred, AccountLaw> for AccountPoolModel {
     fn holds(_m: Self, p: AccountPred, s: AccountPoolView) -> bool {
         match p {
-            .AccountACooling => s.a_rem > 0u8,
-            .AccountAHealthy => s.a_rem == 0u8,
-            .AccountBCooling => s.b_rem > 0u8,
-            .AccountBHealthy => s.b_rem == 0u8,
-            .AllCooling => s.a_rem > 0u8 && s.b_rem > 0u8,
-            .HasHealthyAccount => s.a_rem == 0u8 || s.b_rem == 0u8,
+            .AccountACooling => s.rem[0] > 0u8, .AccountAHealthy => s.rem[0] == 0u8,
+            .AccountBCooling => s.rem[1] > 0u8, .AccountBHealthy => s.rem[1] == 0u8,
+            .AllCooling => s.rem[0] > 0u8 && s.rem[1] > 0u8, .HasHealthyAccount => s.rem[0] == 0u8 || s.rem[1] == 0u8,
         }
     }
-
-    fn law(_m: Self, a: AccountAction) -> Option<AccountLaw> {
-        if a is .Tick { .Some(.Tick) } else { .None }
-    }
-
-    fn law_bit(_m: Self, _law: AccountLaw) -> u8 {
-        0u8
-    }
-
+    fn law(_m: Self, a: AccountAction) -> Option<AccountLaw> { if a is .Tick { .Some(.Tick) } else { .None } }
+    fn law_bit(_m: Self, _law: AccountLaw) -> u8 { 0u8 }
     fn properties(_m: Self, mut props: Vec<verify.Property<AccountPred>>, mut fair: Vec<verify.Fairness<AccountLaw>>) {
         props.push(.LeadsTo { trigger: .AccountACooling, response: .AccountAHealthy })
         props.push(.LeadsTo { trigger: .AccountBCooling, response: .AccountBHealthy })
@@ -311,284 +122,122 @@ impl verify.Temporal<AccountPoolView, AccountAction, AccountPred, AccountLaw> fo
     }
 }
 
-/// Real `AccountPoolState` SUT wrapping `AccountPoolState` directly.
 priv struct AccountPoolSut {
-    strategy: AccountRoutingStrategy,
-    pool: AccountPoolState,
-    now_ms: u64,
-    backoff_violated: bool,
-    healthy_pref_violated: bool,
-    success_clear_violated: bool,
-    bug_double_escalate: bool = false,
-    bug_shrink_retry_after: bool = false,
+    strategy: AccountRoutingStrategy, pool: AccountPoolState, now_ms: u64 = VERIFY_ACCT_BASE_MS,
+    backoff_violated: bool = false, healthy_pref_violated: bool = false, success_clear_violated: bool = false,
+    bug_double_escalate: bool = false, bug_shrink_retry_after: bool = false,
 }
-
-priv fn AccountPoolSut.new(strategy: AccountRoutingStrategy) -> AccountPoolSut {
-    AccountPoolSut {
-        strategy,
-        pool: AccountPoolState.new(strategy),
-        now_ms: VERIFY_ACCT_BASE_MS,
-        backoff_violated: false,
-        healthy_pref_violated: false,
-        success_clear_violated: false,
-    }
-}
+priv fn AccountPoolSut.new(strategy: AccountRoutingStrategy) -> AccountPoolSut { AccountPoolSut { strategy, pool: AccountPoolState.new(strategy) } }
 
 priv fn observe_acct_pair(pool: AccountPoolState, name: str, now_ms: u64) -> (u8, u8, bool) {
     match pool.cooldowns.get_view(name) {
-        .Some(cd) => {
-            let rem_u8: u8 = if cd.next_recover_ms > now_ms {
-                let diff = cd.next_recover_ms - now_ms
-                if diff % VERIFY_ACCT_TICK_MS != 0u64 {
-                    return (99u8, cd.backoff_level.to_u8(), true)
-                }
-                (diff / VERIFY_ACCT_TICK_MS).to_u8()
-            } else {
-                0u8
-            }
-            (rem_u8, cd.backoff_level.to_u8(), false)
+        .Some(cd) if cd.next_recover_ms > now_ms => {
+            let diff = cd.next_recover_ms - now_ms
+            if diff % VERIFY_ACCT_TICK_MS != 0u64 { (99u8, cd.backoff_level.to_u8(), true) } else { ((diff / VERIFY_ACCT_TICK_MS).to_u8(), cd.backoff_level.to_u8(), false) }
         },
+        .Some(cd) => (0u8, cd.backoff_level.to_u8(), false),
         .None => (0u8, 0u8, false),
     }
 }
 
 impl verify.Sut<AccountPoolView, AccountAction> for AccountPoolSut {
     fn reset(mut sut: Self) {
-        sut.pool = AccountPoolState.new(sut.strategy)
-        sut.now_ms = VERIFY_ACCT_BASE_MS
-        sut.backoff_violated = false
-        sut.healthy_pref_violated = false
-        sut.success_clear_violated = false
+        sut.pool = AccountPoolState.new(sut.strategy); sut.now_ms = VERIFY_ACCT_BASE_MS
+        sut.backoff_violated = false; sut.healthy_pref_violated = false; sut.success_clear_violated = false
     }
-
     fn apply(mut sut: Self, a: AccountAction) fails { verify.Refused } {
         let accts: Vec<str> = ["a", "b"]
         match a {
             .Pick { sess } => {
-                let a_cool = sut.pool.is_cooling("a", sut.now_ms)
-                let b_cool = sut.pool.is_cooling("b", sut.now_ms)
-                let expected_cooling: u64 = (if a_cool { 1u64 } else { 0u64 }) + (if b_cool { 1u64 } else { 0u64 })
-                if sut.pool.cooling_count(sut.now_ms) != expected_cooling {
-                    sut.healthy_pref_violated = true
-                }
-                if sut.pool.has_healthy_alternative(accts, "a", sut.now_ms) != !b_cool {
-                    sut.healthy_pref_violated = true
-                }
-                if sut.pool.has_healthy_alternative(accts, "b", sut.now_ms) != !a_cool {
-                    sut.healthy_pref_violated = true
-                }
-                let def: Option<str> = if sess == 0u8 { .Some("a") } else { .Some("b") }
-                let sk: Option<str> = if sut.strategy is .Sticky { .Some(sess_key(sess)) } else { .None }
-                let picked = sut.pool.pick_account(accts, def, sk, [], sut.now_ms)
-                if !a_cool || !b_cool {
-                    match picked {
-                        .Some(p) => {
-                            if sut.pool.is_cooling(p, sut.now_ms) {
-                                sut.healthy_pref_violated = true
-                            }
-                        },
-                        .None => sut.healthy_pref_violated = true,
-                    }
-                } else {
-                    if picked.is_some() {
-                        sut.healthy_pref_violated = true
-                    }
-                }
+                let (a_cool, b_cool) = (sut.pool.is_cooling("a", sut.now_ms), sut.pool.is_cooling("b", sut.now_ms))
+                let exp_cool = (if a_cool { 1u64 } else { 0u64 }) + (if b_cool { 1u64 } else { 0u64 })
+                if sut.pool.cooling_count(sut.now_ms) != exp_cool
+                    || sut.pool.has_healthy_alternative(accts, "a", sut.now_ms) != !b_cool
+                    || sut.pool.has_healthy_alternative(accts, "b", sut.now_ms) != !a_cool { sut.healthy_pref_violated = true }
+                let sk: Option<str> = if sut.strategy is .Sticky { .Some(if sess == 0u8 { "s0" } else { "s1" }) } else { .None }
+                let picked = sut.pool.pick_account(accts, .Some(acct_name(sess)), sk, [], sut.now_ms)
+                let bad = if !a_cool || !b_cool { match picked { .Some(p) => sut.pool.is_cooling(p, sut.now_ms), .None => true } } else { picked.is_some() }
+                if bad { sut.healthy_pref_violated = true }
             },
             .FailNoRa { acct } => {
                 let name = acct_name(acct)
                 let prev = sut.pool.cooldowns.lookup(name) ?? AccountCooldown {}
                 let was_open = prev.next_recover_ms > sut.now_ms
                 let next_cd = if sut.bug_double_escalate && was_open {
-                    let bad = AccountCooldown {
-                        next_recover_ms: prev.next_recover_ms,
-                        backoff_level: prev.backoff_level + 1u32,
-                        last_reason: "429",
-                    }
-                    sut.pool.cooldowns.insert(name, bad.clone())
-                    bad
-                } else {
-                    sut.pool.record_quota_failure(name, sut.now_ms, .None, "429")
-                }
-                if was_open {
-                    if next_cd.backoff_level != prev.backoff_level || next_cd.next_recover_ms < prev.next_recover_ms {
-                        sut.backoff_violated = true
-                    }
-                }
+                    let bad = AccountCooldown { next_recover_ms: prev.next_recover_ms, backoff_level: prev.backoff_level + 1u32, last_reason: "429" }
+                    sut.pool.cooldowns.insert(name, bad.clone()); bad
+                } else { sut.pool.record_quota_failure(name, sut.now_ms, .None, "429") }
+                if was_open && (next_cd.backoff_level != prev.backoff_level || next_cd.next_recover_ms < prev.next_recover_ms) { sut.backoff_violated = true }
             },
             .FailRaShort { acct } => {
                 let name = acct_name(acct)
                 let prev = sut.pool.cooldowns.lookup(name) ?? AccountCooldown {}
                 let next_cd = if sut.bug_shrink_retry_after && prev.next_recover_ms > sut.now_ms + VERIFY_ACCT_TICK_MS {
-                    let bad = AccountCooldown {
-                        next_recover_ms: sut.now_ms + VERIFY_ACCT_TICK_MS,
-                        backoff_level: prev.backoff_level,
-                        last_reason: "429",
-                    }
-                    sut.pool.cooldowns.insert(name, bad.clone())
-                    bad
-                } else {
-                    sut.pool.record_quota_failure(name, sut.now_ms, .Some(VERIFY_ACCT_TICK_MS), "429")
-                }
-                if next_cd.next_recover_ms < prev.next_recover_ms || next_cd.backoff_level != prev.backoff_level {
-                    sut.backoff_violated = true
-                }
+                    let bad = AccountCooldown { next_recover_ms: sut.now_ms + VERIFY_ACCT_TICK_MS, backoff_level: prev.backoff_level, last_reason: "429" }
+                    sut.pool.cooldowns.insert(name, bad.clone()); bad
+                } else { sut.pool.record_quota_failure(name, sut.now_ms, .Some(VERIFY_ACCT_TICK_MS), "429") }
+                if next_cd.next_recover_ms < prev.next_recover_ms || next_cd.backoff_level != prev.backoff_level { sut.backoff_violated = true }
             },
             .FailRaLong { acct } => {
                 let name = acct_name(acct)
                 let prev = sut.pool.cooldowns.lookup(name) ?? AccountCooldown {}
                 let next_cd = sut.pool.record_quota_failure(name, sut.now_ms, .Some(3u64 * VERIFY_ACCT_TICK_MS), "429")
-                if next_cd.next_recover_ms < prev.next_recover_ms || next_cd.backoff_level != prev.backoff_level {
-                    sut.backoff_violated = true
-                }
+                if next_cd.next_recover_ms < prev.next_recover_ms || next_cd.backoff_level != prev.backoff_level { sut.backoff_violated = true }
             },
             .RecordSuccess { acct } => {
                 let name = acct_name(acct)
                 sut.pool.record_success(name)
-                if sut.pool.is_cooling(name, sut.now_ms) || sut.pool.cooldowns.get_view(name).is_some() {
-                    sut.success_clear_violated = true
-                }
+                if sut.pool.is_cooling(name, sut.now_ms) || sut.pool.cooldowns.get_view(name).is_some() { sut.success_clear_violated = true }
             },
-            .Tick => {
-                sut.now_ms += VERIFY_ACCT_TICK_MS
-            },
+            .Tick => { sut.now_ms += VERIFY_ACCT_TICK_MS },
         }
     }
-
     fn observe(sut: Self) -> AccountPoolView {
-        let (a_rem, a_lvl, a_bad) = observe_acct_pair(sut.pool, "a", sut.now_ms)
-        let (b_rem, b_lvl, b_bad) = observe_acct_pair(sut.pool, "b", sut.now_ms)
+        let ((a_rem, a_lvl, a_bad), (b_rem, b_lvl, b_bad)) = (observe_acct_pair(sut.pool, "a", sut.now_ms), observe_acct_pair(sut.pool, "b", sut.now_ms))
         let now_ns = sut.now_ms * 1_000_000u64
-        let s0 = if sut.strategy is .Sticky {
-            acct_code(sut.pool.session_bindings.peek_at("s0", now_ns))
-        } else {
-            0u8
-        }
-        let s1 = if sut.strategy is .Sticky {
-            acct_code(sut.pool.session_bindings.peek_at("s1", now_ns))
-        } else {
-            0u8
-        }
-        let rr = if sut.strategy is .RoundRobin {
-            acct_code(sut.pool.rr_last_account)
-        } else {
-            0u8
-        }
         AccountPoolView {
-            a_rem,
-            a_lvl,
-            b_rem,
-            b_lvl,
-            sticky_s0: s0,
-            sticky_s1: s1,
-            rr_last: rr,
+            rem: [a_rem, b_rem], lvl: [a_lvl, b_lvl],
+            sticky: if sut.strategy is .Sticky { [acct_code(sut.pool.session_bindings.peek_at("s0", now_ns)), acct_code(sut.pool.session_bindings.peek_at("s1", now_ns))] } else { [0u8, 0u8] },
+            rr_last: if sut.strategy is .RoundRobin { acct_code(sut.pool.rr_last_account) } else { 0u8 },
             backoff_violated: sut.backoff_violated || a_bad || b_bad,
-            healthy_pref_violated: sut.healthy_pref_violated,
-            success_clear_violated: sut.success_clear_violated,
+            healthy_pref_violated: sut.healthy_pref_violated, success_clear_violated: sut.success_clear_violated,
         }
     }
 }
 
-test "verify: AccountPoolState Sticky explore, real SUT conform, and Temporal failover liveness" {
-    let sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel {
-        strategy: .Sticky,
-    })
-    let space = sp.explore(verify.ExploreOptions {
-        name: "account_pool_sticky_explore",
-        deadlock: true,
-    })
-    assert space.is_exhausted()
-    assert space.states_len() > 100u64
-    assert space.states_len() < 4_000u64
-
-    let sut = AccountPoolSut.new(.Sticky)
-    sp.conform(space, mut sut, verify.ConformOptions { name: "account_pool_sticky_conform" })
-    sp.liveness(space, verify.LivenessOptions { name: "account_pool_sticky_liveness" })
+priv fn verify_account_strategy(strategy: AccountRoutingStrategy, tag: str) needs { std.test.Asserts } {
+    let sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel { strategy })
+    let space = sp.explore(verify.ExploreOptions { name: "account_pool_${tag}_explore", deadlock: true })
+    assert space.is_exhausted() && space.states_len() > 100u64 && space.states_len() < 4_000u64
+    let sut = AccountPoolSut.new(strategy)
+    sp.conform(space, mut sut, verify.ConformOptions { name: "account_pool_${tag}_conform" })
+    sp.liveness(space, verify.LivenessOptions { name: "account_pool_${tag}_liveness" })
 }
 
-test "verify: AccountPoolState RoundRobin explore, real SUT conform, and Temporal liveness" {
-    let sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel {
-        strategy: .RoundRobin,
-    })
-    let space = sp.explore(verify.ExploreOptions {
-        name: "account_pool_rr_explore",
-        deadlock: true,
-    })
-    assert space.is_exhausted()
-    assert space.states_len() > 100u64
-    assert space.states_len() < 4_000u64
-
-    let sut = AccountPoolSut.new(.RoundRobin)
-    sp.conform(space, mut sut, verify.ConformOptions { name: "account_pool_rr_conform" })
-    sp.liveness(space, verify.LivenessOptions { name: "account_pool_rr_liveness" })
-}
+test "verify: AccountPoolState Sticky explore, real SUT conform, and Temporal failover liveness" { verify_account_strategy(.Sticky, "sticky") }
+test "verify: AccountPoolState RoundRobin explore, real SUT conform, and Temporal liveness" { verify_account_strategy(.RoundRobin, "rr") }
 
 test "verify: AccountPoolState mutation tests catch double-escalation, Retry-After shrink, and liveness stall" {
-    let sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel {
-        strategy: .RoundRobin,
-    })
+    let sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel { strategy: .RoundRobin })
     let space = sp.explore(verify.ExploreOptions { name: "account_mutant_base", deadlock: true })
-
-    // Mutant 1 (SUT): double-escalates backoff_level on in-window 429.
-    let sut_esc = AccountPoolSut.new(.RoundRobin)
-    sut_esc.bug_double_escalate = true
-    let p_sut_esc = sp.try_conform(space, mut sut_esc, verify.ConformOptions { name: "mutant_sut_double_escalate" })
-
-    // Mutant 2 (SUT): shrinks active cooldown when a shorter Retry-After arrives.
-    let sut_shrink = AccountPoolSut.new(.RoundRobin)
-    sut_shrink.bug_shrink_retry_after = true
-    let p_sut_shrink = sp.try_conform(space, mut sut_shrink, verify.ConformOptions { name: "mutant_sut_shrink_ra" })
-
-    // Mutant 3 (Model safety): double-escalate in window violates `account_backoff`.
-    let m_esc_sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel {
-        strategy: .RoundRobin,
-        bug_double_escalate_in_window: true,
-    })
-    let e_esc = m_esc_sp.try_explore(verify.ExploreOptions { name: "mutant_model_double_escalate" })
-
-    // Mutant 4 (Model safety): shrinking Retry-After violates `account_backoff`.
-    let m_shrink_sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel {
-        strategy: .RoundRobin,
-        bug_shrink_retry_after: true,
-    })
-    let e_shrink = m_shrink_sp.try_explore(verify.ExploreOptions { name: "mutant_model_shrink_ra" })
-
-    // Mutant 5 (Temporal liveness): resetting window on in-window 429 breaks cooldown recovery liveness!
-    let m_live_sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel {
-        strategy: .RoundRobin,
-        bug_reset_window_liveness: true,
-    })
+    let (sut_esc, sut_shrink) = (AccountPoolSut.new(.RoundRobin), AccountPoolSut.new(.RoundRobin))
+    sut_esc.bug_double_escalate = true; sut_shrink.bug_shrink_retry_after = true
+    let e_esc = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel { strategy: .RoundRobin, bug_double_escalate_in_window: true }).try_explore(verify.ExploreOptions { name: "mutant_model_double_escalate" })
+    let e_shrink = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel { strategy: .RoundRobin, bug_shrink_retry_after: true }).try_explore(verify.ExploreOptions { name: "mutant_model_shrink_ra" })
+    let m_live_sp = verify.spec<AccountPoolModel, AccountPoolView, AccountAction>(AccountPoolModel { strategy: .RoundRobin, bug_reset_window_liveness: true })
     let live_space = m_live_sp.explore(verify.ExploreOptions { name: "mutant_liveness_space", deadlock: true })
-    let p_live_fail = m_live_sp.try_liveness(live_space, verify.LivenessOptions { name: "mutant_liveness_stall" })
-
-    let checks: Vec<verify.BreakVerdict> = [
-        verify.breaks("sut_double_escalate_in_window", p_sut_esc, verify.BreakOptions { kind: .Some(.ConformDrift) }),
-        verify.breaks("sut_shrink_retry_after", p_sut_shrink, verify.BreakOptions { kind: .Some(.ConformDrift) }),
-        verify.breaks(
-            "model_double_escalate_in_window",
-            e_esc.verdict,
-            verify.BreakOptions { op: .Some("account_backoff"), kind: .Some(.Custom("window_monotonicity_violated")) },
-        ),
-        verify.breaks(
-            "model_shrink_retry_after",
-            e_shrink.verdict,
-            verify.BreakOptions { op: .Some("account_backoff"), kind: .Some(.Custom("window_monotonicity_violated")) },
-        ),
-        verify.breaks(
-            "model_window_reset_breaks_liveness",
-            p_live_fail,
-            verify.BreakOptions { kind: .Some(.Liveness) },
-        ),
-    ]
-    verify.assert_all_break(checks)
-
-    // FillFirst routing + strategy parser checks (complements Sticky/RoundRobin models above)
-    assert parse_account_routing_strategy("sticky") == .Some(.Sticky)
-    assert parse_account_routing_strategy("round-robin") == .Some(.RoundRobin)
-    assert parse_account_routing_strategy("fill-first") == .Some(.FillFirst)
-    assert parse_account_routing_strategy("bogus") is .None
-    let p_ff = AccountPoolState.new(.FillFirst)
-    let accts: Vec<str> = ["acct_a", "acct_b", "acct_c"]
+    let mono = verify.BreakOptions { op: .Some("account_backoff"), kind: .Some(.Custom("window_monotonicity_violated")) }
+    let drift = verify.BreakOptions { kind: .Some(.ConformDrift) }
+    verify.assert_all_break([
+        verify.breaks("sut_double_escalate_in_window", sp.try_conform(space, mut sut_esc, verify.ConformOptions { name: "mutant_sut_double_escalate" }), drift),
+        verify.breaks("sut_shrink_retry_after", sp.try_conform(space, mut sut_shrink, verify.ConformOptions { name: "mutant_sut_shrink_ra" }), drift),
+        verify.breaks("model_double_escalate_in_window", e_esc.verdict, mono),
+        verify.breaks("model_shrink_retry_after", e_shrink.verdict, mono),
+        verify.breaks("model_window_reset_breaks_liveness", m_live_sp.try_liveness(live_space, verify.LivenessOptions { name: "mutant_liveness_stall" }), verify.BreakOptions { kind: .Some(.Liveness) }),
+    ])
+    assert parse_account_routing_strategy("sticky") == .Some(.Sticky) && parse_account_routing_strategy("round-robin") == .Some(.RoundRobin)
+    assert parse_account_routing_strategy("fill-first") == .Some(.FillFirst) && parse_account_routing_strategy("bogus") is .None
+    let (p_ff, accts): (AccountPoolState, Vec<str>) = (AccountPoolState.new(.FillFirst), ["acct_a", "acct_b", "acct_c"])
     assert p_ff.pick_account(accts, .Some("acct_b"), .None, [], 1_000u64) == .Some("acct_b")
     let _ = p_ff.record_quota_failure("acct_b", 1_000u64, .None, "429")
     assert p_ff.pick_account(accts, .Some("acct_b"), .None, [], 2_000u64) == .Some("acct_a")

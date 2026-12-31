@@ -1,175 +1,64 @@
 namespace bloodgate_core
 
-/// HTTP-ready error classification mapped from Cursor Connect-RPC / auth / transport failures,
-/// matching `cursor-opencode-provider`'s `x-should-retry` and OpenCode 2.6 error semantics.
-/// Connect error code -> HTTP status per https://connectrpc.com/docs/protocol/#error-codes.
 pub fn connect_code_to_http_status(code: str) -> u16 {
     match code {
-        "canceled" => 499u16,
-        "invalid_argument" => 400u16,
-        "deadline_exceeded" => 504u16,
-        "not_found" => 404u16,
-        "already_exists" => 409u16,
-        "permission_denied" => 403u16,
-        "resource_exhausted" => 429u16,
-        "failed_precondition" => 400u16,
-        "aborted" => 409u16,
-        "out_of_range" => 400u16,
-        "unimplemented" => 501u16,
-        "internal" => 500u16,
-        "unavailable" => 503u16,
-        "data_loss" => 500u16,
-        "unauthenticated" => 401u16,
-        _ => 500u16,
+        "canceled" => 499u16, "invalid_argument" | "failed_precondition" | "out_of_range" => 400u16,
+        "deadline_exceeded" => 504u16, "not_found" => 404u16, "already_exists" | "aborted" => 409u16,
+        "permission_denied" => 403u16, "resource_exhausted" => 429u16, "unimplemented" => 501u16,
+        "unavailable" => 503u16, "unauthenticated" => 401u16, _ => 500u16,
     }
 }
 
-/// Detect Cursor's content refusal text (sent as `unauthenticated` or `invalid_argument`).
+pub fn http_err(status: u16, code: str, message: str, should_retry: bool = false) -> openai_responses.HttpErrorResponse {
+    let error_type = match status {
+        400u16 => "invalid_request_error", 401u16 => "authentication_error", 403u16 => "permission_error",
+        404u16 => "not_found_error", 429u16 => "rate_limit_error", _ => "api_error",
+    }
+    openai_responses.HttpErrorResponse { status, should_retry, error_type, error_code: code.clone(), message: message.clone() }
+}
+
+pub fn bad_request_error(code: str, message: str) -> openai_responses.HttpErrorResponse { http_err(400u16, code, message) }
+
 pub fn is_content_refusal_message(msg: str) -> bool {
     let lower = std.text.ascii_lower_str(msg)
-    lower.contains("refused to serve this request based on the content")
-        || lower.contains("refused to serve this request based on its content")
+    lower.contains("refused to serve this request based on the content") || lower.contains("refused to serve this request based on its content")
 }
 
 pub fn is_context_overflow(lower: str) -> bool {
-    lower.contains("context_length_exceeded")
-        || lower.contains("context_window_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("context window exceeded")
-        || lower.contains("context length exceeded")
-        || lower.contains("context window is full")
-        || lower.contains("prompt is too long")
-        || lower.contains("input is too long")
-        || lower.contains("exceeds the context window")
-        || lower.contains("exceeds the maximum number of input tokens")
-        || (lower.contains("input token count") && lower.contains("exceeds"))
+    let needles: [str; 10] = [
+        "context_length_exceeded", "context_window_exceeded", "maximum context length",
+        "context window exceeded", "context length exceeded", "context window is full",
+        "prompt is too long", "input is too long", "exceeds the context window",
+        "exceeds the maximum number of input tokens",
+    ]
+    for i in 0u64..10u64 { if lower.contains(needles[i]) { return true } }
+    lower.contains("input token count") && lower.contains("exceeds")
 }
 
-/// Cursor limit `ErrorDetails.Error` enum ids that remain HTTP 429.
 pub fn is_cursor_limit_error(code_num: u64) -> bool {
-    match code_num {
-        7u64 => true,
-        8u64 => true,
-        9u64 => true,
-        10u64 => true,
-        14u64 => true,
-        22u64 => true,
-        23u64 => true,
-        28u64 => true,
-        34u64 => true,
-        44u64 => true,
-        45u64 => true,
-        50u64 => true,
-        51u64 => true,
-        67u64 => true,
-        _ => false,
-    }
+    match code_num { 7u64 | 8u64 | 9u64 | 10u64 | 14u64 | 22u64 | 23u64 | 28u64 | 34u64 | 44u64 | 45u64 | 50u64 | 51u64 | 67u64 => true, _ => false }
 }
 
-priv fn non_empty_message(message: str, fallback: str) -> str {
-    if message.is_empty() { fallback.clone() } else { message.clone() }
-}
+priv fn msg_or(message: str, fallback: str) -> str { if message.is_empty() { fallback.clone() } else { message.clone() } }
 
-priv struct ErrorKind {
-    pub error_type: str,
-    pub error_code: str,
-}
-
-priv fn http_error(
-    status: u16,
-    should_retry: bool,
-    kind: ErrorKind,
-    message: str,
-    fallback: str,
-) -> openai_responses.HttpErrorResponse {
-    openai_responses.HttpErrorResponse {
-        status,
-        should_retry,
-        error_type: kind.error_type.clone(),
-        error_code: kind.error_code.clone(),
-        message: non_empty_message(message, fallback),
-    }
-}
-
-priv fn is_client_request_connect_code(code: str) -> bool {
-    code == "invalid_argument"
-        || code == "failed_precondition"
-        || code == "out_of_range"
-        || code == "not_found"
-        || code == "already_exists"
-}
-
-priv fn is_retryable_server_connect_code(code: str) -> bool {
-    code == "unavailable" || code == "deadline_exceeded" || code == "aborted" || code == "internal"
-}
-
-priv fn classify_resource_exhausted(message: str, cursor_error: Option<u64>) -> openai_responses.HttpErrorResponse {
-    let is_non_limit_server = match cursor_error {
-        .Some(n) => !is_cursor_limit_error(n) && n != 29u64 && n != 52u64,
-        .None => false,
-    }
-    if is_non_limit_server {
-        return http_error(400u16, false, ErrorKind { error_type: "server_error", error_code: "resource_exhausted" }, message, "Cursor server rejected request")
-    }
-    http_error(429u16, true, ErrorKind { error_type: "rate_limit_error", error_code: "rate_limit_exceeded" }, message, "Cursor rate or plan limit reached")
-}
-
-/// Classify a Connect-RPC end-of-stream or unary error into an OpenAI-shaped HTTP error with `x-should-retry`.
 pub fn classify_connect_error(code: str, message: str, cursor_error: Option<u64>) -> openai_responses.HttpErrorResponse {
-    if is_content_refusal_message(message) {
-        return http_error(400u16, false, ErrorKind { error_type: "invalid_request_error", error_code: "content_filter" }, message, "Cursor refused the request based on its content")
-    }
-    if code == "unauthenticated" {
-        return http_error(401u16, false, ErrorKind { error_type: "authentication_error", error_code: "invalid_api_key" }, message, "Cursor authentication failed")
-    }
-    if code == "permission_denied" {
-        return http_error(403u16, false, ErrorKind { error_type: "permission_error", error_code: "permission_denied" }, message, "Cursor permission denied")
-    }
-    if (code == "invalid_argument" || code == "resource_exhausted")
-        && is_context_overflow(std.text.ascii_lower_str(message)) {
+    if is_content_refusal_message(message) { return http_err(400u16, "content_filter", msg_or(message, "Cursor refused the request based on its content")) }
+    if (code == "invalid_argument" || code == "resource_exhausted") && is_context_overflow(std.text.ascii_lower_str(message)) {
         return bad_request_error("context_length_exceeded", message)
     }
-    if is_client_request_connect_code(code) {
-        return http_error(
-            connect_code_to_http_status(code),
-            false,
-            ErrorKind { error_type: "invalid_request_error", error_code: code.clone() },
-            message,
-            "Cursor rejected the request ($code)",
-        )
-    }
-    if code == "canceled" {
-        return http_error(connect_code_to_http_status(code), false, ErrorKind { error_type: "invalid_request_error", error_code: "canceled" }, message, "Cursor request canceled")
-    }
-    if code == "unimplemented" {
-        return http_error(connect_code_to_http_status(code), false, ErrorKind { error_type: "server_error", error_code: "unimplemented" }, message, "Cursor upstream method unimplemented")
-    }
-    if code == "resource_exhausted" {
-        return classify_resource_exhausted(message, cursor_error)
-    }
-    if is_retryable_server_connect_code(code) {
-        return http_error(
-            connect_code_to_http_status(code),
-            true,
-            ErrorKind { error_type: "server_error", error_code: code.clone() },
-            message,
-            "Cursor upstream temporarily unavailable ($code)",
-        )
-    }
-    if code == "data_loss" {
-        return http_error(connect_code_to_http_status(code), false, ErrorKind { error_type: "server_error", error_code: "data_loss" }, message, "Cursor upstream data loss error")
-    }
-    // Unknown or transport-level Connect error -> 502 with retry=true.
-    let err_code = if code.is_empty() { "upstream_error" } else { code.clone() }
-    http_error(502u16, true, ErrorKind { error_type: "server_error", error_code: err_code }, message, "Cursor upstream error")
-}
-
-pub fn bad_request_error(code: str, message: str) -> openai_responses.HttpErrorResponse {
-    openai_responses.HttpErrorResponse {
-        status: 400u16,
-        should_retry: false,
-        error_type: "invalid_request_error",
-        error_code: code.clone(),
-        message: message.clone(),
+    match code {
+        "unauthenticated" => http_err(401u16, "invalid_api_key", msg_or(message, "Cursor authentication failed")),
+        "permission_denied" => http_err(403u16, "permission_denied", msg_or(message, "Cursor permission denied")),
+        "invalid_argument" | "failed_precondition" | "out_of_range" | "not_found" | "already_exists" =>
+            http_err(connect_code_to_http_status(code), code, msg_or(message, "Cursor rejected the request ($code)")),
+        "canceled" => http_err(499u16, "canceled", msg_or(message, "Cursor request canceled")),
+        "unimplemented" => http_err(501u16, "unimplemented", msg_or(message, "Cursor upstream method unimplemented")),
+        "resource_exhausted" => if cursor_error is .Some(n) && !is_cursor_limit_error(n) && n != 29u64 && n != 52u64 {
+            http_err(400u16, "resource_exhausted", msg_or(message, "Cursor server rejected request"))
+        } else { http_err(429u16, "rate_limit_exceeded", msg_or(message, "Cursor rate or plan limit reached"), true) },
+        "unavailable" | "deadline_exceeded" | "aborted" | "internal" =>
+            http_err(connect_code_to_http_status(code), code, msg_or(message, "Cursor upstream temporarily unavailable ($code)"), true),
+        "data_loss" => http_err(500u16, "data_loss", msg_or(message, "Cursor upstream data loss error")),
+        _ => http_err(502u16, if code.is_empty() { "upstream_error" } else { code }, msg_or(message, "Cursor upstream error"), true),
     }
 }

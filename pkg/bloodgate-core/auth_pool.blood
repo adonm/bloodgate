@@ -1,26 +1,20 @@
 namespace bloodgate_core
 
-// Multi-account pool routing (sticky, round-robin, fill-first), windowed quota cooldown ladder,
-// and Cursor Desktop `state.vscdb` credential import.
-
-priv const ACCOUNT_SESSION_TTL_MS: u64 = 3_600_000u64 // 1 hour
+priv const ACCOUNT_SESSION_TTL_MS: u64 = 3_600_000u64
 priv const ACCOUNT_SESSION_MAX_ENTRIES: u64 = 512u64
 priv const MIN_RETRY_AFTER_MS: u64 = 1_000u64
 priv const MAX_RETRY_AFTER_MS: u64 = 3_600_000u64
 
 @derive(Copy, Eq, Show)
-pub enum AccountRoutingStrategy {
-    Sticky,
-    RoundRobin,
-    FillFirst,
-}
+pub enum AccountRoutingStrategy { Sticky, RoundRobin, FillFirst }
 
 pub fn parse_account_routing_strategy(raw: str) -> Option<AccountRoutingStrategy> {
-    let low = std.text.ascii_lower_str(raw.trim())
-    if low == "sticky" || low == "session" { return .Some(.Sticky) }
-    if low == "round-robin" || low == "round_robin" || low == "rr" { return .Some(.RoundRobin) }
-    if low == "fill-first" || low == "fill_first" || low == "ff" { return .Some(.FillFirst) }
-    .None
+    match std.text.ascii_lower_str(raw.trim()) {
+        "sticky" | "session" => .Some(.Sticky),
+        "round-robin" | "round_robin" | "rr" => .Some(.RoundRobin),
+        "fill-first" | "fill_first" | "ff" => .Some(.FillFirst),
+        _ => .None,
+    }
 }
 
 @derive(Eq, Show)
@@ -30,62 +24,35 @@ pub struct AccountCooldown {
     pub last_reason: str = "",
 }
 
-/// Compute the cooldown duration for a backoff level on the ladder:
-/// 30s -> 60s -> 120s -> 300s -> 600s -> 1800s (capped at 30 minutes).
+/// Cooldown duration ladder: 30s -> 60s -> 120s -> 300s -> 600s -> 1800s.
 pub fn quota_backoff_duration_ms(level: u32) -> u64
     ensures { dur => dur >= 30_000u64 && dur <= 1_800_000u64 } {
     match level {
-        0u32 => 30_000u64,
-        1u32 => 60_000u64,
-        2u32 => 120_000u64,
-        3u32 => 300_000u64,
-        4u32 => 600_000u64,
-        _ => 1_800_000u64,
+        0u32 => 30_000u64, 1u32 => 60_000u64, 2u32 => 120_000u64,
+        3u32 => 300_000u64, 4u32 => 600_000u64, _ => 1_800_000u64,
     }
 }
 
-/// Windowed quota cooldown step (inspired by CLIProxyAPI):
-/// - If an explicit `retry_after_ms` is supplied, honor it (clamped to 1s..1h) without losing an already-longer window.
-/// - If a previous cooldown window is still open (`next_recover_ms > now_ms`), reuse that window
-///   and do NOT escalate `backoff_level`, so concurrent in-flight 429 bursts advance the ladder at most once.
+/// Windowed quota cooldown step honoring clamped `Retry-After` without double-escalating active windows.
 pub fn compute_next_account_cooldown(
-    prev: AccountCooldown,
-    now_ms: u64,
-    retry_after_ms: Option<u64>,
-    reason: str,
+    prev: AccountCooldown, now_ms: u64, retry_after_ms: Option<u64>, reason: str,
 ) -> AccountCooldown
     requires prev.backoff_level <= 5u32
     ensures { next => next.backoff_level <= 5u32 && next.backoff_level >= prev.backoff_level && next.next_recover_ms >= now_ms && next.next_recover_ms >= prev.next_recover_ms } {
-    if retry_after_ms is .Some(ra) {
-        if ra > 0u64 {
-            let clamped = if ra < MIN_RETRY_AFTER_MS {
-                MIN_RETRY_AFTER_MS
-            } else if ra > MAX_RETRY_AFTER_MS {
-                MAX_RETRY_AFTER_MS
-            } else {
-                ra
-            }
-            let target = now_ms + clamped
-            let next_recover = if prev.next_recover_ms > target { prev.next_recover_ms } else { target }
-            return AccountCooldown {
-                next_recover_ms: next_recover,
-                backoff_level: prev.backoff_level,
-                last_reason: reason.clone(),
-            }
-        }
-    }
-    if prev.next_recover_ms > now_ms {
+    if retry_after_ms is .Some(ra) && ra > 0u64 {
+        let clamped = std.num.max<u64>(MIN_RETRY_AFTER_MS, std.num.min<u64>(MAX_RETRY_AFTER_MS, ra))
         return AccountCooldown {
-            next_recover_ms: prev.next_recover_ms,
+            next_recover_ms: std.num.max<u64>(prev.next_recover_ms, now_ms + clamped),
             backoff_level: prev.backoff_level,
             last_reason: reason.clone(),
         }
     }
-    let dur = quota_backoff_duration_ms(prev.backoff_level)
-    let next_level = if prev.backoff_level < 5u32 { prev.backoff_level + 1u32 } else { 5u32 }
+    if prev.next_recover_ms > now_ms {
+        return AccountCooldown { next_recover_ms: prev.next_recover_ms, backoff_level: prev.backoff_level, last_reason: reason.clone() }
+    }
     AccountCooldown {
-        next_recover_ms: now_ms + dur,
-        backoff_level: next_level,
+        next_recover_ms: now_ms + quota_backoff_duration_ms(prev.backoff_level),
+        backoff_level: std.num.min<u32>(prev.backoff_level + 1u32, 5u32),
         last_reason: reason.clone(),
     }
 }
@@ -94,11 +61,8 @@ pub fn is_quota_or_rate_limit_error(err: openai_responses.HttpErrorResponse) -> 
     if err.status == 429u16 { return true }
     let low_code = std.text.ascii_lower_str(err.error_code)
     let low_msg = std.text.ascii_lower_str(err.message)
-    low_code.contains("rate_limit")
-        || low_code.contains("quota")
-        || low_code.contains("resource_exhausted")
-        || low_msg.contains("usage_limit_reached")
-        || low_msg.contains("quota exceeded")
+    low_code.contains("rate_limit") || low_code.contains("quota") || low_code.contains("resource_exhausted")
+        || low_msg.contains("usage_limit_reached") || low_msg.contains("quota exceeded")
 }
 
 pub struct AccountPoolState {
@@ -117,37 +81,24 @@ pub fn AccountPoolState.new(strategy: AccountRoutingStrategy = .Sticky) -> Accou
             tti_ns: ACCOUNT_SESSION_TTL_MS * 1_000_000u64,
             policy: .Lru,
         }),
-        rr_last_account: .None,
     }
 }
 
 pub fn AccountPoolState.is_cooling(pool: AccountPoolState, account: str, now_ms: u64) -> bool {
-    match pool.cooldowns.get_view(account) {
-        .Some(cd) => cd.next_recover_ms > now_ms,
-        .None => false,
-    }
+    match pool.cooldowns.get_view(account) { .Some(cd) => cd.next_recover_ms > now_ms, .None => false }
 }
 
 pub fn AccountPoolState.cooling_count(pool: AccountPoolState, now_ms: u64) -> u64 {
     let keys = pool.cooldowns.keys_view()
     let count: u64 = 0u64
-    for i in 0u64..keys.len {
-        if pool.cooldowns.get_view(keys[i]) is .Some(cd) {
-            if cd.next_recover_ms > now_ms { count += 1u64 }
-        }
-    }
+    for i in 0u64..keys.len { if pool.is_cooling(keys[i], now_ms) { count += 1u64 } }
     count
 }
 
 pub fn AccountPoolState.record_quota_failure(
-    mut pool: AccountPoolState,
-    account: str,
-    now_ms: u64,
-    retry_after_ms: Option<u64>,
-    reason: str,
+    mut pool: AccountPoolState, account: str, now_ms: u64, retry_after_ms: Option<u64>, reason: str,
 ) -> AccountCooldown {
-    let prev = pool.cooldowns.lookup(account) ?? AccountCooldown {}
-    let next = compute_next_account_cooldown(prev, now_ms, retry_after_ms, reason)
+    let next = compute_next_account_cooldown(pool.cooldowns.lookup(account) ?? AccountCooldown {}, now_ms, retry_after_ms, reason)
     pool.cooldowns.insert(account.clone(), next.clone())
     next
 }
@@ -156,107 +107,52 @@ pub fn AccountPoolState.record_success(mut pool: AccountPoolState, account: str)
     let _ = pool.cooldowns.remove(account)
 }
 
-priv fn collect_eligible_accounts(
-    pool: AccountPoolState,
-    available_accounts: Vec<str>,
-    exclude: Vec<str>,
-    now_ms: u64,
-) -> Vec<str> {
+priv fn pick_default_or_first(eligible: Vec<str>, active_default: Option<str>) -> str {
+    match active_default { .Some(def) if eligible.contains(def) => def.clone(), _ => eligible[0].clone() }
+}
+
+pub fn AccountPoolState.pick_account(
+    mut pool: AccountPoolState, available_accounts: Vec<str>, active_default: Option<str>,
+    session_key: Option<str>, exclude: Vec<str>, now_ms: u64,
+) -> Option<str> {
+    if available_accounts.is_empty() { return .None }
     let sorted = available_accounts.clone()
     sorted.sort()
     let eligible: Vec<str> = []
     for i in 0u64..sorted.len() {
         let name = sorted[i]
-        if exclude.contains(name) || pool.is_cooling(name, now_ms) { continue }
-        eligible.push(name.clone())
+        if !exclude.contains(name) && !pool.is_cooling(name, now_ms) { eligible.push(name.clone()) }
     }
-    eligible
-}
-
-priv fn pick_default_or_first(eligible: Vec<str>, active_default: Option<str>) -> str {
-    if active_default is .Some(def) {
-        if eligible.contains(def) {
-            return def.clone()
-        }
-    }
-    eligible[0].clone()
-}
-
-priv fn AccountPoolState.pick_sticky(
-    mut pool: AccountPoolState,
-    eligible: Vec<str>,
-    active_default: Option<str>,
-    session_key: Option<str>,
-    now_ms: u64,
-) -> str {
-    let now_ns = if now_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { now_ms * 1_000_000u64 }
-    let .Some(sk) = session_key else {
-        return pick_default_or_first(eligible, active_default)
-    }
-    if sk.is_empty() {
-        return pick_default_or_first(eligible, active_default)
-    }
-    if pool.session_bindings.get_at(sk, now_ns) is .Some(bound) {
-        if eligible.contains(bound) {
-            return bound
-        }
-    }
-    let picked = pick_default_or_first(eligible, active_default)
-    let _ = pool.session_bindings.put_at(sk.clone(), picked.clone(), now_ns)
-    picked
-}
-
-priv fn AccountPoolState.pick_round_robin(mut pool: AccountPoolState, eligible: Vec<str>) -> str {
-    // Rotate from identity of previous pick (not numeric index) to prevent starvation when
-    // candidate subsets shrink during transient exclusions or cooldowns.
-    let picked: str = match pool.rr_last_account {
-        .Some(prev) => {
-            let chosen: Option<str> = .None
-            for i in 0u64..eligible.len() {
-                if eligible[i] > prev {
-                    chosen = .Some(eligible[i].clone())
-                    break
-                }
-            }
-            chosen ?? eligible[0].clone()
-        },
-        .None => eligible[0].clone(),
-    }
-    pool.rr_last_account = .Some(picked.clone())
-    picked
-}
-
-/// Select the next eligible account from `available_accounts` according to `pool.strategy`.
-/// Skips accounts in `exclude` and accounts currently in an active quota cooldown window.
-pub fn AccountPoolState.pick_account(
-    mut pool: AccountPoolState,
-    available_accounts: Vec<str>,
-    active_default: Option<str>,
-    session_key: Option<str>,
-    exclude: Vec<str>,
-    now_ms: u64,
-) -> Option<str> {
-    if available_accounts.is_empty() { return .None }
-    let eligible = collect_eligible_accounts(pool, available_accounts, exclude, now_ms)
     if eligible.is_empty() { return .None }
 
     match pool.strategy {
-        .Sticky => .Some(pool.pick_sticky(eligible, active_default, session_key, now_ms)),
         .FillFirst => .Some(pick_default_or_first(eligible, active_default)),
-        .RoundRobin => .Some(pool.pick_round_robin(eligible)),
+        .Sticky => {
+            let now_ns = if now_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { now_ms * 1_000_000u64 }
+            let .Some(sk) = session_key else { return .Some(pick_default_or_first(eligible, active_default)) }
+            if sk.is_empty() { return .Some(pick_default_or_first(eligible, active_default)) }
+            if pool.session_bindings.get_at(sk, now_ns) is .Some(bound) && eligible.contains(bound) { return .Some(bound) }
+            let picked = pick_default_or_first(eligible, active_default)
+            let _ = pool.session_bindings.put_at(sk.clone(), picked.clone(), now_ns)
+            .Some(picked)
+        },
+        .RoundRobin => {
+            let picked = match pool.rr_last_account {
+                .Some(prev) => {
+                    let nxt: Option<str> = for i in 0u64..eligible.len() { if eligible[i] > prev { break .Some(eligible[i].clone()) } } else { .None }
+                    nxt ?? eligible[0].clone()
+                },
+                .None => eligible[0].clone(),
+            }
+            pool.rr_last_account = .Some(picked.clone())
+            .Some(picked)
+        },
     }
 }
 
-pub fn AccountPoolState.has_healthy_alternative(
-    pool: AccountPoolState,
-    available_accounts: Vec<str>,
-    failed_account: str,
-    now_ms: u64,
-) -> bool {
+pub fn AccountPoolState.has_healthy_alternative(pool: AccountPoolState, available_accounts: Vec<str>, failed_account: str, now_ms: u64) -> bool {
     for i in 0u64..available_accounts.len() {
-        let name = available_accounts[i]
-        if name == failed_account { continue }
-        if !pool.is_cooling(name, now_ms) { return true }
+        if available_accounts[i] != failed_account && !pool.is_cooling(available_accounts[i], now_ms) { return true }
     }
     false
 }

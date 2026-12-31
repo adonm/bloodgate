@@ -1,161 +1,81 @@
 namespace bloodgate_core
 
-/// End-to-end distributed tracing & correlation context pairing `x-request-id`
-/// with W3C Trace Context Level 1 `traceparent` (`std.log.SpanContext`).
+/// End-to-end distributed tracing & correlation context pairing `x-request-id` with W3C `traceparent`.
 @derive(Eq, Show)
 pub struct TraceContext {
     pub request_id: str = "",
     pub span: Option<std.log.SpanContext> = .None,
 }
 
-/// Return true when neither a request ID nor a W3C span context is populated.
-pub fn TraceContext.is_empty(ctx: TraceContext) -> bool {
-    ctx.request_id.is_empty() && ctx.span.is_none()
+pub fn TraceContext.is_empty(ctx: TraceContext) -> bool { ctx.request_id.is_empty() && ctx.span.is_none() }
+pub fn TraceContext.traceparent(ctx: TraceContext) -> Option<str> {
+    match ctx.span { .Some(sc) => .Some(sc.to_traceparent()), .None => .None }
+}
+pub fn TraceContext.trace_id_hex(ctx: TraceContext) -> str {
+    match ctx.span { .Some(sc) => sc.trace_id.to_hex(), .None => "" }
+}
+pub fn TraceContext.span_id_hex(ctx: TraceContext) -> str {
+    match ctx.span { .Some(sc) => sc.span_id.to_hex(), .None => "" }
 }
 
-/// Format the W3C `traceparent` header value (`00-<trace-id>-<span-id>-<flags>`), if present.
-pub fn TraceContext.traceparent(ctx: TraceContext) -> Option<str> {
-    match ctx.span {
-        .Some(sc) => .Some(sc.to_traceparent()),
+pub fn sanitize_request_id(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 128u64 { return .None }
+    for i in 0u64..t.len() { if t.byte(i) < 0x21u8 || t.byte(i) > 0x7Eu8 { return .None } }
+    .Some(t.clone())
+}
+
+pub fn parse_traceparent(raw: str) -> Option<std.log.SpanContext> { std.log.SpanContext.parse_traceparent(raw) }
+
+pub fn derive_trace_id_from_seed(seed: [u8]) -> Option<std.log.TraceId> {
+    let d: [u8; 32] = std.crypto.sha256(seed)
+    let b: [u8; 16] = [d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]
+    match std.log.TraceId.from_bytes(b) { .Some(tid) => .Some(tid), .None => std.log.TraceId.from_u64s(0x626c6f6f64676174u64, 1u64) }
+}
+
+pub fn derive_span_id_from_seed(seed: [u8]) -> Option<std.log.SpanId> {
+    let d: [u8; 32] = std.crypto.sha256(seed)
+    let b: [u8; 8] = [d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]
+    match std.log.SpanId.from_bytes(b) { .Some(sid) => .Some(sid), .None => std.log.SpanId.from_u64(1u64) }
+}
+
+priv fn child_span_or_root(parent: Option<std.log.SpanContext>, trace_seed: [u8], span_seed: [u8], mint_root: bool) -> Option<std.log.SpanContext> {
+    let .Some(child_sid) = derive_span_id_from_seed(span_seed) else { return parent }
+    match parent {
+        .Some(sc) => .Some(sc.child(child_sid)),
+        .None if mint_root => match derive_trace_id_from_seed(trace_seed) {
+            .Some(trace_id) => .Some(std.log.SpanContext { trace_id, span_id: child_sid, flags: 1u8, is_remote: false }),
+            .None => .None,
+        },
         .None => .None,
     }
 }
 
-/// Return the 32-char lowercase hex W3C `trace_id`, or empty string when absent.
-pub fn TraceContext.trace_id_hex(ctx: TraceContext) -> str {
-    match ctx.span {
-        .Some(sc) => sc.trace_id.to_hex(),
-        .None => "",
-    }
-}
-
-/// Return the 16-char lowercase hex W3C `span_id`, or empty string when absent.
-pub fn TraceContext.span_id_hex(ctx: TraceContext) -> str {
-    match ctx.span {
-        .Some(sc) => sc.span_id.to_hex(),
-        .None => "",
-    }
-}
-
-/// Validate a client-supplied `x-request-id` (rejecting CRLF injection, spaces, or oversized values).
-pub fn sanitize_request_id(raw: str) -> Option<str> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() || trimmed.len() > 128u64 { return .None }
-    for i in 0u64..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b < 0x21u8 || b > 0x7Eu8 { return .None }
-    }
-    .Some(trimmed.clone())
-}
-
-/// Parse a W3C Trace Context Level 1 `traceparent` header into a remote `std.log.SpanContext`.
-pub fn parse_traceparent(raw: str) -> Option<std.log.SpanContext> {
-    std.log.SpanContext.parse_traceparent(raw)
-}
-
-/// Deterministically derive a non-zero 128-bit W3C `TraceId` from arbitrary seed bytes.
-pub fn derive_trace_id_from_seed(seed: [u8]) -> Option<std.log.TraceId> {
-    let digest: [u8; 32] = std.crypto.sha256(seed)
-    let b: [u8; 16] = [
-        digest[0], digest[1], digest[2], digest[3],
-        digest[4], digest[5], digest[6], digest[7],
-        digest[8], digest[9], digest[10], digest[11],
-        digest[12], digest[13], digest[14], digest[15],
-    ]
-    match std.log.TraceId.from_bytes(b) {
-        .Some(tid) => .Some(tid),
-        .None => std.log.TraceId.from_u64s(0x626c6f6f64676174u64, 1u64),
-    }
-}
-
-/// Deterministically derive a non-zero 64-bit W3C `SpanId` from arbitrary seed bytes.
-pub fn derive_span_id_from_seed(seed: [u8]) -> Option<std.log.SpanId> {
-    let digest: [u8; 32] = std.crypto.sha256(seed)
-    let b: [u8; 8] = [
-        digest[0], digest[1], digest[2], digest[3],
-        digest[4], digest[5], digest[6], digest[7],
-    ]
-    match std.log.SpanId.from_bytes(b) {
-        .Some(sid) => .Some(sid),
-        .None => std.log.SpanId.from_u64(1u64),
-    }
-}
-
-priv fn mint_root_span(trace_seed: [u8], span_seed: [u8]) -> Option<std.log.SpanContext> {
-    let .Some(trace_id) = derive_trace_id_from_seed(trace_seed) else { return .None }
-    let .Some(span_id) = derive_span_id_from_seed(span_seed) else { return .None }
-    .Some(std.log.SpanContext { trace_id, span_id, flags: 1u8, is_remote: false })
-}
-
-priv fn child_span_or_root(parent: Option<std.log.SpanContext>, trace_seed: [u8], span_seed: [u8]) -> Option<std.log.SpanContext> {
-    let .Some(child_sid) = derive_span_id_from_seed(span_seed) else { return parent }
-    match parent {
-        .Some(sc) => .Some(sc.child(child_sid)),
-        .None => mint_root_span(trace_seed, span_seed),
-    }
-}
-
-/// Derive a child `TraceContext` preserving `request_id`, `trace_id`, and sampled bit with a fresh `span_id`.
 pub fn TraceContext.child_from_seed(ctx: TraceContext, seed: [u8]) -> TraceContext {
-    TraceContext {
-        request_id: ctx.request_id.clone(),
-        span: child_span_or_root(ctx.span, seed, seed),
-    }
+    TraceContext { request_id: ctx.request_id.clone(), span: child_span_or_root(ctx.span, seed, seed, true) }
 }
 
 priv fn find_header_ci(headers: Vec<(str, str)>, lower_name: str) -> Option<str> {
-    for i in 0u64..headers.len() {
-        if std.text.ascii_lower_str(headers[i].0) == lower_name {
-            return .Some(headers[i].1.clone())
-        }
-    }
+    for i in 0u64..headers.len() { if std.text.ascii_lower_str(headers[i].0) == lower_name { return .Some(headers[i].1.clone()) } }
     .None
 }
 
-/// Resolve inbound `x-request-id` and W3C `traceparent` headers into a local `TraceContext`.
-/// Preserves inbound `trace_id` and sampled bit while minting a fresh local child `span_id`;
-/// generates a valid W3C root span when `traceparent` is absent or invalid.
-pub fn resolve_trace_context_from_headers(
-    headers: Vec<(str, str)>,
-    fallback_req_id: str,
-    trace_seed: [u8],
-    span_seed: [u8],
-) -> TraceContext {
+priv fn extract_header_trace(headers: Vec<(str, str)>, fallback_req_id: str) -> (str, Option<std.log.SpanContext>) {
     let req_id = match find_header_ci(headers, "x-request-id") {
         .Some(raw) => sanitize_request_id(raw) ?? fallback_req_id.clone(),
         .None => fallback_req_id.clone(),
     }
-    let parent_opt: Option<std.log.SpanContext> = match find_header_ci(headers, "traceparent") {
-        .Some(raw_tp) => parse_traceparent(raw_tp),
-        .None => .None,
-    }
-    TraceContext {
-        request_id: req_id,
-        span: child_span_or_root(parent_opt, trace_seed, span_seed),
-    }
+    let parent: Option<std.log.SpanContext> = match find_header_ci(headers, "traceparent") { .Some(tp) => parse_traceparent(tp), .None => .None }
+    (req_id, parent)
 }
 
-/// Correlate an internal callback (e.g. loopback MCP HTTP call) with its parent turn's `TraceContext`.
-/// Honors explicit inbound headers if present, otherwise derives a child span from `fallback`.
-pub fn merge_trace_context_with_headers(
-    headers: Vec<(str, str)>,
-    fallback: TraceContext,
-    span_seed: [u8],
-) -> TraceContext {
-    let req_id = match find_header_ci(headers, "x-request-id") {
-        .Some(raw) => sanitize_request_id(raw) ?? fallback.request_id.clone(),
-        .None => fallback.request_id.clone(),
-    }
-    let inbound_opt: Option<std.log.SpanContext> = match find_header_ci(headers, "traceparent") {
-        .Some(raw_tp) => parse_traceparent(raw_tp),
-        .None => .None,
-    }
-    let span: Option<std.log.SpanContext> = match inbound_opt {
-        .Some(parent) => child_span_or_root(.Some(parent), span_seed, span_seed),
-        .None => match fallback.span {
-            .Some(fb) => child_span_or_root(.Some(fb), span_seed, span_seed),
-            .None => .None,
-        },
-    }
-    TraceContext { request_id: req_id, span }
+pub fn resolve_trace_context_from_headers(headers: Vec<(str, str)>, fallback_req_id: str, trace_seed: [u8], span_seed: [u8]) -> TraceContext {
+    let (request_id, parent) = extract_header_trace(headers, fallback_req_id)
+    TraceContext { request_id, span: child_span_or_root(parent, trace_seed, span_seed, true) }
+}
+
+pub fn merge_trace_context_with_headers(headers: Vec<(str, str)>, fallback: TraceContext, span_seed: [u8]) -> TraceContext {
+    let (request_id, inbound) = extract_header_trace(headers, fallback.request_id)
+    let parent: Option<std.log.SpanContext> = match inbound { .Some(p) => .Some(p), .None => fallback.span }
+    TraceContext { request_id, span: child_span_or_root(parent, span_seed, span_seed, false) }
 }

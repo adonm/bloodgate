@@ -9,547 +9,299 @@ pub const USAGE_EVENTS_PAGE_SIZE: u64 = 1000u64
 pub const USAGE_EVENTS_MAX_PAGES: u64 = 50u64
 pub const WEEK_MS: u64 = 7u64 * 24u64 * 60u64 * 60u64 * 1000u64
 
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
 pub struct UsageLane {
-    pub id: str,
-    pub label: str,
-    pub used_percent: f64,
+    pub id: str, pub label: str, pub used_percent: f64,
     @std.Json(omit_empty: true) pub spent_usd: Option<f64> = .None,
     @std.Json(omit_empty: true) pub limit_usd: Option<f64> = .None,
 }
-
-@derive(Eq, Show, Copy, std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct UsageExtra {
-    pub used_usd: f64,
-    @std.Json(omit_empty: true) pub limit_usd: Option<f64> = .None,
-    pub pooled: bool = false,
-}
-
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct UsagePlan {
-    pub name: str,
-    @std.Json(omit_empty: true) pub price: Option<str> = .None,
-    @std.Json(omit_empty: true) pub included_usd: Option<f64> = .None,
-}
-
-@derive(Eq, Show, Copy, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, Copy, std.Json) @std.Json(rename_all: "camelCase")
+pub struct UsageExtra { pub used_usd: f64, @std.Json(omit_empty: true) pub limit_usd: Option<f64> = .None, pub pooled: bool = false }
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct UsagePlan { pub name: str, @std.Json(omit_empty: true) pub price: Option<str> = .None, @std.Json(omit_empty: true) pub included_usd: Option<f64> = .None }
+@derive(Eq, Show, Copy, std.Json) @std.Json(rename_all: "camelCase")
 pub struct UsageSpend {
-    pub days: u64,
-    @std.Json(rename: "since") pub since_ms: u64,
+    pub days: u64, @std.Json(rename: "since") pub since_ms: u64,
     @std.Json(omit_empty: true) pub metered_usd: Option<f64> = .None,
     @std.Json(omit_empty: true) pub cost_usd: Option<f64> = .None,
-    pub tokens: u64 = 0u64,
-    pub requests: u64 = 0u64,
+    pub tokens: u64 = 0u64, pub requests: u64 = 0u64,
 }
-
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
 pub struct CursorUsageSnapshot {
-    pub version: u64 = 1u64,
-    @std.Json(rename: "fetchedAt") pub fetched_at_ms: u64,
-    pub period: str = "monthly",
+    pub version: u64 = 1u64, @std.Json(rename: "fetchedAt") pub fetched_at_ms: u64, pub period: str = "monthly",
     @std.Json(rename: "windowStart", omit_empty: true) pub window_start_ms: Option<u64> = .None,
     @std.Json(rename: "resetsAt", omit_empty: true) pub resets_at_ms: Option<u64> = .None,
-    pub lanes: Vec<UsageLane> = [],
-    @std.Json(omit_empty: true) pub extra: Option<UsageExtra> = .None,
-    @std.Json(omit_empty: true) pub plan: Option<UsagePlan> = .None,
-    @std.Json(omit_empty: true) pub message: Option<str> = .None,
+    pub lanes: Vec<UsageLane> = [], @std.Json(omit_empty: true) pub extra: Option<UsageExtra> = .None,
+    @std.Json(omit_empty: true) pub plan: Option<UsagePlan> = .None, @std.Json(omit_empty: true) pub message: Option<str> = .None,
     @std.Json(omit_empty: true) pub spend: Option<UsageSpend> = .None,
 }
 
-pub fn cursor_field_any(cur: std.json.Cursor, camel: str, snake: str) -> Option<std.json.Cursor> {
-    match json_opt_field(cur, camel) {
-        .Some(c) => .Some(c),
-        .None => json_opt_field(cur, snake),
-    }
+pub struct ParsedUsageEvent {
+    pub event_id: Option<str> = .None, pub timestamp_ms: Option<u64> = .None,
+    pub charged_cents: Option<f64> = .None, pub tokens: u64 = 0u64, pub total_cents: Option<f64> = .None,
 }
 
-priv fn cursor_as_f64_opt(c: std.json.Cursor) -> Option<f64> {
-    match json_kind(c) {
-        .Number => {
-            let v = try { c.as_f64()? } catch { std.json.Bad => return .None }
-            if std.f64.is_finite(v) { .Some(v) } else { .None }
-        },
-        .Str => {
-            let s = json_as_str(c) ?? ""
-            let v = try { std.num.parse_f64(s.trim())? } catch { std.Malformed => return .None }
-            if std.f64.is_finite(v) { .Some(v) } else { .None }
-        },
-        _ => .None,
-    }
+priv fn val_as_f64(opt: Option<std.json.Value>) -> Option<f64> {
+    let s = match opt { .Some(.Number { value }) => value.text.trim(), .Some(.Str { value }) => value.trim(), _ => return .None }
+    let v = try { std.num.parse_f64(s)? } catch { std.Malformed => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
 }
 
-priv fn cursor_as_u64_opt(c: std.json.Cursor) -> Option<u64> {
-    match json_kind(c) {
-        .Number => match json_as_u64(c) {
+priv fn val_as_u64(opt: Option<std.json.Value>) -> Option<u64> {
+    match opt {
+        .Some(.Number { value }) => match parse_u64_opt(value.text.trim()) {
             .Some(u) => .Some(u),
             .None => {
-                let f = try { c.as_f64()? } catch { std.json.Bad => return .None }
+                let f = try { std.num.parse_f64(value.text.trim())? } catch { std.Malformed => return .None }
                 if std.f64.is_finite(f) && f >= 0.0 { .Some(f.to_u64()) } else { .None }
             },
         },
-        .Str => {
-            let s = json_as_str(c) ?? ""
-            try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed => .None, std.Overflow => .None }
-        },
+        .Some(.Str { value }) => parse_u64_opt(value.trim()),
         _ => .None,
     }
 }
 
-priv fn cursor_as_nonempty_str_opt(c: std.json.Cursor) -> Option<str> {
-    let .Some(s) = json_as_str(c) else { return .None }
-    if s.trim().is_empty() { .None } else { .Some(s) }
+priv fn val_as_str(opt: Option<std.json.Value>) -> Option<str> {
+    match opt { .Some(.Str { value }) if !value.trim().is_empty() => .Some(value.clone()), _ => .None }
 }
 
-priv fn json_num_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<f64> {
-    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
-    cursor_as_f64_opt(c)
+pub fn cursor_field_any(cur: std.json.Cursor, camel: str, snake: str) -> Option<std.json.Cursor> {
+    match json_opt_field(cur, camel) { .Some(c) => .Some(c), .None => json_opt_field(cur, snake) }
 }
-
 pub fn json_u64_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<u64> {
     let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
-    cursor_as_u64_opt(c)
-}
-
-priv fn json_str_opt(cur: std.json.Cursor, camel: str, snake: str) -> Option<str> {
-    let .Some(c) = cursor_field_any(cur, camel, snake) else { return .None }
-    cursor_as_nonempty_str_opt(c)
-}
-
-priv fn clamp_pct(v: f64) -> f64 {
-    if !std.f64.is_finite(v) { return 0.0 }
-    if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
-}
-
-priv fn make_lane(
-    id: str,
-    label: str,
-    spent_cents: Option<f64>,
-    limit_cents: Option<f64>,
-    reported_pct: Option<f64>,
-) -> Option<UsageLane> {
-    let pct_opt: Option<f64> = match reported_pct {
-        .Some(p) => .Some(p),
-        .None => match (spent_cents, limit_cents) {
-            (.Some(s), .Some(l)) => if l > 0.0 { .Some((s / l) * 100.0) } else { .None },
-            _ => .None,
-        },
-    }
-    let .Some(pct) = pct_opt else { return .None }
-    let spent_usd: Option<f64> = match spent_cents {
-        .Some(s) => .Some(s / 100.0),
-        .None => .None,
-    }
-    let limit_usd: Option<f64> = match limit_cents {
-        .Some(l) => if l > 0.0 { .Some(l / 100.0) } else { .None },
-        .None => .None,
-    }
-    .Some(UsageLane {
-        id: id.clone(),
-        label: label.clone(),
-        used_percent: clamp_pct(pct),
-        spent_usd,
-        limit_usd,
-    })
+    val_as_u64(try { Option.Some(c.decode<std.json.Value>()?) } catch { std.json.Bad => .None })
 }
 
 pub fn is_cookie_safe(s: str) -> bool {
     if s.is_empty() { return false }
-    for i in 0..s.len() {
+    for i in 0u64..s.len() {
         let b = s.byte(i)
-        let ok = (b >= 'A' && b <= 'Z')
-            || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9')
-            || b == '.' || b == '_' || b == '-'
-        if !ok { return false }
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') { return false }
     }
     true
 }
 
-priv fn push_make_lane(
-    mut lanes: Vec<UsageLane>,
-    id: str,
-    label: str,
-    spent_cents: Option<f64>,
-    limit_cents: Option<f64>,
-    reported_pct: Option<f64>,
-) {
-    if make_lane(id, label, spent_cents, limit_cents, reported_pct) is .Some(l) {
-        lanes.push(move l)
+priv fn push_make_lane(mut lanes: Vec<UsageLane>, id: str, label: str, spent_cents: Option<f64>, limit_cents: Option<f64>, reported_pct: Option<f64>) {
+    let pct_opt: Option<f64> = match reported_pct {
+        .Some(p) => .Some(p),
+        .None => match (spent_cents, limit_cents) { (.Some(s), .Some(l)) if l > 0.0 => .Some((s / l) * 100.0), _ => .None },
     }
+    let .Some(pct) = pct_opt else { return }
+    lanes.push(UsageLane {
+        id: id.clone(), label: label.clone(),
+        used_percent: if !std.f64.is_finite(pct) || pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct },
+        spent_usd: match spent_cents { .Some(s) => .Some(s / 100.0), .None => .None },
+        limit_usd: match limit_cents { .Some(l) if l > 0.0 => .Some(l / 100.0), _ => .None },
+    })
 }
 
-priv struct ParsedPlanInfo {
-    pub period: str,
-    pub plan: Option<UsagePlan>,
-    pub plan_cycle_end: Option<u64>,
-    pub weekly_reset: Option<u64>,
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PlanInfoWire {
+    @std.Json(alias: "included_usage_period") included_usage_period: Option<std.json.Value> = .None,
+    @std.Json(alias: "billing_cycle_end") billing_cycle_end: Option<std.json.Value> = .None,
+    @std.Json(alias: "included_usage_resets_at") included_usage_resets_at: Option<std.json.Value> = .None,
+    @std.Json(alias: "plan_name") plan_name: Option<std.json.Value> = .None,
+    price: Option<std.json.Value> = .None,
+    @std.Json(alias: "included_amount_cents") included_amount_cents: Option<std.json.Value> = .None,
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PlanEnvelopeWire { @std.Json(alias: "plan_info") plan_info: Option<PlanInfoWire> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PlanUsageWire {
+    @std.Json(alias: "included_spend") included_spend: Option<std.json.Value> = .None,
+    limit: Option<std.json.Value> = .None,
+    @std.Json(alias: "total_percent_used") total_percent_used: Option<std.json.Value> = .None,
+    @std.Json(alias: "auto_percent_used") auto_percent_used: Option<std.json.Value> = .None,
+    @std.Json(alias: "api_percent_used") api_percent_used: Option<std.json.Value> = .None,
+    @std.Json(alias: "auto_spend") auto_spend: Option<std.json.Value> = .None,
+    @std.Json(alias: "auto_limit") auto_limit: Option<std.json.Value> = .None,
+    @std.Json(alias: "api_spend") api_spend: Option<std.json.Value> = .None,
+    @std.Json(alias: "api_limit") api_limit: Option<std.json.Value> = .None,
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SpendLimitWire {
+    @std.Json(alias: "individual_limit") individual_limit: Option<std.json.Value> = .None,
+    @std.Json(alias: "individual_used") individual_used: Option<std.json.Value> = .None,
+    @std.Json(alias: "pooled_limit") pooled_limit: Option<std.json.Value> = .None,
+    @std.Json(alias: "pooled_used") pooled_used: Option<std.json.Value> = .None,
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct CurrentUsageWire {
+    @std.Json(alias: "billing_cycle_start") billing_cycle_start: Option<std.json.Value> = .None,
+    @std.Json(alias: "billing_cycle_end") billing_cycle_end: Option<std.json.Value> = .None,
+    @std.Json(alias: "plan_usage") plan_usage: Option<PlanUsageWire> = .None,
+    @std.Json(alias: "spend_limit_usage") spend_limit_usage: Option<SpendLimitWire> = .None,
+    enabled: Option<bool> = .None,
+    @std.Json(alias: "auto_model_selected_display_message") auto_model_selected_display_message: Option<std.json.Value> = .None,
+    @std.Json(alias: "display_message") display_message: Option<std.json.Value> = .None,
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SummaryBucketWire {
+    limit: Option<std.json.Value> = .None, used: Option<std.json.Value> = .None,
+    @std.Json(alias: "total_percent_used") total_percent_used: Option<std.json.Value> = .None,
+    @std.Json(alias: "auto_percent_used") auto_percent_used: Option<std.json.Value> = .None,
+    @std.Json(alias: "api_percent_used") api_percent_used: Option<std.json.Value> = .None,
+}
+@derive(std.Json) priv struct SummaryIndWire { plan: Option<SummaryBucketWire> = .None, overall: Option<SummaryBucketWire> = .None }
+@derive(std.Json) priv struct SummaryTeamWire { pooled: Option<SummaryBucketWire> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct UsageSummaryWire { individual_usage: Option<SummaryIndWire> = .None, team_usage: Option<SummaryTeamWire> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct TokenUsageWire {
+    @std.Json(alias: "input_tokens") input_tokens: Option<std.json.Value> = .None,
+    @std.Json(alias: "output_tokens") output_tokens: Option<std.json.Value> = .None,
+    @std.Json(alias: "cache_write_tokens") cache_write_tokens: Option<std.json.Value> = .None,
+    @std.Json(alias: "cache_read_tokens") cache_read_tokens: Option<std.json.Value> = .None,
+    @std.Json(alias: "total_cents") total_cents: Option<std.json.Value> = .None,
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct UsageEventWire {
+    @std.Json(alias: "usage_event_id") usage_event_id: Option<std.json.Value> = .None,
+    timestamp: Option<std.json.Value> = .None,
+    @std.Json(alias: "charged_cents") charged_cents: Option<std.json.Value> = .None,
+    @std.Json(alias: "token_usage") token_usage: Option<TokenUsageWire> = .None,
 }
 
-priv fn parse_cursor_plan_info(plan_json: Option<str>) -> ParsedPlanInfo {
-    let period: str = "monthly"
-    let plan: Option<UsagePlan> = .None
-    let plan_cycle_end: Option<u64> = .None
-    let weekly_reset: Option<u64> = .None
-    let .Some(pj) = plan_json else {
-        return ParsedPlanInfo { period, plan, plan_cycle_end, weekly_reset }
+priv fn parse_plan_info(plan_json: Option<str>) -> (str, Option<UsagePlan>, Option<u64>, Option<u64>) {
+    let .Some(pj) = plan_json else { return ("monthly", .None, .None, .None) }
+    let .Some(pi) = (try { std.json.decode<PlanEnvelopeWire>(pj)? } catch { std.json.Bad => PlanEnvelopeWire {} }).plan_info else {
+        return ("monthly", .None, .None, .None)
     }
-    let pcur = std.json.Cursor.new(pj)
-    let .Some(pi) = cursor_field_any(pcur, "planInfo", "plan_info") else {
-        return ParsedPlanInfo { period, plan, plan_cycle_end, weekly_reset }
-    }
-    if json_str_opt(pi, "includedUsagePeriod", "included_usage_period") is .Some(per) {
-        if per == "INCLUDED_USAGE_PERIOD_WEEKLY" { period = "weekly" }
-    } else if json_u64_opt(pi, "includedUsagePeriod", "included_usage_period") == .Some(2u64) {
-        period = "weekly"
-    }
-    plan_cycle_end = json_u64_opt(pi, "billingCycleEnd", "billing_cycle_end")
-    weekly_reset = json_u64_opt(pi, "includedUsageResetsAt", "included_usage_resets_at")
-    if json_str_opt(pi, "planName", "plan_name") is .Some(pname) {
-        let price = json_str_opt(pi, "price", "price")
-        let inc_usd: Option<f64> = match json_num_opt(pi, "includedAmountCents", "included_amount_cents") {
-            .Some(c) => if c > 0.0 { .Some(c / 100.0) } else { .None },
-            .None => .None,
-        }
-        plan = .Some(UsagePlan { name: pname, price, included_usd: inc_usd })
-    }
-    ParsedPlanInfo { period, plan, plan_cycle_end, weekly_reset }
-}
-
-priv fn resolve_usage_window(
-    ucur: std.json.Cursor,
-    period: str,
-    plan_cycle_end: Option<u64>,
-    weekly_reset: Option<u64>,
-) -> (Option<u64>, Option<u64>) {
-    let rep_start = json_u64_opt(ucur, "billingCycleStart", "billing_cycle_start")
-    let rep_end = json_u64_opt(ucur, "billingCycleEnd", "billing_cycle_end")
-    let cycle_known = match (rep_start, rep_end) {
-        (.Some(s), .Some(e)) => e > s,
-        _ => true,
-    }
-    let cycle_start: Option<u64> = if cycle_known { rep_start } else { .None }
-    let known_end: Option<u64> = if cycle_known { rep_end } else { .None }
-    let cycle_end: Option<u64> = match known_end {
-        .Some(e) => .Some(e),
-        .None => plan_cycle_end,
-    }
-    if period == "weekly" {
-        let win_start: Option<u64> = match weekly_reset {
-            .Some(w) => if w > WEEK_MS { .Some(w - WEEK_MS) } else { .None },
-            .None => .None,
-        }
-        return (win_start, weekly_reset)
-    }
-    (cycle_start, cycle_end)
-}
-
-priv fn parse_plan_usage_lanes(ucur: std.json.Cursor) -> (Vec<UsageLane>, bool) {
-    let lanes: Vec<UsageLane> = []
-    let .Some(pu) = cursor_field_any(ucur, "planUsage", "plan_usage") else {
-        return (lanes, false)
-    }
-    let included = json_num_opt(pu, "includedSpend", "included_spend") ?? 0.0
-    let limit = json_num_opt(pu, "limit", "limit") ?? 0.0
-    let total_pct = json_num_opt(pu, "totalPercentUsed", "total_percent_used")
-    let auto_pct = json_num_opt(pu, "autoPercentUsed", "auto_percent_used")
-    let api_pct = json_num_opt(pu, "apiPercentUsed", "api_percent_used")
-    let has_separate = total_pct.is_some() || auto_pct.is_some() || api_pct.is_some()
-
-    let limit_opt: Option<f64> = if limit > 0.0 { .Some(limit) } else { .None }
-    push_make_lane(mut lanes, "total", "Total", .Some(included), limit_opt, total_pct)
-    push_make_lane(
-        mut lanes,
-        "cursor",
-        "Cursor",
-        json_num_opt(pu, "autoSpend", "auto_spend"),
-        json_num_opt(pu, "autoLimit", "auto_limit"),
-        auto_pct,
-    )
-    push_make_lane(
-        mut lanes,
-        "thirdParty",
-        "Third Party",
-        json_num_opt(pu, "apiSpend", "api_spend"),
-        json_num_opt(pu, "apiLimit", "api_limit"),
-        api_pct,
-    )
-    (lanes, has_separate)
-}
-
-priv fn parse_spend_limit_extra(ucur: std.json.Cursor) -> Option<UsageExtra> {
-    let .Some(su) = cursor_field_any(ucur, "spendLimitUsage", "spend_limit_usage") else { return .None }
-    let ind_lim = json_num_opt(su, "individualLimit", "individual_limit")
-    let pool_lim = json_num_opt(su, "pooledLimit", "pooled_limit")
-    if ind_lim is .None && pool_lim is .Some(pl) {
-        let pused = json_num_opt(su, "pooledUsed", "pooled_used") ?? 0.0
-        return .Some(UsageExtra {
-            used_usd: pused / 100.0,
-            limit_usd: if pl > 0.0 { .Some(pl / 100.0) } else { .None },
-            pooled: true,
-        })
-    }
-    let iused = json_num_opt(su, "individualUsed", "individual_used") ?? 0.0
-    let limit_usd: Option<f64> = match ind_lim {
-        .Some(l) => if l > 0.0 { .Some(l / 100.0) } else { .None },
+    let period = if val_as_str(pi.included_usage_period) == .Some("INCLUDED_USAGE_PERIOD_WEEKLY")
+        || val_as_u64(pi.included_usage_period) == .Some(2u64) { "weekly" } else { "monthly" }
+    let plan: Option<UsagePlan> = match val_as_str(pi.plan_name) {
+        .Some(name) => .Some(UsagePlan {
+            name, price: val_as_str(pi.price),
+            included_usd: match val_as_f64(pi.included_amount_cents) { .Some(c) if c > 0.0 => .Some(c / 100.0), _ => .None },
+        }),
         .None => .None,
     }
-    if iused > 0.0 || limit_usd.is_some() {
-        return .Some(UsageExtra { used_usd: iused / 100.0, limit_usd, pooled: false })
-    }
-    .None
+    (period, plan, val_as_u64(pi.billing_cycle_end), val_as_u64(pi.included_usage_resets_at))
 }
 
-priv fn resolve_usage_display_message(ucur: std.json.Cursor, has_separate: bool) -> Option<str> {
-    let enabled = json_opt_bool(ucur, "enabled") ?? false
-    if !enabled { return .None }
-    let auto_msg: Option<str> = if has_separate {
-        json_str_opt(ucur, "autoModelSelectedDisplayMessage", "auto_model_selected_display_message")
-    } else { Option.None }
-    match auto_msg {
-        .Some(m) => .Some(m),
-        .None => json_str_opt(ucur, "displayMessage", "display_message"),
+priv fn parse_spend_extra(su: SpendLimitWire) -> Option<UsageExtra> {
+    let (ind_lim, pool_lim) = (val_as_f64(su.individual_limit), val_as_f64(su.pooled_limit))
+    if ind_lim.is_none() && pool_lim is .Some(pl) {
+        return .Some(UsageExtra {
+            used_usd: (val_as_f64(su.pooled_used) ?? 0.0) / 100.0,
+            limit_usd: if pl > 0.0 { .Some(pl / 100.0) } else { .None }, pooled: true,
+        })
     }
+    let iused = val_as_f64(su.individual_used) ?? 0.0
+    let limit_usd: Option<f64> = match ind_lim { .Some(l) if l > 0.0 => .Some(l / 100.0), _ => .None }
+    if iused > 0.0 || limit_usd.is_some() { .Some(UsageExtra { used_usd: iused / 100.0, limit_usd, pooled: false }) } else { .None }
 }
 
 /// Normalize `GetCurrentPeriodUsage` + optional `GetPlanInfo` JSON responses into `CursorUsageSnapshot`.
 pub fn normalize_cursor_usage(usage_json: str, plan_json: Option<str>, now_ms: u64) -> CursorUsageSnapshot {
-    let ucur = std.json.Cursor.new(usage_json)
-    let pinfo = parse_cursor_plan_info(plan_json)
-    let ParsedPlanInfo { period, plan, plan_cycle_end, weekly_reset } = move pinfo
-    let (window_start, resets_at) = resolve_usage_window(ucur, period, plan_cycle_end, weekly_reset)
-    let (lanes, has_separate) = parse_plan_usage_lanes(ucur)
-    let extra_entry = parse_spend_limit_extra(ucur)
-    let message = resolve_usage_display_message(ucur, has_separate)
-
-    CursorUsageSnapshot {
-        version: 1u64,
-        fetched_at_ms: now_ms,
-        period,
-        window_start_ms: window_start,
-        resets_at_ms: resets_at,
-        lanes,
-        extra: extra_entry,
-        plan,
-        message,
-        spend: .None,
+    let u = try { std.json.decode<CurrentUsageWire>(usage_json)? } catch { std.json.Bad => CurrentUsageWire {} }
+    let (period, plan, plan_cycle_end, weekly_reset) = parse_plan_info(plan_json)
+    let (rep_start, rep_end) = (val_as_u64(u.billing_cycle_start), val_as_u64(u.billing_cycle_end))
+    let cycle_known = match (rep_start, rep_end) { (.Some(s), .Some(e)) => e > s, _ => true }
+    let (window_start, resets_at): (Option<u64>, Option<u64>) = if period == "weekly" {
+        (match weekly_reset { .Some(w) if w > WEEK_MS => .Some(w - WEEK_MS), _ => .None }, weekly_reset)
+    } else {
+        (if cycle_known { rep_start } else { .None }, if cycle_known && rep_end.is_some() { rep_end } else { plan_cycle_end })
     }
+    let (lanes, has_separate): (Vec<UsageLane>, bool) = ([], false)
+    if u.plan_usage is .Some(pu) {
+        let (inc, lim) = (val_as_f64(pu.included_spend) ?? 0.0, val_as_f64(pu.limit) ?? 0.0)
+        let (tp, ap, pp) = (val_as_f64(pu.total_percent_used), val_as_f64(pu.auto_percent_used), val_as_f64(pu.api_percent_used))
+        has_separate = tp.is_some() || ap.is_some() || pp.is_some()
+        push_make_lane(mut lanes, "total", "Total", .Some(inc), if lim > 0.0 { .Some(lim) } else { .None }, tp)
+        push_make_lane(mut lanes, "cursor", "Cursor", val_as_f64(pu.auto_spend), val_as_f64(pu.auto_limit), ap)
+        push_make_lane(mut lanes, "thirdParty", "Third Party", val_as_f64(pu.api_spend), val_as_f64(pu.api_limit), pp)
+    }
+    let extra: Option<UsageExtra> = match u.spend_limit_usage { .Some(su) => parse_spend_extra(su), .None => .None }
+    let message: Option<str> = if u.enabled ?? false {
+        let auto_m: Option<str> = if has_separate { val_as_str(u.auto_model_selected_display_message) } else { .None }
+        match auto_m { .Some(m) => .Some(m), .None => val_as_str(u.display_message) }
+    } else { .None }
+    CursorUsageSnapshot { fetched_at_ms: now_ms, period, window_start_ms: window_start, resets_at_ms: resets_at, lanes, extra, plan, message }
 }
 
-priv fn parse_summary_individual_lanes(ic: std.json.Cursor) -> Vec<UsageLane> {
-    let lanes: Vec<UsageLane> = []
-    if json_opt_field(ic, "plan") is .Some(p) {
-        let lim = json_num_opt(p, "limit", "limit")
-        let used = json_num_opt(p, "used", "used")
-        push_make_lane(mut lanes, "total", "Total", used, lim, json_num_opt(p, "totalPercentUsed", "total_percent_used"))
-        push_make_lane(mut lanes, "cursor", "Cursor", .None, .None, json_num_opt(p, "autoPercentUsed", "auto_percent_used"))
-        push_make_lane(mut lanes, "thirdParty", "Third Party", .None, .None, json_num_opt(p, "apiPercentUsed", "api_percent_used"))
-    }
-    if lanes.is_empty() {
-        if json_opt_field(ic, "overall") is .Some(ov) {
-            let lim = json_num_opt(ov, "limit", "limit")
-            let used = json_num_opt(ov, "used", "used")
-            push_make_lane(mut lanes, "total", "Total", used, lim, .None)
-        }
-    }
-    lanes
-}
-
-priv fn parse_summary_team_lanes(scur: std.json.Cursor) -> Vec<UsageLane> {
-    let lanes: Vec<UsageLane> = []
-    let .Some(tc) = json_opt_field(scur, "teamUsage") else { return lanes }
-    let .Some(po) = json_opt_field(tc, "pooled") else { return lanes }
-    let lim = json_num_opt(po, "limit", "limit")
-    let used = json_num_opt(po, "used", "used")
-    push_make_lane(mut lanes, "total", "Team", used, lim, .None)
-    lanes
-}
-
-/// Complete an Enterprise snapshot (whose RPC had no `planUsage`) with `/api/usage-summary`.
 pub fn apply_usage_summary(move snap: CursorUsageSnapshot, summary_json: str) -> CursorUsageSnapshot {
     if !snap.lanes.is_empty() { return snap }
-    let scur = std.json.Cursor.new(summary_json)
-    if json_opt_field(scur, "individualUsage") is .Some(ic) {
-        snap.lanes = parse_summary_individual_lanes(ic)
+    let s = try { std.json.decode<UsageSummaryWire>(summary_json)? } catch { std.json.Bad => return snap }
+    let lanes: Vec<UsageLane> = []
+    if s.individual_usage is .Some(ic) {
+        if ic.plan is .Some(p) {
+            push_make_lane(mut lanes, "total", "Total", val_as_f64(p.used), val_as_f64(p.limit), val_as_f64(p.total_percent_used))
+            push_make_lane(mut lanes, "cursor", "Cursor", .None, .None, val_as_f64(p.auto_percent_used))
+            push_make_lane(mut lanes, "thirdParty", "Third Party", .None, .None, val_as_f64(p.api_percent_used))
+        }
+        if lanes.is_empty() && ic.overall is .Some(ov) { push_make_lane(mut lanes, "total", "Total", val_as_f64(ov.used), val_as_f64(ov.limit), .None) }
     }
-    if snap.lanes.is_empty() {
-        snap.lanes = parse_summary_team_lanes(scur)
+    if lanes.is_empty() && s.team_usage is .Some(tc) && tc.pooled is .Some(po) {
+        push_make_lane(mut lanes, "total", "Team", val_as_f64(po.used), val_as_f64(po.limit), .None)
     }
+    snap.lanes = lanes
     snap
 }
 
-pub struct ParsedUsageEvent {
-    pub event_id: Option<str> = .None,
-    pub timestamp_ms: Option<u64> = .None,
-    pub charged_cents: Option<f64> = .None,
-    pub tokens: u64 = 0u64,
-    pub total_cents: Option<f64> = .None,
-}
-
-priv fn parse_token_usage(tu: std.json.Cursor) -> (u64, Option<f64>) {
-    let inp: u64 = 0u64
-    let outp: u64 = 0u64
-    let cw: u64 = 0u64
-    let cr: u64 = 0u64
-    let total_cents: Option<f64> = .None
-    let it = tu
-    while json_next_field(mut it) is .Some(f) {
-        if f.key_eq("inputTokens") || f.key_eq("input_tokens") {
-            inp = cursor_as_u64_opt(f.value) ?? inp
-        } else if f.key_eq("outputTokens") || f.key_eq("output_tokens") {
-            outp = cursor_as_u64_opt(f.value) ?? outp
-        } else if f.key_eq("cacheWriteTokens") || f.key_eq("cache_write_tokens") {
-            cw = cursor_as_u64_opt(f.value) ?? cw
-        } else if f.key_eq("cacheReadTokens") || f.key_eq("cache_read_tokens") {
-            cr = cursor_as_u64_opt(f.value) ?? cr
-        } else if f.key_eq("totalCents") || f.key_eq("total_cents") {
-            total_cents = cursor_as_f64_opt(f.value)
-        }
-    }
-    (inp + outp + cw + cr, total_cents)
-}
-
 pub fn parse_usage_event(ev: std.json.Cursor) -> ParsedUsageEvent {
-    let out = ParsedUsageEvent {}
-    let it = ev
-    while json_next_field(mut it) is .Some(f) {
-        if f.key_eq("usageEventId") || f.key_eq("usage_event_id") {
-            out.event_id = cursor_as_nonempty_str_opt(f.value)
-        } else if f.key_eq("timestamp") {
-            out.timestamp_ms = cursor_as_u64_opt(f.value)
-        } else if f.key_eq("chargedCents") || f.key_eq("charged_cents") {
-            out.charged_cents = cursor_as_f64_opt(f.value)
-        } else if f.key_eq("tokenUsage") || f.key_eq("token_usage") {
-            let (used, tc) = parse_token_usage(f.value)
-            out.tokens = used
-            out.total_cents = tc
-        }
+    let w = try { ev.decode<UsageEventWire>()? } catch { std.json.Bad => return ParsedUsageEvent {} }
+    let (tokens, total_cents): (u64, Option<f64>) = match w.token_usage {
+        .Some(tu) => ((val_as_u64(tu.input_tokens) ?? 0u64) + (val_as_u64(tu.output_tokens) ?? 0u64) + (val_as_u64(tu.cache_write_tokens) ?? 0u64) + (val_as_u64(tu.cache_read_tokens) ?? 0u64), val_as_f64(tu.total_cents)),
+        .None => (0u64, .None),
     }
-    out
+    ParsedUsageEvent { event_id: val_as_str(w.usage_event_id), timestamp_ms: val_as_u64(w.timestamp), charged_cents: val_as_f64(w.charged_cents), tokens, total_cents }
 }
 
-/// Serialize `CursorUsageSnapshot` to JSON for `GET /usage`.
-pub fn encode_usage_snapshot_json(s: CursorUsageSnapshot) -> str {
-    std.json.encode<CursorUsageSnapshot>(s)
-}
+pub fn encode_usage_snapshot_json(s: CursorUsageSnapshot) -> str { std.json.encode<CursorUsageSnapshot>(s) }
 
-priv fn format_fixed_1(v: f64) -> str {
-    if !std.f64.is_finite(v) { return "0.0" }
-    let neg = v < 0.0
-    let abs_v = if neg { 0.0 - v } else { v }
-    let tenths: u64 = (abs_v * 10.0 + 0.5).to_u64()
-    let whole = tenths / 10u64
-    let frac = tenths % 10u64
-    let sign = if neg { "-" } else { "" }
-    "${sign}${whole}.${frac}"
+priv fn format_fixed(v: f64, dp: u64) -> str {
+    if !std.f64.is_finite(v) { return if dp == 2u64 { "0.00" } else { "0.0" } }
+    let (neg, scale) = (v < 0.0, if dp == 2u64 { 100u64 } else { 10u64 })
+    let scaled = ((if neg { 0.0 - v } else { v }) * scale.to_f64() + 0.5).to_u64()
+    let frac = scaled % scale
+    "${if neg { "-" } else { "" }}${scaled / scale}.${if dp == 2u64 && frac < 10u64 { "0" } else { "" }}${frac}"
 }
-
-priv fn format_fixed_2(v: f64) -> str {
-    if !std.f64.is_finite(v) { return "0.00" }
-    let neg = v < 0.0
-    let abs_v = if neg { 0.0 - v } else { v }
-    let cents: u64 = (abs_v * 100.0 + 0.5).to_u64()
-    let whole = cents / 100u64
-    let frac = cents % 100u64
-    let sign = if neg { "-" } else { "" }
-    let pad = if frac < 10u64 { "0" } else { "" }
-    "${sign}${whole}.${pad}${frac}"
+priv fn fmt_usd(v: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64); b.push_byte('$'); b.push_str(format_fixed(v, 2u64)); bytes_into_str_or(move b, "")
 }
-
 priv fn format_compact_tokens(n: u64) -> str {
-    if n >= 1_000_000_000u64 {
-        let v = n.to_f64() / 1_000_000_000.0
-        return "${format_fixed_2(v)}B"
-    }
-    if n >= 1_000_000u64 {
-        let v = n.to_f64() / 1_000_000.0
-        return "${format_fixed_1(v)}M"
-    }
-    if n >= 1_000u64 {
-        let v = n.to_f64() / 1_000.0
-        return "${format_fixed_1(v)}K"
-    }
-    "${n}"
+    if n >= 1_000_000_000u64 { "${format_fixed(n.to_f64() / 1_000_000_000.0, 2u64)}B" }
+    else if n >= 1_000_000u64 { "${format_fixed(n.to_f64() / 1_000_000.0, 1u64)}M" }
+    else if n >= 1_000u64 { "${format_fixed(n.to_f64() / 1_000.0, 1u64)}K" }
+    else { "${n}" }
 }
 
-/// Format `CursorUsageSnapshot` as a concise human-readable CLI report.
-pub fn format_usage_snapshot_text(
-    s: CursorUsageSnapshot,
-    account: Option<str>,
-    source: str,
-) -> str {
+pub fn format_usage_snapshot_text(s: CursorUsageSnapshot, account: Option<str>, source: str) -> str {
     let out = std.bytes.Bytes.new()
     match account {
         .Some(a) => out.push_str("Account: $a ($source)\n"),
         .None => if !source.is_empty() { out.push_str("Source:  $source\n") },
     }
-    if s.plan is .Some(pl) {
-        out.push_str("Plan:    ${pl.name}")
-        if pl.price is .Some(pr) {
-            out.push_str(" ($pr)")
-        }
-        out.push_str(" [${s.period}]\n")
-    } else {
-        out.push_str("Period:  ${s.period}\n")
+    match s.plan {
+        .Some(pl) => out.push_str("Plan:    ${pl.name}${match pl.price { .Some(pr) => " ($pr)", .None => "" }} [${s.period}]\n"),
+        .None => out.push_str("Period:  ${s.period}\n"),
     }
-    if s.lanes.is_empty() {
-        out.push_str("Usage:   (no allowance lanes reported)\n")
-    } else {
+    if s.lanes.is_empty() { out.push_str("Usage:   (no allowance lanes reported)\n") } else {
         out.push_str("Usage:\n")
-        for i in 0..s.lanes.len() {
-            let l = s.lanes[i].clone()
-            out.push_str("  ${l.label}: ${format_fixed_1(l.used_percent)}%")
-            match (l.spent_usd, l.limit_usd) {
-                (.Some(sp), .Some(lim)) => {
-                    out.push_str(" ($")
-                    out.push_str(format_fixed_2(sp))
-                    out.push_str(" / $")
-                    out.push_str(format_fixed_2(lim))
-                    out.push_byte(')')
-                },
-                (.Some(sp), .None) => {
-                    out.push_str(" ($")
-                    out.push_str(format_fixed_2(sp))
-                    out.push_byte(')')
-                },
-                _ => (),
+        for i in 0u64..s.lanes.len() {
+            let l = s.lanes[i]
+            let usd = match (l.spent_usd, l.limit_usd) {
+                (.Some(sp), .Some(lim)) => " (${fmt_usd(sp)} / ${fmt_usd(lim)})",
+                (.Some(sp), .None) => " (${fmt_usd(sp)})",
+                _ => "",
             }
-            out.push_byte('\n')
+            out.push_str("  ${l.label}: ${format_fixed(l.used_percent, 1u64)}%${usd}\n")
         }
     }
     if s.extra is .Some(ex) {
-        let kind = if ex.pooled { "Team extra" } else { "Extra" }
-        out.push_str("${kind}:   $")
-        out.push_str(format_fixed_2(ex.used_usd))
-        if ex.limit_usd is .Some(lim) {
-            out.push_str(" / $")
-            out.push_str(format_fixed_2(lim))
-        }
-        out.push_byte('\n')
+        let lim_s = match ex.limit_usd { .Some(lim) => " / ${fmt_usd(lim)}", .None => "" }
+        out.push_str("${if ex.pooled { "Team extra" } else { "Extra" }}:   ${fmt_usd(ex.used_usd)}${lim_s}\n")
     }
     if s.spend is .Some(sp) {
-        out.push_str("Spend (${sp.days}d):")
-        let has_usd: bool = false
-        if sp.cost_usd is .Some(cu) {
-            out.push_str(" $")
-            out.push_str(format_fixed_2(cu))
-            out.push_str(" cost")
-            has_usd = true
-        }
-        if sp.metered_usd is .Some(mu) {
-            if has_usd { out.push_str(",") }
-            out.push_str(" $")
-            out.push_str(format_fixed_2(mu))
-            out.push_str(" metered")
-        }
-        out.push_str(" (${sp.requests} requests, ${format_compact_tokens(sp.tokens)} tokens)\n")
+        let parts: Vec<str> = []
+        if sp.cost_usd is .Some(cu) { parts.push("${fmt_usd(cu)} cost") }
+        if sp.metered_usd is .Some(mu) { parts.push("${fmt_usd(mu)} metered") }
+        out.push_str("Spend (${sp.days}d):${if parts.is_empty() { "" } else { " ${std.text.join(parts, ", ")}" }} (${sp.requests} requests, ${format_compact_tokens(sp.tokens)} tokens)\n")
     }
-    if s.message is .Some(msg) {
-        out.push_str("Note:    $msg\n")
-    }
+    if s.message is .Some(msg) { out.push_str("Note:    $msg\n") }
     bytes_into_str_or(move out, "")
 }
