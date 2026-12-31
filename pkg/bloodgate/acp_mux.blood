@@ -175,7 +175,7 @@ priv fn mux_resolve_rpc_waiter(mut waiters: Vec<MuxRpcWaiter>, target_id: u64, r
     let matched: bool = false
     Vec.drain_with(move old) { move w =>
         if !matched && w.id == target_id {
-            MuxRpcWaiter.reply_and_release(move w, res.clone())
+            MuxRpcWaiter.reply_and_release(move w, res)
             matched = true
         } else {
             Vec.push_linear(mut kept, move w)
@@ -1436,60 +1436,67 @@ priv fn mux_run_prompt_loop(
     (clean_finish, should_retry_fresh, host_died)
 }
 
+priv struct MuxFinalizeSpec {
+    pub session_id: str,
+    pub session_epoch: u64,
+    pub prompt_id: u64,
+    pub bridge_id: str,
+    pub cwd: str,
+    pub cur_model: str,
+    pub cur_thought: str,
+    pub has_tools: bool,
+    pub cur_tools_hash: u64,
+    pub cur_instructions_hash: u64,
+    pub clean_finish: bool,
+    pub host_died: bool,
+    pub concurrent_collision: bool,
+}
+
 priv fn mux_finalize_session(
     req: openai_responses.ResponsesRequest,
     cfg: bloodgate_core.ProxyConfig,
-    session_id: str,
-    session_epoch: u64,
-    prompt_id: u64,
-    bridge_id: str,
-    cwd: str,
-    cur_model: str,
-    cur_thought: str,
-    has_tools: bool,
-    cur_tools_hash: u64,
-    cur_instructions_hash: u64,
-    clean_finish: bool,
-    host_died: bool,
-    concurrent_collision: bool,
+    spec: MuxFinalizeSpec,
     history: bloodgate_core.AcpHistoryPrefix,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     mux_tx: view std.sync.Sink<AcpMuxCmd>,
     mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if host_died { return }
-    mux_send_end_prompt(mux_tx, session_id, prompt_id, !clean_finish)
-    if !clean_finish || concurrent_collision {
-        mux_send_close_session(mux_tx, mux_state, session_id)
+    if spec.host_died { return }
+    mux_send_end_prompt(mux_tx, spec.session_id, spec.prompt_id, !spec.clean_finish)
+    if !spec.clean_finish || spec.concurrent_collision {
+        mux_send_close_session(mux_tx, mux_state, spec.session_id)
         return
     }
     let .Some(pck) = req.prompt_cache_key else {
-        mux_send_close_session(mux_tx, mux_state, session_id)
+        mux_send_close_session(mux_tx, mux_state, spec.session_id)
         return
     }
     if pck.is_empty() {
-        mux_send_close_session(mux_tx, mux_state, session_id)
+        mux_send_close_session(mux_tx, mux_state, spec.session_id)
         return
     }
     let now_w = wall_epoch_ms()
     save_acp_saved_session(acp_meta, .Antigravity, pck, AcpSavedSession {
-        session_id: session_id.clone(),
-        cwd: cwd.clone(),
+        session_id: spec.session_id.clone(),
+        cwd: spec.cwd.clone(),
         updated_ms: now_w,
-        tools_hash: .Some(cur_tools_hash),
-        instructions_hash: .Some(cur_instructions_hash),
+        tools_hash: .Some(spec.cur_tools_hash),
+        instructions_hash: .Some(spec.cur_instructions_hash),
         history: history.clone(),
     }, cfg.cache_dir_override)
+    let has_tools = spec.has_tools
+    let cur_tools_hash = spec.cur_tools_hash
+    let cur_instructions_hash = spec.cur_instructions_hash
     std.sync.Shared.with_mutex(mux_state) { mut st =>
-        if st.child_alive && st.host_epoch == session_epoch {
+        if st.child_alive && st.host_epoch == spec.session_epoch {
             st.sessions.insert(pck.clone(), AcpMuxSessionRecord {
                 host_epoch: st.host_epoch,
-                session_id: session_id.clone(),
-                bridge_id: if has_tools { .Some(bridge_id.clone()) } else { .None },
+                session_id: spec.session_id.clone(),
+                bridge_id: if has_tools { .Some(spec.bridge_id.clone()) } else { .None },
                 cache_key: pck.clone(),
-                cwd: cwd.clone(),
-                model: cur_model.clone(),
-                thought_level: cur_thought.clone(),
+                cwd: spec.cwd.clone(),
+                model: spec.cur_model.clone(),
+                thought_level: spec.cur_thought.clone(),
                 has_tools,
                 tools_hash: cur_tools_hash,
                 instructions_hash: cur_instructions_hash,
@@ -1630,8 +1637,22 @@ pub fn run_live_acp_mux_attempt(
     )
 
     mux_finalize_session(
-        req, cfg, session_id, session_epoch, prompt_id, bridge_id, cwd, cur_model, cur_thought,
-        has_tools, cur_tools_hash, cur_instructions_hash, clean_finish, host_died, concurrent_collision,
+        req, cfg,
+        MuxFinalizeSpec {
+            session_id,
+            session_epoch,
+            prompt_id,
+            bridge_id: bridge_id.clone(),
+            cwd,
+            cur_model,
+            cur_thought,
+            has_tools,
+            cur_tools_hash,
+            cur_instructions_hash,
+            clean_finish,
+            host_died,
+            concurrent_collision,
+        },
         counters.history, acp_meta, mux_tx, mux_state,
     )
     finish = counters.finish.clone()
