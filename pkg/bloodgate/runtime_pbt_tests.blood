@@ -1,168 +1,90 @@
 namespace bloodgate
 
-// ── Shared Tape Generators for Protocol PBT ──
-
 priv fn gen_ident_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
     let n = t.uint_span(min_len, max_len)
     let out = std.bytes.Bytes.with_capacity(n)
     for _ in 0u64..n {
-        let pick = t.pick(38u64)
-        let ch: u8 = if pick < 26u64 {
-            (97u64 + pick).to_u8()
-        } else if pick < 36u64 {
-            (48u64 + (pick - 26u64)).to_u8()
-        } else if pick == 36u64 {
-            '_'
-        } else {
-            '-'
-        }
-        out.push_byte(ch)
+        let p = t.pick(38u64)
+        out.push_byte(if p < 26u64 { (97u64 + p).to_u8() } else if p < 36u64 { (48u64 + (p - 26u64)).to_u8() } else if p == 36u64 { '_' } else { '-' })
     }
     bloodgate_core.bytes_into_str_or(move out, "a")
 }
 
-
-// ── 1. Framing PBT (replaces framing.blood inline tests) ──
+priv fn chunked_err_status(input: [u8]) -> u16 {
+    let (dec, out) = (http.ChunkedDecoder.new(), std.bytes.Bytes.new())
+    try { let _ = dec.feed_bounded(input, mut out, MAX_BODY_BYTES)?; 200u16 }
+    catch { http.BodyTooLarge { .. } => 413u16, http.BadReply { .. } => 400u16 }
+}
 
 test "pbt: http_codec chunked encode/decode roundtrip, head limits, and reason_phrase" {
     verify.property(name: "http_chunked_roundtrip", seed: 108u64, trials: 80u64) { mut t =>
-        let n_chunks = t.uint_span(1u64, 8u64)
-        let wire = std.bytes.Bytes.new()
-        let expected = std.bytes.Bytes.new()
-        for _ in 0u64..n_chunks {
+        let (wire, expected) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for _ in 0u64..t.uint_span(1u64, 8u64) {
             let chunk = t.bytes(64u64)
-            if !chunk.is_empty() {
-                http.encode_chunk(mut wire, chunk.view_of())
-                expected.push_bytes(chunk.view_of())
-            }
+            if !chunk.is_empty() { http.encode_chunk(mut wire, chunk.view_of()); expected.push_bytes(chunk.view_of()) }
         }
         http.encode_final_chunk(mut wire)
-        let dec = http.ChunkedDecoder.new()
-        let decoded = std.bytes.Bytes.new()
-        let pos: u64 = 0u64
+        let (dec, decoded, pos) = (http.ChunkedDecoder.new(), std.bytes.Bytes.new(), 0u64)
         while pos < wire.len() {
-            let step = t.uint_span(1u64, 19u64)
-            let end = std.num.min<u64>(wire.len(), pos + step)
-            let used = try {
-                dec.feed_bounded(wire.view_of()[pos..end], mut decoded, MAX_BODY_BYTES)?
-            } catch { http.BadReply => return false, http.BodyTooLarge => return false }
+            let end = std.num.min<u64>(wire.len(), pos + t.uint_span(1u64, 19u64))
+            let used = try { dec.feed_bounded(wire.view_of()[pos..end], mut decoded, MAX_BODY_BYTES)? } catch { http.BadReply => return false, http.BodyTooLarge => return false }
             pos += used
             if dec.is_done() { break }
             if used == 0u64 { return false }
         }
         dec.is_done() && decoded.view_of() == expected.view_of()
     }
-
-    // Large head > 8192B, malformed chunk -> 400, oversized chunk -> 413, reason_phrase
     let big_head = std.bytes.Bytes.new()
     big_head.push_str("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ")
     for _ in 0u64..9_000u64 { big_head.push_byte('a') }
     big_head.push_str("\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n")
     let scan_pos: u64 = 0u64
     let hend = try { http.scan_head(big_head.view_of(), mut scan_pos)? } catch { std.NotFound => 0u64 }
-    assert hend == big_head.len()
     let limits = http.ConnLimits { max_head: MAX_HEADER_BYTES, max_headers: 64u64, max_body: MAX_BODY_BYTES }
     let parsed = try { Option.Some(http.parse_head(big_head.view_of(), hend, limits)?) } catch { http.Rejected => .None }
-    assert parsed is .Some(h) && !h.keep_alive
-
-    let bad_dec = http.ChunkedDecoder.new()
-    let bad_out = std.bytes.Bytes.new()
-    let bad_status: u16 = try {
-        let _ = bad_dec.feed_bounded(b"4\r\nTESTXX0\r\n\r\n", mut bad_out, MAX_BODY_BYTES)?
-        200u16
-    } catch {
-        http.BodyTooLarge { .. } => 413u16,
-        http.BadReply { .. } => 400u16,
-    }
-    assert bad_status == 400u16
-
-    let big_dec = http.ChunkedDecoder.new()
-    let big_out = std.bytes.Bytes.new()
-    let big_status: u16 = try {
-        let _ = big_dec.feed_bounded(b"ffffffffffffffff\r\n", mut big_out, MAX_BODY_BYTES)?
-        200u16
-    } catch {
-        http.BodyTooLarge { .. } => 413u16,
-        http.BadReply { .. } => 400u16,
-    }
-    assert big_status == 413u16
-    assert reason_phrase(200u16) == "OK"
-    assert reason_phrase(413u16) == "Content Too Large"
-    assert reason_phrase(499u16) == "Client Closed Request"
+    assert hend == big_head.len() && parsed is .Some(h) && !h.keep_alive
+    assert chunked_err_status(b"4\r\nTESTXX0\r\n\r\n") == 400u16 && chunked_err_status(b"ffffffffffffffff\r\n") == 413u16
+    assert reason_phrase(200u16) == "OK" && reason_phrase(413u16) == "Content Too Large" && reason_phrase(499u16) == "Client Closed Request"
 }
-
-// ── 4. JSON Helpers PBT (replaces json_helpers.blood inline test) ──
 
 test "pbt: normalize_agent_origin allowlist, parse_retry_after_ms, and gRPC trailers" {
     verify.property(name: "transport_origin_and_retry", seed: 112u64, trials: 80u64) { mut t =>
-        let reg = gen_ident_ascii(mut t, 2u64, 8u64)
-        let path_tail = gen_ident_ascii(mut t, 0u64, 10u64)
+        let (reg, tail) = (gen_ident_ascii(mut t, 2u64, 8u64), gen_ident_ascii(mut t, 0u64, 10u64))
         let host = "agentn.${reg}.api5.cursor.sh"
-        if normalize_agent_origin(host) != .Some("https://${host}") { return false }
-        if normalize_agent_origin("https://${host}/${path_tail}") != .Some("https://${host}") { return false }
-        if normalize_agent_origin("http://${host}") is .Some(_) { return false }
-        if normalize_agent_origin("https://${reg}.evil.example.com") is .Some(_) { return false }
-
-        // Retry-After precedence: retry-after-ms wins over retry-after seconds
-        let ms_val = t.uint_span(1u64, 60_000u64)
-        let sec_val = t.uint_span(1u64, 600u64)
-        if parse_retry_after_ms(.Some("${ms_val}"), .Some("${sec_val}")) != .Some(ms_val) { return false }
-        if parse_retry_after_ms(.None, .Some("${sec_val}")) != .Some(sec_val * 1_000u64) { return false }
-        true
+        let (ms_val, sec_val) = (t.uint_span(1u64, 60_000u64), t.uint_span(1u64, 600u64))
+        normalize_agent_origin(host) == .Some("https://${host}")
+            && normalize_agent_origin("https://${host}/${tail}") == .Some("https://${host}")
+            && normalize_agent_origin("http://${host}").is_none()
+            && normalize_agent_origin("https://${reg}.evil.example.com").is_none()
+            && parse_retry_after_ms(.Some("${ms_val}"), .Some("${sec_val}")) == .Some(ms_val)
+            && parse_retry_after_ms(.None, .Some("${sec_val}")) == .Some(sec_val * 1_000u64)
     }
-
-    assert parse_retry_after_ms(.None, .Some("1.5")) == .Some(1_500u64)
-    assert parse_retry_after_ms(.None, .Some("invalid")) is .None
-
-    let trailers: Vec<http.H2Field> = [
-        http.H2Field.new("grpc-status", "8"),
-        http.H2Field.new("grpc-message", "rate%20limit%20exceeded"),
-    ]
+    assert parse_retry_after_ms(.None, .Some("1.5")) == .Some(1_500u64) && parse_retry_after_ms(.None, .Some("invalid")) is .None
+    let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "8"), http.H2Field.new("grpc-message", "rate%20limit%20exceeded")]
     let .Some(err) = parse_grpc_error_trailers(trailers) else { assert false; return }
-    assert err.code == "resource_exhausted"
-    assert err.message == "rate limit exceeded"
-
-    let rpc_err = TransportError.Rpc {
-        code: "resource_exhausted",
-        status: 429u16,
-        detail: "slow down",
-        cursor_error: .Some(9u64),
-        retry_after_ms: .Some(2_500u64),
-    }
-    let http_err = classify_transport_rpc_error(rpc_err)
+    assert err.code == "resource_exhausted" && err.message == "rate limit exceeded"
+    let http_err = classify_transport_rpc_error(TransportError.Rpc {
+        code: "resource_exhausted", status: 429u16, detail: "slow down", cursor_error: .Some(9u64), retry_after_ms: .Some(2_500u64),
+    })
     assert http_err.status == 429u16 && http_err.should_retry && http_err.retry_after_ms == .Some(2_500u64)
 }
-
-// ── 8. Usage Snapshot & Float Serialization PBT (replaces usage.blood inline tests) ──
 
 test "pbt: websocket subprotocol validation and RFC 6455 upgrade handshake" {
     verify.property(name: "ws_subprotocol_and_upgrade", seed: 114u64, trials: 80u64) { mut t =>
         let valid = gen_ident_ascii(mut t, 1u64, 24u64)
-        if !is_valid_ws_subprotocol(valid) { return false }
-        // CRLF, spaces, and NUL must always be rejected (header injection guard)
-        if is_valid_ws_subprotocol("${valid}\r\nX-Injected: 1") { return false }
-        if is_valid_ws_subprotocol("${valid} bad") { return false }
-        if is_valid_ws_subprotocol("${valid}\x00bad") { return false }
-
-        // Random 16-byte nonce base64-encoded must always succeed with HTTP/1.1 101
+        if !is_valid_ws_subprotocol(valid) || is_valid_ws_subprotocol("${valid}\r\nX-Injected: 1")
+            || is_valid_ws_subprotocol("${valid} bad") || is_valid_ws_subprotocol("${valid}\x00bad") { return false }
         let nonce = std.bytes.Bytes.with_capacity(16u64)
         for _ in 0u64..16u64 { nonce.push_byte(t.uint_span(0u64, 255u64).to_u8()) }
-        let key = std.enc.base64_str(nonce.view_of(), std.enc.Base64.Standard)
         let hs = std.bytes.Bytes.new()
         let extra = "OpenAI-Beta: responses_websockets=2026-02-06\r\nSec-WebSocket-Protocol: ${valid}\r\n"
-        if !http.write_websocket_upgrade(mut hs, key, extra, b"") { return false }
+        if !http.write_websocket_upgrade(mut hs, std.enc.base64_str(nonce.view_of(), std.enc.Base64.Standard), extra, b"") { return false }
         let out = bloodgate_core.bytes_into_str_or(move hs, "")
-        out.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
-            && out.contains("Sec-WebSocket-Accept: ")
-            && out.contains("Sec-WebSocket-Protocol: ${valid}\r\n")
+        out.starts_with("HTTP/1.1 101 Switching Protocols\r\n") && out.contains("Sec-WebSocket-Accept: ") && out.contains("Sec-WebSocket-Protocol: ${valid}\r\n")
     }
-
-    assert is_valid_ws_subprotocol("openai-beta.responses-v1")
-    assert !is_valid_ws_subprotocol("")
-    let bad_hs = std.bytes.Bytes.new()
-    assert !http.write_websocket_upgrade(mut bad_hs, "not-a-valid-key", "OpenAI-Beta: responses_websockets=2026-02-06\r\n", b"")
-    assert bad_hs.is_empty()
-    let good_hs = std.bytes.Bytes.new()
+    assert is_valid_ws_subprotocol("openai-beta.responses-v1") && !is_valid_ws_subprotocol("")
+    let (bad_hs, good_hs) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    assert !http.write_websocket_upgrade(mut bad_hs, "not-a-valid-key", "OpenAI-Beta: responses_websockets=2026-02-06\r\n", b"") && bad_hs.is_empty()
     assert http.write_websocket_upgrade(mut good_hs, "dGhlIHNhbXBsZSBub25jZQ==", "OpenAI-Beta: responses_websockets=2026-02-06\r\n", b"")
     assert bloodgate_core.bytes_into_str_or(move good_hs, "").contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
 }
@@ -171,54 +93,38 @@ test "pbt: derived std.Json roundtrips for DoctorReport, BenchSummary, HealthRun
     verify.property(name: "shell_json_dto_roundtrip", seed: 117u64, trials: 60u64) { mut t =>
         let tag = gen_ident_ascii(mut t, 2u64, 12u64)
         let rep = DoctorReport {
-            version: BLOODGATE_VERSION,
-            daemon_url: "http://127.0.0.1:8787",
-            daemon_running: t.bool(),
-            ready_backends: t.uint_span(0u64, 4u64),
+            version: BLOODGATE_VERSION, daemon_url: "http://127.0.0.1:8787", daemon_running: t.bool(), ready_backends: t.uint_span(0u64, 4u64),
             checks: [DoctorCheck { name: tag.clone(), status: "ok", detail: "detail_${tag}" }],
         }
-        let doc_ok = match (try std.json.decode<DoctorReport>(format_doctor_json(rep))) { .Ok(v) => v == rep, .Err(_) => false }
         let bsum = BenchSummary {
-            version: BLOODGATE_VERSION,
-            cold_start_us: t.uint_span(1u64, 50_000u64),
-            rss_kb: t.uint_span(1_000u64, 500_000u64),
+            version: BLOODGATE_VERSION, cold_start_us: t.uint_span(1u64, 50_000u64), rss_kb: t.uint_span(1_000u64, 500_000u64),
             workloads: [BenchWorkloadResult { name: tag.clone(), requests: 10u64, total_ms: 5u64, p50_us: 100u64, p99_us: 500u64, rps: 2_000u64 }],
         }
-        let bench_ok = match (try std.json.decode<BenchSummary>(format_bench_json(bsum))) { .Ok(v) => v == bsum, .Err(_) => false }
         let stats = HealthRuntimeStats {
-            conversations: t.uint_span(0u64, 100u64),
-            responses: t.uint_span(0u64, 100u64),
-            held_runs: t.uint_span(0u64, 16u64),
-            acp_mux_alive: t.bool(),
-            acp_mux_resident_sessions: t.uint_span(0u64, 8u64),
+            conversations: t.uint_span(0u64, 100u64), responses: t.uint_span(0u64, 100u64), held_runs: t.uint_span(0u64, 16u64),
+            acp_mux_alive: t.bool(), acp_mux_resident_sessions: t.uint_span(0u64, 8u64),
         }
-        let stats_ok = match (try std.json.decode<HealthRuntimeStats>(std.json.encode<HealthRuntimeStats>(stats))) { .Ok(v) => v == stats, .Err(_) => false }
         let rec = PersistedAcpResponse {
-            backend_slug: "antigravity",
-            response_id: "resp_${tag}",
+            backend_slug: "antigravity", response_id: "resp_${tag}",
             prompt_cache_key: if t.bool() { .Some("pck_${tag}") } else { .None },
-            created_ms: t.uint_span(1u64, 2_000_000_000_000u64),
-            response_json: r#"{"id":"r1","status":"completed"}"#,
+            created_ms: t.uint_span(1u64, 2_000_000_000_000u64), response_json: r#"{"id":"r1","status":"completed"}"#,
             transcript: [openai_responses.HistoryEntry { role: "user", content: tag }],
         }
-        let cache_ok = decode_persisted_acp_response_json(encode_persisted_acp_response_json(rec)) == .Some(rec)
-        doc_ok && bench_ok && stats_ok && cache_ok
+        (try std.json.decode<DoctorReport>(format_doctor_json(rep))) == .Ok(rep)
+            && (try std.json.decode<BenchSummary>(format_bench_json(bsum))) == .Ok(bsum)
+            && (try std.json.decode<HealthRuntimeStats>(std.json.encode<HealthRuntimeStats>(stats))) == .Ok(stats)
+            && decode_persisted_acp_response_json(encode_persisted_acp_response_json(rec)) == .Some(rec)
     }
 }
 
 @budget(max_heap_allocs: 2, max_buffer_copies: 2)
 priv fn hot_http_codec_sse_frame(mut out: std.bytes.Bytes, frame: [u8], trace: bloodgate_core.TraceContext) -> u64 {
-    out.clear()
-    push_sse_headers_into(mut out, true, trace)
-    http.encode_chunk(mut out, frame)
-    out.len()
+    out.clear(); push_sse_headers_into(mut out, true, trace); http.encode_chunk(mut out, frame); out.len()
 }
 
 test "budget: hot-path http_codec SSE header + chunk encoding stays within alloc/copy budget" {
     let out = std.bytes.Bytes.with_capacity(512u64)
     let frame = b"event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n"
     let trace = bloodgate_core.TraceContext { request_id: "req_budget_1" }
-    for _ in 0u64..16u64 {
-        assert hot_http_codec_sse_frame(mut out, frame, trace) > 200u64
-    }
+    for _ in 0u64..16u64 { assert hot_http_codec_sse_frame(mut out, frame, trace) > 200u64 }
 }

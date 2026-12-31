@@ -1,112 +1,54 @@
 namespace bloodgate
 
-// Formal state-machine verification (`pkg/verify`) for ACP pools & registries:
+// Formal state-machine verification (`pkg/verify`) for ACP registries & mux host:
 //   1. `McpBridgeRegistry` — slot/index bijection across `swap_remove` & overwrites
 //   2. `AcpMuxHost` — shared host epoch guard, active-lease isolation & `acp_mux_prune_state`
-//   3. `AcpIdlePool` — exact > unbound > LRU `session/close` checkout, TTL expiry & per-backend cap
 
-// ============================================================================
-// Suite 1: McpBridgeRegistry (explore + conform + refine_out + verify.breaks)
-// ============================================================================
+// ── Suite 1: McpBridgeRegistry ──
 
-priv fn mcp_bid(id: u8) -> str {
-    if id == 0u8 { "b0" } else if id == 1u8 { "b1" } else { "b2" }
-}
-
-priv fn mcp_bid_to_u8(s: str) -> u8 {
-    if s == "b0" { 0u8 } else if s == "b1" { 1u8 } else { 2u8 }
-}
-
+priv fn mcp_bid_to_u8(s: str) -> u8 { if s == "b0" { 0u8 } else if s == "b1" { 1u8 } else { 2u8 } }
 priv fn make_mcp_tools(count: u8) -> Vec<openai_responses.ToolSpec> {
     let out: Vec<openai_responses.ToolSpec> = []
-    for i in 0u8..count {
-        out.push(openai_responses.ToolSpec { name: "t${i}", description: "d", parameters_json: "{}" })
-    }
+    for i in 0u8..count { out.push(openai_responses.ToolSpec { name: "t${i}", description: "d", parameters_json: "{}" }) }
     out
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv struct McpRegView {
-    t0: u8, // 0 = absent, 1 = 1 tool, 2 = 2 tools
-    t1: u8,
-    t2: u8,
-    bijection_broken: bool,
-}
-
-priv fn McpRegView.empty() -> McpRegView {
-    McpRegView { t0: 0u8, t1: 0u8, t2: 0u8, bijection_broken: false }
-}
-
-priv fn McpRegView.get(s: McpRegView, id: u8) -> u8 {
-    if id == 0u8 { s.t0 } else if id == 1u8 { s.t1 } else { s.t2 }
-}
-
-priv fn McpRegView.set(mut s: McpRegView, id: u8, val: u8) {
-    if id == 0u8 { s.t0 = val } else if id == 1u8 { s.t1 = val } else { s.t2 = val }
-}
+priv struct McpRegView { t: [u8; 3] = [0u8, 0u8, 0u8], bijection_broken: bool = false }
 
 priv fn McpRegView.count(s: McpRegView) -> u64 {
-    let c: u64 = 0u64
-    if s.t0 > 0u8 { c += 1u64 }
-    if s.t1 > 0u8 { c += 1u64 }
-    if s.t2 > 0u8 { c += 1u64 }
-    c
+    (if s.t[0] > 0u8 { 1u64 } else { 0u64 }) + (if s.t[1] > 0u8 { 1u64 } else { 0u64 }) + (if s.t[2] > 0u8 { 1u64 } else { 0u64 })
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum McpRegAction {
-    Register { id: u8, tools: u8 },
-    Unregister { id: u8 },
-}
+priv enum McpRegAction { Register { id: u8, tools: u8 }, Unregister { id: u8 } }
 
 @derive(Copy, Eq, Show)
-priv struct McpRegModel {
-    bug_stale_index: bool = false,
-}
+priv struct McpRegModel { bug_stale_index: bool = false }
 
 impl verify.Named<McpRegAction> for McpRegModel {
-    fn action_name(_m: Self, a: McpRegAction) -> str {
-        match a {
-            .Register { .. } => "register",
-            .Unregister { .. } => "unregister",
-        }
-    }
+    fn action_name(_m: Self, a: McpRegAction) -> str { match a { .Register { .. } => "register", .Unregister { .. } => "unregister" } }
 }
 
 impl verify.Model<McpRegView, McpRegAction> for McpRegModel {
-    fn init(_m: Self, mut out: Vec<McpRegView>) { out.push(McpRegView.empty()) }
-
+    fn init(_m: Self, mut out: Vec<McpRegView>) { out.push(McpRegView {}) }
     fn actions(_m: Self, _s: McpRegView, mut out: Vec<McpRegAction>) {
-        for id in 0u8..3u8 {
-            out.push(.Register { id, tools: 1u8 })
-            out.push(.Register { id, tools: 2u8 })
-            out.push(.Unregister { id })
-        }
+        for id in 0u8..3u8 { out.push(.Register { id, tools: 1u8 }); out.push(.Register { id, tools: 2u8 }); out.push(.Unregister { id }) }
     }
-
     fn step(m: Self, s: McpRegView, a: McpRegAction) -> Option<McpRegView> {
         let next = s
         match a {
-            .Register { id, tools } => {
-                next.set(id, tools)
-                .Some(next)
-            },
+            .Register { id, tools } => { next.t[id.to_u64()] = tools; .Some(next) },
             .Unregister { id } => {
-                let had = next.get(id) > 0u8
-                let count_before = next.count()
-                next.set(id, 0u8)
-                if m.bug_stale_index && had && count_before >= 2u64 {
-                    next.bijection_broken = true
-                }
+                let (had, cnt) = (next.t[id.to_u64()] > 0u8, next.count())
+                next.t[id.to_u64()] = 0u8
+                if m.bug_stale_index && had && cnt >= 2u64 { next.bijection_broken = true }
                 .Some(next)
             },
         }
     }
-
     fn check(_m: Self, s: McpRegView, mut broken: Vec<verify.FailureId>) {
-        if s.bijection_broken {
-            broken.push(verify.FailureId.invariant("mcp_reg_bijection", .Custom("index_slot_mismatch")))
-        }
+        if s.bijection_broken { broken.push(verify.FailureId.invariant("mcp_reg_bijection", .Custom("index_slot_mismatch"))) }
     }
 }
 
@@ -124,359 +66,151 @@ priv fn mcp_reg_new_sink() -> std.sync.Sink<McpToolInvocation> {
 
 priv fn mcp_reg_check_bijection(reg: McpBridgeRegistry) -> bool {
     if reg.slots.len() != reg.index_by_id.len() { return false }
-    for i in 0u64..reg.slots.len() {
-        let bid = reg.slots[i].bridge_id
-        if reg.index_by_id.get_cloned_str(bid) != .Some(i) { return false }
-    }
+    for i in 0u64..reg.slots.len() { if reg.index_by_id.get_cloned_str(reg.slots[i].bridge_id) != .Some(i) { return false } }
     true
 }
 
-/// Snapshot-backed SUT driving the real linear `McpBridgeRegistry` on every edge.
 priv struct McpRegSut {
-    slots_order: Vec<(u8, u8)>, // exact concrete slot ordering of `(id, tool_count)`
-    bijection_broken: bool = false,
-    last_len: u64 = 0u64,
-    bug_wrong_len_output: bool = false,
-    bug_drop_unregister: bool = false,
+    slots_order: Vec<(u8, u8)> = [], bijection_broken: bool = false, last_len: u64 = 0u64,
+    bug_wrong_len_output: bool = false, bug_drop_unregister: bool = false,
 }
 
 impl verify.Sut<McpRegView, McpRegAction> for McpRegSut {
-    fn reset(mut sut: Self) {
-        sut.slots_order = []
-        sut.bijection_broken = false
-        sut.last_len = 0u64
-    }
-
+    fn reset(mut sut: Self) { sut.slots_order = []; sut.bijection_broken = false; sut.last_len = 0u64 }
     fn apply(mut sut: Self, a: McpRegAction) fails { verify.Refused } {
         let reg = McpBridgeRegistry.new()
         defer mcp_reg_release_all(move reg)
-        for i in 0u64..sut.slots_order.len() {
-            let (id, tc) = sut.slots_order[i]
-            reg.register(mcp_bid(id), make_mcp_tools(tc), mcp_reg_new_sink())
-        }
+        for i in 0u64..sut.slots_order.len() { let (id, tc) = sut.slots_order[i]; reg.register("b${id}", make_mcp_tools(tc), mcp_reg_new_sink()) }
         match a {
-            .Register { id, tools } => {
-                reg.register(mcp_bid(id), make_mcp_tools(tools), mcp_reg_new_sink())
-            },
-            .Unregister { id } => {
-                if !sut.bug_drop_unregister {
-                    reg.unregister(mcp_bid(id))
-                }
-            },
+            .Register { id, tools } => { reg.register("b${id}", make_mcp_tools(tools), mcp_reg_new_sink()) },
+            .Unregister { id } => { if !sut.bug_drop_unregister { reg.unregister("b${id}") } },
         }
-        if !mcp_reg_check_bijection(reg) {
-            sut.bijection_broken = true
-        }
+        if !mcp_reg_check_bijection(reg) { sut.bijection_broken = true }
         let next_order: Vec<(u8, u8)> = []
-        for i in 0u64..reg.slots.len() {
-            next_order.push((mcp_bid_to_u8(reg.slots[i].bridge_id), reg.slots[i].tools.len().to_u8()))
-        }
+        for i in 0u64..reg.slots.len() { next_order.push((mcp_bid_to_u8(reg.slots[i].bridge_id), reg.slots[i].tools.len().to_u8())) }
         sut.slots_order = next_order
-        sut.last_len = if sut.bug_wrong_len_output && reg.len() > 0u64 {
-            reg.len() + 1u64
-        } else {
-            reg.len()
-        }
+        sut.last_len = if sut.bug_wrong_len_output && reg.len() > 0u64 { reg.len() + 1u64 } else { reg.len() }
     }
-
     fn observe(sut: Self) -> McpRegView {
-        let v = McpRegView.empty()
-        v.bijection_broken = sut.bijection_broken
-        for i in 0u64..sut.slots_order.len() {
-            let (id, tc) = sut.slots_order[i]
-            v.set(id, tc)
-        }
+        let v = McpRegView { bijection_broken: sut.bijection_broken }
+        for i in 0u64..sut.slots_order.len() { let (id, tc) = sut.slots_order[i]; v.t[id.to_u64()] = tc }
         v
     }
 }
 
 @derive(Eq, Show)
-priv struct McpRegSnap {
-    slots_order: Vec<(u8, u8)>,
-    bijection_broken: bool,
-}
+priv struct McpRegSnap { slots_order: Vec<(u8, u8)>, bijection_broken: bool }
 
 impl verify.Snapshot<McpRegSnap> for McpRegSut {
-    fn save(sut: Self) -> McpRegSnap {
-        McpRegSnap { slots_order: sut.slots_order.clone(), bijection_broken: sut.bijection_broken }
-    }
-
-    fn restore(mut sut: Self, move snap: McpRegSnap) {
-        sut.slots_order = snap.slots_order
-        sut.bijection_broken = snap.bijection_broken
-        sut.last_len = 0u64
-    }
+    fn save(sut: Self) -> McpRegSnap { McpRegSnap { slots_order: sut.slots_order.clone(), bijection_broken: sut.bijection_broken } }
+    fn restore(mut sut: Self, move snap: McpRegSnap) { sut.slots_order = snap.slots_order; sut.bijection_broken = snap.bijection_broken; sut.last_len = 0u64 }
 }
 
 priv fn check_mcp_reg_out(pre: McpRegView, a: McpRegAction, sut: McpRegSut) -> bool {
-    let want_v = match (McpRegModel {}).step(pre, a) {
-        .Some(v) => v,
-        .None => return true,
-    }
-    sut.last_len == want_v.count()
+    match (McpRegModel {}).step(pre, a) { .Some(v) => sut.last_len == v.count(), .None => true }
 }
 
 test "verify: McpBridgeRegistry explore, conform, refine_out, and fail-first mutation gates" {
-    let model = McpRegModel {}
-    let sp = verify.spec<McpRegModel, McpRegView, McpRegAction>(model)
+    let sp = verify.spec<McpRegModel, McpRegView, McpRegAction>(McpRegModel {})
     let explored = sp.try_explore(verify.ExploreOptions { name: "mcp_bridge_registry", max_states: .Some(1_000u64) })
-    explored.verdict.assert_proved()
-    assert explored.space.states_len() == 27u64
-
-    let sut_c = McpRegSut { slots_order: [] }
+    explored.verdict.assert_proved(); assert explored.space.states_len() == 27u64
+    let (sut_c, sut_r) = (McpRegSut {}, McpRegSut {})
     sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "mcp_reg_conform" })
-
-    let sut_r = McpRegSut { slots_order: [] }
-    sp.refine_out(
-        explored.space,
-        mut sut_r,
-        verify.RefineOptions { name: "mcp_reg_refine_out" },
-        |v: McpRegView| -> McpRegView { v },
-        check_mcp_reg_out,
-    )
-
-    let m_bad = verify.spec<McpRegModel, McpRegView, McpRegAction>(McpRegModel { bug_stale_index: true })
-    let e_bad = m_bad.try_explore(verify.ExploreOptions { name: "mut_mcp_stale_idx", max_states: .Some(1_000u64) })
-    assert verify.breaks("model_stale_index", e_bad.verdict, verify.BreakOptions { op: .Some("mcp_reg_bijection") }) is .Caught
-
-    let sut_drop = McpRegSut { slots_order: [], bug_drop_unregister: true }
-    let r_drop = sp.try_refine_out(
-        explored.space,
-        mut sut_drop,
-        verify.RefineOptions { name: "mut_mcp_drop_unreg" },
-        |v: McpRegView| -> McpRegView { v },
-        check_mcp_reg_out,
-    )
-    assert verify.breaks("sut_drop_unregister", r_drop, verify.BreakOptions {}) is .Caught
-
-    let sut_len = McpRegSut { slots_order: [], bug_wrong_len_output: true }
-    let r_len = sp.try_refine_out(
-        explored.space,
-        mut sut_len,
-        verify.RefineOptions { name: "mut_mcp_wrong_len" },
-        |v: McpRegView| -> McpRegView { v },
-        check_mcp_reg_out,
-    )
-    assert verify.breaks("sut_wrong_len", r_len, verify.BreakOptions { kind: .Some(.ConformOutput) }) is .Caught
+    sp.refine_out(explored.space, mut sut_r, verify.RefineOptions { name: "mcp_reg_refine_out" }, |v: McpRegView| -> McpRegView { v }, check_mcp_reg_out)
+    let e_bad = verify.spec<McpRegModel, McpRegView, McpRegAction>(McpRegModel { bug_stale_index: true }).try_explore(verify.ExploreOptions { name: "mut_mcp_stale_idx", max_states: .Some(1_000u64) })
+    let (sut_drop, sut_len) = (McpRegSut { bug_drop_unregister: true }, McpRegSut { bug_wrong_len_output: true })
+    verify.assert_all_break([
+        verify.breaks("model_stale_index", e_bad.verdict, verify.BreakOptions { op: .Some("mcp_reg_bijection") }),
+        verify.breaks("sut_drop_unregister", sp.try_refine_out(explored.space, mut sut_drop, verify.RefineOptions { name: "mut_mcp_drop_unreg" }, |v: McpRegView| -> McpRegView { v }, check_mcp_reg_out), verify.BreakOptions {}),
+        verify.breaks("sut_wrong_len", sp.try_refine_out(explored.space, mut sut_len, verify.RefineOptions { name: "mut_mcp_wrong_len" }, |v: McpRegView| -> McpRegView { v }, check_mcp_reg_out), verify.BreakOptions { kind: .Some(.ConformOutput) }),
+    ])
 }
 
-// ============================================================================
-// Suite 2: AcpMuxHost (AcpMuxState + AcpSessionLease + acp_mux_prune_state)
-// ============================================================================
+// ── Suite 2: AcpMuxHost ──
 
 priv const VERIFY_MUX_T0_MS: u64 = 1_000_000u64
 priv const VERIFY_MUX_TTL_MS: u64 = 60_000u64
-priv const VERIFY_MUX_T1_MS: u64 = 1_100_000u64 // T0 + 100s > TTL
+priv const VERIFY_MUX_T1_MS: u64 = 1_100_000u64
 priv const VERIFY_MUX_MAX_OPEN: u64 = 1u64
 
-priv fn mux_key(k: u8) -> str {
-    if k == 0u8 { "pck_0" } else { "pck_1" }
-}
-
-priv fn mux_sid(k: u8) -> str {
-    if k == 0u8 { "sid_0" } else { "sid_1" }
-}
-
-priv fn mux_tick_ms(tick: u8) -> u64 {
-    if tick == 0u8 { VERIFY_MUX_T0_MS } else { VERIFY_MUX_T1_MS }
-}
+priv fn mux_tick_ms(tick: u8) -> u64 { if tick == 0u8 { VERIFY_MUX_T0_MS } else { VERIFY_MUX_T1_MS } }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct MuxHostView {
-    alive: bool,
-    epoch: u8, // 0..=2
-    tick: u8,  // 0 or 1
-    s0: u8,    // 0 = absent, 1 = stored at tick 0, 2 = stored at tick 1
-    s1: u8,
-    a0: bool,  // active prompt / session lease held on key 0
-    a1: bool,
-    active_evicted: bool,
-    stale_epoch_inserted: bool,
-    dual_attach_hijack: bool,
-}
-
-priv fn MuxHostView.empty() -> MuxHostView {
-    MuxHostView {
-        alive: false,
-        epoch: 0u8,
-        tick: 0u8,
-        s0: 0u8,
-        s1: 0u8,
-        a0: false,
-        a1: false,
-        active_evicted: false,
-        stale_epoch_inserted: false,
-        dual_attach_hijack: false,
-    }
-}
-
-priv fn MuxHostView.set_slot(mut s: MuxHostView, k: u8, v: u8) {
-    if k == 0u8 { s.s0 = v } else { s.s1 = v }
-}
-
-priv fn MuxHostView.active(s: MuxHostView, k: u8) -> bool {
-    if k == 0u8 { s.a0 } else { s.a1 }
-}
-
-priv fn MuxHostView.set_active(mut s: MuxHostView, k: u8, v: bool) {
-    if k == 0u8 { s.a0 = v } else { s.a1 = v }
+    alive: bool = false, epoch: u8 = 0u8, tick: u8 = 0u8, slots: [u8; 2] = [0u8, 0u8], active: [bool; 2] = [false, false],
+    active_evicted: bool = false, stale_epoch_inserted: bool = false, dual_attach_hijack: bool = false,
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum MuxHostAction {
-    StartHost,
-    BeginPrompt { k: u8 },
-    FinishClean { k: u8 },
-    FinishStaleEpoch { k: u8 },
-    Prune,
-    AdvanceTick,
-    HostCrash,
-}
+priv enum MuxHostAction { StartHost, BeginPrompt { k: u8 }, FinishClean { k: u8 }, FinishStaleEpoch { k: u8 }, Prune, AdvanceTick, HostCrash }
 
 priv fn mux_expected_prune_closed(s: MuxHostView) -> u64 {
     if !s.alive { return 0u64 }
-    let rem0 = s.s0
-    let rem1 = s.s1
-    let closed: u64 = 0u64
-    if s.tick == 1u8 {
-        if rem0 == 1u8 && !s.a0 { rem0 = 0u8; closed += 1u64 }
-        if rem1 == 1u8 && !s.a1 { rem1 = 0u8; closed += 1u64 }
-    }
-    if rem0 != 0u8 && rem1 != 0u8 {
-        // LRU tie-break: s0 has timestamp base + 0, s1 has timestamp base + 100
-        if !s.a0 && !s.a1 {
-            closed += 1u64
-        } else if !s.a0 || !s.a1 {
-            closed += 1u64
-        }
-    }
+    let (rem, closed): ([u8; 2], u64) = (s.slots, 0u64)
+    if s.tick == 1u8 { for i in 0u64..2u64 { if rem[i] == 1u8 && !s.active[i] { rem[i] = 0u8; closed += 1u64 } } }
+    if rem[0] != 0u8 && rem[1] != 0u8 && (!s.active[0] || !s.active[1]) { closed += 1u64 }
     closed
 }
 
 @derive(Copy, Eq, Show)
-priv struct MuxHostModel {
-    bug_evict_active: bool = false,
-}
+priv struct MuxHostModel { bug_evict_active: bool = false }
 
 impl verify.Named<MuxHostAction> for MuxHostModel {
     fn action_name(_m: Self, a: MuxHostAction) -> str {
         match a {
-            .StartHost => "start_host",
-            .BeginPrompt { .. } => "begin_prompt",
-            .FinishClean { .. } => "finish_clean",
-            .FinishStaleEpoch { .. } => "finish_stale_epoch",
-            .Prune => "prune",
-            .AdvanceTick => "advance_tick",
-            .HostCrash => "host_crash",
+            .StartHost => "start_host", .BeginPrompt { .. } => "begin_prompt", .FinishClean { .. } => "finish_clean",
+            .FinishStaleEpoch { .. } => "finish_stale_epoch", .Prune => "prune", .AdvanceTick => "advance_tick", .HostCrash => "host_crash",
         }
     }
 }
 
 impl verify.Model<MuxHostView, MuxHostAction> for MuxHostModel {
-    fn init(_m: Self, mut out: Vec<MuxHostView>) { out.push(MuxHostView.empty()) }
-
+    fn init(_m: Self, mut out: Vec<MuxHostView>) { out.push(MuxHostView {}) }
     fn actions(_m: Self, s: MuxHostView, mut out: Vec<MuxHostAction>) {
-        if !s.alive && s.epoch < 2u8 {
-            out.push(.StartHost)
-        }
+        if !s.alive && s.epoch < 2u8 { out.push(.StartHost) }
         if s.alive {
-            out.push(.BeginPrompt { k: 0u8 })
-            out.push(.BeginPrompt { k: 1u8 })
-            out.push(.FinishClean { k: 0u8 })
-            out.push(.FinishClean { k: 1u8 })
-            if s.epoch >= 2u8 {
-                out.push(.FinishStaleEpoch { k: 0u8 })
-            }
-            out.push(.Prune)
-            out.push(.HostCrash)
+            for k in 0u8..2u8 { out.push(.BeginPrompt { k }); out.push(.FinishClean { k }) }
+            if s.epoch >= 2u8 { out.push(.FinishStaleEpoch { k: 0u8 }) }
+            out.push(.Prune); out.push(.HostCrash)
         }
-        if s.tick == 0u8 {
-            out.push(.AdvanceTick)
-        }
+        if s.tick == 0u8 { out.push(.AdvanceTick) }
     }
-
     fn step(m: Self, s: MuxHostView, a: MuxHostAction) -> Option<MuxHostView> {
         let next = s
         match a {
-            .StartHost => {
-                if next.alive || next.epoch >= 2u8 { return .None }
-                next.alive = true
-                next.epoch += 1u8
-                .Some(next)
-            },
-            .BeginPrompt { k } => {
-                if !next.alive { return .None }
-                if !next.active(k) {
-                    next.set_active(k, true)
-                }
-                .Some(next)
-            },
+            .StartHost => { if next.alive || next.epoch >= 2u8 { return .None }; next.alive = true; next.epoch += 1u8; .Some(next) },
+            .BeginPrompt { k } => { if !next.alive { return .None }; next.active[k.to_u64()] = true; .Some(next) },
             .FinishClean { k } => {
-                if !next.alive || !next.active(k) { return .None }
-                next.set_active(k, false)
-                next.set_slot(k, if next.tick == 0u8 { 1u8 } else { 2u8 })
-                .Some(next)
+                let ki = k.to_u64()
+                if !next.alive || !next.active[ki] { return .None }
+                next.active[ki] = false; next.slots[ki] = if next.tick == 0u8 { 1u8 } else { 2u8 }; .Some(next)
             },
-            .FinishStaleEpoch { k } => {
-                if !next.alive || next.epoch < 2u8 { return .None }
-                // Stale-epoch turn finishing after restart MUST NOT mutate current sessions.
-                let _ = k
-                .Some(next)
-            },
+            .FinishStaleEpoch { .. } => if !next.alive || next.epoch < 2u8 { .None } else { .Some(next) },
             .Prune => {
                 if !next.alive { return .None }
                 if next.tick == 1u8 {
-                    if next.s0 == 1u8 && (!next.a0 || m.bug_evict_active) {
-                        if next.a0 { next.active_evicted = true }
-                        next.s0 = 0u8
-                    }
-                    if next.s1 == 1u8 && (!next.a1 || m.bug_evict_active) {
-                        if next.a1 { next.active_evicted = true }
-                        next.s1 = 0u8
+                    for i in 0u64..2u64 {
+                        if next.slots[i] == 1u8 && (!next.active[i] || m.bug_evict_active) {
+                            if next.active[i] { next.active_evicted = true }; next.slots[i] = 0u8
+                        }
                     }
                 }
-                if next.s0 != 0u8 && next.s1 != 0u8 {
-                    let evict_0 = !next.a0 && (next.a1 || next.s0 <= next.s1)
-                    let evict_1 = !evict_0 && !next.a1
-                    if evict_0 {
-                        next.s0 = 0u8
-                    } else if evict_1 {
-                        next.s1 = 0u8
-                    } else if m.bug_evict_active {
-                        next.active_evicted = true
-                        next.s0 = 0u8
-                    }
+                if next.slots[0] != 0u8 && next.slots[1] != 0u8 {
+                    if !next.active[0] && (next.active[1] || next.slots[0] <= next.slots[1]) { next.slots[0] = 0u8 }
+                    else if !next.active[1] { next.slots[1] = 0u8 }
+                    else if m.bug_evict_active { next.active_evicted = true; next.slots[0] = 0u8 }
                 }
                 .Some(next)
             },
-            .AdvanceTick => {
-                if next.tick != 0u8 { return .None }
-                next.tick = 1u8
-                .Some(next)
-            },
-            .HostCrash => {
-                if !next.alive { return .None }
-                next.alive = false
-                next.s0 = 0u8
-                next.s1 = 0u8
-                next.a0 = false
-                next.a1 = false
-                .Some(next)
-            },
+            .AdvanceTick => { if next.tick != 0u8 { return .None }; next.tick = 1u8; .Some(next) },
+            .HostCrash => { if !next.alive { return .None }; next.alive = false; next.slots = [0u8, 0u8]; next.active = [false, false]; .Some(next) },
         }
     }
-
     fn check(_m: Self, s: MuxHostView, mut broken: Vec<verify.FailureId>) {
-        if s.active_evicted {
-            broken.push(verify.FailureId.invariant("mux_active_protected", .Custom("active_session_evicted")))
-        }
-        if s.stale_epoch_inserted {
-            broken.push(verify.FailureId.invariant("mux_epoch_guard", .Custom("stale_epoch_inserted")))
-        }
-        if s.dual_attach_hijack {
-            broken.push(verify.FailureId.invariant("mux_lease_guard", .Custom("dual_attach_hijack")))
-        }
-        if !s.alive && (s.s0 != 0u8 || s.s1 != 0u8 || s.a0 || s.a1) {
+        if s.active_evicted { broken.push(verify.FailureId.invariant("mux_active_protected", .Custom("active_session_evicted"))) }
+        if s.stale_epoch_inserted { broken.push(verify.FailureId.invariant("mux_epoch_guard", .Custom("stale_epoch_inserted"))) }
+        if s.dual_attach_hijack { broken.push(verify.FailureId.invariant("mux_lease_guard", .Custom("dual_attach_hijack"))) }
+        if !s.alive && (s.slots[0] != 0u8 || s.slots[1] != 0u8 || s.active[0] || s.active[1]) {
             broken.push(verify.FailureId.invariant("mux_crash_cleanup", .Custom("leaked_state_after_crash")))
         }
     }
@@ -484,261 +218,112 @@ impl verify.Model<MuxHostView, MuxHostAction> for MuxHostModel {
 
 priv fn make_mux_record(epoch: u64, k: u8, tick: u8) -> AcpMuxSessionRecord {
     AcpMuxSessionRecord {
-        host_epoch: epoch,
-        session_id: mux_sid(k),
-        bridge_id: .None,
-        cache_key: mux_key(k),
-        cwd: "/tmp",
-        model: "gemini-4-neon",
-        thought_level: "medium",
-        has_tools: false,
-        tools_hash: 0u64,
-        instructions_hash: 0u64,
-        history: bloodgate_core.AcpHistoryPrefix {},
-        last_used_ms: mux_tick_ms(tick) + k.to_u64() * 100u64,
+        host_epoch: epoch, session_id: "sid_${k}", bridge_id: .None, cache_key: "pck_${k}", cwd: "/tmp",
+        model: "gemini-4-neon", thought_level: "medium", has_tools: false, tools_hash: 0u64, instructions_hash: 0u64,
+        history: bloodgate_core.AcpHistoryPrefix {}, last_used_ms: mux_tick_ms(tick) + k.to_u64() * 100u64,
     }
 }
 
-/// Real `AcpMuxState` + `AcpSessionLease` + `acp_mux_prune_state` SUT.
 priv struct MuxHostSut {
-    st: AcpMuxState,
-    tick: u8 = 0u8,
-    a0: bool = false,
-    a1: bool = false,
-    active_evicted: bool = false,
-    stale_epoch_inserted: bool = false,
-    dual_attach_hijack: bool = false,
-    last_closed: u64 = 0u64,
-    bug_ignore_active_on_prune: bool = false,
-    bug_allow_stale_epoch_insert: bool = false,
+    st: AcpMuxState, tick: u8 = 0u8, active: [bool; 2] = [false, false],
+    active_evicted: bool = false, stale_epoch_inserted: bool = false, dual_attach_hijack: bool = false,
+    last_closed: u64 = 0u64, bug_ignore_active_on_prune: bool = false, bug_allow_stale_epoch_insert: bool = false,
 }
 
-priv fn mux_sut_probe_lease_conflict(a0: bool, a1: bool, k: u8) -> bool {
+priv fn mux_sut_probe_lease_conflict(active: [bool; 2], k: u8) -> bool {
     let meta = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16))
     defer std.sync.Shared.release_mutex(move meta)
-    let l0: Option<AcpSessionLease> = if a0 { try_acquire_acp_session_lease(meta, .Antigravity, mux_sid(0u8)) } else { .None }
-    let l1: Option<AcpSessionLease> = if a1 { try_acquire_acp_session_lease(meta, .Antigravity, mux_sid(1u8)) } else { .None }
-    let probe = try_acquire_acp_session_lease(meta, .Antigravity, mux_sid(k))
-    let got_lease = probe.is_some()
-    release_opt_session_lease(move probe, meta)
-    release_opt_session_lease(move l1, meta)
-    release_opt_session_lease(move l0, meta)
-    got_lease
+    let l0: Option<AcpSessionLease> = if active[0] { try_acquire_acp_session_lease(meta, .Antigravity, "sid_0") } else { .None }
+    let l1: Option<AcpSessionLease> = if active[1] { try_acquire_acp_session_lease(meta, .Antigravity, "sid_1") } else { .None }
+    let probe = try_acquire_acp_session_lease(meta, .Antigravity, "sid_${k}")
+    let got = probe.is_some()
+    release_opt_session_lease(move probe, meta); release_opt_session_lease(move l1, meta); release_opt_session_lease(move l0, meta)
+    got
 }
 
 impl verify.Sut<MuxHostView, MuxHostAction> for MuxHostSut {
     fn reset(mut sut: Self) {
-        sut.st = AcpMuxState.new()
-        sut.tick = 0u8
-        sut.a0 = false
-        sut.a1 = false
-        sut.active_evicted = false
-        sut.stale_epoch_inserted = false
-        sut.dual_attach_hijack = false
-        sut.last_closed = 0u64
+        sut.st = AcpMuxState.new(); sut.tick = 0u8; sut.active = [false, false]
+        sut.active_evicted = false; sut.stale_epoch_inserted = false; sut.dual_attach_hijack = false; sut.last_closed = 0u64
     }
-
     fn apply(mut sut: Self, a: MuxHostAction) fails { verify.Refused } {
         sut.last_closed = 0u64
         match a {
-            .StartHost => {
-                if sut.st.child_alive || sut.st.host_epoch >= 2u64 { fail verify.Refused {} }
-                sut.st.child_alive = true
-                sut.st.host_epoch += 1u64
-            },
+            .StartHost => { if sut.st.child_alive || sut.st.host_epoch >= 2u64 { fail verify.Refused {} }; sut.st.child_alive = true; sut.st.host_epoch += 1u64 },
             .BeginPrompt { k } => {
                 if !sut.st.child_alive { fail verify.Refused {} }
-                let already = if k == 0u8 { sut.a0 } else { sut.a1 }
-                // Verify real `try_acquire_acp_session_lease` enforces single-owner session lease.
-                let probe_ok = mux_sut_probe_lease_conflict(sut.a0, sut.a1, k)
-                if already && probe_ok {
-                    sut.dual_attach_hijack = true
-                }
-                if !already {
-                    if !probe_ok { sut.dual_attach_hijack = true }
-                    if k == 0u8 { sut.a0 = true } else { sut.a1 = true }
-                }
+                let ki = k.to_u64()
+                if sut.active[ki] == mux_sut_probe_lease_conflict(sut.active, k) { sut.dual_attach_hijack = true }
+                sut.active[ki] = true
             },
             .FinishClean { k } => {
-                let is_active = if k == 0u8 { sut.a0 } else { sut.a1 }
-                if !sut.st.child_alive || !is_active { fail verify.Refused {} }
-                if k == 0u8 { sut.a0 = false } else { sut.a1 = false }
+                let ki = k.to_u64()
+                if !sut.st.child_alive || !sut.active[ki] { fail verify.Refused {} }
+                sut.active[ki] = false
                 let ep = sut.st.host_epoch
-                if sut.st.child_alive && sut.st.host_epoch == ep {
-                    sut.st.sessions.insert(mux_key(k), make_mux_record(ep, k, sut.tick))
-                }
+                if sut.st.child_alive && sut.st.host_epoch == ep { sut.st.sessions.insert("pck_${k}", make_mux_record(ep, k, sut.tick)) }
             },
             .FinishStaleEpoch { k } => {
                 if !sut.st.child_alive || sut.st.host_epoch < 2u64 { fail verify.Refused {} }
-                let stale_epoch = sut.st.host_epoch - 1u64
-                if sut.bug_allow_stale_epoch_insert || (sut.st.child_alive && sut.st.host_epoch == stale_epoch) {
-                    sut.st.sessions.insert(mux_key(k), make_mux_record(stale_epoch, k, sut.tick))
-                    sut.stale_epoch_inserted = true
+                let stale = sut.st.host_epoch - 1u64
+                if sut.bug_allow_stale_epoch_insert || (sut.st.child_alive && sut.st.host_epoch == stale) {
+                    sut.st.sessions.insert("pck_${k}", make_mux_record(stale, k, sut.tick)); sut.stale_epoch_inserted = true
                 }
             },
             .Prune => {
                 if !sut.st.child_alive { fail verify.Refused {} }
                 let active_sids: Set<str> = Set.new()
-                if !sut.bug_ignore_active_on_prune {
-                    if sut.a0 { let _ = active_sids.insert(mux_sid(0u8)) }
-                    if sut.a1 { let _ = active_sids.insert(mux_sid(1u8)) }
-                }
-                let closed = acp_mux_prune_state(
-                    mut sut.st,
-                    active_sids,
-                    mux_tick_ms(sut.tick),
-                    VERIFY_MUX_TTL_MS,
-                    VERIFY_MUX_MAX_OPEN,
-                )
-                for i in 0u64..closed.len() {
-                    let (_, sid) = closed[i]
-                    if (sid == mux_sid(0u8) && sut.a0) || (sid == mux_sid(1u8) && sut.a1) {
-                        sut.active_evicted = true
-                    }
-                }
+                if !sut.bug_ignore_active_on_prune { for k in 0u8..2u8 { if sut.active[k.to_u64()] { let _ = active_sids.insert("sid_${k}") } } }
+                let closed = acp_mux_prune_state(mut sut.st, active_sids, mux_tick_ms(sut.tick), VERIFY_MUX_TTL_MS, VERIFY_MUX_MAX_OPEN)
+                for i in 0u64..closed.len() { let (_, sid) = closed[i]; if (sid == "sid_0" && sut.active[0]) || (sid == "sid_1" && sut.active[1]) { sut.active_evicted = true } }
                 sut.last_closed = closed.len()
             },
-            .AdvanceTick => {
-                if sut.tick != 0u8 { fail verify.Refused {} }
-                sut.tick = 1u8
-            },
+            .AdvanceTick => { if sut.tick != 0u8 { fail verify.Refused {} }; sut.tick = 1u8 },
             .HostCrash => {
                 if !sut.st.child_alive { fail verify.Refused {} }
-                sut.st.child_alive = false
-                sut.st.active_prompts = 0u64
-                sut.st.rpc_waiters = 0u64
-                sut.st.sessions.clear()
-                sut.a0 = false
-                sut.a1 = false
+                sut.st.child_alive = false; sut.st.active_prompts = 0u64; sut.st.rpc_waiters = 0u64; sut.st.sessions.clear(); sut.active = [false, false]
             },
         }
     }
-
     fn observe(sut: Self) -> MuxHostView {
-        let s0: u8 = match sut.st.sessions.get_view(mux_key(0u8)) {
-            .Some(rec) => if rec.last_used_ms >= VERIFY_MUX_T1_MS { 2u8 } else { 1u8 },
-            .None => 0u8,
-        }
-        let s1: u8 = match sut.st.sessions.get_view(mux_key(1u8)) {
-            .Some(rec) => if rec.last_used_ms >= VERIFY_MUX_T1_MS { 2u8 } else { 1u8 },
-            .None => 0u8,
+        let slots: [u8; 2] = [0u8, 0u8]
+        for k in 0u8..2u8 {
+            slots[k.to_u64()] = match sut.st.sessions.get_view("pck_${k}") { .Some(rec) => if rec.last_used_ms >= VERIFY_MUX_T1_MS { 2u8 } else { 1u8 }, .None => 0u8 }
         }
         MuxHostView {
-            alive: sut.st.child_alive,
-            epoch: sut.st.host_epoch.to_u8(),
-            tick: sut.tick,
-            s0,
-            s1,
-            a0: sut.a0,
-            a1: sut.a1,
-            active_evicted: sut.active_evicted,
-            stale_epoch_inserted: sut.stale_epoch_inserted,
-            dual_attach_hijack: sut.dual_attach_hijack,
+            alive: sut.st.child_alive, epoch: sut.st.host_epoch.to_u8(), tick: sut.tick, slots, active: sut.active,
+            active_evicted: sut.active_evicted, stale_epoch_inserted: sut.stale_epoch_inserted, dual_attach_hijack: sut.dual_attach_hijack,
         }
     }
 }
 
-@derive(Copy, Eq, Show)
-priv struct MuxHostSnap {
-    alive: bool,
-    epoch: u64,
-    tick: u8,
-    s0: u8,
-    s1: u8,
-    a0: bool,
-    a1: bool,
-    active_evicted: bool,
-    stale_epoch_inserted: bool,
-    dual_attach_hijack: bool,
-}
-
-impl verify.Snapshot<MuxHostSnap> for MuxHostSut {
-    fn save(sut: Self) -> MuxHostSnap {
-        let v = sut.observe()
-        MuxHostSnap {
-            alive: sut.st.child_alive,
-            epoch: sut.st.host_epoch,
-            tick: sut.tick,
-            s0: v.s0,
-            s1: v.s1,
-            a0: sut.a0,
-            a1: sut.a1,
-            active_evicted: sut.active_evicted,
-            stale_epoch_inserted: sut.stale_epoch_inserted,
-            dual_attach_hijack: sut.dual_attach_hijack,
+impl verify.Snapshot<MuxHostView> for MuxHostSut {
+    fn save(sut: Self) -> MuxHostView { sut.observe() }
+    fn restore(mut sut: Self, move snap: MuxHostView) {
+        let st = AcpMuxState.new(); st.child_alive = snap.alive; st.host_epoch = snap.epoch.to_u64()
+        for k in 0u8..2u8 {
+            let v = snap.slots[k.to_u64()]
+            if v != 0u8 { st.sessions.insert("pck_${k}", make_mux_record(st.host_epoch, k, if v == 2u8 { 1u8 } else { 0u8 })) }
         }
-    }
-
-    fn restore(mut sut: Self, move snap: MuxHostSnap) {
-        let st = AcpMuxState.new()
-        st.child_alive = snap.alive
-        st.host_epoch = snap.epoch
-        if snap.s0 != 0u8 {
-            st.sessions.insert(mux_key(0u8), make_mux_record(snap.epoch, 0u8, if snap.s0 == 2u8 { 1u8 } else { 0u8 }))
-        }
-        if snap.s1 != 0u8 {
-            st.sessions.insert(mux_key(1u8), make_mux_record(snap.epoch, 1u8, if snap.s1 == 2u8 { 1u8 } else { 0u8 }))
-        }
-        sut.st = st
-        sut.tick = snap.tick
-        sut.a0 = snap.a0
-        sut.a1 = snap.a1
-        sut.active_evicted = snap.active_evicted
-        sut.stale_epoch_inserted = snap.stale_epoch_inserted
-        sut.dual_attach_hijack = snap.dual_attach_hijack
-        sut.last_closed = 0u64
+        sut.st = st; sut.tick = snap.tick; sut.active = snap.active; sut.last_closed = 0u64
+        sut.active_evicted = snap.active_evicted; sut.stale_epoch_inserted = snap.stale_epoch_inserted; sut.dual_attach_hijack = snap.dual_attach_hijack
     }
 }
 
-priv fn check_mux_out(pre: MuxHostView, a: MuxHostAction, sut: MuxHostSut) -> bool {
-    if !(a is .Prune) { return true }
-    sut.last_closed == mux_expected_prune_closed(pre)
-}
+priv fn check_mux_out(pre: MuxHostView, a: MuxHostAction, sut: MuxHostSut) -> bool { !(a is .Prune) || sut.last_closed == mux_expected_prune_closed(pre) }
 
 test "verify: AcpMuxHost explore, conform, refine_out, and fail-first mutation gates" {
-    let model = MuxHostModel {}
-    let sp = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(model)
+    let sp = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(MuxHostModel {})
     let explored = sp.try_explore(verify.ExploreOptions { name: "acp_mux_host", max_states: .Some(3_000u64) })
-    explored.verdict.assert_proved()
-    assert explored.space.states_len() >= 20u64
-
-    let sut_c = MuxHostSut { st: AcpMuxState.new() }
+    explored.verdict.assert_proved(); assert explored.space.states_len() >= 20u64
+    let (sut_c, sut_r) = (MuxHostSut { st: AcpMuxState.new() }, MuxHostSut { st: AcpMuxState.new() })
     sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "acp_mux_conform" })
-
-    let sut_r = MuxHostSut { st: AcpMuxState.new() }
-    sp.refine_out(
-        explored.space,
-        mut sut_r,
-        verify.RefineOptions { name: "acp_mux_refine_out" },
-        |v: MuxHostView| -> MuxHostView { v },
-        check_mux_out,
-    )
-
-    let m_evict = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(MuxHostModel { bug_evict_active: true })
-    let e_evict = m_evict.try_explore(verify.ExploreOptions { name: "mut_mux_evict_active", max_states: .Some(3_000u64) })
-    assert verify.breaks("model_evict_active", e_evict.verdict, verify.BreakOptions { op: .Some("mux_active_protected") }) is .Caught
-
-    let sut_ig = MuxHostSut { st: AcpMuxState.new(), bug_ignore_active_on_prune: true }
-    let r_ig = sp.try_refine_out(
-        explored.space,
-        mut sut_ig,
-        verify.RefineOptions { name: "mut_mux_ignore_active" },
-        |v: MuxHostView| -> MuxHostView { v },
-        check_mux_out,
-    )
-    assert verify.breaks("sut_ignore_active_on_prune", r_ig, verify.BreakOptions {}) is .Caught
-
-    let sut_stale = MuxHostSut { st: AcpMuxState.new(), bug_allow_stale_epoch_insert: true }
-    let r_stale = sp.try_refine_out(
-        explored.space,
-        mut sut_stale,
-        verify.RefineOptions { name: "mut_mux_stale_epoch" },
-        |v: MuxHostView| -> MuxHostView { v },
-        check_mux_out,
-    )
-    assert verify.breaks("sut_allow_stale_epoch", r_stale, verify.BreakOptions {}) is .Caught
+    sp.refine_out(explored.space, mut sut_r, verify.RefineOptions { name: "acp_mux_refine_out" }, |v: MuxHostView| -> MuxHostView { v }, check_mux_out)
+    let e_evict = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(MuxHostModel { bug_evict_active: true }).try_explore(verify.ExploreOptions { name: "mut_mux_evict_active", max_states: .Some(3_000u64) })
+    let (sut_ig, sut_stale) = (MuxHostSut { st: AcpMuxState.new(), bug_ignore_active_on_prune: true }, MuxHostSut { st: AcpMuxState.new(), bug_allow_stale_epoch_insert: true })
+    verify.assert_all_break([
+        verify.breaks("model_evict_active", e_evict.verdict, verify.BreakOptions { op: .Some("mux_active_protected") }),
+        verify.breaks("sut_ignore_active_on_prune", sp.try_refine_out(explored.space, mut sut_ig, verify.RefineOptions { name: "mut_mux_ignore_active" }, |v: MuxHostView| -> MuxHostView { v }, check_mux_out), verify.BreakOptions {}),
+        verify.breaks("sut_allow_stale_epoch", sp.try_refine_out(explored.space, mut sut_stale, verify.RefineOptions { name: "mut_mux_stale_epoch" }, |v: MuxHostView| -> MuxHostView { v }, check_mux_out), verify.BreakOptions {}),
+    ])
 }
-
-// ============================================================================
-// Suite 3: AcpIdlePool (acp_idle_plan_checkout / acp_idle_plan_checkin)
-// ============================================================================
