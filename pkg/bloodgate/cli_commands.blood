@@ -1,0 +1,516 @@
+namespace bloodgate
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of())?; true } catch { std.sys.IoError => false }
+}
+
+priv fn write_stdout_raw(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError => false }
+}
+
+priv fn target_store_path(cfg: bloodgate_core.ProxyConfig) -> str needs { std.sys.Env } {
+    match cfg.auth_file_override {
+        .Some(p) => p.clone(),
+        .None => bloodgate_auth_file_path(),
+    }
+}
+
+priv fn read_stdin_trimmed() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError => 0u64 }
+        if n == 0u64 { break }
+    }
+    let text = bloodgate_core.bytes_into_str_or(move buf, "")
+    text.trim()
+}
+
+priv fn run_cli_login(
+    cfg: bloodgate_core.ProxyConfig,
+    account: str,
+    api_key_opt: Option<str>,
+    open_browser: bool,
+    import_cursor: bool,
+    vscdb_path: Option<str>,
+) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    if !is_valid_account_name(account) {
+        std.sys.Stdio.eprintln("bloodgate: invalid account name '$account' (use letters, digits, '.', '_', '-', '@')")
+        return 1u8
+    }
+    let store_path = target_store_path(cfg)
+
+    if import_cursor {
+        let (cred, email_opt, db_path) = match import_cursor_desktop_credential(vscdb_path) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodgate: --import-cursor failed: $msg")
+                return 1u8
+            },
+        }
+        let _ = try { save_account_credential(store_path, account, cred, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodgate: failed to save imported credentials: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        let email_note = match email_opt {
+            .Some(em) => " (${em})",
+            .None => "",
+        }
+        write_stdout_line("Imported Cursor Desktop credentials${email_note} from ${db_path}")
+        write_stdout_line("Saved account '$account' (active) to $store_path")
+        write_stdout_line("Next: run 'bloodgate usage' to verify allowance, or 'bloodgate' to start the gateway.")
+        return 0u8
+    }
+
+    if api_key_opt is .Some(raw_key) {
+        let key = if raw_key == "-" { read_stdin_trimmed() } else { raw_key.trim() }
+        if key.is_empty() {
+            std.sys.Stdio.eprintln("bloodgate: empty API key")
+            return 1u8
+        }
+        let cred: StoredCredential = if is_exchangeable_api_key(key) {
+            std.sys.Stdio.eprintln("Verifying Cursor API key...")
+            let (access, _refresh) = try { exchange_api_key(key, cfg.api_base)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bloodgate: API key login failed: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
+            if decode_jwt_sub(access) is .Some(sub) {
+                std.sys.Stdio.eprintln("Verified account subject: $sub")
+            }
+            StoredCredential.ApiKey { key }
+        } else {
+            StoredCredential.AccessToken { access: key }
+        }
+        let _ = try { save_account_credential(store_path, account, cred, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodgate: failed to save credentials: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        write_stdout_line("Saved account '$account' (active) to $store_path")
+        write_stdout_line("Next: run 'bloodgate usage' to verify allowance, or 'bloodgate' to start the gateway.")
+        return 0u8
+    }
+
+    let pkce = try { create_pkce_login(cfg.website_base)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to start login: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("Open this URL in your browser to sign in to Cursor (account: $account):")
+    std.sys.Stdio.eprintln("  ${pkce.login_url}")
+    if open_browser {
+        let opened = try_open_browser(pkce.login_url)
+        if opened {
+            std.sys.Stdio.eprintln("Opened browser automatically. Waiting for authorization...")
+        } else {
+            std.sys.Stdio.eprintln("Waiting for browser authorization...")
+        }
+    } else {
+        std.sys.Stdio.eprintln("Waiting for browser authorization...")
+    }
+
+    let (access, refresh) = try { poll_cursor_login(cfg.api_base, pkce.uuid, pkce.verifier, 150u64)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: login failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let exp = decode_jwt_expiry_ms(access) ?? 0u64
+    let sub_opt = decode_jwt_sub(access)
+    let cred = StoredCredential.OAuth { access, refresh, expires_ms: exp }
+    let _ = try { save_account_credential(store_path, account, cred, true)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to save credentials: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    match sub_opt {
+        .Some(sub) => write_stdout_line("Logged in as $sub -> saved account '$account' (active) in $store_path"),
+        .None => write_stdout_line("Logged in -> saved account '$account' (active) in $store_path"),
+    }
+    write_stdout_line("Next: run 'bloodgate usage' to verify allowance, or 'bloodgate' to start the gateway.")
+    0u8
+}
+
+priv fn cred_kind_label(cred: StoredCredential) -> str {
+    match cred {
+        .OAuth => "oauth",
+        .ApiKey => "api_key",
+        .AccessToken => "access_token",
+    }
+}
+
+priv fn cred_sub_opt(cred: StoredCredential) -> Option<str> {
+    match cred {
+        .OAuth { access, .. } => decode_jwt_sub(access),
+        .AccessToken { access } => decode_jwt_sub(access),
+        .ApiKey => .None,
+    }
+}
+
+priv fn cred_status_label(cred: StoredCredential, now_ms: u64) -> str {
+    match cred {
+        .OAuth { access, refresh, .. } => {
+            if !access.is_empty() && !is_token_expiring_soon(access, now_ms, 0u64) {
+                "valid"
+            } else if !refresh.is_empty() {
+                "renewable"
+            } else {
+                "expired"
+            }
+        },
+        .ApiKey => "api_key",
+        .AccessToken { access } => {
+            if is_token_expiring_soon(access, now_ms, 0u64) { "expired" } else { "valid" }
+        },
+    }
+}
+
+priv fn push_cred_json_fields(mut out: std.bytes.Bytes, cred: StoredCredential, now_ms: u64) {
+    out.push_str(r#","type":"#)
+    std.json.push_str(mut out, cred_kind_label(cred))
+    if cred_sub_opt(cred) is .Some(sub) {
+        out.push_str(r#","sub":"#)
+        std.json.push_str(mut out, sub)
+    }
+    out.push_str(r#","status":"#)
+    std.json.push_str(mut out, cred_status_label(cred, now_ms))
+}
+
+priv fn format_auth_status_json(
+    store_path: str,
+    store: BloodgateAuthStore,
+    resolved: Option<LoadedCredential>,
+    now_ms: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"storePath":"#)
+    std.json.push_str(mut out, store_path)
+    if store.active is .Some(a) {
+        out.push_str(r#","activeAccount":"#)
+        std.json.push_str(mut out, a)
+    } else {
+        out.push_str(r#","activeAccount":null"#)
+    }
+    match resolved {
+        .Some(r) => {
+            out.push_str(r#","resolved":{"source":"#)
+            std.json.push_str(mut out, r.source)
+            if r.account is .Some(ra) {
+                out.push_str(r#","account":"#)
+                std.json.push_str(mut out, ra)
+            }
+            push_cred_json_fields(mut out, r.cred, now_ms)
+            out.push_str(r#"}"#)
+        },
+        .None => out.push_str(r#","resolved":null"#),
+    }
+    out.push_str(r#","accounts":["#)
+    let keys = store.accounts.keys_view()
+    for i in 0..keys.len {
+        let name = keys[i]
+        let .Some(cred) = store.accounts.lookup(name) else { continue }
+        if i > 0u64 { out.push_byte(',') }
+        let is_act = match store.active { .Some(a) => a == name, .None => false }
+        out.push_str(r#"{"name":"#)
+        std.json.push_str(mut out, name)
+        out.push_str(r#","active":"#)
+        out.push_str(if is_act { "true" } else { "false" })
+        push_cred_json_fields(mut out, cred, now_ms)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    let compact = bloodgate_core.bytes_into_str_or(move out, "{}")
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad => compact }
+}
+
+priv fn print_auth_status_text(
+    store_path: str,
+    store: BloodgateAuthStore,
+    resolved: Option<LoadedCredential>,
+    now_ms: u64,
+) needs { std.sys.Stdio } {
+    write_stdout_line("Store:  $store_path")
+    match resolved {
+        .Some(r) => {
+            let acct_desc = match r.account {
+                .Some(a) => "$a ",
+                .None => "",
+            }
+            let sub_desc = match cred_sub_opt(r.cred) {
+                .Some(s) => " [$s]",
+                .None => "",
+            }
+            write_stdout_line("Active: ${acct_desc}(${cred_kind_label(r.cred)}, ${cred_status_label(r.cred, now_ms)})${sub_desc}")
+            write_stdout_line("Source: ${r.source}")
+        },
+        .None => {
+            write_stdout_line("Active: none (run 'bloodgate login' to sign in)")
+        },
+    }
+    let keys = store.accounts.keys_view()
+    if keys.len == 0u64 {
+        write_stdout_line("Saved accounts: none")
+        return
+    }
+    write_stdout_line("Saved accounts:")
+    for i in 0..keys.len {
+        let name = keys[i]
+        let .Some(cred) = store.accounts.lookup(name) else { continue }
+        let mark = match store.active {
+            .Some(a) => if a == name { "*" } else { " " },
+            .None => " ",
+        }
+        let sub_desc = match cred_sub_opt(cred) {
+            .Some(s) => "  $s",
+            .None => "",
+        }
+        write_stdout_line("  $mark $name  (${cred_kind_label(cred)}, ${cred_status_label(cred, now_ms)})${sub_desc}")
+    }
+}
+
+pub fn run_cli_auth_status(cfg: bloodgate_core.ProxyConfig, json_out: bool) -> u8
+    needs { AuthStore, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let store_path = target_store_path(cfg)
+    let store = AuthStore.load_store(store_path)
+    let now_ms = wall_epoch_ms()
+    let resolved: Option<LoadedCredential> = (try AuthStore.load_credential(cfg.auth_file_override, cfg.account_override)).ok()
+    if json_out {
+        write_stdout_line(format_auth_status_json(store_path, store, resolved, now_ms))
+        return 0u8
+    }
+    print_auth_status_text(store_path, store, resolved, now_ms)
+    0u8
+}
+
+pub fn run_cli_auth_use(cfg: bloodgate_core.ProxyConfig, account: str) -> u8
+    needs { AuthStore, std.sys.Env, std.sys.Stdio } {
+    let store_path = target_store_path(cfg)
+    let _ = try { AuthStore.switch_account(store_path, account)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    write_stdout_line("Active account switched to '$account' in $store_path")
+    write_stdout_line("(Any running bloodgate daemon will pick this up automatically on the next request.)")
+    0u8
+}
+
+pub fn run_cli_logout(cfg: bloodgate_core.ProxyConfig, account: Option<str>) -> u8
+    needs { AuthStore, std.sys.Env, std.sys.Stdio } {
+    let store_path = target_store_path(cfg)
+    let (removed, after) = try { AuthStore.remove_account(store_path, account)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    write_stdout_line("Removed account '$removed' from $store_path")
+    match after.active {
+        .Some(next_act) => write_stdout_line("Active account is now '$next_act'."),
+        .None => write_stdout_line("No saved accounts remaining in $store_path."),
+    }
+    0u8
+}
+
+priv fn run_cli_usage(cfg: bloodgate_core.ProxyConfig, json_out: bool) -> u8
+    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    let ids = derive_device_ids()
+    let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
+    let token = try { auth.resolve_token(false)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: auth failed: ${std.text.show(e)}")
+            std.sys.Stdio.eprintln("Hint: run 'bloodgate login' to sign in.")
+            return 1u8
+        },
+    }
+    let snap = try {
+        fetch_cursor_usage(cfg.api_base, cfg.website_base, token, ids)?
+    } catch {
+        e => {
+            let is_401 = match e.clone() {
+                .Rpc { code, status, detail, .. } => !bloodgate_core.is_content_refusal_message(detail) && (status == 401u16 || code == "unauthenticated"),
+                _ => false,
+            }
+            if is_401 {
+                let tok2 = try { auth.resolve_token(true)? } catch {
+                    e2 => {
+                        std.sys.Stdio.eprintln("bloodgate: auth refresh failed: ${std.text.show(e2)}")
+                        std.sys.Stdio.eprintln("Hint: run 'bloodgate login' to sign in.")
+                        return 1u8
+                    },
+                }
+                try { fetch_cursor_usage(cfg.api_base, cfg.website_base, tok2, ids)? } catch {
+                    e2 => {
+                        std.sys.Stdio.eprintln("bloodgate: failed to fetch usage: ${std.text.show(e2)}")
+                        return 1u8
+                    },
+                }
+            } else {
+                std.sys.Stdio.eprintln("bloodgate: failed to fetch usage: ${std.text.show(e)}")
+                return 1u8
+            }
+        },
+    }
+    if json_out {
+        let raw = bloodgate_core.encode_usage_snapshot_json(snap)
+        let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
+        write_stdout_line(pretty)
+    } else {
+        write_stdout_raw(bloodgate_core.format_usage_snapshot_text(snap, auth.loaded_account, auth.loaded_source))
+    }
+    0u8
+}
+
+pub fn run_cli_backend_usage(cfg: bloodgate_core.ProxyConfig, backend: bloodgate_core.BackendKind, json_out: bool) -> u8
+    needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    if backend is .Custom(_) {
+        let .Some(spec) = bloodgate_core.custom_acp_spec(backend, cfg) else {
+            std.sys.Stdio.eprintln("bloodgate: custom ACP backend not found in config")
+            return 1u8
+        }
+        let resolved: Option<str> = if spec.enabled { AcpRuntime.resolve_bin(backend, cfg) } else { .None }
+        let ver: Option<str> = match resolved.clone() {
+            .Some(bin) => .Some(AcpRuntime.probe_version(bin)),
+            .None => .None,
+        }
+        if json_out {
+            let raw = build_custom_backend_usage_json(spec, resolved, ver)
+            let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
+            write_stdout_line(pretty)
+        } else {
+            write_stdout_raw(format_custom_backend_usage_text(spec, resolved, ver))
+        }
+        return if spec.enabled && resolved.is_some() { 0u8 } else { 1u8 }
+    }
+    if backend is .Cursor || backend is .CursorAcp {
+        return run_cli_usage(cfg, json_out)
+    }
+    if backend is .Antigravity {
+        let .Some(bin) = AcpRuntime.resolve_bin(.Antigravity, cfg) else {
+            std.sys.Stdio.eprintln("bloodgate: Antigravity CLI ('agy') not found on PATH or ~/.local/bin/agy")
+            return 1u8
+        }
+        let snap = try { AcpRuntime.fetch_antigravity_usage(bin, cfg.agy_profile_override)? } catch {
+            err => {
+                std.sys.Stdio.eprintln("bloodgate: failed to fetch Antigravity usage: ${err.detail()}")
+                return 1u8
+            },
+        }
+        if json_out {
+            let raw = bloodgate_core.encode_antigravity_usage_json(snap)
+            let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
+            write_stdout_line(pretty)
+        } else {
+            write_stdout_raw(bloodgate_core.format_antigravity_usage_text(snap, bin))
+        }
+        return 0u8
+    }
+    let .Some(bin) = AcpRuntime.resolve_bin(.Grok, cfg) else {
+        std.sys.Stdio.eprintln("bloodgate: Grok Build CLI ('grok') not found on PATH or ~/.local/bin/grok")
+        return 1u8
+    }
+    try {
+        let raw = AcpRuntime.fetch_grok_usage_raw(bin)?
+        let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad => raw }
+        write_stdout_line(pretty)
+        0u8
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodgate: failed to fetch Grok usage: ${err.detail()}")
+            1u8
+        },
+    }
+}
+
+pub fn run_cli_setup_opencode(
+    cfg: bloodgate_core.ProxyConfig,
+    backends_spec: str,
+    config_path_opt: Option<str>,
+    discovery_format: str,
+    dry_run: bool,
+) -> u8 needs { AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let backends = try { parse_backends_csv(backends_spec, cfg)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodgate: ${err.message()}")
+            return 1u8
+        },
+    }
+    let dest = match config_path_opt {
+        .Some(p) => p.trim().clone(),
+        .None => default_opencode_config_path(),
+    }
+    let existing: str = if try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError => false } {
+        let .Some(text) = fs_read_text_opt(dest) else {
+            std.sys.Stdio.eprintln("bloodgate: failed to read $dest")
+            return 1u8
+        }
+        text
+    } else {
+        ""
+    }
+    let merged = try { bloodgate_core.merge_bloodgate_into_opencode_jsonc(existing, backends, cfg.host, cfg.port, discovery_format)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodgate: ${err.message()}")
+            return 1u8
+        },
+    }
+    if dry_run {
+        write_stdout_raw(merged)
+        return 0u8
+    }
+    if bloodgate_core.path_parent_opt(dest) is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bloodgate: failed to create directory $parent: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
+        }
+    }
+    let _ = try { std.sys.Fs.write_atomic(dest, std.bytes.of_str(merged).view_of())? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to write $dest: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let h = if cfg.host == "0.0.0.0" || cfg.host.is_empty() { "127.0.0.1" } else { cfg.host }
+    write_stdout_line("Updated OpenCode config: $dest")
+    write_stdout_line("Configured bloodgate providers:")
+    for i in 0..backends.len() {
+        let b = backends[i]
+        write_stdout_line("  - ${bloodgate_core.opencode_provider_key(b)} -> http://${h}:${cfg.port}/${b.slug()}/v1")
+    }
+    0u8
+}
+
+priv fn run_cli_skill_install(dir_override: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let written = try { install_bloodgate_skill(dir_override)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodgate: failed to install skill: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    write_stdout_line("Installed bloodgate agent skill to $written")
+    0u8
+}
+
+pub fn run_cli_doctor(cfg: bloodgate_core.ProxyConfig, json_out: bool) -> u8
+    needs { AuthStore, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rep = run_doctor_checks(cfg)
+    if json_out {
+        write_stdout_line(format_doctor_json(rep))
+    } else {
+        write_stdout_raw(format_doctor_text(rep))
+    }
+    if rep.ready_backends > 0u64 { 0u8 } else { 1u8 }
+}

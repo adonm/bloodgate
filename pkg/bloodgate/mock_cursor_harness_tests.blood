@@ -1,0 +1,645 @@
+namespace bloodgate
+
+// ── Test helpers: protobuf builders for mock Cursor AgentServerMessage frames ──
+
+priv fn mock_asm_request_context(exec_id: u32) -> Vec<u8> {
+    let esm = proto.Writer.new()
+    esm.uint32(1u32, exec_id)
+    esm.message(10u32, b"")
+    let asm = proto.Writer.new()
+    asm.message(2u32, esm.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_mcp_call(exec_id: u32, tool_name: str, call_id: str, arg_key: str, arg_val: str, qualified_only: bool = false) -> Vec<u8> {
+    let val = proto.Writer.new()
+    val.present_string(3u32, arg_val)
+    let entry_w = proto.Writer.new()
+    entry_w.present_string(1u32, arg_key)
+    entry_w.message(2u32, val.finish().view_of())
+    let mcp = proto.Writer.new()
+    mcp.string(1u32, "proxy-${tool_name}")
+    mcp.message(2u32, entry_w.finish().view_of())
+    mcp.string(3u32, call_id)
+    mcp.string(4u32, "proxy")
+    if !qualified_only { mcp.string(5u32, tool_name) }
+    let esm = proto.Writer.new()
+    esm.uint32(1u32, exec_id)
+    esm.string(15u32, "exec-${exec_id}")
+    esm.message(11u32, mcp.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(2u32, esm.finish().view_of())
+    asm.finish()
+}
+
+test "cursor code mode preserves declared function and custom execute source" {
+    let code = "\r\n  const text = \"café\\\\n\";\n\treturn { text };\n  "
+    let req = openai_responses.parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute","parameters":{"properties":{"code":{"type":"string"}}}}],"input":"test"}"#)?
+    let msg = mock_asm_mcp_call(7u32, "execute", "call_code", "code", code)
+    let .Exec(exec) = bloodgate_core.decode_server_message(msg.view_of())? else { assert false; return }
+    let .Ok(call) = exec_to_pending_tool_call(move exec, req.tools) else { assert false; return }
+    assert call.name == "execute"
+    assert call.call_id == "call_code"
+    assert !call.is_custom
+    assert std.json.Cursor.new(call.args_json).opt_str("code")? == .Some(code.clone())
+
+    let custom_req = openai_responses.parse_responses_request(r#"{"model":"test","tools":[{"type":"custom","name":"execute"}],"input":"test"}"#)?
+    let custom_msg = mock_asm_mcp_call(8u32, "execute", "call_custom", "input", code, true)
+    let .Exec(custom_exec) = bloodgate_core.decode_server_message(custom_msg.view_of())? else { assert false; return }
+    let .Ok(custom_call) = exec_to_pending_tool_call(move custom_exec, custom_req.tools) else { assert false; return }
+    assert custom_call.name == "execute"
+    assert custom_call.is_custom
+    let builder = openai_responses.ResponseStreamBuilder.from_request("resp_code", custom_req, 0u64)
+    let events = builder.push_tool_call(custom_call.call_id, custom_call.name, custom_call.args_json, custom_call.is_custom)
+    assert events[1].event_type == "response.custom_tool_call_input.delta"
+    assert std.json.Cursor.new(events[1].json).opt_str("delta")? == .Some(code.clone())
+    assert events[2].event_type == "response.custom_tool_call_input.done"
+    assert std.json.Cursor.new(events[2].json).opt_str("input")? == .Some(code)
+}
+
+test "cursor code mode rejects undeclared native and MCP calls with typed errors" {
+    let req = openai_responses.parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute"},{"type":"function","name":"shell"}],"tool_choice":{"type":"function","name":"execute"},"input":"test"}"#)?
+    let tools = req.tools
+    let read = bloodgate_core.ExecRequest { id: 7u32, exec_id: "exec-read", kind: .Read { path: "README.md", offset: 0i32, limit: 0u32, tool_call_id: "call_read" } }
+    let .Err(read_frames) = exec_to_pending_tool_call(move read, tools) else { assert false; return }
+    let read_error = "No compatible tool for 'read' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert read_frames == [bloodgate_core.encode_read_exec_result(7u32, "exec-read", "README.md", read_error, true), bloodgate_core.encode_exec_stream_close(7u32)]
+
+    let msg = mock_asm_mcp_call(8u32, "read_file", "call_mcp", "path", "README.md")
+    let .Exec(exec) = bloodgate_core.decode_server_message(msg.view_of())? else { assert false; return }
+    let .Err(frames) = exec_to_pending_tool_call(move exec, tools) else { assert false; return }
+    let mcp_error = "No compatible tool for 'read_file' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert frames == [bloodgate_core.encode_mcp_exec_result(8u32, "exec-8", mcp_error, true), bloodgate_core.encode_exec_stream_close(8u32)]
+
+    let delete = bloodgate_core.ExecRequest { id: 9u32, exec_id: "exec-delete", kind: .Delete { path: "README.md", tool_call_id: "call_delete" } }
+    let .Err(delete_frames) = exec_to_pending_tool_call(move delete, tools) else { assert false; return }
+    let delete_error = "No compatible tool for 'delete' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert delete_frames == [bloodgate_core.encode_delete_exec_result(9u32, "exec-delete", "README.md", delete_error, true), bloodgate_core.encode_exec_stream_close(9u32)]
+
+    let shell = bloodgate_core.ExecRequest { id: 10u32, exec_id: "exec-shell", kind: .Shell { command: "pwd", cwd: "/repo", timeout: 0u32, tool_call_id: "call_shell", streaming: true } }
+    let .Err(shell_frames) = exec_to_pending_tool_call(move shell, tools) else { assert false; return }
+    let shell_error = "No compatible tool for 'shell' was declared for this request. Use the declared `execute` tool if it supports this operation."
+    assert shell_frames == bloodgate_core.encode_shell_stream_results(10u32, "exec-shell", "/repo", shell_error, true)
+}
+
+priv fn mock_asm_thinking(text: str) -> Vec<u8> {
+    let t = proto.Writer.new()
+    t.string(1u32, text)
+    let iu = proto.Writer.new()
+    iu.message(4u32, t.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(1u32, iu.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_text(text: str) -> Vec<u8> {
+    let t = proto.Writer.new()
+    t.string(1u32, text)
+    let iu = proto.Writer.new()
+    iu.message(1u32, t.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(1u32, iu.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_checkpoint(data: [u8]) -> Vec<u8> {
+    let asm = proto.Writer.new()
+    asm.bytes(3u32, data)
+    asm.finish()
+}
+
+priv fn mock_asm_kv_set(id: u32, blob_id: [u8], blob_data: [u8]) -> Vec<u8> {
+    let sr = proto.Writer.new()
+    sr.bytes(1u32, blob_id)
+    sr.bytes(2u32, blob_data)
+    let kv = proto.Writer.new()
+    kv.uint32(1u32, id)
+    kv.message(3u32, sr.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(4u32, kv.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_asm_turn_ended(inp: u32, outp: u32, cache_read: u32, reasoning: u32) -> Vec<u8> {
+    let te = proto.Writer.new()
+    te.uint32(1u32, inp)
+    te.uint32(2u32, outp)
+    te.uint32(3u32, cache_read)
+    te.uint32(5u32, reasoning)
+    let iu = proto.Writer.new()
+    iu.message(14u32, te.finish().view_of())
+    let asm = proto.Writer.new()
+    asm.message(1u32, iu.finish().view_of())
+    asm.finish()
+}
+
+priv fn mock_bind_listener(port_tx: view std.sync.Channel<u16>) -> Option<std.os.Fd>
+    needs { std.sys.Net } {
+    try { .Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => {
+        let _ = port_tx.try_send(0u16)
+        .None
+    } }
+}
+
+priv fn mock_local_port(listener: std.os.Fd) -> u16 needs { std.sys.Net } {
+    try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError => 0u16 }
+}
+
+priv fn mock_bind_server(port_tx: view std.sync.Channel<u16>) -> Option<std.os.Fd>
+    needs { std.sys.Net } {
+    let .Some(listener) = mock_bind_listener(port_tx) else { return .None }
+    let _ = port_tx.try_send(mock_local_port(listener))
+    .Some(listener)
+}
+
+priv fn mock_recv_port(ch: view std.sync.Channel<u16>) -> u16 {
+    try { ch.recv()? } catch { std.sync.ChannelClosed => 0u16 }
+}
+
+priv fn mock_net_accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError => .None }
+}
+
+priv fn mock_net_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError => .None }
+}
+
+priv fn mock_net_send(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try { let _ = std.sys.Net.send(fd, data)?; true } catch { std.sys.IoError => false }
+}
+
+priv fn mock_close_poller(mut poller_opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
+    if std.mem.replace(mut poller_opt, .None) is .Some(p) {
+        let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError => false }
+    }
+}
+
+priv fn mock_h2_accept(move cfd: std.os.Fd) -> Option<http.H2Socket>
+    needs { std.sys.Net, std.sys.Poll } {
+    try {
+        .Some(http.H2Socket.accept(move cfd, http.H2Config.streaming())?)
+    } catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. }
+        | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout { .. }
+        | http.FetchError.Cancelled { .. } | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short { .. } => .None,
+    }
+}
+
+priv fn mock_h2_flush(mut sock: http.H2Socket, dl: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try {
+        sock.flush(dl)?
+        true
+    } catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. }
+        | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout { .. }
+        | http.FetchError.Cancelled { .. } | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short { .. } => false,
+    }
+}
+
+priv fn mock_h2_send_data(mut sock: http.H2Socket, stream_id: u32, bytes: [u8], end_stream: bool) -> bool {
+    try { sock.send_data(stream_id, bytes, end_stream)?; true } catch { http.H2Error => false }
+}
+
+priv fn mock_h2_send_headers(mut sock: http.H2Socket, stream: u32, move headers: Vec<http.H2Field>, end_stream: bool) -> bool {
+    try { sock.send_headers(stream, move headers, end_stream)?; true } catch { http.H2Error => false }
+}
+
+priv fn mock_h2_release_capacity(mut sock: http.H2Socket, stream: u32, n: u64) -> bool {
+    try { sock.release_stream_capacity(stream, n)?; true } catch { http.H2Error => false }
+}
+
+priv fn mock_h2_poll_stream(mut sock: http.H2Socket, dl: u64) -> Option<http.H2Poll>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try {
+        .Some(sock.poll_stream(dl)?)
+    } catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. }
+        | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout { .. }
+        | http.FetchError.Cancelled { .. } | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short { .. } => .None,
+        http.H2Error => .None,
+    }
+}
+
+priv fn mock_decode_payload(fr: connect_rpc.ConnectFrame) -> Option<Vec<u8>> {
+    try {
+        .Some(connect_rpc.decode_connect_payload(fr)?)
+    } catch {
+        connect_rpc.FramingError.FrameTooLarge { .. } | connect_rpc.FramingError.DecompressFailed { .. } | connect_rpc.FramingError.InvalidFlags { .. } => .None,
+    }
+}
+
+priv fn mock_h2_send_frame(mut sock: http.H2Socket, stream_id: u32, flags: u8, payload: [u8], end_stream: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let framed = connect_rpc.encode_connect_frame(flags, payload)
+    let _ = mock_h2_send_data(mut sock, stream_id, framed.view_of(), end_stream)
+    let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+    let _ = mock_h2_flush(mut sock, dl)
+    if end_stream {
+        // Wait briefly for client to drain final frames and close before tearing down the socket.
+        let wait_dl = http.read_deadline(std.sys.Clock.now(), 500u64)
+        let _ = mock_h2_poll_stream(mut sock, wait_dl)
+    }
+}
+
+priv fn mock_h2_wait_frame(mut sock: http.H2Socket, mut fb: connect_rpc.FrameBuffer, stream_id: u32) -> Option<connect_rpc.ConnectFrame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let ticks: u64 = 0u64
+    while ticks < 100u64 {
+        ticks += 1u64
+        let next_f = try { fb.next_frame()? } catch { connect_rpc.FramingError.FrameTooLarge { .. } | connect_rpc.FramingError.DecompressFailed { .. } | connect_rpc.FramingError.InvalidFlags { .. } => .None }
+        if next_f is .Some(f) { return .Some(f) }
+        let dl = http.read_deadline(std.sys.Clock.now(), 100u64)
+        let .Some(step) = mock_h2_poll_stream(mut sock, dl) else { return .None }
+        match step {
+            .Timeout => continue,
+            .Progress => continue,
+            .Eof => return .None,
+            .Event(ev) => match ev {
+                .Data { stream, bytes, .. } => {
+                    if stream == stream_id && !bytes.is_empty() {
+                        fb.push(bytes.view_of())
+                        let _ = mock_h2_release_capacity(mut sock, stream, bytes.len())
+                    }
+                },
+                _ => (),
+            },
+        }
+    }
+    .None
+}
+
+priv fn mock_h2_accept_stream(mut sock: http.H2Socket, mut fb: connect_rpc.FrameBuffer) -> Option<u32>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let ticks: u64 = 0u64
+    while ticks < 100u64 {
+        ticks += 1u64
+        let dl = http.read_deadline(std.sys.Clock.now(), 100u64)
+        let .Some(step) = mock_h2_poll_stream(mut sock, dl) else { return .None }
+        match step {
+            .Timeout => continue,
+            .Progress => continue,
+            .Eof => return .None,
+            .Event(ev) => match ev {
+                .Headers { stream, .. } => {
+                    let resp_h: Vec<http.H2Field> = [
+                        http.H2Field.new(":status", "200"),
+                        http.H2Field.new("content-type", "application/connect+proto"),
+                    ]
+                    if !mock_h2_send_headers(mut sock, stream, move resp_h, false) { return .None }
+                    let fl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+                    if !mock_h2_flush(mut sock, fl) { return .None }
+                    return .Some(stream)
+                },
+                .Data { stream, bytes, .. } => {
+                    if !bytes.is_empty() {
+                        fb.push(bytes.view_of())
+                        let _ = mock_h2_release_capacity(mut sock, stream, bytes.len())
+                    }
+                },
+                _ => (),
+            },
+        }
+    }
+    .None
+}
+
+priv fn mock_extract_checkpoint_from_run_req(payload: [u8]) -> Vec<u8> {
+    let .Some(r) = bloodgate_core.proto_reader_opt(payload, bloodgate_core.cursor_proto_opts()) else { return [] }
+    while bloodgate_core.proto_next_opt(mut r, payload) is .Some(f) {
+        if f.number() == 1u32 {
+            let .Some(rr) = bloodgate_core.proto_child_opt(r, payload, f) else { return [] }
+            while bloodgate_core.proto_next_opt(mut rr, payload) is .Some(rf) {
+                if rf.number() == 1u32 {
+                    return bloodgate_core.proto_bytes_opt(rr, payload, rf) ?? []
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn mock_extract_mcp_output(payload: [u8]) -> Option<str> {
+    let .Some(r) = bloodgate_core.proto_reader_opt(payload, bloodgate_core.cursor_proto_opts()) else { return .None }
+    while bloodgate_core.proto_next_opt(mut r, payload) is .Some(f) {
+        if f.number() == 2u32 {
+            let .Some(er) = bloodgate_core.proto_child_opt(r, payload, f) else { return .None }
+            while bloodgate_core.proto_next_opt(mut er, payload) is .Some(ef) {
+                if ef.number() == 11u32 {
+                    let .Some(mr) = bloodgate_core.proto_child_opt(er, payload, ef) else { return .None }
+                    while bloodgate_core.proto_next_opt(mut mr, payload) is .Some(mf) {
+                        if mf.number() == 1u32 {
+                            let .Some(sr) = bloodgate_core.proto_child_opt(mr, payload, mf) else { return .None }
+                            while bloodgate_core.proto_next_opt(mut sr, payload) is .Some(sf) {
+                                if sf.number() == 1u32 {
+                                    let .Some(ir) = bloodgate_core.proto_child_opt(sr, payload, sf) else { return .None }
+                                    while bloodgate_core.proto_next_opt(mut ir, payload) is .Some(itf) {
+                                        if itf.number() == 1u32 {
+                                            let .Some(tr) = bloodgate_core.proto_child_opt(ir, payload, itf) else { return .None }
+                                            while bloodgate_core.proto_next_opt(mut tr, payload) is .Some(tf) {
+                                                if tf.number() == 1u32 {
+                                                    return bloodgate_core.proto_str_opt(tr, payload, tf)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv const TEST_SOCK_READ_STEP_MS: u64 = 5_000u64
+priv const TEST_SOCK_TOTAL_TIMEOUT_MS: u64 = 15_000u64
+
+priv fn test_recv_bounded(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ms: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    if now_ms >= deadline_ms { return .None }
+    let rem_ms = deadline_ms - now_ms
+    let wait_ms = if rem_ms < TEST_SOCK_READ_STEP_MS { rem_ms } else { TEST_SOCK_READ_STEP_MS }
+    let never_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move never_stop)
+    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, max_bytes, wait_ms, never_stop) {
+        .Bytes(n) => .Some(n),
+        .Eof => .Some(0u64),
+        .Timeout => .None,
+        .Shutdown => .None,
+        .Error => .None,
+    }
+}
+
+priv fn test_accept_bounded(listener: std.os.Fd, timeout_ms: u64) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Poll } {
+    let poller_opt = open_fd_poller(listener)
+    defer mock_close_poller(mut poller_opt)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    match std.mem.replace(mut poller_opt, .None) {
+        .Some(p) => {
+            let ready = try { std.sys.Poll.wait(mut p, mut events, .Some(timeout_ms * 1_000_000u64))? } catch { std.sys.IoError => 0u64 }
+            poller_opt = .Some(p)
+            if ready == 0u64 { return .None }
+        },
+        .None => (),
+    }
+    mock_net_accept(listener)
+}
+
+priv fn test_ws_read_frame(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut ws_rx: std.bytes.Bytes,
+    deadline_ms: u64,
+) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match http.ws_decode_frame(ws_rx.view_of(), 1_048_576u64) {
+            .Incomplete => {
+                match test_recv_bounded(fd, mut poller_opt, mut poll_events, mut ws_rx, 16_384u64, deadline_ms) {
+                    .Some(n) => if n == 0u64 { return .None },
+                    .None => return .None,
+                }
+            },
+            .Frame { frame, consumed } => {
+                ws_rx.consume(consumed)
+                return .Some((frame.opcode, frame.payload))
+            },
+            _ => return .None,
+        }
+    }
+}
+
+priv fn http_raw_exchange(port: u16, request: str, until_completed: bool = false) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(fd) = mock_net_connect(port) else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller_opt = open_fd_poller(fd)
+    defer mock_close_poller(mut poller_opt)
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let _ = mock_net_send(fd, request)
+    let out = std.bytes.Bytes.new()
+    let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + TEST_SOCK_TOTAL_TIMEOUT_MS
+    loop {
+        match test_recv_bounded(fd, mut poller_opt, mut poll_events, mut out, 32_768u64, deadline_ms) {
+            .Some(n) => {
+                if n == 0u64 { break }
+                if until_completed && bloodgate_core.bytes_to_str_or(out, "").contains("event: response.completed") { break }
+            },
+            .None => break,
+        }
+    }
+    bloodgate_core.bytes_into_str_or(move out, "")
+}
+
+priv fn make_get_req(path: str) -> str {
+    "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+}
+
+priv fn make_delete_req(path: str) -> str {
+    "DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+}
+
+priv fn make_options_req(path: str) -> str {
+    "OPTIONS ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"
+}
+
+priv fn make_post_req(path: str, body: str) -> str {
+    let b = std.bytes.of_str(body)
+    "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn extract_json_field_str(raw: str, key: str) -> str {
+    let marker = "\"${key}\":\""
+    let idx = bloodgate_core.str_find_opt(raw, marker)
+    let .Some(pos) = idx else { return "" }
+    let rest = raw[(pos + marker.len())..raw.len()]
+    let end = bloodgate_core.str_find_opt(rest, "\"")
+    let .Some(q) = end else { return "" }
+    rest[0..q].clone()
+}
+
+priv fn extract_response_id_from_sse(raw: str) -> str {
+    let marker = "\"response\":{\"id\":\""
+    let idx = bloodgate_core.str_find_opt(raw, marker)
+    let .Some(pos) = idx else { return "" }
+    let rest = raw[(pos + marker.len())..raw.len()]
+    let end = bloodgate_core.str_find_opt(rest, "\"")
+    let .Some(q) = end else { return "" }
+    rest[0..q].clone()
+}
+
+priv fn extract_any_response_id(raw: str) -> str {
+    let from_sse = extract_response_id_from_sse(raw)
+    if from_sse.starts_with("resp_") { return from_sse }
+    let marker = "\"id\":\"resp_"
+    let idx = bloodgate_core.str_find_opt(raw, marker)
+    let .Some(pos) = idx else { return "" }
+    let rest = raw[(pos + 6u64)..raw.len()]
+    let end = bloodgate_core.str_find_opt(rest, "\"")
+    let .Some(q) = end else { return "" }
+    rest[0..q].clone()
+}
+
+priv fn make_fake_auth_file(dir: str) -> str needs { std.sys.Fs } {
+    let payload_b64 = std.enc.base64_str(r#"{"sub":"auth0|test_user","exp":4000000000}"#, std.enc.Base64.UrlNoPad)
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.${payload_b64}.sig"
+    let path = std.path.join(dir, "auth.json")
+    let content = "{\"cursor\":{\"type\":\"oauth\",\"access\":\"${jwt}\",\"refresh\":\"${jwt}\",\"expires\":4000000000000}}"
+    let _ = try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError => false }
+    path
+}
+
+priv fn run_proxy_for_test(
+    port_tx: view std.sync.Channel<u16>,
+    mock_port: u16,
+    auth_path: str,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
+    let .Some(listener) = mock_bind_listener(port_tx) else { return }
+    let p = mock_local_port(listener)
+    let cfg = bloodgate_core.ProxyConfig {
+        host: "127.0.0.1",
+        port: p,
+        api_base: "http://127.0.0.1:1",
+        agent_origin_override: .Some("http://127.0.0.1:${mock_port}"),
+        auth_file_override: .Some(auth_path.clone()),
+        cache_dir_override: .Some(""),
+        allow_insecure_local: true,
+        compress_runs: false,
+        run_workers: 4u64,
+        conn_workers: 4u64,
+        antigravity_enabled: false,
+        cursor_acp_enabled: false,
+        grok_enabled: false,
+        acp_workers: 1u64,
+    }
+    let _ = port_tx.try_send(p)
+    provide { Upstream.Live } { run_proxy_server_on_listener(move listener, cfg, stop) }
+}
+
+priv fn run_mock_sse_server(port_tx: view std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+    let .Some(cfd) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
+    std.sys.Net.close_quiet(move listener)
+    let .Some(h2) = mock_h2_accept(move cfd) else { return }
+    let fb = connect_rpc.FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // AgentRunRequest
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_request_context(1u32).view_of(), false)
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // RequestContextResult
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // ExecStreamClose
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_kv_set(10u32, b"blob-k1", b"blob-v1").view_of(), false)
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // SetBlobResult
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_thinking("step by step").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Hello from Blood!").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(b"cp-1").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(100u32, 25u32, 42u32, 17u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+    }
+    http.H2Socket.close(move h2)
+}
+
+priv fn run_mock_tools_server(
+    port_tx: view std.sync.Channel<u16>,
+    out_ref: view std.sync.Shared<std.sync.Mutex<str>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+    let .Some(cfd) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
+    std.sys.Net.close_quiet(move listener)
+    let .Some(h2) = mock_h2_accept(move cfd) else { return }
+    let fb = connect_rpc.FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // AgentRunRequest
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_tool_1", "path", "README.md").view_of(), false)
+        let got_output: str = ""
+        let tries: u64 = 0u64
+        while tries < 20u64 && got_output.is_empty() {
+            tries += 1u64
+            let .Some(fr) = mock_h2_wait_frame(mut h2, mut fb, sid) else { break }
+            let .Some(pl) = mock_decode_payload(fr) else { continue }
+            if mock_extract_mcp_output(pl.view_of()) is .Some(txt) {
+                got_output = txt
+            }
+        }
+        std.sync.Shared.with_mutex(out_ref) { mut s => s = got_output }
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Done reading README!").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(50u32, 10u32, 0u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+    }
+    http.H2Socket.close(move h2)
+}
+
+priv fn run_mock_readonly_server(
+    port_tx: view std.sync.Channel<u16>,
+    cp_ref: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+    for turn in 0u64..3u64 {
+        let .Some(cfd) = mock_net_accept(listener) else { break }
+        let .Some(h2) = mock_h2_accept(move cfd) else { break }
+        let fb = connect_rpc.FrameBuffer.new()
+        if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+            if mock_h2_wait_frame(mut h2, mut fb, sid) is .Some(fr) {
+                let pl = mock_decode_payload(fr) ?? []
+                let cp = mock_extract_checkpoint_from_run_req(pl.view_of())
+                let cp_str = bloodgate_core.utf8_slice_or(cp.view_of(), "")
+                std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp_str) }
+            }
+            let next_cp = if turn == 0u64 { "cp-v1" } else if turn == 1u64 { "cp-ephemeral" } else { "cp-v2" }
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str(next_cp).view_of()).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("ok-${turn}").view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+        }
+        http.H2Socket.close(move h2)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn run_mock_refusal_server(port_tx: view std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+    let .Some(cfd) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
+    std.sys.Net.close_quiet(move listener)
+    let .Some(h2) = mock_h2_accept(move cfd) else { return }
+    let fb = connect_rpc.FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
+        let err_json = r#"{"error":{"code":"unauthenticated","message":"Provider refused to serve this request based on its content"}}"#
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, std.bytes.of_str(err_json).view_of(), true)
+    }
+    http.H2Socket.close(move h2)
+}
+
+priv fn run_mock_ws_server(port_tx: view std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+    for turn in 0u64..2u64 {
+        let .Some(cfd) = mock_net_accept(listener) else { break }
+        let .Some(h2) = mock_h2_accept(move cfd) else { break }
+        let fb = connect_rpc.FrameBuffer.new()
+        if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
+            let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str("ws-cp-${turn}").view_of()).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("WS reply ${turn}").view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(20u32, 8u32, 0u32, 0u32).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+        }
+        http.H2Socket.close(move h2)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+// ── End-to-End Integration Tests ──

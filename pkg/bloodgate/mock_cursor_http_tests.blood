@@ -1,0 +1,435 @@
+namespace bloodgate
+
+priv fn run_mock_persist_server(
+    port_tx: view std.sync.Channel<u16>,
+    results_ref: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+
+    // Turn 1: store checkpoint + KV blob
+    let .Some(cfd1) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
+    let .Some(h2_1) = mock_h2_accept(move cfd1) else { std.sys.Net.close_quiet(move listener); return }
+    let fb1 = connect_rpc.FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2_1, mut fb1) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2_1, mut fb1, sid)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_kv_set(1u32, b"persist-k1", b"persist-val-1").view_of(), false)
+        let _ = mock_h2_wait_frame(mut h2_1, mut fb1, sid)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(b"persisted-cp-v1").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_text("saved turn 1").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(100u32, 10u32, 0u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+    }
+    http.H2Socket.close(move h2_1)
+
+    // Turn 2 (after full proxy restart): verify resumed checkpoint AND persisted KV blob!
+    let .Some(cfd2) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
+    std.sys.Net.close_quiet(move listener)
+    let .Some(h2_2) = mock_h2_accept(move cfd2) else { return }
+    let fb2 = connect_rpc.FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2_2, mut fb2) is .Some(sid) {
+        if mock_h2_wait_frame(mut h2_2, mut fb2, sid) is .Some(fr) {
+            let pl = mock_decode_payload(fr) ?? []
+            let cp = mock_extract_checkpoint_from_run_req(pl.view_of())
+            let cp_str = bloodgate_core.utf8_slice_or(cp.view_of(), "")
+            std.sync.Shared.with_mutex(results_ref) { mut v => v.push(cp_str) }
+        }
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_kv_get(2u32, b"persist-k1").view_of(), false)
+        if mock_h2_wait_frame(mut h2_2, mut fb2, sid) is .Some(fr) {
+            let pl = mock_decode_payload(fr) ?? []
+            let val = mock_extract_kv_get_data(pl.view_of()) ?? ""
+            std.sync.Shared.with_mutex(results_ref) { mut v => v.push(val) }
+        }
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_text("hydrated turn 2").view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(120u32, 10u32, 100u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+    }
+    http.H2Socket.close(move h2_2)
+}
+
+@tag("slow")
+test "e2e disk persistence hydrates checkpoint and KV blobs across proxy restart" {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-persist-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let cache_dir = std.path.join(tmp.path(), "sessions")
+        let results = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move results)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork {
+                let res_ref = std.sync.Shared.share(results)
+                run_mock_persist_server(mock_port_ch, res_ref)
+                std.sync.Shared.release_mutex(move res_ref)
+            }
+            let mock_port = mock_recv_port(mock_port_ch)
+
+            // Proxy instance 1: Turn 1 saves checkpoint + KV blob to disk
+            let stop1 = std.sync.Shared.new_atomic<bool>(false)
+            let p1_ch = std.sync.Channel.unbounded<u16>()
+            let proxy1 = fork {
+                let st = std.sync.Shared.share(stop1)
+                run_proxy_with_cache_dir(p1_ch, mock_port, auth_path.clone(), cache_dir.clone(), st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let port1 = mock_recv_port(p1_ch)
+            let r1 = http_raw_exchange(port1, make_post_req("/cursor/v1/responses", r#"{"model":"m","stream":false,"prompt_cache_key":"survive-restart","input":"turn 1"}"#))
+            stop1.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move proxy1)
+            std.sync.Channel.release(move p1_ch)
+            std.sync.Shared.release_atomic(move stop1)
+            assert r1.contains("saved turn 1")
+
+            // Proxy instance 2 (fresh empty memory!): Turn 2 hydrates from disk!
+            let stop2 = std.sync.Shared.new_atomic<bool>(false)
+            let p2_ch = std.sync.Channel.unbounded<u16>()
+            let proxy2 = fork {
+                let st = std.sync.Shared.share(stop2)
+                run_proxy_with_cache_dir(p2_ch, mock_port, auth_path, cache_dir, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let port2 = mock_recv_port(p2_ch)
+            let r2 = http_raw_exchange(port2, make_post_req("/cursor/v1/responses", r#"{"model":"m","stream":false,"prompt_cache_key":"survive-restart","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"turn 1"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saved turn 1"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"turn 2"}]}]}"#))
+            stop2.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move proxy2)
+            std.sync.Channel.release(move p2_ch)
+            std.sync.Shared.release_atomic(move stop2)
+
+            std.tasks.Task.join_ok(move mock_task)
+
+            let seen = std.sync.Shared.with_mutex(results) { mut v => v.clone() }
+            assert r2.contains("hydrated turn 2")
+            assert seen.len() == 2u64
+            assert seen[0] == "persisted-cp-v1"
+            assert seen[1] == "persist-val-1"
+        }
+        }
+    }
+}
+
+priv fn run_mock_reset_retry_server(port_tx: view std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+
+    // Attempt 1: immediately RST stream before headers
+    let .Some(cfd1) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
+    let .Some(h2_1) = mock_h2_accept(move cfd1) else { std.sys.Net.close_quiet(move listener); return }
+    let dl1 = http.read_deadline(std.sys.Clock.now(), 2_000u64)
+    let _ = mock_h2_poll_stream(mut h2_1, dl1)
+    h2_1.reset(1u32, http.H2Code.Internal)
+    let fl1 = http.read_deadline(std.sys.Clock.now(), 1_000u64)
+    let _ = mock_h2_flush(mut h2_1, fl1)
+    http.H2Socket.close(move h2_1)
+
+    // Attempt 2: succeed cleanly
+    let .Some(cfd2) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
+    std.sys.Net.close_quiet(move listener)
+    let .Some(h2_2) = mock_h2_accept(move cfd2) else { return }
+    let fb2 = connect_rpc.FrameBuffer.new()
+    if mock_h2_accept_stream(mut h2_2, mut fb2) is .Some(sid) {
+        let _ = mock_h2_wait_frame(mut h2_2, mut fb2, sid)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Recovered after H2 reset!").view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(15u32, 5u32, 0u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+    }
+    http.H2Socket.close(move h2_2)
+}
+
+@tag("slow")
+test "e2e pre-output transient H2 reset retries once and keep-alive handles chunked body" {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-retry-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork { run_mock_reset_retry_server(mock_port_ch) }
+            let mock_port = mock_recv_port(mock_port_ch)
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = mock_recv_port(proxy_port_ch)
+
+            let chunk1 = r#"{"model":"m","stream":false,"#
+            let chunk2 = r#""input":"retry me"}"#
+            let req_a = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            let req_b = "POST /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1c\r\n${chunk1}\r\n13\r\n${chunk2}\r\n0\r\n\r\n"
+            let req_c = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            let combined = http_raw_exchange(proxy_port, "${req_a}${req_b}${req_c}")
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert combined.contains("Connection: keep-alive")
+            assert combined.contains("Recovered after H2 reset!")
+            assert combined.contains("Connection: close")
+        }
+        }
+    }
+}
+
+// ── Wave 3 E2E Regression Tests ──
+
+priv fn run_proxy_with_agy_for_test(
+    port_tx: view std.sync.Channel<u16>,
+    mock_port: u16,
+    ag_bin: str,
+    auth_path: str,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
+    let .Some(listener) = mock_bind_listener(port_tx) else { return }
+    let p = mock_local_port(listener)
+    let cfg = bloodgate_core.ProxyConfig {
+        host: "127.0.0.1",
+        port: p,
+        api_base: "http://127.0.0.1:1",
+        agent_origin_override: .Some("http://127.0.0.1:${mock_port}"),
+        auth_file_override: .Some(auth_path.clone()),
+        cache_dir_override: .Some(""),
+        allow_insecure_local: true,
+        compress_runs: false,
+        run_workers: 4u64,
+        conn_workers: 8u64,
+        antigravity_enabled: true,
+        cursor_acp_enabled: false,
+        grok_enabled: false,
+        agy_bin_override: .Some(ag_bin.clone()),
+        acp_workers: 2u64,
+    }
+    let _ = port_tx.try_send(p)
+    provide { Upstream.Live } { run_proxy_server_on_listener(move listener, cfg, stop) }
+}
+
+priv fn run_mock_http_endpoints_server(
+    port_tx: view std.sync.Channel<u16>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(listener) = mock_bind_server(port_tx) else { return }
+    defer std.sys.Net.close_quiet(move listener)
+
+    // Turn 1: Expect: 100-continue with store=true -> normal completion
+    let cfd1_opt = test_accept_bounded(listener, 10_000u64)
+    match move cfd1_opt {
+        .Some(cfd1) => {
+            let .Some(h2_1) = mock_h2_accept(move cfd1) else { return }
+            let fb1 = connect_rpc.FrameBuffer.new()
+            if mock_h2_accept_stream(mut h2_1, mut fb1) is .Some(sid) {
+                let _ = mock_h2_wait_frame(mut h2_1, mut fb1, sid)
+                mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_text("Continue OK!").view_of(), false)
+                mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(20u32, 6u32, 0u32, 0u32).view_of(), false)
+                mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+            }
+            http.H2Socket.close(move h2_1)
+        },
+        .None => return,
+    }
+
+    // Turn 2: store=false with tools -> pauses on tool call, waits for /cancel abort
+    let cfd2_opt = test_accept_bounded(listener, 10_000u64)
+    match move cfd2_opt {
+        .Some(cfd2) => {
+            let .Some(h2_2) = mock_h2_accept(move cfd2) else { return }
+            let fb2 = connect_rpc.FrameBuffer.new()
+            if mock_h2_accept_stream(mut h2_2, mut fb2) is .Some(sid) {
+                let _ = mock_h2_wait_frame(mut h2_2, mut fb2, sid)
+                mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(3u32, "read_file", "call_cancel_1", "path", "x.txt").view_of(), false)
+                let ticks: u64 = 0u64
+                while ticks < 100u64 && !(stop.with { a => a.load(.Acquire) }) {
+                    ticks += 1u64
+                    let dl = http.read_deadline(std.sys.Clock.now(), 100u64)
+                    let .Some(step) = mock_h2_poll_stream(mut h2_2, dl) else { break }
+                    match step {
+                        .Eof => break,
+                        .Event(ev) => match ev {
+                            .Reset => break,
+                            _ => (),
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            http.H2Socket.close(move h2_2)
+        },
+        .None => (),
+    }
+}
+
+priv fn http_expect_continue_post(port: u16, path: str, body: str) -> (str, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(fd) = mock_net_connect(port) else { return ("", "") }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller_opt = open_fd_poller(fd)
+    defer mock_close_poller(mut poller_opt)
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let body_bytes = std.bytes.of_str(body)
+    let head = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n"
+    if !mock_net_send(fd, head) { return ("", "") }
+
+    let rx = std.bytes.Bytes.new()
+    let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + TEST_SOCK_TOTAL_TIMEOUT_MS
+    let interim_end: u64 = 0u64
+    loop {
+        if find_header_end(rx.view_of()) is .Some(end) {
+            interim_end = end
+            break
+        }
+        match test_recv_bounded(fd, mut poller_opt, mut poll_events, mut rx, 4096u64, deadline_ms) {
+            .Some(n) => if n == 0u64 { break },
+            .None => break,
+        }
+    }
+    let interim = bloodgate_core.utf8_slice_or(rx.view_range(0u64, interim_end), "")
+    if interim_end > 0u64 {
+        rx.consume(interim_end)
+    }
+    if !interim.contains("100 Continue") {
+        return (interim, "")
+    }
+    if !mock_net_send(fd, body_bytes.view_of()) { return (interim, "") }
+    loop {
+        match test_recv_bounded(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, deadline_ms) {
+            .Some(n) => if n == 0u64 { break },
+            .None => break,
+        }
+    }
+    let final_resp = bloodgate_core.bytes_into_str_or(move rx, "")
+    (interim, final_resp)
+}
+
+@tag("slow")
+test "e2e http11 framing status codes cors models input_items cancel and store=false" {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-http11-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let auth_path = make_fake_auth_file(tmp.path())
+        let ag_bin = "${tmp.path()}/mock_agy_models.py"
+        let ag_script = r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"m-1","models":{"availableModels":[{"modelId":"claude-4.5-sonnet","name":"Claude 4.5 Sonnet"}]},"configOptions":[]}}) + "\n")
+        sys.stdout.flush()
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", ag_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move mock_port_ch)
+        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move proxy_port_ch)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let mock_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_mock_http_endpoints_server(mock_port_ch, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let mock_port = mock_recv_port(mock_port_ch)
+
+            let proxy_task = fork {
+                let st = std.sync.Shared.share(stop)
+                run_proxy_with_agy_for_test(proxy_port_ch, mock_port, ag_bin, auth_path, st)
+                std.sync.Shared.release_atomic(move st)
+            }
+            let proxy_port = mock_recv_port(proxy_port_ch)
+
+            // 1. Malformed HTTP request line -> 400 Bad Request
+            let bad_line = http_raw_exchange(proxy_port, "GARBAGE_REQUEST_LINE\r\nHost: 127.0.0.1\r\n\r\n")
+
+            // 2. Oversized header block (>64 KiB) -> 431 Request Header Fields Too Large
+            let pad = std.bytes.Bytes.with_capacity(68_000u64)
+            for _ in 0u64..6800u64 { pad.push_str("aaaaaaaaaa") }
+            let pad_str = bloodgate_core.bytes_into_str_or(move pad, "")
+            let big_req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ${pad_str}\r\nConnection: close\r\n\r\n"
+            let big_hdr = http_raw_exchange(proxy_port, big_req)
+
+            // 3. Chunked POST with corrupt trailing bytes (missing \r\n after chunk payload) -> 400 Bad Request
+            let bad_chunk_req = "POST /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}XX0\r\n\r\n"
+            let bad_chunk = http_raw_exchange(proxy_port, bad_chunk_req)
+
+            // 4. OPTIONS CORS preflight includes all session headers
+            let cors = http_raw_exchange(proxy_port, make_options_req("/cursor/v1/responses"))
+
+            // 5. GET /antigravity/v1/models/<id> returns 200 for known model and 404 for unknown
+            let m_ok = http_raw_exchange(proxy_port, make_get_req("/antigravity/v1/models/claude-4.5-sonnet"))
+            let m_404 = http_raw_exchange(proxy_port, make_get_req("/antigravity/v1/models/no-such-model"))
+
+            // 6. POST with Expect: 100-continue receives 100 Continue BEFORE body is sent, then 200 OK
+            let cont_body = r#"{"model":"claude-4.5-sonnet","stream":false,"store":true,"input":"hi continue"}"#
+            let (interim, final_resp) = http_expect_continue_post(proxy_port, "/cursor/v1/responses", cont_body)
+            let stored_id = extract_any_response_id(final_resp)
+
+            // 7. GET /cursor/v1/responses/<id>/input_items returns 200 for stored response and 404 for unknown
+            let ii_ok = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/${stored_id}/input_items"))
+            let ii_404 = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/resp_unknown_xyz/input_items"))
+
+            // 8. store: false with tools -> NOT retained in GET /responses/<id> (404), but POST /responses/<held_id>/cancel aborts held run cleanly!
+            let held_body = r#"{"model":"claude-4.5-sonnet","stream":true,"store":false,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":"read x"}"#
+            let held_raw = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses", held_body))
+            let held_id = extract_any_response_id(held_raw)
+            let get_unretained = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/${held_id}"))
+            let cancel_ok = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses/${held_id}/cancel", ""))
+            let cancel_again = http_raw_exchange(proxy_port, make_post_req("/cursor/v1/responses/${held_id}/cancel", ""))
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move mock_task)
+            std.tasks.Task.join_ok(move proxy_task)
+
+            assert bad_line.starts_with("HTTP/1.1 400 Bad Request")
+            assert bad_line.contains("invalid_http_request")
+            assert big_hdr.starts_with("HTTP/1.1 431 Request Header Fields Too Large")
+            assert big_hdr.contains("request_header_fields_too_large")
+            assert bad_chunk.starts_with("HTTP/1.1 400 Bad Request")
+            assert bad_chunk.contains("invalid_chunked_encoding")
+            assert cors.starts_with("HTTP/1.1 204 No Content")
+            assert cors.contains("x-opencode-session")
+            assert cors.contains("x-session-affinity")
+            assert cors.contains("x-session-id")
+            assert m_ok.starts_with("HTTP/1.1 200 OK")
+            assert m_ok.contains("\"id\":\"claude-4.5-sonnet\"")
+            assert m_ok.contains("\"object\":\"model\"")
+            assert m_404.starts_with("HTTP/1.1 404 Not Found")
+            assert m_404.contains("model_not_found")
+            assert interim.starts_with("HTTP/1.1 100 Continue")
+            assert final_resp.starts_with("HTTP/1.1 200 OK")
+            assert final_resp.contains("Continue OK!")
+            assert stored_id.starts_with("resp_")
+            assert ii_ok.starts_with("HTTP/1.1 200 OK")
+            assert ii_ok.contains("\"object\":\"list\"")
+            assert ii_404.starts_with("HTTP/1.1 404 Not Found")
+            assert held_raw.contains("HTTP/1.1 200 OK")
+            assert held_raw.contains("call_cancel_1")
+            assert held_id.starts_with("resp_")
+            assert get_unretained.starts_with("HTTP/1.1 404 Not Found")
+            assert cancel_ok.starts_with("HTTP/1.1 200 OK")
+            assert cancel_ok.contains("\"status\":\"cancelled\"")
+            assert cancel_again.starts_with("HTTP/1.1 404 Not Found")
+        }
+        }
+    }
+}

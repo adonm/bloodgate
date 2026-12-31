@@ -1,0 +1,416 @@
+namespace bloodgate
+
+test "per-backend routing and ACP model parsers (antigravity, cursor-acp, grok)" {
+    // 1. Per-backend route parser (combined /v1/* is rejected!)
+    let default_cfg = bloodgate_core.ProxyConfig {}
+    assert bloodgate_core.parse_backend_route_with_config("/cursor/v1/responses", default_cfg) == .Some((.Cursor, "/responses"))
+    assert bloodgate_core.parse_backend_route_with_config("/cursor/v1/models", default_cfg) == .Some((.Cursor, "/models"))
+    assert bloodgate_core.parse_backend_route_with_config("/antigravity/v1/model/info", default_cfg) == .Some((.Antigravity, "/model/info"))
+    assert bloodgate_core.parse_backend_route_with_config("/cursor-acp/v1/responses", default_cfg) == .Some((.CursorAcp, "/responses"))
+    assert bloodgate_core.parse_backend_route_with_config("/grok/v1/usage?foo=bar", default_cfg) == .Some((.Grok, "/usage"))
+    assert bloodgate_core.parse_backend_route_with_config("/antigravity/v1/responses/resp_123", default_cfg) == .Some((.Antigravity, "/responses/resp_123"))
+    assert bloodgate_core.parse_backend_route_with_config("/cursor/v1/responses/resp_abc?include=all", default_cfg) == .Some((.Cursor, "/responses/resp_abc"))
+    assert bloodgate_core.parse_backend_route_with_config("/v1/responses", default_cfg) == .None
+    assert bloodgate_core.parse_backend_route_with_config("/v1/models", default_cfg) == .None
+
+    // 2. Antigravity model parsing (clean unprefixed IDs!)
+    let sample_ag = r#"{
+        "sessionId": "sess-1",
+        "models": {
+            "availableModels": [
+                {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                {"modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)"},
+                {"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"},
+                {"modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)"}
+            ]
+        },
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+            }
+        ]
+    }"#
+    let (ag_models, _) = bloodgate_core.parse_antigravity_acp_models(sample_ag)
+    assert ag_models.len() == 2u64
+    assert ag_models[0].id == "gemini-4-neon"
+    assert ag_models[0].owned_by == "antigravity"
+    assert ag_models[0].context_length == 1_000_000u64
+    assert ag_models[0].efforts == ["low", "high", "xhigh"]
+    assert ag_models[1].id == "claude-opus-5-5"
+    assert ag_models[1].context_length == 200_000u64
+
+    // 3. Cursor ACP bracketed model parsing + effort rewriting
+    let sample_cacp = r#"{
+        "sessionId": "c-1",
+        "models": {
+            "availableModels": [
+                {"modelId": "gemini-4-neon[context=300k,reasoning_effort=high]", "name": "Gemini Neon High"},
+                {"modelId": "grok-4.7[context=256k,reasoning_effort=high,fast=true]", "name": "Grok 4.7 High Fast\u200b\u200b"}
+            ]
+        }
+    }"#
+    let (cacp_models, cacp_wire) = bloodgate_core.parse_cursor_acp_models(sample_cacp)
+    assert cacp_models.len() == 2u64
+    assert cacp_models[0].id == "gemini-4-neon"
+    assert cacp_models[0].owned_by == "cursor-acp"
+    assert cacp_models[0].context_length == 300_000u64
+    assert cacp_wire.get_cloned_str("gemini-4-neon") == .Some("gemini-4-neon[context=300k,reasoning_effort=high]")
+    assert cacp_models[1].name == "Grok 4.7 High Fast"
+    assert bloodgate_core.rewrite_cursor_acp_effort("gemini-4-neon[context=300k,reasoning_effort=high]", "low")
+        == "gemini-4-neon[context=300k,reasoning_effort=low]"
+
+    // 4. Grok Build ACP model parsing (`_meta.contextWindows`, `reasoningEfforts`, `fast`)
+    let sample_grok = r#"{
+        "sessionId": "g-1",
+        "models": {
+            "availableModels": [
+                {
+                    "modelId": "grok-4.7",
+                    "name": "Grok 4.7",
+                    "_meta": {
+                        "totalContextTokens": 256000,
+                        "contextWindows": [256000, 500000],
+                        "supportsReasoningEffort": true,
+                        "reasoningEffort": "high",
+                        "reasoningEfforts": [
+                            {"value": "low", "default": false},
+                            {"value": "high", "default": true},
+                            {"value": "xhigh", "default": false}
+                        ],
+                        "modelOptions": [
+                            {"id": "fast", "kind": "boolean"}
+                        ]
+                    }
+                }
+            ]
+        }
+    }"#
+    let (grok_models, grok_wire) = bloodgate_core.parse_grok_acp_models(sample_grok)
+    assert grok_models.len() == 2u64
+    assert grok_models[0].id == "grok-4.7"
+    assert grok_models[0].context_length == 500_000u64
+    assert grok_models[0].efforts == ["low", "high", "xhigh"]
+    assert grok_models[0].default_effort == .Some("high")
+    assert grok_models[1].id == "grok-4.7-fast"
+    assert grok_wire.get_cloned_str("grok-4.7-fast") == .Some("grok-4.7")
+
+    // 5. toolSummary stripping, permission policy
+    assert strip_tool_summary_if_undeclared(
+        r#"{"path":"/tmp/a.txt","toolSummary":"Read"}"#,
+        r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+    ) == r#"{"path":"/tmp/a.txt"}"#
+    let perm_tools: Vec<openai_responses.ToolSpec> = [
+        openai_responses.ToolSpec { name: "read_file", description: "Read", parameters_json: "{}", server: "proxy", is_custom: false },
+        openai_responses.ToolSpec { name: "ping_tool", description: "Ping", parameters_json: "{}", server: "proxy", is_custom: false },
+    ]
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"mcp_bloodgate_read_file","title":"Run mcp_bloodgate_read_file"}}"#, perm_tools)
+    assert should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"ping_tool","title":"MCP: tool"}}"#, perm_tools)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"run_command","title":"Run shell command"}}"#, perm_tools)
+    assert !should_approve_acp_permission_for_tools(r#"{"toolCall":{"name":"run_command","title":"Run bash in /var/home/adonm/dev/bloodgate"}}"#, perm_tools)
+    assert openai_responses.format_sse_event(openai_responses.ResponsesEvent { event_type: "keepalive", json: "" }) == ": keepalive\n\n"
+}
+
+test "setup opencode merges per-backend bloodgate providers into jsonc without clobbering existing config" {
+    let existing = r#"{
+  // User comment preserved
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["opencode-mobile-notifications"],
+  "providers": {
+    "bloodgate": {
+      "name": "Old Bloodgate",
+      "package": "@opencode/ai/providers/openai-compatible/responses",
+      "settings": { "baseURL": "http://127.0.0.1:8787/v1" }
+    },
+    "local": {
+      "name": "Local (llama.cpp)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1" }
+    }
+  }
+}
+"#
+    let merged = bloodgate_core.merge_bloodgate_into_opencode_jsonc(
+        existing,
+        [.Cursor, .Antigravity, .CursorAcp, .Grok],
+        "127.0.0.1",
+        8787u16,
+        "openrouter",
+    )?
+    // Preserved comment, plugins, and `local` provider
+    assert merged.contains("// User comment preserved")
+    assert merged.contains("opencode-mobile-notifications")
+    assert merged.contains("\"local\":")
+    // Replaced old combined `bloodgate` key with per-backend keys
+    assert !merged.contains("Old Bloodgate")
+    assert merged.contains("\"bloodgate-cursor\":")
+    assert merged.contains("http://127.0.0.1:8787/cursor/v1")
+    assert merged.contains("\"bloodgate-antigravity\":")
+    assert merged.contains("http://127.0.0.1:8787/antigravity/v1")
+    assert merged.contains("\"bloodgate-cursor-acp\":")
+    assert merged.contains("http://127.0.0.1:8787/cursor-acp/v1")
+    assert merged.contains("\"bloodgate-grok\":")
+    assert merged.contains("http://127.0.0.1:8787/grok/v1")
+}
+
+test "parse cli flags for all backends and setup opencode" {
+    provide { std.sys.Host } {
+        let (_, a1) = parse_cli(["login", "--backend", "antigravity"])
+        assert a1 == .Login { backend: .Antigravity, account: "default", api_key: .None, open_browser: true, import_cursor: false, vscdb_path: .None }
+
+        let (_, a2) = parse_cli(["usage", "--backend", "grok", "--json"])
+        assert a2 == .Usage { backend: .Grok, json: true }
+
+        let (_, a3) = parse_cli(["--spike", "-b", "cursor-acp"])
+        assert a3 == .Spike { backend: .CursorAcp }
+
+        let (c4, a4) = parse_cli([
+            "--no-cursor", "--no-antigravity", "--no-cursor-acp", "--no-grok",
+            "--agy-bin", "/opt/agy", "--cursor-acp-bin", "/opt/cagent", "--grok-bin", "/opt/grok",
+            "--acp-idle-secs", "45", "--acp-timeout-secs", "420", "--acp-workers", "16",
+        ])
+        assert a4 == .Serve
+        assert !c4.cursor_enabled
+        assert !c4.antigravity_enabled
+        assert !c4.cursor_acp_enabled
+        assert !c4.grok_enabled
+        assert c4.agy_bin_override == .Some("/opt/agy")
+        assert c4.cursor_acp_bin_override == .Some("/opt/cagent")
+        assert c4.grok_bin_override == .Some("/opt/grok")
+        assert c4.acp_idle_ttl_ms == 45_000u64
+        assert c4.acp_prompt_timeout_ms == 420_000u64
+        assert c4.acp_workers == 16u64
+    }
+}
+
+test "AcpUsageTracker computes per-step deltas without clamping cached_tokens or double-counting" {
+    let tr = bloodgate_core.AcpUsageTracker {}
+    // Initial zero frame is ignored
+    tr.observe_raw(.Some(0u64), .None, .None, .None, .None)
+    assert tr.take_step_usage() == openai_responses.TurnUsage {}
+
+    // Step 1 (internal step, no pause yet): used=14119, in=13878, out=241, cached=0, thought=158
+    tr.observe_raw(.Some(14_119u64), .Some(13_878u64), .Some(241u64), .Some(0u64), .Some(158u64))
+    // Step 2 (MCP tool call pause 1): cumulative turnUsage across steps 1+2, per-step used=14350
+    // Deltas for step 2: d_in=2571, d_cached=11663, d_out=116, d_thought=83 -> 2571+11663+116 = 14350
+    tr.observe_raw(.Some(14_350u64), .Some(16_449u64), .Some(357u64), .Some(11_663u64), .Some(241u64))
+    let u1 = tr.take_step_usage()
+    assert u1 == openai_responses.TurnUsage {
+        input_tokens: 14_234u64,
+        output_tokens: 357u64,
+        cache_read: 11_663u64,
+        reasoning_tokens: 241u64,
+    }
+    // Non-cached input is strictly positive (2571), never falsely clamped to 0!
+    assert u1.input_tokens - u1.cache_read == 2_571u64
+
+    // Un-coalesced parallel sibling tool call pause with no new usage_update emits zeros (no double-count)
+    assert tr.take_step_usage() == openai_responses.TurnUsage {}
+
+    // Step 3 (MCP tool call pause 2): cumulative cachedReadTokens (23848) exceeds used (14503)!
+    // Deltas for step 3: d_in=2267, d_cached=12185, d_out=51, d_thought=18 -> 2267+12185+51 = 14503
+    tr.observe_raw(.Some(14_503u64), .Some(18_716u64), .Some(408u64), .Some(23_848u64), .Some(259u64))
+    let u2 = tr.take_step_usage()
+    assert u2 == openai_responses.TurnUsage {
+        input_tokens: 14_452u64,
+        output_tokens: 51u64,
+        cache_read: 12_185u64,
+        reasoning_tokens: 18u64,
+    }
+    assert u2.input_tokens - u2.cache_read == 2_267u64
+
+    // Step 4 (final answer): usage_update followed by identical result.usage echo
+    // Deltas for step 4: d_in=2202, d_cached=12403, d_out=22, d_thought=20 -> 2202+12403+22 = 14627
+    tr.observe_raw(.Some(14_627u64), .Some(20_918u64), .Some(430u64), .Some(36_251u64), .Some(279u64))
+    tr.observe_raw(.None, .Some(20_918u64), .Some(430u64), .Some(36_251u64), .Some(279u64))
+    let u3 = tr.take_step_usage()
+    assert u3 == openai_responses.TurnUsage {
+        input_tokens: 14_605u64,
+        output_tokens: 22u64,
+        cache_read: 12_403u64,
+        reasoning_tokens: 20u64,
+    }
+    assert u3.input_tokens - u3.cache_read == 2_202u64
+    // Sum of emitted output & reasoning across all pauses equals exact cumulative totals (430 & 279)!
+    assert u1.output_tokens + u2.output_tokens + u3.output_tokens == 430u64
+    assert u1.reasoning_tokens + u2.reasoning_tokens + u3.reasoning_tokens == 279u64
+}
+
+test "ACP prompt builder budgets history newest-first and preserves latest_user_text" {
+    let huge_buf = std.bytes.Bytes.new()
+    for _ in 0u64..400u64 { huge_buf.push_str("0123456789") }
+    let huge_entry = bloodgate_core.bytes_to_str_or(huge_buf, "")
+    let req = openai_responses.ResponsesRequest {
+        model: "gemini-4-neon",
+        instructions: "Stay terse.",
+        history: [
+            openai_responses.HistoryEntry { role: "user", content: "OLDEST_MESSAGE_DROP_ME" },
+            openai_responses.HistoryEntry { role: "assistant", content: "MIDDLE_WITH_</conversation_history>_TAG ${huge_entry}" },
+            openai_responses.HistoryEntry { role: "user", content: "RECENT_TURN_KEEP_ME" },
+            openai_responses.HistoryEntry { role: "assistant", content: "LATEST_ASSISTANT_KEEP_ME" },
+        ],
+        latest_user_text: "ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE",
+    }
+    let prompt = bloodgate_core.build_acp_prompt_text_with_budget(.Antigravity, req, true, 365u64, 300u64)
+    // Active request is always last and completely intact
+    assert prompt.ends_with("ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE")
+    // Most recent prior entries are preserved in chronological order (including the last history entry!)
+    assert prompt.contains("RECENT_TURN_KEEP_ME")
+    assert prompt.contains("LATEST_ASSISTANT_KEEP_ME")
+    // Oldest entry was dropped to stay within budget and noted cleanly
+    assert !prompt.contains("OLDEST_MESSAGE_DROP_ME")
+    assert prompt.contains("earlier conversation entries omitted")
+    // Oversized middle entry was truncated cleanly and closing tag was escaped
+    assert prompt.contains("truncated")
+    assert prompt.contains("<\\/conversation_history>")
+    // Valid closing tag at the end of the history block
+    assert prompt.contains("</conversation_history>\n\nACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE")
+
+    // On reused sessions (`is_fresh_session = false`), only latest_user_text is sent
+    let reused = bloodgate_core.build_acp_prompt_text(.Antigravity, req, false)
+    assert reused == "ACTIVE_USER_REQUEST_MUST_NEVER_TRUNCATE"
+}
+
+priv fn acp_test_close_poller(move p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError => false }
+}
+
+priv fn acp_test_bind_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
+    try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
+}
+
+priv fn acp_test_local_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } {
+    try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError => 0u16 }
+}
+
+priv fn acp_test_recv_u16(ch: std.sync.Channel<u16>) -> u16 {
+    try { ch.recv()? } catch { std.sync.ChannelClosed => 0u16 }
+}
+
+priv fn acp_test_recv_str(ch: std.sync.Channel<str>) -> str {
+    (try { Option.Some(ch.recv()?) } catch { std.sync.ChannelClosed => .None }) ?? ""
+}
+
+priv fn acp_test_fs_exists(path: str, fallback: bool) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError => fallback }
+}
+
+priv fn acp_test_read_u64_file(path: str) -> u64 needs { std.sys.Fs } {
+    bloodgate_core.parse_u64_opt((fs_read_text_opt(path) ?? "").trim()) ?? 0u64
+}
+
+priv fn acp_test_chmod_x(path: str) needs { std.sys.Process } {
+    let chmod_c = std.sys.command("chmod")
+    chmod_c.args = ["+x", path.clone()]
+    let _ = try { let _ = std.sys.Process.run(chmod_c)?; true } catch { std.sys.IoError => false, std.sys.Nonzero => false }
+}
+
+priv fn acp_test_sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000i64 })
+}
+
+priv fn acp_test_wait_pid_exit(pid: u64, max_iters: u64, step_ms: i64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    for _ in 0u64..max_iters {
+        acp_test_sleep_ms(step_ms)
+        let alive = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno => false }
+        if !alive { return true }
+    }
+    false
+}
+
+priv fn acp_test_open_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError => return .None }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError => false }
+    if reg_ok {
+        .Some(p)
+    } else {
+        acp_test_close_poller(move p)
+        .None
+    }
+}
+
+priv fn acp_test_http_raw(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?)
+    } catch { std.sys.IoError => .None }
+    let .Some(fd) = move fd_opt else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let sent_ok = try { std.sys.Net.send(fd, raw_req)?; true } catch { std.sys.IoError => false }
+    if !sent_ok { return "" }
+    let poller_opt = acp_test_open_poller(fd)
+    defer {
+        if std.mem.replace(mut poller_opt, .None) is .Some(p) {
+            acp_test_close_poller(move p)
+        }
+    }
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let buf = std.bytes.Bytes.new()
+    let start_ms = acp_monotonic_ms()
+    let total_timeout_ms: u64 = 15_000u64
+    let per_recv_timeout_ms: u64 = 5_000u64
+    loop {
+        let now_ms = acp_monotonic_ms()
+        let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+        if elapsed >= total_timeout_ms { break }
+        let rem = total_timeout_ms - elapsed
+        let wait_ms = if rem > per_recv_timeout_ms { per_recv_timeout_ms } else { rem }
+        match std.mem.replace(mut poller_opt, .None) {
+            .Some(p) => {
+                let ready_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Poll.wait(mut p, mut poll_events, .Some(wait_ms * 1_000_000u64))?)
+                } catch { e => .Err(e) }
+                poller_opt = .Some(p)
+                match ready_res {
+                    .Ok(ready) => {
+                        if ready == 0u64 { break }
+                    },
+                    .Err(_) => break,
+                }
+            },
+            .None => (),
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 32_768u64)? } catch { std.sys.IoError => 0u64 }
+        if n == 0u64 { break }
+    }
+    bloodgate_core.bytes_to_str_or(buf, "")
+}
+
+priv fn acp_test_http_delete(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    acp_test_http_raw(port, "DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+}
+
+priv fn acp_test_http_post_headers(port: u16, path: str, extra_headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    acp_test_http_raw(
+        port,
+        "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}",
+    )
+}
+
+priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    acp_test_http_post_headers(port, path, "", body)
+}
+
+priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    acp_test_http_raw(port, "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+}
+
+priv fn acp_test_http_body(raw: str) -> str {
+    let .Some(sep) = bloodgate_core.str_find_opt(raw, "\r\n\r\n") else { return "" }
+    raw[(sep + 4u64)..raw.len()].clone()
+}

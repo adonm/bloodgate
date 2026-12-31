@@ -1,0 +1,525 @@
+namespace bloodgate
+
+@tag("slow")
+test "ACP E2E: tool error propagation (isError) and partial parallel tool batch retention" {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("bg-acp-parity-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let ag_bin = "${dir}/fake-agy-parity"
+        let ag_script = r#"#!/usr/bin/env python3
+import sys, json, urllib.request, concurrent.futures
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call_mcp(url, name, args):
+    payload = json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).encode()
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type":"application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode())
+
+mcp_url = None
+sid = "parity-1"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "session/new":
+        for s in msg.get("params", {}).get("mcpServers", []):
+            if s.get("url"):
+                mcp_url = s["url"]
+        send({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId": sid,
+            "models": {"currentModelId":"gemini-4-neon","availableModels":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"}]}
+        }})
+    elif m in ("session/set_config_option", "session/set_model"):
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
+    elif m == "session/prompt":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            fa = ex.submit(call_mcp, mcp_url, "tool_a", {"x": "1"})
+            fb = ex.submit(call_mcp, mcp_url, "tool_b", {"y": "2"})
+            ra = fa.result()
+            rb = fb.result()
+        res_a = ra.get("result", {})
+        res_b = rb.get("result", {})
+        txt_a = (res_a.get("content") or [{}])[0].get("text", "")
+        txt_b = (res_b.get("content") or [{}])[0].get("text", "")
+        reply = f"A_ERR={res_a.get('isError')} B_ERR={res_b.get('isError')} A={txt_a} B={txt_b}"
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", ag_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = acp_test_local_port(listener)
+                        let cfg = bloodgate_core.ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            run_workers: 1u64,
+                            conn_workers: 8u64,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            acp_workers: 4u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+
+            let p = acp_test_recv_u16(port_ch)
+            assert p > 0u16
+
+            // Turn 1: ACP child emits two parallel MCP tool calls (tool_a and tool_b).
+            let t1_raw = acp_test_http_post(p, "/antigravity/v1/responses", r#"{
+                "model": "gemini-4-neon",
+                "stream": false,
+                "parallel_tool_calls": true,
+                "prompt_cache_key": "parity_sess",
+                "tools": [
+                    {"type":"function","name":"tool_a","description":"A","parameters":{"type":"object","properties":{"x":{"type":"string"}}}},
+                    {"type":"function","name":"tool_b","description":"B","parameters":{"type":"object","properties":{"y":{"type":"string"}}}}
+                ],
+                "input": [{"role":"user","content":"RUN_PARALLEL"}]
+            }"#)
+            assert t1_raw.starts_with("HTTP/1.1 200 ")
+            let t1_body = acp_test_http_body(t1_raw)
+            let r1_id = bloodgate_core.json_str(std.json.Cursor.new(t1_body), "id", "")
+            let cid_a: str = ""
+            let cid_b: str = ""
+            if bloodgate_core.json_opt_field(std.json.Cursor.new(t1_body), "output") is .Some(oc) {
+                let it = oc
+                while bloodgate_core.json_next_elem(mut it) is .Some(el) {
+                    if bloodgate_core.json_str(el, "type", "") == "function_call" {
+                        let nm = bloodgate_core.json_str(el, "name", "")
+                        if nm == "tool_a" { cid_a = bloodgate_core.json_str(el, "call_id", "") }
+                        if nm == "tool_b" { cid_b = bloodgate_core.json_str(el, "call_id", "") }
+                    }
+                }
+            }
+            assert cid_a.starts_with("call_acp_")
+            assert cid_b.starts_with("call_acp_")
+
+            // Turn 2: submit ONLY tool_a's output as a structured error JSON -> run MUST remain held for tool_b!
+            let t2_raw = acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"parity_sess\",\"previous_response_id\":\"${r1_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"{\\\"is_error\\\":true,\\\"message\\\":\\\"boom\\\"}\"}]}"
+            )
+            assert t2_raw.starts_with("HTTP/1.1 200 ")
+            let t2_body = acp_test_http_body(t2_raw)
+            let r2_id = bloodgate_core.json_str(std.json.Cursor.new(t2_body), "id", "")
+            assert r2_id.starts_with("resp_")
+
+            // Turn 3: submit tool_b's normal output -> completes the run with A_ERR=True and B_ERR=False!
+            let t3_raw = acp_test_http_post(p, "/antigravity/v1/responses",
+                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"parity_sess\",\"previous_response_id\":\"${r2_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_b}\",\"output\":\"ok_b\"}]}"
+            )
+            assert t3_raw.starts_with("HTTP/1.1 200 ")
+            let t3_body = acp_test_http_body(t3_raw)
+            assert t3_body.contains("A_ERR=True")
+            assert t3_body.contains("B_ERR=False")
+            assert t3_body.contains("boom")
+            assert t3_body.contains("B=ok_b")
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        }
+    }
+}
+
+priv fn acp_test_history_rebase(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let path = "/antigravity/v1/responses"
+    let prefix = r#"{"model":"gemini-4-neon","prompt_cache_key":"history-check","store":false,"tools":[{"type":"function","name":"execute","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}],"input":"#
+    let initial = acp_test_http_body(acp_test_http_post(port, path, "${prefix}\"ORIGINAL\"}"))
+    let sid = acp_test_extract_sid(initial)
+    assert !sid.is_empty()
+    let output = bloodgate_core.json_opt_field(std.json.Cursor.new(initial), "output") ?? std.json.Cursor.new("[]")
+    let message = bloodgate_core.json_next_elem(mut output) ?? std.json.Cursor.new("{}")
+    let content = bloodgate_core.json_opt_field(message, "content") ?? std.json.Cursor.new("[]")
+    let first = bloodgate_core.json_next_elem(mut content) ?? std.json.Cursor.new("{}")
+    let reply_json = std.json.encode(bloodgate_core.json_str(first, "text", ""))
+    assert reply_json != "\"\""
+    let extended = acp_test_http_body(acp_test_http_post(port, path,
+        "${prefix}[{\"role\":\"user\",\"content\":\"ORIGINAL\"},{\"role\":\"assistant\",\"content\":${reply_json}},{\"role\":\"user\",\"content\":\"EXTENDED\"}]}"
+    ))
+    assert acp_test_extract_sid(extended) == sid
+    assert extended.contains("EXTENDED")
+    assert !extended.contains("<conversation_history>")
+    let summary = r#"[
+        {"role":"assistant","content":"COMPACTED SUMMARY"},{"role":"user","content":"AFTER COMPACTION"}
+    ]}"#
+    let compacted = acp_test_http_body(acp_test_http_post(port, path, "${prefix}${summary}"))
+    let compacted_sid = acp_test_extract_sid(compacted)
+    assert !compacted_sid.is_empty() && compacted_sid != sid
+    assert compacted.contains("<conversation_history>") && compacted.contains("COMPACTED SUMMARY")
+    assert !compacted.contains("ORIGINAL")
+    let single_turn = r#"[{"role":"user","content":"REWOUND"}]}"#
+    let rewind = acp_test_http_body(acp_test_http_post(port, path, "${prefix}${single_turn}"))
+    let rewind_sid = acp_test_extract_sid(rewind)
+    assert !rewind_sid.is_empty() && rewind_sid != compacted_sid
+    assert !rewind.contains("COMPACTED SUMMARY")
+    let overflow = acp_test_http_post(port, path, "${prefix}\"OVERFLOW_TEST\"}")
+    assert overflow.starts_with("HTTP/1.1 400 ")
+    assert overflow.contains("context_length_exceeded")
+}
+
+test "ACP saved history version detects disk-hydrated divergence and separates overflow from quota" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-prefix-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: Option<str> = .Some(td.path())
+        let prefix = bloodgate_core.AcpHistoryPrefix { known: true, full: true }
+        prefix.append("user", "question")
+        prefix.append("assistant", "answer")
+        let writer = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 1u16))
+        defer std.sync.Shared.release_mutex(move writer)
+        save_acp_saved_session(writer, .Antigravity, "test-history", AcpSavedSession {
+            session_id: "saved",
+            cwd: "/tmp",
+            updated_ms: 100u64,
+            tools_hash: .Some(1u64),
+            instructions_hash: .Some(2u64),
+            history: prefix.clone(),
+        }, dir)
+        let reader = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 1u16))
+        defer std.sync.Shared.release_mutex(move reader)
+        let .Some(saved) = load_acp_saved_session(reader, .Antigravity, "test-history", dir, 101u64) else {
+            assert false
+            return
+        }
+        let req = openai_responses.ResponsesRequest {
+            model: "test",
+            latest_user_text: "next",
+            history: [openai_responses.HistoryEntry { role: "user", content: "question" }, openai_responses.HistoryEntry { role: "assistant", content: "answer" }],
+        }
+        assert saved.reuse(req, "/tmp", 1u64, 2u64) == .Some(2u64)
+        req.history[1].content = "edited"
+        assert saved.reuse(req, "/tmp", 1u64, 2u64).is_none()
+
+        let legacy_path = acp_saved_session_disk_path(td.path(), "antigravity:legacy")
+        let legacy_json = r#"{"session_id":"legacy","cwd":"/tmp","updated_ms":100}"#
+        write_private_atomic(legacy_path, legacy_json)?
+        let .Some(legacy) = load_acp_saved_session(reader, .Antigravity, "legacy", dir, 101u64) else {
+            assert false
+            return
+        }
+        assert legacy.reuse(req, "/tmp", 1u64, 2u64).is_none()
+        req.history.clear()
+        assert legacy.reuse(req, "/tmp", 1u64, 2u64) == .Some(0u64)
+
+        let overflow = bloodgate_core.classify_acp_error(.Antigravity, "429 RESOURCE EXHAUSTED: prompt exceeds the maximum number of input tokens")
+        assert overflow.status == 400u16
+        assert overflow.error_code == "context_length_exceeded"
+        assert !overflow.should_retry
+        let rpc = std.json.Cursor.new(r#"{"error":{"message":"Request failed","data":{"error":{"code":"context_length_exceeded"}}}}"#)
+        let rpc_message = extract_jsonrpc_error_msg(rpc) ?? ""
+        assert bloodgate_core.classify_acp_error(.Grok, rpc_message).error_code == "context_length_exceeded"
+        assert bloodgate_core.classify_acp_error(.Antigravity, "quota exhausted").status == 429u16
+    }
+}
+
+@tag("slow")
+test "ACP P0a: session/close capability parsing, --acp-max-idle CLI flag, and stateless warm child recycling" {
+    provide { std.sys.Host } {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
+        assert bloodgate_core.parse_acp_init_supports_session_close(r#"{"agentCapabilities":{"sessionCapabilities":{"close":{}}}}"#)
+        assert bloodgate_core.parse_acp_init_supports_session_close(r#"{"capabilities":{"sessionCapabilities":{"close":true}}}"#)
+        assert !bloodgate_core.parse_acp_init_supports_session_close(r#"{"agentCapabilities":{"sessionCapabilities":{"close":null}}}"#)
+        assert !bloodgate_core.parse_acp_init_supports_session_close(r#"{"agentCapabilities":{}}"#)
+        let close_req = bloodgate_core.encode_acp_session_close_json(9u64, "sess_42")
+        assert close_req.contains("\"method\":\"session/close\"")
+        assert close_req.contains("\"sessionId\":\"sess_42\"")
+
+        let (c_idle, act_idle) = parse_cli(["--acp-max-idle", "2"])
+        assert act_idle is .Serve
+        assert c_idle.acp_max_idle_per_backend == 2u64
+        let (c_zero, act_zero) = parse_cli(["--acp-max-idle=0"])
+        assert act_zero is .Serve
+        assert c_zero.acp_max_idle_per_backend == 0u64
+        let (_, act_bad) = parse_cli(["--acp-max-idle", "99"])
+        assert act_bad is .CliError
+
+        // E2E: mock ACP binary advertises sessionCapabilities.close and tracks spawn PIDs + session/close count.
+        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-close-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let log_path = "${dir}/events.log"
+        let ag_bin = "${dir}/mock_agy_close.py"
+        let script = "#!/usr/bin/env python3\nimport json, os, sys\nlog_path = \"${log_path}\"\n"
+        script.push(r#"def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}:{msg}\n")
+log("spawn")
+seq = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}), flush=True)
+    elif m == "session/new":
+        seq += 1
+        sid = f"s_{os.getpid()}_{seq}"
+        log(f"new:{sid}")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid,"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}), flush=True)
+    elif m == "session/close":
+        log(f"close:{req.get('params',{}).get('sessionId','')}")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        sid = req.get("params", {}).get("sessionId", "")
+        txt = req["params"]["prompt"][0]["text"]
+        if txt == "OVERFLOW_TEST":
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":"RESOURCE EXHAUSTED: prompt exceeds the maximum number of input tokens"}}), flush=True)
+            continue
+        text = f"PID={os.getpid()} SID={sid}|{txt}"
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#)
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(script))?
+        acp_test_chmod_x(ag_bin)
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = acp_test_local_port(listener)
+                        let cfg = bloodgate_core.ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            agy_profile_override: .Some("user"),
+                            acp_workers: 2u64,
+                            acp_max_idle_per_backend: 1u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                            acp_multiplex: false,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+            let p = acp_test_recv_u16(port_ch)
+            assert p > 0u16
+
+            // Two stateless requests (no prompt_cache_key): first closes session & recycles child, second reuses same PID!
+            let r1 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"input":"one"}"#)
+            assert r1.starts_with("HTTP/1.1 200 ")
+            let r2 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"input":"two"}"#)
+            assert r2.starts_with("HTTP/1.1 200 ")
+
+            // Two distinct stateful sessions with acp_max_idle_per_backend=1 -> 2nd recycles the LRU child via session/close!
+            let r3 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"prompt_cache_key":"sess_x","input":"three"}"#)
+            assert r3.starts_with("HTTP/1.1 200 ")
+            let r4 = acp_test_http_post(p, "/antigravity/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"prompt_cache_key":"sess_y","input":"four"}"#)
+            assert r4.starts_with("HTTP/1.1 200 ")
+
+            acp_test_history_rebase(p)
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+
+            let ev_log = fs_read_text_opt(log_path) ?? ""
+            let spawn_count: u64 = 0u64
+            let close_count: u64 = 0u64
+            let lines = ev_log.lines()
+            for li in 0u64..lines.len() {
+                if lines[li].ends_with(":spawn") { spawn_count += 1u64 }
+                if lines[li].contains(":close:") { close_count += 1u64 }
+            }
+            assert spawn_count == 1u64
+            assert close_count >= 3u64
+        }
+        }
+    }
+    }
+}
+
+@tag("slow")
+test "P1c: --acp-ttft-timeout-secs flag and chunked HTTP/1.1 keep-alive SSE connection reuse" {
+    provide { std.sys.Host } {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
+        let (c_ttft, a_ttft) = parse_cli(["--acp-ttft-timeout-secs", "25"])
+        assert a_ttft == .Serve
+        assert c_ttft.acp_ttft_timeout_ms == 25_000u64
+
+        // E2E: two sequential SSE streaming requests over a SINGLE keep-alive TCP connection!
+        let tmp = std.r#test.TempDir.with_prefix("bg-sse-ka-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let ag_bin = "${dir}/mock_agy_sse.py"
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sse_s1","configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}), flush=True)
+    elif m == "session/close" or m == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        sid = req.get("params", {}).get("sessionId", "")
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"STREAM_OK"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#
+        std.sys.Fs.write(ag_bin, std.bytes.of_str(script))?
+        acp_test_chmod_x(ag_bin)
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_ch = std.sync.Channel.unbounded<u16>()
+        defer std.sync.Channel.release(move port_ch)
+        let port_tx = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        provide { std.sys.Env.Snapshot } {
+        scope {
+            let srv_task = fork {
+                let st_stop = std.sync.Shared.share(stop)
+                let listener_opt: Option<std.os.Fd> = acp_test_bind_listener()
+                match move listener_opt {
+                    .Some(listener) => {
+                        let actual_port = acp_test_local_port(listener)
+                        let cfg = bloodgate_core.ProxyConfig {
+                            host: "127.0.0.1",
+                            port: actual_port,
+                            auth_file_override: .Some("${dir}/no-auth.json"),
+                            cache_dir_override: .Some("${dir}/cache"),
+                            allow_insecure_local: true,
+                            cursor_enabled: false,
+                            antigravity_enabled: true,
+                            cursor_acp_enabled: false,
+                            grok_enabled: false,
+                            agy_bin_override: .Some(ag_bin.clone()),
+                            agy_profile_override: .Some("user"),
+                            acp_workers: 2u64,
+                            acp_max_idle_per_backend: 2u64,
+                            acp_idle_ttl_ms: 30_000u64,
+                        }
+                        let _ = port_tx.try_send(actual_port)
+                        run_proxy_server_on_listener(move listener, cfg, st_stop)
+                    },
+                    .None => { let _ = port_tx.try_send(0u16) },
+                }
+                std.sync.Shared.release_atomic(move st_stop)
+            }
+            let p = acp_test_recv_u16(port_ch)
+            assert p > 0u16
+
+            // Open ONE TCP socket and issue TWO SSE streaming turns back-to-back with Connection: keep-alive!
+            let sock = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: p }
+            let resp1_str: str = ""
+            let resp2_str: str = ""
+            let ka_ok = try {
+                let fd = std.sys.Net.connect(sock, .None)?
+                defer std.sys.Net.close_quiet(move fd)
+
+                let body1 = r#"{"model":"gemini-4-neon","stream":true,"input":"turn1"}"#
+                let req1 = "POST /antigravity/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Request-Id: ka-sse-1\r\nConnection: keep-alive\r\nContent-Length: ${body1.len()}\r\n\r\n${body1}"
+                std.sys.Net.send(fd, req1)?
+                let resp1_buf = std.bytes.Bytes.new()
+                let tmp_rx = std.bytes.Bytes.with_capacity(4_096u64)
+                for _ in 0u64..200u64 {
+                    tmp_rx.clear()
+                    let n = std.sys.Net.recv_upto(fd, mut tmp_rx, 4_096u64)?
+                    if n == 0u64 { break }
+                    resp1_buf.push_bytes(tmp_rx.view_of())
+                    resp1_str = bloodgate_core.utf8_slice_or(resp1_buf.view_of(), "")
+                    if resp1_str.ends_with("0\r\n\r\n") { break }
+                }
+
+                // Send second SSE turn on the SAME socket!
+                let body2 = r#"{"model":"gemini-4-neon","stream":true,"input":"turn2"}"#
+                let req2 = "POST /antigravity/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Request-Id: ka-sse-2\r\nConnection: close\r\nContent-Length: ${body2.len()}\r\n\r\n${body2}"
+                std.sys.Net.send(fd, req2)?
+                let resp2_buf = std.bytes.Bytes.new()
+                loop {
+                    tmp_rx.clear()
+                    let n = std.sys.Net.recv_upto(fd, mut tmp_rx, 4_096u64)?
+                    if n == 0u64 { break }
+                    resp2_buf.push_bytes(tmp_rx.view_of())
+                }
+                resp2_str = bloodgate_core.bytes_into_str_or(move resp2_buf, "")
+                true
+            } catch { std.sys.IoError => false }
+            assert ka_ok
+
+            stop.with { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move srv_task)
+
+            assert resp1_str.starts_with("HTTP/1.1 200 OK")
+            assert resp1_str.contains("Transfer-Encoding: chunked")
+            assert resp1_str.contains("Connection: keep-alive")
+            assert resp1_str.contains("X-Request-Id: ka-sse-1")
+            assert resp1_str.contains("STREAM_OK")
+            assert resp2_str.starts_with("HTTP/1.1 200 OK")
+            assert resp2_str.contains("Connection: close")
+            assert resp2_str.contains("X-Request-Id: ka-sse-2")
+            assert resp2_str.contains("STREAM_OK")
+        }
+        }
+    }
+    }
+}
