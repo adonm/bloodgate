@@ -300,11 +300,11 @@ pub fn McpBridgeSlot.release(move slot: McpBridgeSlot) {
 
 pub linear struct McpBridgeRegistry {
     pub slots: Vec<McpBridgeSlot>,
-    pub index_by_id: Map<str, u64>,
+    pub index_by_id: std.SecureMap<str, u64>,
 }
 
-pub fn McpBridgeRegistry.new() -> McpBridgeRegistry {
-    McpBridgeRegistry { slots: Vec.new_linear(), index_by_id: Map.new() }
+pub fn McpBridgeRegistry.new(key: std.crypto.SipKey = default_sip_key()) -> McpBridgeRegistry {
+    McpBridgeRegistry { slots: Vec.new_linear(), index_by_id: std.SecureMap.with_key(key) }
 }
 
 pub fn McpBridgeRegistry.register(
@@ -340,6 +340,28 @@ pub fn McpBridgeRegistry.len(reg: McpBridgeRegistry) -> u64 {
 pub fn McpBridgeRegistry.release_all(move reg: McpBridgeRegistry) {
     let McpBridgeRegistry { slots, index_by_id: _ } = move reg
     Vec.drain_with(move slots) { move s => McpBridgeSlot.release(move s) }
+}
+
+/// Register a per-turn loopback MCP bridge when `has_tools` is true; otherwise close & release `invoke_tx`.
+pub fn register_mcp_bridge_or_close(
+    has_tools: bool,
+    bridge_id: str,
+    tools: Vec<ToolSpec>,
+    move invoke_tx: std.sync.Sink<McpToolInvocation>,
+    loopback_host: str,
+    mcp_port: u16,
+    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+) -> Option<str> {
+    if has_tools {
+        std.sync.Shared.with_mutex(acp_mcp) { mut reg =>
+            reg.register(bridge_id, tools, move invoke_tx)
+        }
+        .Some("http://${loopback_host}:${mcp_port}/_internal/mcp/${bridge_id}")
+    } else {
+        std.sync.Sink.close(invoke_tx)
+        std.sync.Sink.release(move invoke_tx)
+        .None
+    }
 }
 
 priv fn negotiate_mcp_protocol_version(params_opt: Option<str>) -> str {
@@ -443,7 +465,7 @@ priv fn handle_mcp_tools_call(
     // Look up slot and tool metadata under lock, then normalize JSON arguments OUTSIDE the lock.
     let (bridge_found, tool_found, canonical_name, is_custom, schema_json): (bool, bool, str, bool, str) =
         std.sync.Shared.with_mutex(registry) { mut reg =>
-            match reg.index_by_id.lookup(bridge_id) {
+            match reg.index_by_id.get_cloned_str(bridge_id) {
                 .None => (false, false, "", false, "{}"),
                 .Some(idx) => {
                     let matched: bool = false
@@ -478,11 +500,15 @@ priv fn handle_mcp_tools_call(
     }
 
     let reply_ch = std.sync.Channel.unbounded<McpToolReply>()
+    defer {
+        std.sync.Channel.close(reply_ch)
+        std.sync.Channel.release(move reply_ch)
+    }
     let reply_tx = reply_ch.sink()
     let call_id = "call_acp_${new_uuid_v4()}"
 
     let (dispatched, leftover_tx): (bool, Option<std.sync.Sink<McpToolReply>>) = std.sync.Shared.with_mutex(registry) { mut reg =>
-        match reg.index_by_id.lookup(bridge_id) {
+        match reg.index_by_id.get_cloned_str(bridge_id) {
             .None => (false, .Some(move reply_tx)),
             .Some(idx) => {
                 let inv = McpToolInvocation {
@@ -513,8 +539,6 @@ priv fn handle_mcp_tools_call(
         .None => (),
     }
     if !dispatched {
-        std.sync.Channel.close(reply_ch)
-        std.sync.Channel.release(move reply_ch)
         return (200u16, format_mcp_tool_result_json(id, "ACP MCP bridge inactive for session", true))
     }
 
@@ -535,8 +559,6 @@ priv fn handle_mcp_tools_call(
             break r
         }
     }
-    std.sync.Channel.close(reply_ch)
-    std.sync.Channel.release(move reply_ch)
     (200u16, format_mcp_tool_result_json(id, reply.output, reply.is_error))
 }
 
@@ -595,7 +617,7 @@ priv fn handle_internal_mcp_request_inner(
 
     if req.method == "tools/list" {
         let tools_opt: Option<Vec<ToolSpec>> = std.sync.Shared.with_mutex(registry) { mut reg =>
-            match reg.index_by_id.lookup(bridge_id) {
+            match reg.index_by_id.get_cloned_str(bridge_id) {
                 .Some(idx) => .Some(reg.slots[idx].tools.clone()),
                 .None => .None,
             }

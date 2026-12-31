@@ -501,7 +501,7 @@ pub fn run_live_cursor_worker(
 
     let conv_id = req_spec.conversation_id.clone()
     let tools = req_spec.tools.clone()
-    let run_blobs: Map<str, Vec<u8>> = Map.new()
+    let run_blobs: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(random_sip_key())
     let latest_checkpoint: Vec<u8> = req_spec.conversation_state.clone()
     let prior_used_tokens: u64 = match decode_checkpoint_token_details(latest_checkpoint.view_of()) {
         .Some(td) => td.used_tokens,
@@ -859,16 +859,7 @@ pub fn run_live_cursor_worker(
                                     let t_msg = try { decode_server_message(t_payload.view_of())? } catch { proto.Error => continue }
                                     if t_msg is .Checkpoint { bytes } {
                                         latest_checkpoint = bytes.clone()
-                                        if !read_only && !conv_id.is_empty() {
-                                            let cp_ts = wall_epoch_ms()
-                                            std.sync.Shared.with_mutex(state_shared) { mut st =>
-                                                let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
-                                                rec.checkpoint = bytes
-                                                rec.updated_ms = cp_ts
-                                                st.conversations.insert(conv_id.clone(), move rec)
-                                                st.blobs.touch(conv_id, cp_ts)
-                                            }
-                                        }
+                                        save_conversation_checkpoint(state_shared, conv_id, read_only, move bytes)
                                     }
                                 },
                             }
@@ -881,16 +872,7 @@ pub fn run_live_cursor_worker(
                     },
                     .Checkpoint { bytes } => {
                         latest_checkpoint = bytes.clone()
-                        if !read_only && !conv_id.is_empty() {
-                            let cp_ts = wall_epoch_ms()
-                            std.sync.Shared.with_mutex(state_shared) { mut st =>
-                                let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
-                                rec.checkpoint = bytes
-                                rec.updated_ms = cp_ts
-                                st.conversations.insert(conv_id.clone(), move rec)
-                                st.blobs.touch(conv_id, cp_ts)
-                            }
-                        }
+                        save_conversation_checkpoint(state_shared, conv_id, read_only, move bytes)
                     },
                     .Kv(kv_req) => {
                         let kv_ts = wall_epoch_ms()
@@ -1093,8 +1075,8 @@ pub fn resume_held_turn(
     if !delivered_ids.is_empty() {
         let conv_id = entry.conversation_id.clone()
         std.sync.Shared.with_mutex(handles.state) { mut st =>
-            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id)
-            for i in 0..delivered_ids.len() { let _ = rec.delivered_call_ids.insert(delivered_ids[i].clone()) }
+            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id, st.sip_key)
+            for i in 0..delivered_ids.len() { rec.delivered_call_ids.insert(delivered_ids[i].clone(), true) }
             rec.updated_ms = now_ms
             st.conversations.insert(conv_id.clone(), move rec)
         }
@@ -1123,12 +1105,30 @@ pub fn discard_undelivered_pause(backend: BackendKind, response_id: str, handles
 
 /// Check whether every submitted tool output in a full-history request was already
 /// delivered inside `crec`, so resuming `crec.checkpoint` won't drop unseen tool results.
+priv fn save_conversation_checkpoint(
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    conv_id: str,
+    read_only: bool,
+    move bytes: Vec<u8>,
+) needs { std.sys.Clock } {
+    if read_only || conv_id.is_empty() { return }
+    let cp_ts = wall_epoch_ms()
+    let bytes_opt: Option<Vec<u8>> = .Some(move bytes)
+    std.sync.Shared.with_mutex(state_shared) { mut st =>
+        let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id, st.sip_key)
+        if std.mem.take(mut bytes_opt) is .Some(b) { rec.checkpoint = move b }
+        rec.updated_ms = cp_ts
+        st.conversations.insert(conv_id.clone(), move rec)
+        st.blobs.touch(conv_id, cp_ts)
+    }
+}
+
 priv fn all_outputs_already_delivered(
-    delivered: Set<str>,
+    delivered: std.SecureMap<str, bool>,
     outputs: Vec<SubmittedToolOutput>,
 ) -> bool {
     for i in 0..outputs.len() {
-        if !delivered.contains(outputs[i].call_id) { return false }
+        if !delivered.contains_str(outputs[i].call_id) { return false }
     }
     true
 }
@@ -1160,7 +1160,7 @@ priv fn hydrate_session_if_missing(
     let .Some(snap) = load_session_snapshot(cache_dir, cache_key, now_ms, CONVERSATION_TTL_MS) else { return }
     std.sync.Shared.with_mutex(state_shared) { mut st =>
         if st.cache_key_to_conv.contains(cache_key) { return }
-        let rec = ConversationRecord.new(snap.conversation_id.clone())
+        let rec = ConversationRecord.new(snap.conversation_id.clone(), st.sip_key)
         rec.checkpoint = snap.checkpoint
         rec.last_response_id = snap.last_response_id
         rec.model_id = snap.model_id
@@ -1169,7 +1169,7 @@ priv fn hydrate_session_if_missing(
         rec.last_history_len = snap.last_history_len
         rec.history_fingerprint = snap.history_fingerprint
         for i in 0..snap.delivered_call_ids.len() {
-            let _ = rec.delivered_call_ids.insert(snap.delivered_call_ids[i].clone())
+            rec.delivered_call_ids.insert(snap.delivered_call_ids[i].clone(), true)
         }
         let cid = snap.conversation_id.clone()
         st.blobs.import_conversation(cid, snap.blobs, rec.updated_ms)
@@ -1207,7 +1207,7 @@ priv fn persist_conversation_snapshot(
         let .Some(rec) = st.conversations.get_view(conv_id) else { return .None }
         if rec.checkpoint.is_empty() { return .None }
         let delivered: Vec<str> = []
-        let items = rec.delivered_call_ids.items_view()
+        let items = rec.delivered_call_ids.keys_view()
         for i in 0..items.len { delivered.push(items[i].clone()) }
         .Some(PersistedSession {
             conversation_id: rec.conversation_id.clone(),
@@ -1289,10 +1289,10 @@ priv fn spawn_fresh_run_entry(
             if cid.is_empty() {
                 if req.prompt_cache_key is .Some(pck) {
                     if !pck.is_empty() {
-                        if st.cache_key_to_conv.lookup(pck) is .Some(existing_cid) {
+                        if st.cache_key_to_conv.get_cloned_str(pck) is .Some(existing_cid) {
                             let can_resume: bool = false
                             let has_user_turn = req.has_latest_user_turn || !req.latest_user_text.is_empty() || !req.images.is_empty()
-                            if st.conversations.lookup(existing_cid) is .Some(crec) {
+                            if st.conversations.get_view_str(existing_cid) is .Some(crec) {
                                 let fp_matches = crec.last_history_len == 0u64
                                     || crec.history_fingerprint == 0u64
                                     || compute_history_fingerprint(req.history, crec.last_history_len) == crec.history_fingerprint
@@ -1333,7 +1333,7 @@ priv fn spawn_fresh_run_entry(
                 cid = new_uuid_v4()
             }
             if !read_only {
-                let rec = st.conversations.remove(cid) ?? ConversationRecord.new(cid)
+                let rec = st.conversations.remove(cid) ?? ConversationRecord.new(cid, st.sip_key)
                 rec.model_id = sel.wire_model_id.clone()
                 rec.updated_ms = now_ms
                 if req.store { rec.explicitly_stored = true }
@@ -1780,7 +1780,7 @@ pub fn drive_responses_stream(
                     let hist_fp = compute_history_fingerprint(req.history, req.history.len())
                     std.sync.Shared.with_mutex(handles.state) { mut st =>
                         if opts.persist_cursor_conv && !checkpoint.is_empty() {
-                            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
+                            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone(), st.sip_key)
                             rec.checkpoint = checkpoint.clone()
                             rec.last_response_id = response_id.clone()
                             rec.last_history_len = req.history.len()
@@ -1828,14 +1828,14 @@ pub fn drive_responses_stream(
                     let hist_fp = compute_history_fingerprint(req.history, req.history.len())
                     std.sync.Shared.with_mutex(handles.state) { mut st =>
                         if opts.persist_cursor_conv {
-                            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone())
+                            let rec = st.conversations.remove(conv_id) ?? ConversationRecord.new(conv_id.clone(), st.sip_key)
                             if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
                             rec.last_response_id = response_id.clone()
                             rec.last_history_len = req.history.len()
                             rec.history_fingerprint = hist_fp
                             if req.store { rec.explicitly_stored = true }
                             for i in 0..req.tool_outputs.len() {
-                                let _ = rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone())
+                                rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone(), true)
                             }
                             rec.updated_ms = finish_ms
                             st.conversations.insert(conv_id.clone(), move rec)
@@ -1880,8 +1880,8 @@ pub fn execute_responses_turn(
         let exp_stored: bool = false
         if req.prompt_cache_key is .Some(pck) {
             if !pck.is_empty() {
-                if st.cache_key_to_conv.lookup(pck) is .Some(ecid) {
-                    if st.conversations.lookup(ecid) is .Some(crec) {
+                if st.cache_key_to_conv.get_view_str(pck) is .Some(ecid) {
+                    if st.conversations.get_view_str(ecid) is .Some(crec) {
                         exp_stored = crec.explicitly_stored
                     }
                 }

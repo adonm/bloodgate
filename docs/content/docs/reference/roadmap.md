@@ -16,12 +16,12 @@ icon: check
 - **v0.3.4:** Upgraded to Blood `0.0.26`, eliminated all `blood-lint.json` suppressions (`{}`), added `17` `linear` types, and added `protocol_pbt_tests.blood` (`14` PBT + `2` `@budget`) & `state_machine_verify_tests.blood` (`3` stateful specs, `14` `verify.breaks` mutation gates).
 - **Blood `0.0.28` & Bloody Docs:** Upgraded toolchain and official `.Blood` packages to `0.0.28` (explicit `tls.Tls` / `tls.Unaudited` capability wiring, `bsqlite` `.Random`, root `Grant` `source: .Blood`) and added this in-repo Bloody documentation site.
 
-## Wave 1 — Security, Capability Pinning & Resource Hygiene (`v0.4.0`)
+## Wave 1 — Security, Capability Pinning & Resource Hygiene (`v0.4.0` — Complete)
 
-- **Pin explicit `caps` and `test_caps` in `package.blood`:** Replace the omitted root capability ceiling with explicit `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (dropping unused `.Db` and `.Tty`).
-- **HashDoS hardening with `std.SecureMap`:** Migrate client/upstream-keyed maps across `held_runs.blood`, `blobs.blood`, `acp_mcp.blood`, `acp_mux.blood`, `acp_pool.blood`, `cursor_proto.blood`, and `acp_proto.blood` from unseeded `std.Map` to `std.SecureMap`.
-- **`defer` / `errdefer` cleanup sweep & typed ACP errors:** Replace manual teardown branches across `acp*.blood`, `transport.blood`, and `ws_channel.blood` with `defer`/`errdefer`, and migrate `acp*.blood`, `config.blood`, and `setup.blood` from `Result<T, str>` to typed `fails { ... }` error enums.
-- **Scoped scratch arenas (`provide { std.mem.Arena }`) & contracts (`requires`/`ensures`):** Wrap hot parse/serialize/framing paths in scoped arenas and add contracts on framing, blob budget, HTTP limits, cooldown bounds, and ACP history budgets.
+- [x] **Pin explicit `caps` in `package.blood`:** Pinned explicit `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (dropping unused `.Db` and `.Tty`; no extra `test_caps` needed).
+- [x] **HashDoS hardening with `std.SecureMap`:** Migrated client/upstream-keyed maps across `held_runs.blood`, `blobs.blood`, `acp_mcp.blood`, `acp_mux.blood`, `acp_pool.blood`, `cursor_proto.blood`, and `acp_proto.blood` to `std.SecureMap` seeded with OS `std.sys.Random` (`random_sip_key()`) at runtime and deterministic `SipKey` defaults in pure tests.
+- [x] **`defer` / `errdefer` cleanup sweep & typed ACP/config/setup errors:** Replaced repeated manual teardown branches across `acp*.blood`, `transport.blood`, and `ws_channel.blood` with `defer`/`errdefer`, and migrated `acp*.blood` (`AcpError`), `config.blood` (`ConfigError`), and `setup.blood` (`SetupError`) to typed `fails { ... }` error enums.
+- [x] **Scoped scratch arenas (`provide { std.mem.Arena }`) & contracts (`requires`/`ensures`):** Wrapped hot Responses JSON parsing, SSE event serialization, Connect-RPC 5-byte framing, and Cursor protobuf encode/decode in scoped `std.mem.Arena` regions, and added checked `requires`/`ensures` contracts on `framing.blood`, `blobs.blood`, `http_codec.blood`, `auth_pool.blood`, and `acp_proto.blood`.
 
 ## Wave 2 — Pure-Core Workspace Split & Complexity Burn-Down (`v0.5.0`)
 

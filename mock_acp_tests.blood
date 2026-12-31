@@ -68,7 +68,7 @@ test "per-backend routing and ACP model parsers (antigravity, cursor-acp, grok)"
     assert cacp_models[0].id == "gemini-4-neon"
     assert cacp_models[0].owned_by == "cursor-acp"
     assert cacp_models[0].context_length == 300_000u64
-    assert cacp_wire.lookup("gemini-4-neon") == .Some("gemini-4-neon[context=300k,reasoning_effort=high]")
+    assert cacp_wire.get_cloned_str("gemini-4-neon") == .Some("gemini-4-neon[context=300k,reasoning_effort=high]")
     assert cacp_models[1].name == "Grok 4.7 High Fast"
     assert rewrite_cursor_acp_effort("gemini-4-neon[context=300k,reasoning_effort=high]", "low")
         == "gemini-4-neon[context=300k,reasoning_effort=low]"
@@ -106,7 +106,7 @@ test "per-backend routing and ACP model parsers (antigravity, cursor-acp, grok)"
     assert grok_models[0].efforts == ["low", "high", "xhigh"]
     assert grok_models[0].default_effort == .Some("high")
     assert grok_models[1].id == "grok-4.7-fast"
-    assert grok_wire.lookup("grok-4.7-fast") == .Some("grok-4.7")
+    assert grok_wire.get_cloned_str("grok-4.7-fast") == .Some("grok-4.7")
 
     // 5. toolSummary stripping, permission policy
     assert strip_tool_summary_if_undeclared(
@@ -143,15 +143,13 @@ test "setup opencode merges per-backend bloodgate providers into jsonc without c
   }
 }
 "#
-    let merged_res = merge_bloodgate_into_opencode_jsonc(
+    let merged = merge_bloodgate_into_opencode_jsonc(
         existing,
         [.Cursor, .Antigravity, .CursorAcp, .Grok],
         "127.0.0.1",
         8787u16,
         "openrouter",
-    )
-    assert merged_res.is_ok()
-    let merged = match merged_res { .Ok(s) => s, .Err(_) => "" }
+    )?
     // Preserved comment, plugins, and `local` provider
     assert merged.contains("// User comment preserved")
     assert merged.contains("opencode-mobile-notifications")
@@ -2776,5 +2774,117 @@ for line in sys.stdin:
         }
         }
     }
+    }
+}
+
+test "Wave 1: SecureMap SipKey seeding, typed AcpError classification, and checked contracts" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let k1 = random_sip_key()
+        let k2 = std.crypto.SipKey.from_bytes([
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        ])
+
+        // 1. BlobStore keyed with custom SipKey enforces budget contracts cleanly
+        let bs = BlobStore.new(k1)
+        bs.put_hex("c1", "k1", [1u8, 2u8, 3u8, 4u8, 5u8], 100u64)
+        bs.put_hex("c2", "k2", [6u8, 7u8, 8u8, 9u8, 10u8], 200u64)
+        bs.put_hex("c1", "k1", [1u8, 2u8], 300u64)
+        assert bs.total_bytes() == 7u64
+        let dropped = bs.evict(400u64, 10_000u64, 5u64, 1u64, "")
+        assert dropped.len() == 1u64
+        assert bs.total_bytes() <= 5u64
+        assert bs.conversation_count() <= 1u64
+
+        // 2. ProxyState, AcpMetaState, AcpMuxState, McpBridgeRegistry accept runtime SipKeys
+        let st = ProxyState.new(ProxyConfig {}, DeviceIds { machine_id: "m", mac_machine_id: .Some("mm") }, .None, k1)
+        let crec = ConversationRecord.new("conv-sec", k1)
+        crec.delivered_call_ids.insert("call-1", true)
+        assert crec.delivered_call_ids.contains_str("call-1")
+        st.conversations.insert("conv-sec", move crec)
+        st.cache_key_to_conv.insert("pck-sec", "conv-sec")
+        assert st.cache_key_to_conv.get_cloned_str("pck-sec") == .Some("conv-sec")
+
+        let meta_sh = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16, 8788u16, k2))
+        defer std.sync.Shared.release_mutex(move meta_sh)
+        let c_lease = try_acquire_acp_cache_lease(meta_sh, .Antigravity, "pck-lease")
+        assert c_lease.is_some()
+        let dup_c_lease = try_acquire_acp_cache_lease(meta_sh, .Antigravity, "pck-lease")
+        assert dup_c_lease.is_none()
+        release_opt_cache_lease(move dup_c_lease, meta_sh)
+        release_opt_cache_lease(move c_lease, meta_sh)
+        let c_lease2 = try_acquire_acp_cache_lease(meta_sh, .Antigravity, "pck-lease")
+        assert c_lease2.is_some()
+        release_opt_cache_lease(move c_lease2, meta_sh)
+
+        let mux = AcpMuxState.new(k2)
+        assert mux.sessions.is_empty()
+
+        let reg = McpBridgeRegistry.new(k1)
+        let ch_a = std.sync.Channel.unbounded<McpToolInvocation>()
+        let ch_b = std.sync.Channel.unbounded<McpToolInvocation>()
+        defer {
+            std.sync.Channel.close_drain(move ch_a) { move inv => McpToolInvocation.abort_and_release(move inv, "test") }
+            std.sync.Channel.close_drain(move ch_b) { move inv => McpToolInvocation.abort_and_release(move inv, "test") }
+        }
+        reg.register("b-a", [], ch_a.sink())
+        reg.register("b-b", [], ch_b.sink())
+        assert reg.len() == 2u64
+        reg.unregister("b-a")
+        assert reg.len() == 1u64
+        assert reg.index_by_id.get_cloned_str("b-b") == .Some(0u64)
+        McpBridgeRegistry.release_all(move reg)
+
+        // 3. Typed AcpError classification across all variants
+        let e_spawn = AcpError.Spawn { detail: "missing binary" }
+        let e_io = AcpError.Io { detail: "broken pipe" }
+        let e_auth = AcpError.Auth { detail: "unauthorized 401" }
+        let e_timeout = AcpError.Timeout { detail: "Timed out waiting" }
+        let e_rpc = AcpError.Rpc { detail: "429 rate limit exceeded" }
+        let e_closed = AcpError.Closed { detail: "exited unexpectedly" }
+        let e_usage = AcpError.Usage { detail: "usage command failed" }
+        assert e_spawn.detail() == "missing binary"
+        assert e_io.detail() == "broken pipe"
+        assert classify_acp_error_typed(.Antigravity, e_auth).status == 401u16
+        let tout_resp = classify_acp_error_typed(.Antigravity, e_timeout)
+        assert tout_resp.status == 502u16 && tout_resp.should_retry
+        assert classify_acp_error_typed(.Antigravity, e_rpc).status == 429u16
+        assert classify_acp_error_typed(.Grok, e_closed).should_retry
+        assert classify_acp_error_typed(.Grok, e_usage).status == 502u16
+
+        // 4. Checked cooldown bounds contract across full ladder + retry-after clamping
+        let cd = AccountCooldown {}
+        for step in 0u32..8u32 {
+            let now = (step.to_u64() + 1u64) * 5_000_000u64
+            let dur = quota_backoff_duration_ms(step)
+            assert dur >= 30_000u64 && dur <= 1_800_000u64
+            cd = compute_next_account_cooldown(cd, now, .None, "quota")
+            assert cd.backoff_level <= 5u32
+            assert cd.next_recover_ms >= now
+        }
+        let clamped_cd = compute_next_account_cooldown(cd, 90_000_000u64, .Some(100u64), "short")
+        assert clamped_cd.next_recover_ms >= 90_001_000u64
+
+        // 5. Checked framing + Arena SSE + Arena Cursor proto encode/decode contracts
+        let framed = try_encode_run_frame(b"hello world", false)?
+        assert framed.len() == 16u64
+        let fb = FrameBuffer.new()
+        fb.push(framed.view_of())
+        let .Some(popped) = fb.next_frame()? else { assert false; return }
+        assert popped.payload.len() == 11u64
+        let sse = format_sse_event(ResponsesEvent { event_type: "response.output_text.delta", json: r#"{"delta":"hi"}"# })
+        assert sse == "event: response.output_text.delta\ndata: {\"delta\":\"hi\"}\n\n"
+        let pb = encode_json_str_as_pb_value(r#"{"k":"v"}"#)
+        assert !pb.is_empty()
+        assert decode_server_message(b"")? is .Ignored
+
+        // 6. Exercise CLI helper error/dry-run paths with typed SetupError/AcpError
+        let missing_cfg = ProxyConfig {
+            agy_bin_override: .Some("/nonexistent/bloodgate-agy-test-bin"),
+            grok_bin_override: .Some("/nonexistent/bloodgate-grok-test-bin"),
+        }
+        assert run_acp_spike(.Antigravity, missing_cfg) == 1u8
+        assert run_cli_backend_usage(missing_cfg, .Antigravity, true) == 1u8
+        assert run_cli_setup_opencode(missing_cfg, "cursor,bogus", .None, "openrouter", true) == 1u8
     }
 }

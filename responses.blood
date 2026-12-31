@@ -294,7 +294,10 @@ priv fn flush_pending_user_turn(
 /// Parse an OpenAI Responses API `POST /<backend>/v1/responses` (or WebSocket `response.create`) JSON body
 /// in a single root pass so large `input` arrays are scanned only once.
 pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseRequestError } {
-    let cur = std.json.Cursor.new(raw)
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new(raw.len(), 0u8)
+        let _ = std.slice.copy_bytes(mut scratch, raw)
+        let cur = std.json.Cursor.new(scratch)
     let root_kind = try { cur.kind()? } catch {
         std.json.Bad => fail ParseRequestError { message: "invalid JSON request body" },
     }
@@ -667,6 +670,7 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
         tool_output_tail,
         continuation_fingerprint,
         workspace_dir,
+    }
     }
 }
 
@@ -1399,6 +1403,25 @@ pub fn ResponseStreamBuilder.finish_failed(mut b: ResponseStreamBuilder, err: Ht
 pub fn format_sse_event(ev: ResponsesEvent) -> str {
     if ev.event_type == "keepalive" && ev.json.is_empty() {
         return ": keepalive\n\n"
+    }
+    if !ev.event_type.is_empty() && !ev.json.contains("\n") && !ev.json.contains("\r") {
+        let ev_b: [u8] = ev.event_type
+        let js_b: [u8] = ev.json
+        let total = 7u64 + ev_b.len + 7u64 + js_b.len + 2u64
+        return provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new(total, 0u8)
+            let p: u64 = 0u64
+            let _ = std.slice.copy_bytes(mut buf[p..(p + 7u64)], b"event: ")
+            p += 7u64
+            let _ = std.slice.copy_bytes(mut buf[p..(p + ev_b.len)], ev_b)
+            p += ev_b.len
+            let _ = std.slice.copy_bytes(mut buf[p..(p + 7u64)], b"\ndata: ")
+            p += 7u64
+            let _ = std.slice.copy_bytes(mut buf[p..(p + js_b.len)], js_b)
+            p += js_b.len
+            let _ = std.slice.copy_bytes(mut buf[p..(p + 2u64)], b"\n\n")
+            try { std.text.from_utf8_slice(buf)? } catch { std.Malformed => "event: ${ev.event_type}\ndata: ${ev.json}\n\n" }
+        }
     }
     let out = std.bytes.Bytes.with_capacity(ev.event_type.len() + ev.json.len() + 24u64)
     http.sse_event(mut out, ev.event_type, "", ev.json)

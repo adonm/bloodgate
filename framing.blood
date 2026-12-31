@@ -29,13 +29,30 @@ priv fn validate_frame_len(len: u64) fails { FramingError } {
     }
 }
 
-priv fn pack_connect_frame(flags: u8, data: [u8]) -> Vec<u8> fails { FramingError } {
+priv fn pack_connect_frame_raw(flags: u8, data: [u8]) -> Vec<u8>
+    requires (flags & FLAG_RESERVED_MASK) == 0u8 && data.len <= MAX_CONNECT_FRAME_BYTES && data.len <= std.u32.MAX_U64
+    ensures { out => out.len() == 5u64 + data.len && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
+    provide { std.mem.Arena } {
+        let hdr: [u8] = std.slice.new(5u64, 0u8)
+        let n = data.len.to_u32()
+        hdr[0] = flags
+        hdr[1] = ((n >> 24u32) & 0xffu32).to_u8()
+        hdr[2] = ((n >> 16u32) & 0xffu32).to_u8()
+        hdr[3] = ((n >> 8u32) & 0xffu32).to_u8()
+        hdr[4] = (n & 0xffu32).to_u8()
+        let b = std.bytes.Bytes.with_capacity(5u64 + data.len)
+        b.push_bytes(hdr)
+        b.push_bytes(data)
+        std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+priv fn pack_connect_frame(flags: u8, data: [u8]) -> Vec<u8>
+    fails { FramingError }
+    requires (flags & FLAG_RESERVED_MASK) == 0u8
+    ensures { out => out.len() == 5u64 + data.len && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
     validate_frame_len(data.len)?
-    let b = std.bytes.Bytes.with_capacity(5u64 + data.len)
-    b.push_byte(flags)
-    b.push_u32_be(data.len.to_u32())
-    b.push_bytes(data)
-    std.bytes.Bytes.into_vec(move b)
+    pack_connect_frame_raw(flags, data)
 }
 
 /// Detect already-compressed image payloads (PNG, JPEG, WebP) so `encode_run_frame` skips
@@ -74,27 +91,22 @@ priv fn has_incompressible_magic(payload: [u8]) -> bool {
 }
 
 /// Encode a 5-byte Connect-RPC envelope `[flags: u8][len: u32 BE][data]`.
-priv fn encode_connect_frame(flags: u8, payload: [u8]) -> Vec<u8> {
-    assert payload.len <= MAX_CONNECT_FRAME_BYTES && payload.len <= std.u32.MAX_U64
+priv fn encode_connect_frame(flags: u8, payload: [u8]) -> Vec<u8>
+    requires (flags & FLAG_RESERVED_MASK) == 0u8 && payload.len <= MAX_CONNECT_FRAME_BYTES && payload.len <= std.u32.MAX_U64
+    ensures { out => out.len() >= 5u64 && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
     if (flags & FLAG_GZIP) != 0u8 {
         let data = std.compress.gzip.compress(payload)
         assert data.len() <= MAX_CONNECT_FRAME_BYTES && data.len() <= std.u32.MAX_U64
-        let b = std.bytes.Bytes.with_capacity(5u64 + data.len())
-        b.push_byte(flags)
-        b.push_u32_be(data.len().to_u32())
-        b.push_bytes(data.view_of())
-        return std.bytes.Bytes.into_vec(move b)
+        return pack_connect_frame_raw(flags, data.view_of())
     }
-    let b = std.bytes.Bytes.with_capacity(5u64 + payload.len)
-    b.push_byte(flags)
-    b.push_u32_be(payload.len.to_u32())
-    b.push_bytes(payload)
-    std.bytes.Bytes.into_vec(move b)
+    pack_connect_frame_raw(flags, payload)
 }
 
 /// Checked Run request frame encoder: skips gzip on incompressible image payloads and only sets
 /// `FLAG_GZIP` when gzipped output is strictly smaller than the raw payload.
-pub fn try_encode_run_frame(payload: [u8], compress: bool) -> Vec<u8> fails { FramingError } {
+pub fn try_encode_run_frame(payload: [u8], compress: bool) -> Vec<u8>
+    fails { FramingError }
+    ensures { out => out.len() >= 5u64 && out.len() <= 5u64 + payload.len && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
     validate_frame_len(payload.len)?
     if compress && payload.len >= RUN_COMPRESS_MIN_BYTES && !has_incompressible_magic(payload) {
         let gz = std.compress.gzip.compress(payload)
@@ -142,7 +154,9 @@ pub fn FrameBuffer.push(mut fb: FrameBuffer, chunk: [u8]) {
 }
 
 /// Pop the next complete 5-byte-framed Connect message, if available.
-pub fn FrameBuffer.next_frame(mut fb: FrameBuffer) -> Option<ConnectFrame> fails { FramingError } {
+pub fn FrameBuffer.next_frame(mut fb: FrameBuffer) -> Option<ConnectFrame>
+    fails { FramingError }
+    ensures { opt => match opt { .Some(f) => (f.flags & FLAG_RESERVED_MASK) == 0u8 && f.payload.len() <= MAX_CONNECT_FRAME_BYTES, .None => true } } {
     let avail: u64 = fb.buf.len() - fb.pos
     if avail < 5u64 { return .None }
     let flags: u8 = fb.buf.byte(fb.pos)

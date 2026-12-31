@@ -34,10 +34,11 @@ pub struct AcpMuxState {
     pub supports_session_close: bool = false,
     pub active_prompts: u64 = 0u64,
     pub rpc_waiters: u64 = 0u64,
-    pub sessions: Map<str, AcpMuxSessionRecord>,
+    pub sip_key: std.crypto.SipKey,
+    pub sessions: std.SecureMap<str, AcpMuxSessionRecord>,
 }
 
-pub fn AcpMuxState.new() -> AcpMuxState {
+pub fn AcpMuxState.new(key: std.crypto.SipKey = default_sip_key()) -> AcpMuxState {
     AcpMuxState {
         next_rpc_id: 2u64,
         host_epoch: 0u64,
@@ -45,7 +46,8 @@ pub fn AcpMuxState.new() -> AcpMuxState {
         supports_session_close: false,
         active_prompts: 0u64,
         rpc_waiters: 0u64,
-        sessions: Map.new(),
+        sip_key: key,
+        sessions: std.SecureMap.with_key(key),
     }
 }
 
@@ -70,7 +72,7 @@ pub linear enum AcpMuxCmd {
         cached_agy_dir: Option<str>,
         id: u64,
         json_line: str,
-        reply_tx: std.sync.Sink<Result<str, str>>,
+        reply_tx: std.sync.Sink<Result<str, AcpError>>,
     },
     StartPrompt {
         cli_bin: str,
@@ -99,7 +101,7 @@ pub linear enum AcpMuxCmd {
 pub fn AcpMuxCmd.drop_unused(move cmd: AcpMuxCmd) {
     match move cmd {
         .Rpc { reply_tx, .. } => {
-            let _ = reply_tx.try_send(.Err("ACP multiplex host unavailable"))
+            let _ = reply_tx.try_send(.Err(.Closed { detail: "ACP multiplex host unavailable" }))
             std.sync.Sink.close(reply_tx)
             std.sync.Sink.release(move reply_tx)
         },
@@ -114,15 +116,15 @@ pub fn AcpMuxCmd.drop_unused(move cmd: AcpMuxCmd) {
     }
 }
 
-priv fn mux_fail_cmd(move cmd: AcpMuxCmd, err_msg: str) {
+priv fn mux_fail_cmd(move cmd: AcpMuxCmd, err: AcpError) {
     match move cmd {
         .Rpc { reply_tx, .. } => {
-            let _ = reply_tx.try_send(.Err(err_msg.clone()))
+            let _ = reply_tx.try_send(.Err(err.clone()))
             std.sync.Sink.close(reply_tx)
             std.sync.Sink.release(move reply_tx)
         },
         .StartPrompt { ev_tx, .. } => {
-            let _ = ev_tx.try_send(.HostDied(err_msg.clone()))
+            let _ = ev_tx.try_send(.HostDied(err.detail()))
             std.sync.Sink.close(ev_tx)
             std.sync.Sink.release(move ev_tx)
         },
@@ -135,10 +137,10 @@ priv fn mux_fail_cmd(move cmd: AcpMuxCmd, err_msg: str) {
 priv linear struct MuxRpcWaiter {
     pub id: u64,
     pub deadline_ms: u64,
-    pub reply_tx: std.sync.Sink<Result<str, str>>,
+    pub reply_tx: std.sync.Sink<Result<str, AcpError>>,
 }
 
-priv fn MuxRpcWaiter.reply_and_release(move w: MuxRpcWaiter, res: Result<str, str>) {
+priv fn MuxRpcWaiter.reply_and_release(move w: MuxRpcWaiter, res: Result<str, AcpError>) {
     let MuxRpcWaiter { id: _, deadline_ms: _, reply_tx } = move w
     let _ = reply_tx.try_send(res.clone())
     std.sync.Sink.close(reply_tx)
@@ -165,7 +167,7 @@ priv fn MuxPromptSub.fail_and_release(move s: MuxPromptSub, msg: str) {
     std.sync.Sink.release(move ev_tx)
 }
 
-priv fn mux_resolve_rpc_waiter(mut waiters: Vec<MuxRpcWaiter>, target_id: u64, res: Result<str, str>) -> bool {
+priv fn mux_resolve_rpc_waiter(mut waiters: Vec<MuxRpcWaiter>, target_id: u64, res: Result<str, AcpError>) -> bool {
     let old = std.mem.replace(mut waiters, Vec.new_linear())
     let kept: Vec<MuxRpcWaiter> = Vec.new_linear()
     let matched: bool = false
@@ -178,7 +180,7 @@ priv fn mux_resolve_rpc_waiter(mut waiters: Vec<MuxRpcWaiter>, target_id: u64, r
         }
     }
     let empty = std.mem.replace(mut waiters, move kept)
-    Vec.drain_with(move empty) { move w => MuxRpcWaiter.reply_and_release(move w, .Err("replaced")) }
+    Vec.drain_with(move empty) { move w => MuxRpcWaiter.reply_and_release(move w, .Err(.Closed { detail: "replaced" })) }
     matched
 }
 
@@ -224,14 +226,14 @@ priv fn mux_expire_rpc_waiters(mut waiters: Vec<MuxRpcWaiter>, now_ms: u64) -> u
     Vec.drain_with(move old) { move w =>
         if w.deadline_ms > 0u64 && now_ms >= w.deadline_ms {
             let wid = w.id
-            MuxRpcWaiter.reply_and_release(move w, .Err("Timed out waiting for shared Antigravity ACP RPC response (id=${wid})"))
+            MuxRpcWaiter.reply_and_release(move w, .Err(.Timeout { detail: "Timed out waiting for shared Antigravity ACP RPC response (id=${wid})" }))
             expired += 1u64
         } else {
             Vec.push_linear(mut kept, move w)
         }
     }
     let empty = std.mem.replace(mut waiters, move kept)
-    Vec.drain_with(move empty) { move w => MuxRpcWaiter.reply_and_release(move w, .Err("replaced")) }
+    Vec.drain_with(move empty) { move w => MuxRpcWaiter.reply_and_release(move w, .Err(.Closed { detail: "replaced" })) }
     expired
 }
 
@@ -263,7 +265,7 @@ priv fn mux_dispatch_cmd(
             last_activity_ms = acp_monotonic_ms()
             if !acp.send_line(json_line) {
                 let err_msg = acp.with_stderr_context("Failed to write RPC to shared Antigravity ACP host")
-                let _ = reply_tx.try_send(.Err(err_msg))
+                let _ = reply_tx.try_send(.Err(.Io { detail: err_msg }))
                 std.sync.Sink.close(reply_tx)
                 std.sync.Sink.release(move reply_tx)
                 return false
@@ -321,7 +323,7 @@ priv fn mux_dispatch_cmd(
             true
         },
         .CancelRpc { id } => {
-            let _ = mux_resolve_rpc_waiter(mut waiters, id, .Err("ACP RPC waiter cancelled (id=${id})"))
+            let _ = mux_resolve_rpc_waiter(mut waiters, id, .Err(.Closed { detail: "ACP RPC waiter cancelled (id=${id})" }))
             let wc = waiters.len()
             std.sync.Shared.with_mutex(mux_state) { mut st => st.rpc_waiters = wc }
             true
@@ -407,8 +409,8 @@ priv fn mux_handle_stdout_line(
     if method.is_empty() {
         if json_opt_u64(cur, "id") is .Some(rid) {
             if !waiters.is_empty() {
-                let rpc_res: Result<str, str> = match extract_jsonrpc_error_msg(cur) {
-                    .Some(emsg) => .Err(emsg),
+                let rpc_res: Result<str, AcpError> = match extract_jsonrpc_error_msg(cur) {
+                    .Some(emsg) => .Err(.Rpc { detail: emsg }),
                     .None => match json_opt_field(cur, "result") {
                         .Some(rc) => .Ok(json_raw_str(rc, "{}")),
                         .None => .Ok("{}"),
@@ -514,15 +516,14 @@ pub fn acp_mux_actor_loop(
         }
 
         log_event(.Info, "acp-mux", "spawning shared multiplexed antigravity ACP host (${spawn_bin})")
-        let acp = match AcpChild.spawn_and_init(.Antigravity, spawn_bin, spawn_cfg, "/tmp", .None, spawn_agy_dir) {
-            .Ok(c) => move c,
-            .Err(err_msg) => {
-                log_event(.Warn, "acp-mux", "failed to spawn shared antigravity host: ${err_msg}")
-                mux_fail_cmd(move first_cmd_live, err_msg)
+        let acp = try { AcpChild.spawn_and_init(.Antigravity, spawn_bin, spawn_cfg, "/tmp", .None, spawn_agy_dir)? } catch {
+            err => {
+                log_event(.Warn, "acp-mux", "failed to spawn shared antigravity host: ${err.detail()}")
+                mux_fail_cmd(move first_cmd_live, err)
                 let closed_on_drain: bool = false
                 loop {
                     match cmd_rx.try_recv() {
-                        .Ok(queued_cmd) => mux_fail_cmd(move queued_cmd, err_msg),
+                        .Ok(queued_cmd) => mux_fail_cmd(move queued_cmd, err),
                         .Err(e) => {
                             if e is .Closed {
                                 closed_on_drain = true
@@ -644,7 +645,7 @@ pub fn acp_mux_actor_loop(
             st.rpc_waiters = 0u64
             st.sessions.clear()
         }
-        Vec.drain_with(move waiters) { move w => MuxRpcWaiter.reply_and_release(move w, .Err(death_reason.clone())) }
+        Vec.drain_with(move waiters) { move w => MuxRpcWaiter.reply_and_release(move w, .Err(.Closed { detail: death_reason.clone() })) }
         Vec.drain_with(move subs) { move s => MuxPromptSub.fail_and_release(move s, death_reason.clone()) }
         AcpChild.abort(move acp)
 
@@ -662,8 +663,12 @@ pub fn acp_mux_call_rpc(
     id: u64,
     json_line: str,
     timeout_ms: u64,
-) -> Result<str, str> {
-    let reply_ch = std.sync.Channel.unbounded<Result<str, str>>()
+) -> str fails { AcpError } {
+    let reply_ch = std.sync.Channel.unbounded<Result<str, AcpError>>()
+    defer {
+        std.sync.Channel.close(reply_ch)
+        std.sync.Channel.release(move reply_ch)
+    }
     let reply_tx = reply_ch.sink()
     let cmd = AcpMuxCmd.Rpc {
         cli_bin: cli_bin.clone(),
@@ -678,35 +683,29 @@ pub fn acp_mux_call_rpc(
             .Full { item } => AcpMuxCmd.drop_unused(move item),
             .Closed { item } => AcpMuxCmd.drop_unused(move item),
         }
-        std.sync.Channel.close(reply_ch)
-        std.sync.Channel.release(move reply_ch)
-        return .Err("Shared Antigravity ACP host queue unavailable")
+        fail .Closed { detail: "Shared Antigravity ACP host queue unavailable" }
     }
     let timeout_ns: u64 = if timeout_ms > 18_000_000_000u64 {
         18_000_000_000_000_000u64
     } else {
         timeout_ms * 1_000_000u64
     }
-    let timed_out: bool = false
-    let res: Result<str, str> = .Err("Timed out waiting for shared Antigravity ACP RPC response (id=${id})")
-    match reply_ch.recv_timeout(timeout_ns) {
-        .Ok(r) => { res = r.clone() },
-        .Err(.Closed) => { res = .Err("Shared Antigravity ACP RPC channel closed (id=${id})") },
-        .Err(.Timeout) => { timed_out = true },
-    }
-    if timed_out {
-        let cancel_cmd = AcpMuxCmd.CancelRpc { id }
-        if mux_tx.try_send(move cancel_cmd) is .Err(se) {
-            match move se {
-                .Full { item } => AcpMuxCmd.drop_unused(move item),
-                .Closed { item } => AcpMuxCmd.drop_unused(move item),
-            }
-        }
-    }
-    std.sync.Channel.close(reply_ch)
-    std.sync.Channel.release(move reply_ch)
     let _ = mux_state
-    res
+    match reply_ch.recv_timeout(timeout_ns) {
+        .Ok(.Ok(r)) => r,
+        .Ok(.Err(e)) => fail e,
+        .Err(.Closed) => fail .Closed { detail: "Shared Antigravity ACP RPC channel closed (id=${id})" },
+        .Err(.Timeout) => {
+            let cancel_cmd = AcpMuxCmd.CancelRpc { id }
+            if mux_tx.try_send(move cancel_cmd) is .Err(se) {
+                match move se {
+                    .Full { item } => AcpMuxCmd.drop_unused(move item),
+                    .Closed { item } => AcpMuxCmd.drop_unused(move item),
+                }
+            }
+            fail .Timeout { detail: "Timed out waiting for shared Antigravity ACP RPC response (id=${id})" }
+        },
+    }
 }
 
 /// Discover Antigravity models using the shared multiplexed `agy` host so catalog discovery
@@ -717,14 +716,12 @@ pub fn acp_mux_discover_models(
     cached_agy_dir: Option<str>,
     mux_tx: view std.sync.Sink<AcpMuxCmd>,
     mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
-) -> Result<(Vec<PublishedModelEntry>, Map<str, str>), str> {
+) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) fails { AcpError } {
+    let sip_key = std.sync.Shared.with_mutex(mux_state) { mut st => st.sip_key }
     let req_id = acp_mux_alloc_id(mux_state)
     let new_req = jsonrpc_encode_request_raw(req_id, "session/new", r#"{"cwd":"/tmp","mcpServers":[]}"#)
-    let res_json = match acp_mux_call_rpc(mux_tx, mux_state, bin, cfg, cached_agy_dir, req_id, new_req, 30_000u64) {
-        .Ok(r) => r,
-        .Err(e) => return .Err(e),
-    }
-    let (parsed, wire_map) = parse_acp_models(.Antigravity, res_json)
+    let res_json = acp_mux_call_rpc(mux_tx, mux_state, bin, cfg, cached_agy_dir, req_id, new_req, 30_000u64)?
+    let (parsed, wire_map) = parse_acp_models(.Antigravity, res_json, sip_key)
     let disc_sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
     if !disc_sid.is_empty() {
         let cid = acp_mux_alloc_id(mux_state)
@@ -736,7 +733,7 @@ pub fn acp_mux_discover_models(
             }
         }
     }
-    .Ok((parsed, wire_map))
+    (parsed, wire_map)
 }
 
 priv fn apply_acp_mux_session_config(
@@ -775,10 +772,14 @@ priv fn apply_acp_mux_session_config(
     if !base_model.is_empty() && cur_model != base_model {
         let mid = acp_mux_alloc_id(mux_state)
         let line = encode_acp_set_config_json(mid, session_id, "model", base_model)
-        match acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, mid, line, 10_000u64) {
-            .Ok(_) => { cur_model = base_model.clone() },
-            .Err(e) => {
-                if e.contains("host") || e.contains("exited") || e.contains("closed") { return false }
+        try {
+            let _ = acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, mid, line, 10_000u64)?
+            cur_model = base_model.clone()
+        } catch {
+            AcpError.Closed { .. } | AcpError.Io { .. } | AcpError.Spawn { .. } => return false,
+            err => {
+                let d = err.detail()
+                if d.contains("host") || d.contains("exited") || d.contains("closed") { return false }
             },
         }
     }
@@ -786,10 +787,14 @@ priv fn apply_acp_mux_session_config(
         if cur_thought != eff {
             let tid = acp_mux_alloc_id(mux_state)
             let line = encode_acp_set_config_json(tid, session_id, "thought_level", eff)
-            match acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, tid, line, 10_000u64) {
-                .Ok(_) => { cur_thought = eff.clone() },
-                .Err(e) => {
-                    if e.contains("host") || e.contains("exited") || e.contains("closed") { return false }
+            try {
+                let _ = acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, tid, line, 10_000u64)?
+                cur_thought = eff.clone()
+            } catch {
+                AcpError.Closed { .. } | AcpError.Io { .. } | AcpError.Spawn { .. } => return false,
+                err => {
+                    let d = err.detail()
+                    if d.contains("host") || d.contains("exited") || d.contains("closed") { return false }
                 },
             }
         }
@@ -947,15 +952,13 @@ pub fn run_live_acp_mux_attempt(
 
     let invoke_ch = std.sync.Channel.unbounded<McpToolInvocation>()
     let invoke_tx = invoke_ch.sink()
-    let mcp_url_opt: Option<str> = if has_tools {
-        std.sync.Shared.with_mutex(acp_mcp) { mut reg =>
-            reg.register(bridge_id, req.tools, move invoke_tx)
+    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp)
+    let invoke_close_reason: str = "turn ended"
+    defer {
+        if has_tools {
+            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
         }
-        .Some("http://${loopback_host}:${mcp_port}/_internal/mcp/${bridge_id}")
-    } else {
-        std.sync.Sink.close(invoke_tx)
-        std.sync.Sink.release(move invoke_tx)
-        .None
+        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, invoke_close_reason) }
     }
 
     let is_fresh_session: bool = !can_reuse_session
@@ -989,10 +992,10 @@ pub fn run_live_acp_mux_attempt(
                                             req.instructions,
                                             has_tools,
                                         )
-                                        match acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, res_id, res_json_req, 30_000u64) {
+                                        match try acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, res_id, res_json_req, 30_000u64) {
                                             .Ok(res_json) => {
-                                                let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
-                                                update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
+                                                let (parsed_models, wire_map) = parse_acp_models(backend, res_json, random_sip_key())
+                                                update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
                                                 let returned_sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
                                                 session_id = if returned_sid.is_empty() { saved.session_id.clone() } else { returned_sid }
                                                 let active_lease: Option<AcpSessionLease> = if session_id != saved.session_id {
@@ -1045,26 +1048,20 @@ pub fn run_live_acp_mux_attempt(
                 release_opt_session_lease(move resumed_opt, acp_meta)
                 let new_id = acp_mux_alloc_id(mux_state)
                 let new_json = encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
-                match acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, new_id, new_json, 30_000u64) {
+                match try acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, new_id, new_json, 30_000u64) {
                     .Ok(res_json) => {
-                        let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
-                        update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
+                        let (parsed_models, wire_map) = parse_acp_models(backend, res_json, random_sip_key())
+                        update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
                         session_id = json_str(std.json.Cursor.new(res_json), "sessionId", "")
                         if session_id.is_empty() {
-                            if has_tools {
-                                std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                            }
-                            std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "empty sessionId") }
+                            invoke_close_reason = "empty sessionId"
                             let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, "ACP session/new returned empty sessionId")))
                             return .Done
                         }
                         match try_acquire_acp_session_lease(acp_meta, backend, session_id) {
                             .Some(new_l) => .Some(move new_l),
                             .None => {
-                                if has_tools {
-                                    std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                                }
-                                std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "session lease collision") }
+                                invoke_close_reason = "session lease collision"
                                 if allow_retry {
                                     return .RetryFresh
                                 }
@@ -1079,11 +1076,9 @@ pub fn run_live_acp_mux_attempt(
                             },
                         }
                     },
-                    .Err(err_msg) => {
-                        if has_tools {
-                            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                        }
-                        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, err_msg) }
+                    .Err(err) => {
+                        let err_msg = err.detail()
+                        invoke_close_reason = err_msg.clone()
                         if allow_retry && classify_acp_error(backend, err_msg).should_retry {
                             return .RetryFresh
                         }
@@ -1105,10 +1100,7 @@ pub fn run_live_acp_mux_attempt(
         .None => {
             mux_send_close_session(mux_tx, mux_state, session_id)
             release_opt_session_lease(move session_lease, acp_meta)
-            if has_tools {
-                std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-            }
-            std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "missing response history") }
+            invoke_close_reason = "missing response history"
             let _ = ev_tx.try_send(.Failed(missing_previous_response()))
             return .Done
         },
@@ -1134,10 +1126,7 @@ pub fn run_live_acp_mux_attempt(
     ) {
         mux_send_close_session(mux_tx, mux_state, session_id)
         release_opt_session_lease(move session_lease, acp_meta)
-        if has_tools {
-            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-        }
-        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "session config failed") }
+        invoke_close_reason = "session config failed"
         if allow_retry { return .RetryFresh }
         let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, "Failed to configure shared Antigravity ACP session")))
         return .Done
@@ -1148,6 +1137,10 @@ pub fn run_live_acp_mux_attempt(
     let prompt_text = build_acp_prompt_text(backend, prompt_req, is_fresh_session, .Some(replay_from))
     let prompt_json = encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images)
     let stream_ch = std.sync.Channel.unbounded<AcpMuxStreamMsg>()
+    defer {
+        std.sync.Channel.close(stream_ch)
+        std.sync.Channel.release(move stream_ch)
+    }
     let stream_tx = stream_ch.sink()
     let start_cmd = AcpMuxCmd.StartPrompt {
         cli_bin: cli_bin.clone(),
@@ -1165,13 +1158,8 @@ pub fn run_live_acp_mux_attempt(
             .Full { item } => AcpMuxCmd.drop_unused(move item),
             .Closed { item } => AcpMuxCmd.drop_unused(move item),
         }
-        std.sync.Channel.close(stream_ch)
-        std.sync.Channel.release(move stream_ch)
         release_opt_session_lease(move session_lease, acp_meta)
-        if has_tools {
-            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-        }
-        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "mux queue closed") }
+        invoke_close_reason = "mux queue closed"
         let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, "Shared Antigravity ACP host unavailable")))
         return .Done
     }
@@ -1463,12 +1451,7 @@ pub fn run_live_acp_mux_attempt(
     if !host_died {
         mux_send_end_prompt(mux_tx, session_id, prompt_id, !clean_finish)
     }
-    std.sync.Channel.close(stream_ch)
-    std.sync.Channel.release(move stream_ch)
-    if has_tools {
-        std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-    }
-    std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "turn ended") }
+
 
     // 6. Keep cleanly finished stateful sessions resident in `mux_state.sessions` (zero `session/resume` on next turn!);
     //    evict & close unclean or temporary stateless/collided sessions cleanly via `session/close`.

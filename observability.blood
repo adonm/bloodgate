@@ -446,21 +446,6 @@ priv fn build_daemon_health_check(daemon_url: str, body: str) -> DoctorCheck {
     }
 }
 
-priv fn validate_config_json_object(raw: str) -> Result<(), str> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return .Err("file is empty (expected JSON object)")
-    }
-    let val = try { std.json.Value.parse(trimmed)? } catch {
-        e => return .Err("malformed JSON (${e.format()})")
-    }
-    if val is .Object {
-        .Ok(())
-    } else {
-        .Err("expected top-level JSON object")
-    }
-}
-
 priv fn probe_cli_version(bin: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.command(bin)
     cmd.args = ["--version"]
@@ -508,29 +493,19 @@ pub fn run_doctor_checks(cfg: ProxyConfig) -> DoctorReport
     // 1b. Optional declarative config file (~/.config/bloodgate/config.json or BLOODGATE_CONFIG_FILE)
     let cfg_path = bloodgate_config_file_path()
     if fs_exists_quiet(cfg_path) {
-        let raw_res: Result<str, str> = try {
-            .Ok(std.sys.Fs.read_text(cfg_path)?)
+        try {
+            let raw = read_config_file_text(cfg_path)?
+            validate_config_json(raw)?
+            checks.push(DoctorCheck {
+                name: "config.file",
+                status: "ok",
+                detail: "${cfg_path} (valid JSON object)",
+            })
         } catch {
-            std.sys.IoError => .Err("unreadable"),
-            std.Malformed => .Err("invalid UTF-8"),
-        }
-        match raw_res {
-            .Ok(raw) => match validate_config_json_object(raw) {
-                .Ok(()) => checks.push(DoctorCheck {
-                    name: "config.file",
-                    status: "ok",
-                    detail: "${cfg_path} (valid JSON object)",
-                }),
-                .Err(err_msg) => checks.push(DoctorCheck {
-                    name: "config.file",
-                    status: "warn",
-                    detail: "${cfg_path} (${err_msg})",
-                }),
-            },
-            .Err(err_msg) => checks.push(DoctorCheck {
+            err => checks.push(DoctorCheck {
                 name: "config.file",
                 status: "warn",
-                detail: "${cfg_path} (${err_msg})",
+                detail: "${cfg_path} (${err.message()})",
             }),
         }
     }
@@ -795,10 +770,10 @@ test "version, log level parsing, and health runtime stats json" {
         assert drift_chk.detail.contains("acp_mux_resident_sessions=5")
 
         // Doctor config.json validation
-        assert validate_config_json_object("{\"port\": 8787}") is .Ok(())
-        assert validate_config_json_object("{ bad json") is .Err(_)
-        assert validate_config_json_object("[1, 2, 3]") is .Err(_)
-        assert validate_config_json_object("   ") is .Err(_)
+        assert (try validate_config_json("{\"port\": 8787}")) == .Ok(())
+        assert (try validate_config_json("{ bad json")) is .Err(.MalformedJson { .. })
+        assert (try validate_config_json("[1, 2, 3]")) == .Err(.NotObject)
+        assert (try validate_config_json("   ")) == .Err(.Empty)
 
         // Request-ID sanitization & resolution
         assert sanitize_request_id("  trace-abc_123  ") == .Some("trace-abc_123")

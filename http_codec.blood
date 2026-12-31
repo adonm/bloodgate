@@ -33,7 +33,8 @@ priv enum ReadHttpResult {
 }
 
 // Thin shims delegating to `http.scan_head` for callers in `bench.blood` / `mock_cursor_tests.blood`.
-priv fn find_header_end_from(buf: [u8], start: u64) -> Option<u64> {
+priv fn find_header_end_from(buf: [u8], start: u64) -> Option<u64>
+    ensures { opt => match opt { .Some(end) => end >= start && end <= buf.len, .None => true } } {
     if start > buf.len { return .None }
     let pos = start
     try { .Some(http.scan_head(buf, mut pos)?) } catch { std.NotFound => .None }
@@ -132,6 +133,12 @@ priv fn recv_with_poller(
     } catch { std.sys.IoError => .Error }
 }
 
+priv fn build_http_conn_limits(max_head: u64, max_headers: u64, max_body: u64) -> http.ConnLimits
+    requires max_head > 0u64 && max_head <= MAX_HEADER_BYTES && max_headers > 0u64 && max_body > 0u64 && max_body <= MAX_BODY_BYTES
+    ensures { lim => lim.max_head <= MAX_HEADER_BYTES && lim.max_body <= MAX_BODY_BYTES } {
+    http.ConnLimits { max_head, max_headers, max_body }
+}
+
 priv fn read_http_request(
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
@@ -140,7 +147,8 @@ priv fn read_http_request(
     first_byte_timeout_ms: u64,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> ReadHttpResult
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    ensures { res => match res { .Ok(req) => req.body.len() <= MAX_BODY_BYTES, _ => true } } {
     // 1. Read until `\r\n\r\n` with incremental scan offset and bounded read timeout.
     let header_end: u64 = 0u64
     let header_scan_pos: u64 = 0u64
@@ -172,11 +180,7 @@ priv fn read_http_request(
         }
     }
 
-    let limits = http.ConnLimits {
-        max_head: MAX_HEADER_BYTES,
-        max_headers: 64u64,
-        max_body: MAX_BODY_BYTES,
-    }
+    let limits = build_http_conn_limits(MAX_HEADER_BYTES, 64u64, MAX_BODY_BYTES)
     let head = try { http.parse_head(rx.view_of(), header_end, limits)? } catch {
         http.Rejected { status, .. } => {
             return .Error {

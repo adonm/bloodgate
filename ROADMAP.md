@@ -17,17 +17,17 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
 
 ---
 
-## Wave 1 — Blood `0.0.28` Security, Capability Pinning & Resource Hygiene (`v0.4.0`)
+## Wave 1 — Blood `0.0.28` Security, Capability Pinning & Resource Hygiene (`v0.4.0` — Complete)
 
 ### Track B1 — Capability Ceiling, HashDoS Hardening & Cleanup Discipline
-- [ ] **Pin explicit `caps` and `test_caps` in `package.blood`:** Replace the omitted root capability ceiling with explicit `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (dropping unused `.Db` and `.Tty`).
-- [ ] **HashDoS hardening with `std.SecureMap`:** Migrate maps keyed by client or upstream inputs (`held_runs.blood`: `conversations`/`cache_key_to_conv`/`delivered_call_ids`; `blobs.blood`: `blobs`/`buckets`; `acp_mcp.blood`: `index_by_id`; `acp_mux.blood`: `sessions`; `acp_pool.blood`: `catalogs`/`active_session_ids`/`active_cache_keys`/`wire_model_map`; `cursor_proto.blood` & `acp_proto.blood`) from unseeded `std.Map` to `std.SecureMap`.
-- [ ] **`defer` / `errdefer` cleanup sweep & typed ACP errors:**
-  - Replace repeated manual `Channel.close_drain(...)` and socket/lease teardown branches across `acp.blood`, `acp_mux.blood`, `acp_mcp.blood`, `transport.blood`, and `ws_channel.blood` with `defer` and `errdefer`.
-  - Migrate `acp*.blood`, `config.blood`, and `setup.blood` from `Result<T, str>` to typed `fails { ... }` error enums matching `auth.blood` / `transport.blood` / `responses.blood`.
-- [ ] **Scoped scratch arenas (`provide { std.mem.Arena }`) & contracts (`requires`/`ensures`):**
-  - Wrap per-request Responses JSON parsing, SSE event serialization, Connect-RPC 5-byte framing, and Cursor protobuf encode/decode in scoped `std.mem.Arena` regions.
-  - Add `requires`/`ensures` contracts on `framing.blood` (envelope length/flags), `blobs.blood` (128 MiB / 64-conversation budget invariants), `http_codec.blood` (header/body size limits), `auth_pool.blood` (cooldown bounds), and `acp_proto.blood` (history byte budget).
+- [x] **Pin explicit `caps` and `test_caps` in `package.blood`:** Replaced the omitted root capability ceiling with explicit `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (dropping unused `.Db` and `.Tty`; no extra `test_caps` required).
+- [x] **HashDoS hardening with `std.SecureMap`:** Migrated client/upstream-keyed maps across `held_runs.blood` (`conversations`, `cache_key_to_conv`, `delivered_call_ids`), `blobs.blood` (`blobs`, `buckets`, `run_blobs`), `acp_mcp.blood` (`index_by_id`), `acp_mux.blood` (`sessions`), `acp_pool.blood` (`catalogs`, `active_session_ids`, `active_cache_keys`, `discovering_backends`, `resolved_bins`, `wire_model_map`), `cursor_proto.blood`, and `acp_proto.blood` to `std.SecureMap` seeded via OS `std.sys.Random` (`random_sip_key()`) at runtime and deterministic `SipKey` defaults in pure tests.
+- [x] **`defer` / `errdefer` cleanup sweep & typed ACP errors:**
+  - Replaced repeated manual `Channel.close_drain(...)` and socket/channel/handle teardown branches across `acp.blood`, `acp_mux.blood`, `acp_mcp.blood`, `acp_pool.blood`, `acp_proto.blood`, `transport.blood`, and `ws_channel.blood` with `defer` and `errdefer`.
+  - Migrated `acp*.blood` (`AcpError`), `config.blood` / `observability.blood` (`ConfigError`), and `setup.blood` (`SetupError`) from `Result<T, str>` to typed `fails { ... }` error enums matching `auth.blood` / `transport.blood` / `responses.blood`.
+- [x] **Scoped scratch arenas (`provide { std.mem.Arena }`) & contracts (`requires`/`ensures`):**
+  - Wrapped per-request Responses JSON parsing (`responses.blood`), SSE event serialization (`responses.blood`), Connect-RPC 5-byte framing (`framing.blood`), and Cursor protobuf encode/decode (`cursor_proto.blood`) in scoped `std.mem.Arena` regions (`std.slice.new`, zero `dead_provide_arena` findings).
+  - Added checked `requires`/`ensures` contracts on `framing.blood` (envelope length/flags), `blobs.blood` (128 MiB / 64-conversation budget invariants), `http_codec.blood` (header/body size limits), `auth_pool.blood` (cooldown bounds), and `acp_proto.blood` (history byte budget).
 
 ---
 

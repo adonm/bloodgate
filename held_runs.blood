@@ -93,13 +93,13 @@ pub struct ConversationRecord {
     pub explicitly_stored: bool = false,
     pub last_history_len: u64 = 0u64,
     pub history_fingerprint: u64 = 0u64,
-    pub delivered_call_ids: Set<str>,
+    pub delivered_call_ids: std.SecureMap<str, bool>,
 }
 
-pub fn ConversationRecord.new(conversation_id: str) -> ConversationRecord {
+pub fn ConversationRecord.new(conversation_id: str, key: std.crypto.SipKey = default_sip_key()) -> ConversationRecord {
     ConversationRecord {
         conversation_id: conversation_id.clone(),
-        delivered_call_ids: Set.new(),
+        delivered_call_ids: std.SecureMap.with_key(key),
     }
 }
 
@@ -148,9 +148,10 @@ pub struct ProxyState {
     pub tls_roots: Option<tls.TrustStore> = .None,
     pub catalog: ModelCatalog,
     pub catalog_cache: ModelCatalogCache,
+    pub sip_key: std.crypto.SipKey,
     pub blobs: BlobStore,
-    pub conversations: Map<str, ConversationRecord>,
-    pub cache_key_to_conv: Map<str, str>,
+    pub conversations: std.SecureMap<str, ConversationRecord>,
+    pub cache_key_to_conv: std.SecureMap<str, str>,
     pub responses: cache.Cache<str, ResponseRecord>,
     pub usage_cache: cache.Cache<str, str>,
     pub account_pool: AccountPoolState,
@@ -167,7 +168,12 @@ priv fn must_new_cache<K: Eq + Hash, V>(cfg: cache.Config) -> cache.Cache<K, V> 
     }
 }
 
-pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Option<tls.TrustStore> = .None) -> ProxyState {
+pub fn ProxyState.new(
+    config: ProxyConfig,
+    device_ids: DeviceIds,
+    tls_roots: Option<tls.TrustStore> = .None,
+    sip_key: std.crypto.SipKey = default_sip_key(),
+) -> ProxyState {
     let agent_origin = config.agent_origin_override.clone()
     ProxyState {
         config: config.clone(),
@@ -177,9 +183,10 @@ pub fn ProxyState.new(config: ProxyConfig, device_ids: DeviceIds, tls_roots: Opt
         tls_roots: tls_roots.clone(),
         catalog: ModelCatalog.new(),
         catalog_cache: ModelCatalogCache.new(),
-        blobs: BlobStore.new(),
-        conversations: Map.new(),
-        cache_key_to_conv: Map.new(),
+        sip_key,
+        blobs: BlobStore.new(sip_key),
+        conversations: std.SecureMap.with_key(sip_key),
+        cache_key_to_conv: std.SecureMap.with_key(sip_key),
         responses: must_new_cache<str, ResponseRecord>(cache.Config {
             max_entries: MAX_RESPONSES,
             max_weight: MAX_RESPONSE_CHECKPOINT_BYTES,
@@ -241,7 +248,7 @@ priv fn remove_conversation_data(mut st: ProxyState, conv_id: str) {
     let drop_keys: Vec<str> = []
     for i in 0..ckeys.len {
         let k = ckeys[i]
-        if st.cache_key_to_conv.lookup(k) is .Some(v) {
+        if st.cache_key_to_conv.get_view_str(k) is .Some(v) {
             if v == conv_id { drop_keys.push(k.clone()) }
         }
     }
@@ -255,7 +262,7 @@ priv fn conv_referenced_by_other_cache_key(st: ProxyState, conv_id: str, ignore_
     for i in 0..ckeys.len {
         let k = ckeys[i]
         if k == ignore_key { continue }
-        if st.cache_key_to_conv.lookup(k) is .Some(v) {
+        if st.cache_key_to_conv.get_view_str(k) is .Some(v) {
             if v == conv_id { return true }
         }
     }

@@ -55,8 +55,8 @@ priv fn resolve_wire_model_from_meta(
 ) -> str {
     let slug = backend.slug()
     let mapped: Option<str> = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        if st.catalogs.lookup(slug) is .Some(cat) {
-            cat.wire_model_map.lookup(requested)
+        if st.catalogs.get_view_str(slug) is .Some(cat) {
+            cat.wire_model_map.get_cloned_str(requested)
         } else {
             .None
         }
@@ -72,7 +72,7 @@ pub fn resolve_default_effort_from_meta(
     let slug = backend.slug()
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
         let found: Option<str> = .None
-        if st.catalogs.lookup(slug) is .Some(cat) {
+        if st.catalogs.get_view_str(slug) is .Some(cat) {
             for i in 0u64..cat.models.len() {
                 if cat.models[i].id == model_id || cat.models[i].base_id == model_id {
                     found = cat.models[i].default_effort.clone()
@@ -87,22 +87,25 @@ pub fn resolve_default_effort_from_meta(
 pub fn update_opportunistic_catalog(
     backend: BackendKind,
     parsed_models: Vec<PublishedModelEntry>,
-    wire_map: Map<str, str>,
+    move wire_map: std.SecureMap<str, str>,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) needs { std.sys.Clock } {
     if parsed_models.is_empty() { return }
     let now_ms = wall_epoch_ms()
+    let wire_opt: Option<std.SecureMap<str, str>> = .Some(move wire_map)
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let need_update: bool = match st.catalogs.lookup(backend.slug()) {
+        let need_update: bool = match st.catalogs.get_view_str(backend.slug()) {
             .None => true,
             .Some(cat) => !cat.is_fresh(now_ms),
         }
         if need_update {
-            st.catalogs.insert(backend.slug(), AcpBackendCatalog {
-                models: parsed_models.clone(),
-                wire_model_map: wire_map.clone(),
-                fetched_at_ms: now_ms,
-            })
+            if std.mem.take(mut wire_opt) is .Some(wm) {
+                st.catalogs.insert(backend.slug(), AcpBackendCatalog {
+                    models: parsed_models.clone(),
+                    wire_model_map: move wm,
+                    fetched_at_ms: now_ms,
+                })
+            }
         }
     }
 }
@@ -691,22 +694,20 @@ priv fn run_live_acp_attempt(
     let used_warm_child: bool = checked_out.is_some()
     let can_retry_warm: bool = allow_warm && used_warm_child
 
-    let acp_res: Result<AcpChild, str> = match move checked_out {
+    let acp = match move checked_out {
         .Some(c) => {
             log_event(.Debug, "acp", "${backend.slug()} checked out warm child (has_session=${c.session_id.is_some()}, closeable=${c.supports_session_close})")
-            .Ok(move c)
+            move c
         },
         .None => {
             log_event(.Debug, "acp", "${backend.slug()} spawning fresh ACP child (${cli_bin})")
-            AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir)
-        },
-    }
-    let acp = match move acp_res {
-        .Ok(c) => move c,
-        .Err(err_msg) => {
-            log_event(.Warn, "acp", "${backend.slug()} spawn/init failed: ${err_msg}")
-            let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
-            return .Done
+            try { AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir)? } catch {
+                err => {
+                    log_event(.Warn, "acp", "${backend.slug()} spawn/init failed: ${err.detail()}")
+                    let _ = ev_tx.try_send(.Failed(classify_acp_error_typed(backend, err)))
+                    return .Done
+                },
+            }
         },
     }
 
@@ -761,15 +762,13 @@ priv fn run_live_acp_attempt(
     } else {
         new_uuid_v4()
     }
-    let mcp_url_opt: Option<str> = if has_tools {
-        std.sync.Shared.with_mutex(acp_mcp) { mut reg =>
-            reg.register(bridge_id, req.tools, move invoke_tx)
+    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp)
+    let invoke_close_reason: str = "turn ended"
+    defer {
+        if has_tools {
+            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
         }
-        .Some("http://${loopback_host}:${mcp_port}/_internal/mcp/${bridge_id}")
-    } else {
-        std.sync.Sink.close(invoke_tx)
-        std.sync.Sink.release(move invoke_tx)
-        .None
+        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, invoke_close_reason) }
     }
 
     let session_id: str = ""
@@ -813,10 +812,10 @@ priv fn run_live_acp_attempt(
                                             has_tools,
                                         )
                                         let (resume_ok, resumed_lease): (bool, Option<AcpSessionLease>) = if acp.send_line(res_json_req) {
-                                            match acp_wait_for_response(mut acp, res_id, 25_000u64) {
+                                            match try acp_wait_for_response(mut acp, res_id, 25_000u64) {
                                                 .Ok(res_json) => {
-                                                    let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
-                                                    update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
+                                                    let (parsed_models, wire_map) = parse_acp_models(backend, res_json, random_sip_key())
+                                                    update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
                                                     let returned_sid = json_str(std.json.Cursor.new(res_json), "sessionId", "")
                                                     session_id = if returned_sid.is_empty() { saved.session_id.clone() } else { returned_sid }
                                                     let active_lease: Option<AcpSessionLease> = if session_id != saved.session_id {
@@ -862,14 +861,10 @@ priv fn run_live_acp_attempt(
                                             release_opt_session_lease(move resumed_lease, acp_meta)
                                             if !acp.is_alive() {
                                                 AcpChild.abort(move acp)
-                                                match AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir) {
-                                                    .Ok(fresh_child) => acp = move fresh_child,
-                                                    .Err(err_msg) => {
-                                                        if has_tools {
-                                                            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                                                        }
-                                                        let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
-                                                        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "respawn after resume failed") }
+                                                acp = try { AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir)? } catch {
+                                                    err => {
+                                                        invoke_close_reason = "respawn after resume failed"
+                                                        let _ = ev_tx.try_send(.Failed(classify_acp_error_typed(backend, err)))
                                                         return .Done
                                                     },
                                                 }
@@ -903,26 +898,20 @@ priv fn run_live_acp_attempt(
                 let new_json = encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
                 if !acp.send_line(new_json) {
                     let err_msg = acp.with_stderr_context("Failed to send ACP session/new")
-                    if has_tools {
-                        std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                    }
                     AcpChild.abort(move acp)
-                    std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "session/new failed") }
+                    invoke_close_reason = "session/new failed"
                     if can_retry_warm { return .RetryFresh }
                     let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
                     return .Done
                 }
-                match acp_wait_for_response(mut acp, new_id, 25_000u64) {
+                match try acp_wait_for_response(mut acp, new_id, 25_000u64) {
                     .Ok(res_json) => {
-                        let (parsed_models, wire_map) = parse_acp_models(backend, res_json)
-                        update_opportunistic_catalog(backend, parsed_models, wire_map, acp_meta)
+                        let (parsed_models, wire_map) = parse_acp_models(backend, res_json, random_sip_key())
+                        update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
                         session_id = json_str(std.json.Cursor.new(res_json), "sessionId", "")
                         if session_id.is_empty() {
-                            if has_tools {
-                                std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                            }
                             AcpChild.abort(move acp)
-                            std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "empty sessionId") }
+                            invoke_close_reason = "empty sessionId"
                             let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, "ACP session/new returned empty sessionId")))
                             return .Done
                         }
@@ -939,12 +928,10 @@ priv fn run_live_acp_attempt(
                         acp.instructions_hash = cur_instructions_hash
                         move new_lease
                     },
-                    .Err(err_msg) => {
-                        if has_tools {
-                            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-                        }
+                    .Err(err) => {
+                        let err_msg = err.detail()
                         AcpChild.abort(move acp)
-                        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, err_msg) }
+                        invoke_close_reason = err_msg.clone()
                         if can_retry_warm && classify_acp_error(backend, err_msg).should_retry {
                             return .RetryFresh
                         }
@@ -962,11 +949,8 @@ priv fn run_live_acp_attempt(
         .Some(r) => r,
         .None => {
             release_opt_session_lease(move session_lease, acp_meta)
-            if has_tools {
-                std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-            }
             AcpChild.abort(move acp)
-            std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "missing response history") }
+            invoke_close_reason = "missing response history"
             let _ = ev_tx.try_send(.Failed(missing_previous_response()))
             return .Done
         },
@@ -980,11 +964,8 @@ priv fn run_live_acp_attempt(
     if !apply_acp_session_config(backend, mut acp, session_id, req, acp_meta) {
         let err_msg = acp.with_stderr_context("Failed to configure ACP session")
         release_opt_session_lease(move session_lease, acp_meta)
-        if has_tools {
-            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-        }
         AcpChild.abort(move acp)
-        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "session config failed") }
+        invoke_close_reason = "session config failed"
         if can_retry_warm { return .RetryFresh }
         let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
         return .Done
@@ -998,11 +979,8 @@ priv fn run_live_acp_attempt(
     if !acp.send_line(prompt_json) {
         let err_msg = acp.with_stderr_context("Failed to send ACP session/prompt")
         release_opt_session_lease(move session_lease, acp_meta)
-        if has_tools {
-            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-        }
         AcpChild.abort(move acp)
-        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "prompt write failed") }
+        invoke_close_reason = "prompt write failed"
         if can_retry_warm { return .RetryFresh }
         let _ = ev_tx.try_send(.Failed(classify_acp_error(backend, err_msg)))
         return .Done
@@ -1295,10 +1273,6 @@ priv fn run_live_acp_attempt(
     }
     finish = counters.finish.clone()
     release_opt_session_lease(move session_lease, acp_meta)
-    if has_tools {
-        std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-    }
-    std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "turn ended") }
 
     if clean_finish && acp.is_alive() && cfg.acp_max_idle_per_backend > 0u64 {
         if !concurrent_collision && acp.cache_key.is_some() {
