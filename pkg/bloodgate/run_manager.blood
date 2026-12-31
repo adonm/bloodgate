@@ -361,6 +361,7 @@ priv fn open_run_stream(
     .Ok(move client)
 }
 
+@cold
 priv fn classify_non200_run_error(
     status: u16,
     raw_body: str,
@@ -663,6 +664,7 @@ priv fn compute_worker_poll_ms(ws: CursorWorkerState, now_ms: u64) -> u64 {
     }
 }
 
+@cold
 priv fn maybe_reopen_or_fail_worker(
     move client: BidiRunClient,
     can_reopen: bool,
@@ -1115,6 +1117,7 @@ pub fn has_tool_replay_history(req: bloodgate_core.ResponsesRequest) -> bool {
     false
 }
 
+@cold
 pub fn missing_previous_response() -> bloodgate_core.HttpErrorResponse {
     bloodgate_core.bad_request_error("previous_response_not_found", "Cannot resume this response. Retry with the full conversation and tool results.")
 }
@@ -1669,6 +1672,7 @@ priv fn ensure_stream_started(
     true
 }
 
+@cold
 priv fn finish_stream_failed(
     mut builder: bloodgate_core.ResponseStreamBuilder,
     emitted_start: bool,
@@ -1686,6 +1690,7 @@ priv fn finish_stream_failed(
     .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
 }
 
+@cold
 priv fn plan_pre_output_cursor_retry(
     err: bloodgate_core.HttpErrorResponse,
     failed_acct_opt: Option<str>,
@@ -1697,7 +1702,7 @@ priv fn plan_pre_output_cursor_retry(
     mut quota_failovers: u64,
     mut retried_auth: bool,
     mut retried_transport: bool,
-) -> PreOutputRetryKind needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> PreOutputRetryKind needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if bloodgate_core.is_quota_or_rate_limit_error(err) {
         if failed_acct_opt is .Some(failed_acct) {
             let fail_now = wall_epoch_ms()
@@ -1729,8 +1734,9 @@ priv fn plan_pre_output_cursor_retry(
             retried_transport = true
             log_event(.Warn, "cursor", "pre-output transport failure (${err.error_code}); invalidating agent_origin and retrying")
             // Invalidate cached agent_origin before retrying in case the regional backend rotated.
-            std.sync.Shared.with_mutex(handles.state) { mut st =>
-                if st.config.agent_origin_override is .None {
+            let no_origin_override = handles.config.with { c => c.agent_origin_override is .None }
+            if no_origin_override {
+                std.sync.Shared.with_mutex(handles.state) { mut st =>
                     st.agent_origin = .None
                     st.agent_origin_fetched_ms = 0u64
                 }
@@ -1774,7 +1780,7 @@ priv fn handle_stream_step_paused(
         if req.store {
             let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
             std.sync.Shared.with_mutex(handles.state) { mut st =>
-                st.insert_response(response_id.clone(), bloodgate_core.ResponseRecord {
+                st.insert_response(response_id, bloodgate_core.ResponseRecord {
                     backend: opts.backend,
                     response_id: response_id.clone(),
                     conversation_id: conv_id.clone(),
@@ -1825,7 +1831,7 @@ priv fn persist_terminal_turn_state(
     let should_update_conv = opts.persist_cursor_conv && (is_completed || !checkpoint.is_empty())
     std.sync.Shared.with_mutex(handles.state) { mut st =>
         if should_update_conv {
-            let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id.clone(), st.sip_key)
+            let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id, st.sip_key)
             if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
             rec.last_response_id = response_id.clone()
             rec.last_history_len = req.history.len()
@@ -1851,6 +1857,7 @@ priv fn persist_terminal_turn_state(
     }
 }
 
+@cold
 priv fn handle_stream_poll_timeout(
     emitted_start: bool,
     mut last_keepalive_ns: u64,
@@ -1869,6 +1876,7 @@ priv fn handle_stream_poll_timeout(
     .None
 }
 
+@cold
 priv fn spawn_retry_entry_for_plan(
     retry_plan: PreOutputRetryKind,
     req: bloodgate_core.ResponsesRequest,
@@ -1939,7 +1947,7 @@ pub fn drive_responses_stream(
     cache_dir: Option<str>,
     on_event: bloodgate_core.ResponsesEvent -> bool,
 ) -> Result<str, bloodgate_core.HttpErrorResponse>
-    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let builder = bloodgate_core.ResponseStreamBuilder.from_request(response_id, req, created_s)
     let emitted_start: bool = false
     let retried_auth: bool = false
@@ -2105,22 +2113,24 @@ pub fn execute_responses_turn(
     handles: view ProxyHandles,
     on_event: bloodgate_core.ResponsesEvent -> bool,
 ) -> Result<str, bloodgate_core.HttpErrorResponse>
-    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let now_ms = wall_epoch_ms()
     let created_s: u64 = now_ms / 1_000u64
     let response_id = "resp_${new_uuid_v4()}"
 
-    let cache_dir = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.cache_dir_override.clone() }
+    let (cache_dir, ttl_ms, run_workers) = handles.config.with { cfg =>
+        (cfg.cache_dir_override.clone(), cfg.held_run_ttl_ms, cfg.run_workers)
+    }
     if req.prompt_cache_key is .Some(pck) {
         hydrate_session_if_missing(handles.state, pck, cache_dir, now_ms)
     }
 
-    let (ttl_ms, run_workers, existing_explicitly_stored) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        (
-            st.config.held_run_ttl_ms,
-            st.config.run_workers,
-            is_existing_session_explicitly_stored(st, req.prompt_cache_key),
-        )
+    let existing_explicitly_stored: bool = if req.prompt_cache_key is .Some(_) {
+        std.sync.Shared.with_mutex(handles.state) { mut st =>
+            is_existing_session_explicitly_stored(st, req.prompt_cache_key)
+        }
+    } else {
+        false
     }
     let max_held: u64 = if run_workers > 4u64 { run_workers - 4u64 } else if run_workers > 1u64 { run_workers - 1u64 } else { 1u64 }
     let expired_held = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }

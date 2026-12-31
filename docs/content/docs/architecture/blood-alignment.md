@@ -10,7 +10,7 @@ icon: code
 
 `workspace.blood`, `pkg/bloodgate-core/package.blood`, and `pkg/bloodgate/package.blood` depend exclusively on official first-party Blood packages (`source: .Blood`):
 
-- **8 direct dependencies:** `proto`, `tls` (`caps: [.Fs]`), `http` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `bsqlite` (`caps: [.Clock, .Fs, .Random, .Stdio]`), `pdf`, `cache`, `metrics`, `jsonrpc`.
+- **9 direct dependencies:** `proto`, `tls` (`caps: [.Fs]`), `http` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `bsqlite` (`caps: [.Clock, .Fs, .Random, .Stdio]`), `pdf`, `cache`, `metrics`, `jsonrpc`, `log` (`std.Log` with `log.Stderr` / `log.Memory`).
 - **3 transitive dependencies:** `html`, `schedule` (granted `[.Clock]`), `tls.io` (granted `[.Fs, .Net]`), with `source: .Blood` on root `Grant` entries as required by Blood `0.0.28`.
 - **Test dependency:** `verify` (`pkg/verify` property testing, stateful model exploration, linearizability, liveness, and mutation gates).
 
@@ -32,9 +32,9 @@ Live OS handles, leases, and pools are modeled with Blood's `linear` types so fo
 
 ## Formal Verification & Static Analysis
 
-- **Test suite (`110` tests across `30` files):** `43` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/bloodgate-core`) + `67` native tests (`blood test pkg/bloodgate`, including `3` in-process service-layer tests in `services_tests.blood` and `23` `@tag("slow")` E2E tests: `14` in `mock_cursor_tests.blood`, `9` in `mock_acp_tests.blood`).
-- **Property & budget tests:** `14` `verify.property` suites (`11` pure VM in `pkg/bloodgate-core/protocol_pbt_tests.blood` + `3` runtime in `pkg/bloodgate/runtime_pbt_tests.blood`) + `2` `@budget` allocation guards (`ResponseStreamBuilder` delta: `max_heap_allocs: 16, max_buffer_copies: 4`; `FrameBuffer` decode: `max_heap_allocs: 8, max_buffer_copies: 4`).
-- **Stateful `pkg/verify` suites:** `3` stateful `Model`/`Sut` specs (`AccountPoolState` & `ResponseStreamBuilder` in pure VM core; `HeldRunPool` in runtime shell) with `8` `.explore()`, `4` `.conform()`, `1` `.linearizable()`, `2` `.liveness()`, and `14` `verify.breaks()` mutation gates.
+- **Test suite (`124` tests across `50` `.blood` files):** `44` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/bloodgate-core`) + `80` native tests (`blood test pkg/bloodgate`, including `3` in-process service-layer tests in `services_tests.blood`, `5` `Stdio.Capture` CLI tests in `cli_stdio_tests.blood`, and `23` `@tag("slow")` E2E tests: `14` in `mock_cursor_tests.blood`, `9` in `mock_acp_tests.blood`).
+- **Property, budget & perf verification:** `14` `verify.property` suites (`11` pure VM + `3` runtime), `6` `@budget` allocation/copy guards (`ResponseStreamBuilder`, `FrameBuffer`, `AcpUsageTracker`, `cursor_proto`, `format_sse_event`, `http_codec`), `8` native `blood bench` microbenchmarks, `29` `@cold` slow-path annotations, lock-free `Shared<ProxyConfig>` + `CachePadded<Atomic<u64>>` (`GatewayAtomics`), and CI `blood profile --prove` + `--alloc --heap-live --save/--compare` gates.
+- **Stateful `pkg/verify` suites:** `8` stateful `Model`/`Sut` specs (`AccountPoolState`, `ResponseStreamBuilder`, and `AcpUsageTracker` in pure VM core; `HeldRunPool`, `McpBridgeRegistry`, `AcpMuxHost`, `AcpIdlePool`, and `H2ConnPool` in runtime shell) with `30` `verify.breaks()` mutation gates.
 - **App-level `service`/`layer` seams & fake test layers:** `AuthStore` (`Live` / `Memory`), `Upstream` (`Live` / `Stub`), and `AcpRuntime` (`Live` / `Stub`) in `pkg/bloodgate/services.blood` plus stdlib `MemFs`, `Clock.Test`, `Env.Fixed`, `Env.Test`, `Random.Fixed`, `http.Client.Stub`, and linear `TempDir` isolate unit tests without sockets or subprocesses.
 - **Lint & Bandage (Zero Baseline):** `blood lint --dead` enforces zero lint findings and zero dead definitions in CI. `bandage.toml` enforces `new-access = "error"`, `package-cycle = "error"`, `boundary-violation = "error"`, `unused-dependency = "error"`, `unlisted-dependency = "error"`, `[[boundary]]` core/shell rules, `complexity.max = 35`, and `duplication.threshold = 2.0` with **zero errors, zero warnings, zero baseline file, and `0.0%` duplication**, gated in CI (`bandage --fail-on warn`, `bandage complexity --fail-on warn`, `bandage arch`).
 

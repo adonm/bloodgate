@@ -7,6 +7,7 @@ priv fn send_ws_frame(fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool needs { 
     try { std.sys.Net.send(fd, encoded.view_of())?; true } catch { std.sys.IoError => false }
 }
 
+@cold
 priv fn send_ws_close(fd: std.os.Fd, code: u16) -> bool needs { std.sys.Net } {
     let payload = std.bytes.Bytes.with_capacity(2u64)
     payload.push_u16_be(code)
@@ -18,6 +19,7 @@ priv fn send_ws_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
     send_ws_frame(fd, http.WS_OPCODE_TEXT, b.view_of())
 }
 
+@cold
 priv fn send_ws_error(fd: std.os.Fd, err: bloodgate_core.HttpErrorResponse) -> bool needs { std.sys.Net } {
     let out = std.bytes.Bytes.new()
     out.push_str(r#"{"type":"error","status":"#)
@@ -80,10 +82,10 @@ priv fn execute_turn_for_backend(
     handles: view ProxyHandles,
     on_event: bloodgate_core.ResponsesEvent -> bool,
 ) -> Result<str, bloodgate_core.HttpErrorResponse>
-    needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     if backend is .Cursor {
-        let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
-        if !cfg.cursor_enabled {
+        let cursor_enabled = handles.config.with { cfg => cfg.cursor_enabled }
+        if !cursor_enabled {
             return .Err(bloodgate_core.HttpErrorResponse {
                 status: 503u16,
                 should_retry: false,
@@ -137,7 +139,7 @@ priv fn run_ws_turn_worker(
     handles: view ProxyHandles,
     cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
     tx: view std.sync.Sink<WsTurnMsg>,
-) needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+) needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let turn_start_ns = std.sys.Clock.now()
     let metric_slug = backend.slug()
     let recorded_ttft: bool = false
@@ -268,7 +270,7 @@ priv fn deliver_ws_turn_msg(
     check_failover: bool,
     mut turn_done: bool,
     mut ws_closed: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     match msg {
         .Event(ev) => {
             let send_ok = if ev.event_type == "keepalive" && ev.json.is_empty() {
@@ -307,7 +309,7 @@ priv fn drain_ws_turn_events(
     cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
     mut turn_done: bool,
     mut ws_closed: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     loop {
         match turn_ev_ch.try_recv() {
             .Ok(msg) => {
@@ -336,7 +338,7 @@ priv fn poll_ws_client_during_turn(
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
     mut turn_done: bool,
     mut ws_closed: bool,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+) -> bool needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !ws_buf.is_empty() && !need_more_ws {
         return true
     }
@@ -491,7 +493,7 @@ priv fn run_ws_response_create_turn(
     backend: bloodgate_core.BackendKind,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) -> bool needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     // Support both `{ type: "response.create", model, input, ... }` and nested `{ type: "response.create", response: { ... } }`.
     let payload_str: str = match bloodgate_core.json_opt_field(cur, "response") {
         .Some(rc) => bloodgate_core.json_raw_str(rc, msg_str),
@@ -518,6 +520,8 @@ priv fn run_ws_response_create_turn(
     let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move cancel_flag)
     let ws_closed: bool = false
+    let h_config = handles.config
+    let h_atomics = handles.atomics
     let h_state = handles.state
     let h_auth = handles.auth
     let h_held = handles.held
@@ -534,6 +538,8 @@ priv fn run_ws_response_create_turn(
     scope {
         let turn_task = fork {
             let h_ref = ProxyHandles {
+                config: std.sync.Shared.share(h_config),
+                atomics: std.sync.Shared.share(h_atomics),
                 state: std.sync.Shared.share(h_state),
                 auth: std.sync.Shared.share(h_auth),
                 held: std.sync.Shared.share(h_held),
@@ -621,7 +627,7 @@ priv fn dispatch_ws_text_message(
     backend: bloodgate_core.BackendKind,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) -> bool needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     let cur = std.json.Cursor.new(msg_str)
     let ev_type_opt: Option<str> = try { Option.Some(cur.opt_str("type")? ?? "response.create") } catch { std.json.Bad => .None }
     let ev_type = ev_type_opt ?? ""
@@ -664,7 +670,7 @@ priv fn handle_ws_idle_frame(
     backend: bloodgate_core.BackendKind,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) -> bool needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     // RFC 6455 §5.1: all frames sent from client to server MUST be masked.
     if !masked {
         let _ = send_ws_close(fd, 1002u16)
@@ -731,7 +737,7 @@ priv fn handle_ws_responses(
     backend: bloodgate_core.BackendKind,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     if !perform_ws_handshake(fd, req) { return }
 
     let ws_buf = std.bytes.Bytes.with_capacity(leftover.len() + 4096u64)

@@ -609,7 +609,16 @@ pub fn poll_cursor_login_once(api_base: str, uuid: str, verifier: str) -> LoginP
     .Error { status: resp.status, detail: "poll returned HTTP 200 without accessToken/refreshToken" }
 }
 
-/// Poll Cursor's `/auth/poll` endpoint with exponential backoff (1s..10s, up to `max_attempts`).
+/// Build the bounded 1.2x exponential backoff schedule (1s..10s) for Cursor OAuth browser polling.
+pub fn cursor_login_poll_schedule(max_attempts: u64) -> schedule.Schedule {
+    let attempts = if max_attempts == 0u64 { 150u64 } else { max_attempts }
+    let base = (try schedule.exponential_ratio(1_000_000_000u64, 6u64, 5u64))
+        .unwrap_or_else { move _ => schedule.spaced(1_000_000_000u64) }
+    let capped = (try base.capped(10_000_000_000u64)).unwrap_or_else { move _ => base }
+    (try capped.with_recurs(attempts)).unwrap_or_else { move _ => capped }
+}
+
+/// Poll Cursor's `/auth/poll` endpoint with `pkg/schedule` exponential backoff (1s..10s, up to `max_attempts`).
 pub fn poll_cursor_login(
     api_base: str,
     uuid: str,
@@ -619,12 +628,14 @@ pub fn poll_cursor_login(
     needs { http.Client, std.sys.Clock }
     fails { AuthError } {
     let failures: u64 = 0u64
-    let delay_ms: u64 = 1_000u64
-    let attempts = if max_attempts == 0u64 { 150u64 } else { max_attempts }
-    for _ in 0u64..attempts {
-        std.time.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
-        let next_delay = (delay_ms * 6u64) / 5u64
-        delay_ms = if next_delay > 10_000u64 { 10_000u64 } else { next_delay }
+    let sched = cursor_login_poll_schedule(max_attempts)
+    let driver = sched.start_at(std.sys.Clock.now())
+    loop {
+        let step = driver.step(std.sys.Clock.now(), 0u64, .None)
+        let .Continue { delay_ns } = step else { break }
+        if delay_ns > 0u64 {
+            std.sys.Clock.sleep(std.time.nanos(delay_ns))
+        }
         match poll_cursor_login_once(api_base, uuid, verifier) {
             .Pending => {
                 failures = 0u64
@@ -702,6 +713,7 @@ pub fn exchange_api_key(api_key: str, api_base: str) -> (str, str)
 
 /// Renew a browser-login session token via `POST /oauth/token`.
 /// Checks `shouldLogout` even on HTTP 200 as Cursor IDE does.
+@cold
 pub fn refresh_cursor_session(refresh_token: str, api_base: str) -> str
     needs { http.Client }
     fails { AuthError } {
@@ -1120,6 +1132,7 @@ test "pkce login url and challenge generation" {
 }
 
 
+@cold
 pub fn classify_auth_error(err: AuthError) -> bloodgate_core.HttpErrorResponse {
     match err {
         .NotFound { detail } => bloodgate_core.HttpErrorResponse {
@@ -1272,5 +1285,17 @@ test "cursor state.vscdb native bsqlite import" {
             .Err(msg) => assert false,
         }
     }
+}
+
+test "cursor login poll schedule uses bounded 1.2x exponential backoff" {
+    let sched = cursor_login_poll_schedule(20u64)
+    let steps = schedule.dry_run(sched, 0u64, 30u64, 0u64)
+    // 20 Continue steps before terminal Done (not appended by dry_run)
+    assert steps.len() == 20u64
+    assert steps[0] is .Continue { delay_ns: 1_000_000_000u64, step: 0u64, .. }
+    assert steps[1] is .Continue { delay_ns: 1_200_000_000u64, step: 1u64, .. }
+    assert steps[2] is .Continue { delay_ns: 1_440_000_000u64, step: 2u64, .. }
+    // Exponential 1.2x exceeds 10s by step 13 and stays capped at 10s through step 19
+    assert steps[19] is .Continue { delay_ns: 10_000_000_000u64, step: 19u64, .. }
 }
 

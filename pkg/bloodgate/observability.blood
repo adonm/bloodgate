@@ -12,13 +12,13 @@ pub enum LogLevel {
     Debug,
 }
 
-pub fn log_level_rank(lvl: LogLevel) -> u8 {
+pub fn log_level_to_std(lvl: LogLevel) -> Option<std.log.Level> {
     match lvl {
-        .Off => 0u8,
-        .Error => 1u8,
-        .Warn => 2u8,
-        .Info => 3u8,
-        .Debug => 4u8,
+        .Off => .None,
+        .Error => .Some(.Error),
+        .Warn => .Some(.Warn),
+        .Info => .Some(.Info),
+        .Debug => .Some(.Debug),
     }
 }
 
@@ -32,6 +32,14 @@ pub fn parse_log_level(raw: str) -> LogLevel {
     .Warn
 }
 
+pub fn parse_log_format(raw: str) -> log.Stderr.Format {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "json" || lower == "jsonl" { return .Json }
+    if lower == "pretty" { return .Pretty }
+    if lower == "auto" { return .Auto }
+    .Text
+}
+
 pub fn configured_log_level() -> LogLevel needs { std.sys.Env } {
     match std.sys.Env.var("BLOODGATE_LOG") {
         .Some(v) => {
@@ -41,19 +49,78 @@ pub fn configured_log_level() -> LogLevel needs { std.sys.Env } {
     }
 }
 
-/// Emit a structured stderr log line when `level` is at or above `BLOODGATE_LOG` (default: `warn`).
-pub fn log_event(level: LogLevel, component: str, message: str) needs { std.sys.Env, std.sys.Stdio } {
-    let min_rank = log_level_rank(configured_log_level())
-    let msg_rank = log_level_rank(level)
-    if min_rank == 0u8 || msg_rank == 0u8 || msg_rank > min_rank { return }
-    let tag: str = match level {
-        .Error => "ERROR",
-        .Warn => "WARN",
-        .Info => "INFO",
-        .Debug => "DEBUG",
-        .Off => return,
+pub fn configured_log_format() -> log.Stderr.Format needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODGATE_LOG_FORMAT") {
+        .Some(v) => {
+            if v.trim().is_empty() { .Text } else { parse_log_format(v) }
+        },
+        .None => .Text,
     }
-    std.sys.Stdio.eprintln("bloodgate [${tag}] ${component}: ${message}")
+}
+
+/// Build the `pkg/log` `log.Stderr.Config` from `BLOODGATE_LOG` / `BLOODGATE_LOG_FORMAT`, or `.None` when `off`.
+pub fn configured_stderr_log() -> Option<log.Stderr.Config> needs { std.sys.Env } {
+    let .Some(min_level) = log_level_to_std(configured_log_level()) else { return .None }
+    .Some(log.Stderr.Config { format: configured_log_format(), min_level })
+}
+
+@cold
+priv fn emit_log_event_cold(lvl: std.log.Level, component: str, message: str) needs { std.Log } {
+    std.Log.log(lvl, component, message)
+}
+
+/// Emit a structured log event through `std.Log` (`pkg/log` `Stderr` at runtime, `Null`/`Ring` in tests).
+/// Fast path checks `std.Log.enabled` inline with zero env lookups; slow emission stays `@cold`.
+@inline
+pub fn log_event(level: LogLevel, component: str, message: str) needs { std.Log } {
+    let .Some(lvl) = log_level_to_std(level) else { return }
+    if !std.Log.enabled(lvl, component) { return }
+    emit_log_event_cold(lvl, component, message)
+}
+
+/// Cache-line padded hot atomic counters shared lock-free across HTTP/WS workers.
+/// Each field is `std.sync.CachePadded` (`@align(128)`) to prevent false sharing across cores.
+pub struct GatewayAtomics {
+    pub active_connections: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub active_requests: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub total_requests: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+pub fn GatewayAtomics.new() -> GatewayAtomics {
+    GatewayAtomics {
+        active_connections: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        active_requests: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        total_requests: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+    }
+}
+
+@inline
+pub fn GatewayAtomics.inc_conn(a: GatewayAtomics) {
+    let _ = a.active_connections.value.fetch_add(1u64, .Relaxed)
+}
+
+@inline
+pub fn GatewayAtomics.dec_conn(a: GatewayAtomics) {
+    let _ = a.active_connections.value.fetch_sub(1u64, .Relaxed)
+}
+
+@inline
+pub fn GatewayAtomics.begin_request(a: GatewayAtomics) -> u64 {
+    let _ = a.active_requests.value.fetch_add(1u64, .Relaxed)
+    a.total_requests.value.fetch_add(1u64, .Relaxed) + 1u64
+}
+
+@inline
+pub fn GatewayAtomics.end_request(a: GatewayAtomics) {
+    let _ = a.active_requests.value.fetch_sub(1u64, .Relaxed)
+}
+
+pub fn GatewayAtomics.snapshot(a: GatewayAtomics) -> (u64, u64, u64) {
+    (
+        a.active_connections.value.load(.Acquire),
+        a.active_requests.value.load(.Acquire),
+        a.total_requests.value.load(.Acquire),
+    )
 }
 
 /// Live runtime pool & cache counters reported by `GET /health`.
@@ -875,4 +942,53 @@ test "version, log level parsing, and health runtime stats json" {
         assert j.contains("\"daemon_running\":false")
         assert j.contains("\"checks\":[")
     }
+}
+
+test "pkg/log Ring captures structured log_event and respects level filter" {
+    assert parse_log_format("json") == .Json
+    assert parse_log_format("JSONL") == .Json
+    assert parse_log_format("pretty") == .Pretty
+    assert parse_log_format("auto") == .Auto
+    assert parse_log_format("text") == .Text
+    assert parse_log_format("unknown") == .Text
+    assert log_level_to_std(.Off) is .None
+    assert log_level_to_std(.Warn) == .Some(.Warn)
+
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.Log.Null } {
+        assert configured_log_format() == .Text
+        assert configured_stderr_log() is .Some(_)
+        let buf = log.Ring.Buffer.with_min_level(16u64, .Warn)
+        defer buf.close()
+        provide { log.Ring(buf) } {
+            log_event(.Off, "http", "never")
+            log_event(.Debug, "http", "filtered-debug")
+            log_event(.Info, "server", "filtered-info")
+            log_event(.Warn, "http", "retry-warn")
+            log_event(.Error, "acp", "fatal-err")
+        }
+        let recs = buf.drain()
+        assert recs.len() == 2u64
+        assert recs[0].level == .Warn
+        assert recs[0].target == "http"
+        assert recs[0].msg == "retry-warn"
+        assert recs[1].level == .Error
+        assert recs[1].target == "acp"
+        assert recs[1].msg == "fatal-err"
+    }
+}
+
+test "GatewayAtomics CachePadded counters track connections and requests lock-free" {
+    let shared = std.sync.Shared.new(GatewayAtomics.new())
+    defer std.sync.Shared.release(move shared)
+    assert shared.with { a => a.snapshot() } == (0u64, 0u64, 0u64)
+    shared.with { a => a.inc_conn() }
+    let seq1 = shared.with { a => a.begin_request() }
+    let seq2 = shared.with { a => a.begin_request() }
+    assert seq1 == 1u64
+    assert seq2 == 2u64
+    assert shared.with { a => a.snapshot() } == (1u64, 2u64, 2u64)
+    shared.with { a => a.end_request() }
+    shared.with { a => a.end_request() }
+    shared.with { a => a.dec_conn() }
+    assert shared.with { a => a.snapshot() } == (0u64, 0u64, 2u64)
 }

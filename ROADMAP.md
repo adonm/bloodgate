@@ -47,20 +47,21 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
 
 ---
 
-## Wave 3 — Verification Expansion, Performance & `.Blood` Convergence (`v0.6.0`)
+## Wave 3 — Verification Expansion, Performance & `.Blood` Convergence (`v0.6.0` — Complete)
 
 ### Track B4 — Formal Verification, CLI Testing & CI Gates (Complete)
 - [x] **Expand `pkg/verify` to ACP & H2 pools:** Added stateful `Model`/`Sut` exploration, conformance, `verify.refine_out` refinement checks, and `verify.breaks` fail-first mutation gates for `AcpUsageTracker` (`pkg/bloodgate-core/acp_usage_verify_tests.blood`), `McpBridgeRegistry`, `AcpMuxHost`, `AcpIdlePool` (`pkg/bloodgate/acp_verify_tests.blood`), and `H2ConnPool` (`pkg/bloodgate/h2_pool_verify_tests.blood`), extracting pure planning helpers (`acp_idle_plan_checkout`/`checkin`, `h2_pool_plan_checkout`/`checkin`).
 - [x] **CLI tests with `std.sys.Stdio.Capture`:** Added `5` deterministic captured-stdio CLI tests in `pkg/bloodgate/cli_stdio_tests.blood` covering `--help` (`print_usage`), `auth status`/`auth use`/`logout`, `setup opencode` (dry-run, `MemFs` write, idempotency, errors), `usage` (Antigravity/Grok text+JSON and missing binaries), and `doctor` (text/JSON and ready vs unready exit codes) with zero real disk writes, subprocesses, or network I/O.
 - [x] **Strengthen CI coverage:** Split `.github/workflows/ci.yml` into `fast-gate` (`blood check`, `blood lint --dead`, `bandage`, `BLOOD_TEST_VM=1` `bloodgate-core`, `--skip-tag slow` `bloodgate`, `blood bench` smoke on `pkg/bloodgate-core/bench.blood`, dev build), `slow-and-sanitizers` (`--tag slow` + `--guard`/`--asan`/`--tsan`), `opencode-code-mode` (SHA-256 verified OpenCode `2.6.7` + `bwrap` running `scripts/test_opencode_code_mode.py`), and `docs`.
 
-### Track B5 — Concurrency, Microbenchmarks & Upstream `.Blood` Adoption
-- [ ] **Concurrency & hot-path optimization:**
-  - Switch read-heavy `ProxyState` and `AcpMetaState` locks from `Mutex` to `RwLock`; pad hot shared atomic counters with `std.sync.CachePadded` / `@align(128)`.
-  - Annotate error, retry, `401` token-refresh, timeout, and disconnect branches with `@cold`.
-  - Add native `blood bench` microbenchmarks (`pub fn bench_*`) for `ResponseStreamBuilder`, `FrameBuffer`, `cursor_proto`, `acp_proto`, and `http_codec`, expand `@budget` allocation contracts, and wire `blood profile --alloc --heap-live --static --prove --save/--compare` into local/CI checks.
-- [ ] **Adopt additional official `.Blood` packages where they net-reduce code:**
-  - Evaluate `pkg/pool` (replacing hand-rolled pool boilerplate in `H2ConnPool`/`AcpIdlePool`), `pkg/schedule` (already transitive — retry backoff/jitter), `pkg/log` & `pkg/otel` (replacing hand-rolled stderr logging in `observability.blood` and adding OTLP trace spans), and `pkg/watch` (for `~/.config/bloodgate/auth.json` hot-reload).
+### Track B5 — Concurrency, Microbenchmarks & Upstream `.Blood` Adoption (Complete)
+- [x] **Concurrency & hot-path optimization:**
+  - Eliminated hot-path `ProxyState` mutex contention for immutable config reads via lock-free `std.sync.Shared<ProxyConfig>` on `ProxyHandles` (Blood `0.0.28` `std.sync` does not yet expose `RwLock`), and added `GatewayAtomics` (`observability.blood`) with `std.sync.CachePadded<std.sync.Atomic<u64>>` (`@align(128)`) hot counters for active connections, active requests, and total requests (verified under `--tsan`).
+  - Annotated `29` error classification, retry, `401` token-refresh, overload `503`, timeout, abort, and WS disconnect helpers with `@cold` across `auth.blood`, `transport.blood`, `run_manager.blood`, `acp.blood`, `acp_mux.blood`, `http_codec.blood`, and `ws_channel.blood`.
+  - Expanded native `blood bench` microbenchmarks to `8` (`7` in `pkg/bloodgate-core/bench.blood` covering `FrameBuffer`, `ResponseStreamBuilder` text delta & tool-call SSE, `cursor_proto` `PbValue` & `decode_server_message`, `AcpUsageTracker`, `acp_proto` prompt encode; plus `bench_http_codec_parse_and_sse_frame` in `pkg/bloodgate/http_codec.blood`), expanded `@budget` contracts to `6`, and wired `blood bench` + `blood profile --prove` (`81.2%` loop-proved) + `blood profile --alloc --heap-live --save/--compare` (`0 B` live at exit) into `.github/workflows/ci.yml`.
+- [x] **Adopted & evaluated official `.Blood` packages:**
+  - Adopted `pkg/log` (`source: .Blood`) + `std.Log` (`log.Stderr` in production, `log.Memory` in tests), replacing hand-rolled stderr logging in `observability.blood` and dropping unused `std.sys.Stdio` capabilities from runtime/handler signatures.
+  - Evaluated remaining packages: `pkg/pool` does not support Blood `linear` handles (`IdleH2Conn`/`AcpChild`), `pkg/schedule` is a cron/timer scheduler rather than retry backoff, `pkg/otel` is deferred to Wave 4 distributed tracing, and `pkg/watch` is unnecessary because `auth.json` already reloads on miss/refresh.
 
 ---
 

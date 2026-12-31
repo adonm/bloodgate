@@ -735,6 +735,7 @@ Endpoints (when serving — per-backend, lazy-loaded on first request):
 
 Environment:
   BLOODGATE_LOG=warn      Stderr log level (off | error | warn | info | debug)
+  BLOODGATE_LOG_FORMAT=text  Stderr log format (text | pretty | json | auto)
 
 Note: Blood pkg/tls is pre-alpha and unaudited. Bind on 127.0.0.1 only.
 """)
@@ -1192,7 +1193,7 @@ priv fn wait_for_shutdown_signal(
 }
 
 priv fn run_cli_serve(cfg: bloodgate_core.ProxyConfig) -> u8
-    needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
+    needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
     let listener = try { bind_proxy_listener(cfg.host, cfg.port)? } catch {
         e => {
             std.sys.Stdio.eprintln("bloodgate: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
@@ -1263,50 +1264,60 @@ priv fn run_cli_serve(cfg: bloodgate_core.ProxyConfig) -> u8
     0u8
 }
 
+priv fn run_main_cli() -> u8
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls, AuthStore, Upstream, AcpRuntime } {
+    let args = std.os.args()
+    let (cfg, action) = parse_cli(args)
+    match action {
+        .Version => {
+            write_stdout_line("bloodgate ${BLOODGATE_VERSION}")
+            0u8
+        },
+        .Help => {
+            print_usage()
+            0u8
+        },
+        .CliError { message } => {
+            std.sys.Stdio.eprintln("bloodgate: $message")
+            2u8
+        },
+        .Spike { backend } => if backend is .Cursor { run_live_spike(cfg) } else { run_acp_spike(backend, cfg) },
+        .Login { backend, account, api_key, open_browser, import_cursor, vscdb_path } => {
+            if backend is .Cursor {
+                run_cli_login(cfg, account, api_key, open_browser, import_cursor, vscdb_path)
+            } else {
+                run_acp_cli_login(backend, cfg)
+            }
+        },
+        .Logout { account } => run_cli_logout(cfg, account),
+        .AuthStatus { json } => run_cli_auth_status(cfg, json),
+        .AuthUse { account } => run_cli_auth_use(cfg, account),
+        .Usage { backend, json } => run_cli_backend_usage(cfg, backend, json),
+        .Doctor { json } => run_cli_doctor(cfg, json),
+        .Bench { requests, json } => {
+            let sum = provide { std.sys.Env.Snapshot } { run_gateway_benchmark(requests) }
+            if json {
+                write_stdout_line(format_bench_json(sum))
+            } else {
+                write_stdout_raw(format_bench_text(sum))
+            }
+            0u8
+        },
+        .SetupOpencode { backends_spec, config_path, discovery_format, dry_run } => {
+            run_cli_setup_opencode(cfg, backends_spec, config_path, discovery_format, dry_run)
+        },
+        .SkillInstall { dir } => run_cli_skill_install(dir),
+        .Serve => run_cli_serve(cfg),
+    }
+}
+
 pub fn main() -> u8 {
     provide { tls.Unaudited, http.Client.Host, GatewayServices.Live } {
-        let args = std.os.args()
-        let (cfg, action) = parse_cli(args)
-        match action {
-            .Version => {
-                write_stdout_line("bloodgate ${BLOODGATE_VERSION}")
-                0u8
-            },
-            .Help => {
-                print_usage()
-                0u8
-            },
-            .CliError { message } => {
-                std.sys.Stdio.eprintln("bloodgate: $message")
-                2u8
-            },
-            .Spike { backend } => if backend is .Cursor { run_live_spike(cfg) } else { run_acp_spike(backend, cfg) },
-            .Login { backend, account, api_key, open_browser, import_cursor, vscdb_path } => {
-                if backend is .Cursor {
-                    run_cli_login(cfg, account, api_key, open_browser, import_cursor, vscdb_path)
-                } else {
-                    run_acp_cli_login(backend, cfg)
-                }
-            },
-            .Logout { account } => run_cli_logout(cfg, account),
-            .AuthStatus { json } => run_cli_auth_status(cfg, json),
-            .AuthUse { account } => run_cli_auth_use(cfg, account),
-            .Usage { backend, json } => run_cli_backend_usage(cfg, backend, json),
-            .Doctor { json } => run_cli_doctor(cfg, json),
-            .Bench { requests, json } => {
-                let sum = provide { std.sys.Env.Snapshot } { run_gateway_benchmark(requests) }
-                if json {
-                    write_stdout_line(format_bench_json(sum))
-                } else {
-                    write_stdout_raw(format_bench_text(sum))
-                }
-                0u8
-            },
-            .SetupOpencode { backends_spec, config_path, discovery_format, dry_run } => {
-                run_cli_setup_opencode(cfg, backends_spec, config_path, discovery_format, dry_run)
-            },
-            .SkillInstall { dir } => run_cli_skill_install(dir),
-            .Serve => run_cli_serve(cfg),
+        provide { std.Log.Null } {
+            match configured_stderr_log() {
+                .None => run_main_cli(),
+                .Some(log_cfg) => provide { log.Stderr(log_cfg) } { run_main_cli() },
+            }
         }
     }
 }

@@ -116,6 +116,7 @@ pub fn AcpMuxCmd.drop_unused(move cmd: AcpMuxCmd) {
     }
 }
 
+@cold
 priv fn mux_fail_cmd(move cmd: AcpMuxCmd, err: bloodgate_core.AcpError) {
     match move cmd {
         .Rpc { reply_tx, .. } => {
@@ -160,6 +161,7 @@ priv fn MuxPromptSub.release(move s: MuxPromptSub) {
     std.sync.Sink.release(move ev_tx)
 }
 
+@cold
 priv fn MuxPromptSub.fail_and_release(move s: MuxPromptSub, msg: str) {
     let MuxPromptSub { session_id: _, prompt_id: _, registered_tools: _, ev_tx } = move s
     let _ = ev_tx.try_send(.HostDied(msg.clone()))
@@ -219,6 +221,7 @@ priv fn mux_deliver_prompt_result(mut subs: Vec<MuxPromptSub>, prompt_id: u64, l
     matched
 }
 
+@cold
 priv fn mux_expire_rpc_waiters(mut waiters: Vec<MuxRpcWaiter>, now_ms: u64) -> u64 {
     let old = std.mem.replace(mut waiters, Vec.new_linear())
     let kept: Vec<MuxRpcWaiter> = Vec.new_linear()
@@ -449,7 +452,7 @@ priv fn mux_handle_permission_request(
     mut acp: AcpChild,
     cur: std.json.Cursor,
     subs: Vec<MuxPromptSub>,
-) needs { std.sys.Env, std.sys.Stdio } {
+) needs { std.Log } {
     let .Some(ic) = bloodgate_core.json_get_field(cur, "id") else { return }
     let id_raw = bloodgate_core.json_raw_str(ic, "")
     let (params_str, req_sid): (str, str) = match bloodgate_core.json_opt_field(cur, "params") {
@@ -485,7 +488,7 @@ priv fn mux_handle_stdout_line(
     mut waiters: Vec<MuxRpcWaiter>,
     mut subs: Vec<MuxPromptSub>,
     mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
-) needs { std.sys.Env, std.sys.Stdio } {
+) needs { std.Log } {
     if line.is_empty() || !line.starts_with("{") { return }
     let cur = std.json.Cursor.new(line)
     let method = bloodgate_core.json_str(cur, "method", "")
@@ -530,6 +533,7 @@ priv fn mux_extract_spawn_cmd(
     }
 }
 
+@cold
 priv fn mux_drain_fail_queued_cmds(
     cmd_rx: view std.sync.Channel<AcpMuxCmd>,
     err: bloodgate_core.AcpError,
@@ -570,6 +574,7 @@ priv fn mux_drain_inbound_cmds(
     }
 }
 
+@cold
 priv fn mux_handle_poll_timeout(
     mut acp: AcpChild,
     mut waiters: Vec<MuxRpcWaiter>,
@@ -580,7 +585,7 @@ priv fn mux_handle_poll_timeout(
     mut last_alive_check_ms: u64,
     mut last_prune_ms: u64,
     mut death_reason: str,
-) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+) -> bool needs { std.Log, std.sys.Clock } {
     let now_mono = acp_monotonic_ms()
     if !waiters.is_empty() && mux_expire_rpc_waiters(mut waiters, now_mono) > 0u64 {
         let wc = waiters.len()
@@ -619,7 +624,7 @@ priv fn mux_cleanup_host_exit(
         st.sessions.clear()
     }
     Vec.drain_with(move waiters) { move w => MuxRpcWaiter.reply_and_release(move w, .Err(.Closed { detail: death_reason.clone() })) }
-    Vec.drain_with(move subs) { move s => MuxPromptSub.fail_and_release(move s, death_reason.clone()) }
+    Vec.drain_with(move subs) { move s => MuxPromptSub.fail_and_release(move s, death_reason) }
     AcpChild.abort(move acp)
 }
 
@@ -630,7 +635,7 @@ pub fn acp_mux_actor_loop(
     cmd_rx: view std.sync.Channel<AcpMuxCmd>,
     mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
     idle_ttl_ms_default: u64,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     loop {
         let first_cmd = try { cmd_rx.recv()? } catch { std.sync.ChannelClosed => break }
         let (spawn_bin, spawn_cfg, spawn_agy_dir, first_cmd_opt) = mux_extract_spawn_cmd(move first_cmd)
@@ -1161,7 +1166,7 @@ priv fn mux_poll_held_stream(
     mut counters: AcpPromptCounters,
     mut clean_finish: bool,
     mut host_died: bool,
-) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+) -> Option<str> needs { std.Log, std.sys.Clock } {
     match stream_ch.try_recv() {
         .Ok(.Line(hline)) => {
             let action = process_acp_mux_line(prompt_id, hline, ev_tx, mut counters)
@@ -1204,7 +1209,7 @@ priv fn mux_wait_held_tool_outputs(
     mut counters: AcpPromptCounters,
     mut clean_finish: bool,
     mut host_died: bool,
-) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+) -> bool needs { std.Log, std.sys.Clock } {
     let hold_start = acp_monotonic_ms()
     loop {
         match cmd_rx.try_recv() {
@@ -1253,7 +1258,7 @@ priv fn mux_handle_tool_invocation_batch(
     mut counters: AcpPromptCounters,
     mut clean_finish: bool,
     mut host_died: bool,
-) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+) -> bool needs { std.Log, std.sys.Clock } {
     counters.last_activity_ms = acp_monotonic_ms()
     let batch: Vec<McpToolInvocation> = Vec.new_linear()
     Vec.push_linear(mut batch, move first_inv)
@@ -1268,12 +1273,13 @@ priv fn mux_handle_tool_invocation_batch(
     mux_wait_held_tool_outputs(prompt_id, hold_ttl, cmd_rx, ev_tx, stream_ch, move batch, mut counters, mut clean_finish, mut host_died)
 }
 
+@cold
 priv fn mux_emit_timeout_error(
     session_id: str,
     emitted_output: bool,
     effective_timeout_ms: u64,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-) needs { std.sys.Env, std.sys.Stdio } {
+) needs { std.Log } {
     let kind_label = if emitted_output { "stream" } else { "TTFT" }
     let msg = "Antigravity ACP ${kind_label} timed out after ${effective_timeout_ms}ms"
     log_event(.Warn, "acp-mux", "antigravity ${kind_label} timed out after ${effective_timeout_ms}ms (sid=${session_id})")
@@ -1314,7 +1320,7 @@ priv fn mux_poll_stream_step(
     mut clean_finish: bool,
     mut should_retry_fresh: bool,
     mut host_died: bool,
-) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+) -> bool needs { std.Log, std.sys.Clock } {
     let effective_timeout_ms = acp_effective_prompt_timeout(cfg, counters.emitted_output)
     let deadline_base_ms = if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms }
     let now_check = acp_monotonic_ms()
@@ -1398,7 +1404,7 @@ priv fn mux_run_prompt_loop(
     invoke_ch: view std.sync.Channel<McpToolInvocation>,
     stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
     mut counters: AcpPromptCounters,
-) -> (bool, bool, bool) needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+) -> (bool, bool, bool) needs { std.Log, std.sys.Clock } {
     let clean_finish: bool = false
     let should_retry_fresh: bool = false
     let host_died: bool = false
@@ -1507,7 +1513,7 @@ pub fn run_live_acp_mux_attempt(
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
     mux_tx: view std.sync.Sink<AcpMuxCmd>,
     mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
-) -> AcpAttemptOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+) -> AcpAttemptOutcome needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let backend = bloodgate_core.BackendKind.Antigravity
     let cwd = if req.workspace_dir.trim().is_empty() { "/tmp" } else { req.workspace_dir.trim().clone() }
     let has_tools = !req.tools.is_empty()

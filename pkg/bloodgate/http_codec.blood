@@ -378,6 +378,7 @@ priv fn send_json_response(
     try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
+@cold
 priv fn send_error_response(fd: std.os.Fd, err: bloodgate_core.HttpErrorResponse, keep_alive: bool, req_id: str = "") -> bool needs { std.sys.Net } {
     let headers: Vec<(str, str)> = [
         ("x-should-retry", if err.should_retry { "true" } else { "false" }),
@@ -475,6 +476,7 @@ priv fn send_text_response(
     try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError => false }
 }
 
+@cold
 priv fn send_overloaded_503(fd: std.os.Fd) needs { std.sys.Net } {
     let body = r#"{"error":{"type":"server_error","code":"server_overloaded","message":"Proxy worker pool saturated"}}"#
     let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nRetry-After: 1\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
@@ -536,3 +538,26 @@ test "http_codec framing limits, chunked round-trip, and reason_phrase" {
     assert reason_phrase(413u16) == "Content Too Large"
     assert reason_phrase(499u16) == "Client Closed Request"
 }
+
+/// Benchmark HTTP/1.1 request head parsing + chunked SSE header/frame assembly.
+pub fn bench_http_codec_parse_and_sse_frame(mut b: std.perf.Bencher) -> u64 {
+    let raw_req = b"POST /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Type: application/json\r\nX-Request-Id: req_bench_01\r\nContent-Length: 42\r\nConnection: keep-alive\r\n\r\n"
+    let limits = build_http_conn_limits(MAX_HEADER_BYTES, 64u64, MAX_BODY_BYTES)
+    let frame = b"event: response.output_text.delta\ndata: {\"delta\":\"hello\"}\n\n"
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let pos: u64 = 0u64
+        let hend = try { http.scan_head(raw_req, mut pos)? } catch { std.NotFound => 0u64 }
+        let hdr_count = try {
+            let head = http.parse_head(raw_req, hend, limits)?
+            parse_headers_from_span(raw_req, head.headers).len()
+        } catch { http.Rejected { .. } => 0u64 }
+        out.clear()
+        push_sse_headers_into(mut out, true, "req_bench_01")
+        http.encode_chunk(mut out, frame)
+        acc = acc.wrapping_add(hdr_count).wrapping_add(out.len())
+    }
+    acc
+}
+

@@ -18,11 +18,17 @@ blood check --all-errors
 # Zero-suppression lint & dead-code check
 blood lint --dead
 
-# Run all 43 pure core tests on the Blood VM (zero OS caps)
+# Run all 44 pure core tests on the Blood VM (zero OS caps)
 BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
 
-# Run all 67 native runtime, service-layer & loopback E2E tests
+# Run all 80 native runtime, service-layer, CLI & loopback E2E tests
 blood test pkg/bloodgate
+
+# Native microbenchmarks & profiling
+blood bench pkg/bloodgate-core --samples 3 --warmup-ms 10 --min-ms 10
+blood bench pkg/bloodgate -k bench_http_codec --samples 3 --warmup-ms 10 --min-ms 10
+blood profile pkg/bloodgate-core --prove
+blood profile bloodgate.main --alloc --heap-live --runs 2 --warmup 1 --no-checksum -- --version
 
 # Fast dev build smoke test
 blood build --dev pkg/bloodgate -o /tmp/opencode/bloodgate-dev

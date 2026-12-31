@@ -48,13 +48,14 @@ priv fn find_published_model_json(published: Vec<bloodgate_core.PublishedModelEn
     .None
 }
 
+@cold
 priv fn handle_public_mcp_route(
     fd: std.os.Fd,
     req: HttpInboundRequest,
     req_id: str,
     handles: view ProxyHandles,
     allow_public_mcp: bool,
-) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+) -> bool needs { std.Log, std.sys.Net, std.sys.Random } {
     let ka = req.keep_alive
     if !allow_public_mcp {
         log_event(.Warn, "http", "[${req_id}] rejected public request to internal MCP route ${req.path}")
@@ -91,10 +92,10 @@ priv fn collect_health_runtime_stats(
     handles: view ProxyHandles,
     now_ms: u64,
 ) -> (HealthRuntimeStats, bloodgate_core.ProxyConfig, str, u16, u64, u64) {
-    let (cfg, convs, resps, resps_bytes, blob_convs, blobs_bytes, cooling_accts, started_ms) =
+    let cfg = handles.config.with { c => c.clone() }
+    let (convs, resps, resps_bytes, blob_convs, blobs_bytes, cooling_accts, started_ms) =
         std.sync.Shared.with_mutex(handles.state) { mut st =>
             (
-                st.config.clone(),
                 st.conversations.len(),
                 st.responses.len(),
                 st.responses.weight(),
@@ -185,7 +186,7 @@ priv fn handle_get_models(
     ka: bool,
     handles: view ProxyHandles,
 ) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
-    let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+    let cfg = handles.config.with { c => c.clone() }
     if backend is .Cursor {
         let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
             .Ok(c) => c,
@@ -216,7 +217,7 @@ priv fn handle_get_model_by_id(
     ka: bool,
     handles: view ProxyHandles,
 ) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
-    let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+    let cfg = handles.config.with { c => c.clone() }
     let created_s: u64 = wall_epoch_ms() / 1_000u64
     if backend is .Cursor {
         let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
@@ -241,11 +242,10 @@ priv fn handle_get_cursor_usage(
     let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
         e => return send_error_response(fd, e, ka) && ka,
     }
-    let (api_base, web_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        (st.config.api_base.clone(), st.config.website_base.clone(), st.device_ids.clone())
-    }
+    let (api_base, web_base) = handles.config.with { c => (c.api_base.clone(), c.website_base.clone()) }
+    let ids = std.sync.Shared.with_mutex(handles.state) { mut st => st.device_ids.clone() }
     let snap = try {
-        fetch_cursor_usage(api_base.clone(), web_base.clone(), tok, ids.clone())?
+        fetch_cursor_usage(api_base, web_base, tok, ids)?
     } catch {
         e => {
             let is_401 = match e.clone() {
@@ -280,8 +280,9 @@ priv fn handle_get_usage(
 ) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
     let now_ns = wall_epoch_ms() * 1_000_000u64
     let usage_key: str = if backend is .Cursor || backend is .CursorAcp { "cursor" } else { backend.slug() }
-    let (cfg, cached_usage) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        (st.config.clone(), st.usage_cache.peek_at(usage_key, now_ns))
+    let cfg = handles.config.with { c => c.clone() }
+    let cached_usage = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.usage_cache.peek_at(usage_key, now_ns)
     }
     if cached_usage is .Some(body) {
         return send_json_response(fd, 200u16, body, [], ka) && ka
@@ -374,8 +375,9 @@ priv fn handle_get_response_by_id(
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let now_ms = wall_epoch_ms()
     let now_ns = now_ms * 1_000_000u64
-    let (found_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        let hit: Option<str> = if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
+    let cache_dir_opt = handles.config.with { c => c.cache_dir_override.clone() }
+    let found_mem: Option<str> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
             if rec.backend == backend && !rec.response_json.is_empty() {
                 .Some(rec.response_json.clone())
             } else {
@@ -384,7 +386,6 @@ priv fn handle_get_response_by_id(
         } else {
             .None
         }
-        (hit, st.config.cache_dir_override.clone())
     }
     let found_json: Option<str> = match found_mem {
         .Some(b) => .Some(b),
@@ -450,17 +451,17 @@ priv fn handle_delete_response(
     handles: view ProxyHandles,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let now_ns = wall_epoch_ms() * 1_000_000u64
-    let (removed_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+    let cache_dir_opt = handles.config.with { c => c.cache_dir_override.clone() }
+    let removed_mem = std.sync.Shared.with_mutex(handles.state) { mut st =>
         let matches_backend: bool = match st.responses.peek_view_at(rid, now_ns) {
             .Some(rec) => rec.backend == backend,
             .None => false,
         }
-        let r = if matches_backend {
+        if matches_backend {
             st.remove_response(rid, now_ns).is_some()
         } else {
             false
         }
-        (r, st.config.cache_dir_override.clone())
     }
     let removed_disk: bool = if backend.is_acp() {
         delete_acp_response_disk(cache_dir_opt, backend.slug(), rid)
@@ -555,7 +556,7 @@ priv fn handle_post_responses_stream(
     req_id: str,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+) -> bool needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
     let sent_head: bool = false
     let write_ok: bool = true
     let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
@@ -608,12 +609,11 @@ priv fn handle_post_responses(
     fd: std.os.Fd,
     req: HttpInboundRequest,
     backend: bloodgate_core.BackendKind,
-    route_cfg: bloodgate_core.ProxyConfig,
     ka: bool,
     req_id: str,
     handles: view ProxyHandles,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+) -> bool needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let body_str = try { std.text.from_utf8(req.body)? } catch {
         std.Malformed => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_utf8", "Request body is not valid UTF-8"), ka) && ka,
     }
@@ -622,7 +622,7 @@ priv fn handle_post_responses(
     }
     // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
     parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
-    let metric_slug = bloodgate_core.backend_slug_for_config(backend, route_cfg)
+    let metric_slug = handles.config.with { cfg => bloodgate_core.backend_slug_for_config(backend, cfg) }
     let turn_start_ns = std.sys.Clock.now()
 
     if parsed.stream {
@@ -666,7 +666,7 @@ priv fn dispatch_http_request(
     handles: view ProxyHandles,
     allow_public_mcp: bool,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) -> bool needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     let ka = req.keep_alive
     let req_id = resolve_request_id(req.headers)
     log_event(.Debug, "http", "[${req_id}] ${std.text.show(req.method)} ${req.path}")
@@ -691,8 +691,7 @@ priv fn dispatch_http_request(
     }
 
     // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
-    let route_cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
-    let route_opt = bloodgate_core.parse_backend_route_with_config(req.path, route_cfg)
+    let route_opt = handles.config.with { cfg => bloodgate_core.parse_backend_route_with_config(req.path, cfg) }
     let .Some((backend, sub)) = route_opt else {
         return send_error_response(fd, bloodgate_core.HttpErrorResponse {
             status: 404u16,
@@ -719,7 +718,7 @@ priv fn dispatch_http_request(
         return handle_cancel_response(fd, backend, sub[11u64..(sub.len() - 7u64)], ka, handles)
     }
     if req.method is .Post && sub == "/responses" {
-        return handle_post_responses(fd, req, backend, route_cfg, ka, req_id, handles, stop)
+        return handle_post_responses(fd, req, backend, ka, req_id, handles, stop)
     }
 
     send_error_response(fd, bloodgate_core.HttpErrorResponse {
@@ -750,8 +749,10 @@ priv fn handle_client_connection(
     handles: view ProxyHandles,
     allow_public_mcp: bool,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
+    handles.atomics.with { a => a.inc_conn() }
+    defer handles.atomics.with { a => a.dec_conn() }
 
     // Open and register ONE poller (if available) and reuse one poll_events Vec for the connection lifetime.
     let poller_opt = open_fd_poller(fd)
@@ -779,7 +780,9 @@ priv fn handle_client_connection(
                     []
                 }
                 requests_served += 1u64
+                let _ = handles.atomics.with { a => a.begin_request() }
                 let keep_open = dispatch_http_request(fd, req, leftover, mut poller_opt, mut poll_events, handles, allow_public_mcp, stop)
+                handles.atomics.with { a => a.end_request() }
                 if !keep_open || requests_served >= 256u64 { return }
             },
             .Error { status, code, message } => {
@@ -871,7 +874,7 @@ priv fn conn_worker_loop(
     handles: view ProxyHandles,
     allow_public_mcp: bool,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     loop {
         let fd = try { conn_rx.recv()? } catch { std.sync.ChannelClosed => break }
         handle_client_connection(move fd, handles, allow_public_mcp, stop)
@@ -919,7 +922,7 @@ priv fn reap_expired_server_pools(
     held_ttl_ms: u64,
     acp_idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     held_shared: view std.sync.Shared<std.sync.Mutex<HeldRunPool>>,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+) needs { std.Log, std.sys.Clock, std.sys.Process } {
     let expired_acp = std.sync.Shared.with_mutex(acp_idle_shared) { mut pool =>
         pool.take_expired(mono_now, acp_idle_ttl_ms)
     }
@@ -943,7 +946,7 @@ priv fn enqueue_accepted_connection(
     is_mcp: bool,
     tx: view std.sync.Sink<std.os.Fd>,
     gateway_metrics: GatewayMetrics,
-) needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+) needs { std.Log, std.sys.Net } {
     // Reset O_NONBLOCK on accepted sockets (BSD/macOS inherit listener flags).
     if reset_nonblock {
         let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError => false }
@@ -975,7 +978,7 @@ priv fn drain_listener_accepts(
     is_mcp: bool,
     tx: view std.sync.Sink<std.os.Fd>,
     gateway_metrics: GatewayMetrics,
-) needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+) needs { std.Log, std.sys.Net } {
     let max_a = if nonblock { MAX_ACCEPTS_PER_WAKE } else { 1u64 }
     for _ in 0u64..max_a {
         let cfd_res: Result<std.os.Fd, std.sys.IoError> = try {
@@ -1036,7 +1039,7 @@ priv fn run_polled_accept_loop(
     mcp_conn_tx: view std.sync.Sink<std.os.Fd>,
     gateway_metrics: GatewayMetrics,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     let last_reap_ms: u64 = std.sys.Clock.now() / 1_000_000u64
     let half_ttl = acp_idle_ttl_ms / 2u64
     let reap_interval_ms: u64 = if half_ttl < 100u64 { 100u64 } else if half_ttl < 15_000u64 { half_ttl } else { 15_000u64 }
@@ -1066,7 +1069,7 @@ priv fn run_fallback_accept_loop(
     conn_tx: view std.sync.Sink<std.os.Fd>,
     gateway_metrics: GatewayMetrics,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+) needs { std.Log, std.sys.Net } {
     while !(stop.with { a => a.load(.Acquire) }) {
         let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError => .None }
         match move cfd_opt {
@@ -1082,7 +1085,7 @@ pub fn run_proxy_server_on_listener(
     move listener: std.os.Fd,
     config: bloodgate_core.ProxyConfig,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
+) needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
     let ids = derive_device_ids()
     let run_workers = if config.run_workers == 0u64 { 4u64 } else { config.run_workers }
     let conn_workers = if config.conn_workers == 0u64 { 64u64 } else { config.conn_workers }
@@ -1123,6 +1126,8 @@ pub fn run_proxy_server_on_listener(
         config.account_override,
     )
 
+    let config_shared = std.sync.Shared.new(config.clone())
+    let atomics_shared = std.sync.Shared.new(GatewayAtomics.new())
     let initial_state = ProxyState.new(config, ids, tls_roots, random_sip_key())
     initial_state.started_ms = wall_epoch_ms()
     let state_shared = std.sync.Shared.new_mutex(move initial_state)
@@ -1208,6 +1213,8 @@ pub fn run_proxy_server_on_listener(
         for _ in 0u64..conn_workers {
             let t = fork {
                 let h_ref = ProxyHandles {
+                    config: std.sync.Shared.share(config_shared),
+                    atomics: std.sync.Shared.share(atomics_shared),
                     state: std.sync.Shared.share(state_shared),
                     auth: std.sync.Shared.share(auth_shared),
                     held: std.sync.Shared.share(held_shared),
@@ -1266,7 +1273,8 @@ pub fn run_proxy_server_on_listener(
 
         // Clean shutdown: close connection queues, abort all held Runs outside mutex, close Run queues,
         // join all request/run workers, then flush & join the background disk-persistence worker!
-        log_event(.Info, "server", "draining workers and flushing disk cache")
+        let (drain_conns, drain_reqs, total_reqs) = atomics_shared.with { a => a.snapshot() }
+        log_event(.Info, "server", "draining workers and flushing disk cache (active_conns=${drain_conns}, active_reqs=${drain_reqs}, total_reqs=${total_reqs})")
         std.sync.Sink.close(conn_tx)
         std.sync.Channel.close(conn_ch)
         std.sync.Sink.close(mcp_conn_tx)
@@ -1321,5 +1329,7 @@ pub fn run_proxy_server_on_listener(
     std.sync.Shared.release_mutex_with(move held_shared) { move pool => HeldRunPool.release_all(move pool) }
     std.sync.Shared.release_mutex(move auth_shared)
     std.sync.Shared.release_mutex(move state_shared)
+    std.sync.Shared.release(move atomics_shared)
+    std.sync.Shared.release(move config_shared)
     gateway_metrics.close()
 }
