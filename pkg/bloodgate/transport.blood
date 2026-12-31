@@ -50,7 +50,7 @@ pub fn parse_retry_after_ms(retry_after_ms_hdr: Option<str>, retry_after_hdr: Op
 /// Classify a `TransportError` into an `HttpErrorResponse`, forwarding `cursor_error` and
 /// `retry_after_ms` on Connect `.Rpc` failures.
 @cold
-pub fn classify_transport_rpc_error(err: TransportError) -> bloodgate_core.HttpErrorResponse {
+pub fn classify_transport_rpc_error(err: TransportError) -> openai_responses.HttpErrorResponse {
     match err {
         .Rpc { code, detail, cursor_error, retry_after_ms, .. } => {
             let out = bloodgate_core.classify_connect_error(code, detail, cursor_error)
@@ -133,7 +133,7 @@ pub fn unary_connect_json(
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         let cur = std.json.Cursor.new(text)
-        let parsed = bloodgate_core.parse_connect_error_json(cur)
+        let parsed = connect_rpc.parse_connect_error_json(cur)
         let msg = if parsed.message.is_empty() { text.clone() } else { parsed.message }
         fail .Rpc {
             code: parsed.code,
@@ -360,7 +360,7 @@ pub struct BidiRunClient {
     priv socket: http.H2Socket,
     priv stream_id: u32,
     priv origin: str = "",
-    priv frames: bloodgate_core.FrameBuffer,
+    priv frames: connect_rpc.FrameBuffer,
     priv pending_events: Vec<BidiEvent> = [],
     priv pending_head: u64 = 0u64,
     priv unreleased_bytes: u64 = 0u64,
@@ -370,7 +370,7 @@ pub struct BidiRunClient {
     pub compress: bool = true,
     pub response_status: u16 = 0u16,
     pub retry_after_ms: Option<u64> = .None,
-    pub trailer_error: Option<bloodgate_core.EndStreamError> = .None,
+    pub trailer_error: Option<connect_rpc.EndStreamError> = .None,
     pub remote_closed: bool = false,
     pub saw_goaway: bool = false,
     pub reused_conn: bool = false,
@@ -378,7 +378,7 @@ pub struct BidiRunClient {
 
 @derive(Eq, Show)
 pub enum BidiEvent {
-    Frame(bloodgate_core.ConnectFrame),
+    Frame(connect_rpc.ConnectFrame),
     Headers { status: u16 },
     Timeout,
     EndOfStream,
@@ -456,25 +456,25 @@ priv fn percent_decode_grpc_message(raw: str) -> str {
 }
 
 @cold
-priv fn parse_grpc_error_trailers(fields: Vec<http.H2Field>) -> Option<bloodgate_core.EndStreamError> {
+priv fn parse_grpc_error_trailers(fields: Vec<http.H2Field>) -> Option<connect_rpc.EndStreamError> {
     let .Some(status_raw) = parse_h2_header_str(fields, "grpc-status") else { return .None }
     let .Some(code_num) = bloodgate_core.parse_u64_opt(status_raw.trim()) else { return .None }
     if code_num == 0u64 { return .None }
     let code = grpc_status_to_connect_code(code_num)
     let raw_msg = parse_h2_header_str(fields, "grpc-message") ?? ""
     let message = percent_decode_grpc_message(raw_msg)
-    .Some(bloodgate_core.EndStreamError { code, message })
+    .Some(connect_rpc.EndStreamError { code, message })
 }
 
 @cold
-priv fn make_synthetic_end_stream_frame(err: bloodgate_core.EndStreamError) -> bloodgate_core.ConnectFrame {
+priv fn make_synthetic_end_stream_frame(err: connect_rpc.EndStreamError) -> connect_rpc.ConnectFrame {
     let out = std.bytes.Bytes.new()
     out.push_str(r#"{"error":{"code":"#)
     std.json.push_str(mut out, err.code)
     out.push_str(r#","message":"#)
     std.json.push_str(mut out, err.message)
     out.push_str(r#"}}"#)
-    bloodgate_core.ConnectFrame { flags: bloodgate_core.FLAG_END_STREAM, payload: std.bytes.Bytes.into_vec(move out) }
+    connect_rpc.ConnectFrame { flags: connect_rpc.FLAG_END_STREAM, payload: std.bytes.Bytes.into_vec(move out) }
 }
 
 @derive(Eq, Show)
@@ -515,7 +515,7 @@ priv fn open_stream_on_socket(
         socket: move socket,
         stream_id,
         origin: target.origin.clone(),
-        frames: bloodgate_core.FrameBuffer.new(),
+        frames: connect_rpc.FrameBuffer.new(),
         compress,
         reused_conn,
     }
@@ -670,7 +670,7 @@ priv fn handle_h2_headers_event(
     if parse_h2_retry_after_ms(headers) is .Some(ms) {
         c.retry_after_ms = .Some(ms)
     }
-    let trailer_err: Option<bloodgate_core.EndStreamError> = if end_stream {
+    let trailer_err: Option<connect_rpc.EndStreamError> = if end_stream {
         let te = parse_grpc_error_trailers(headers)
         c.trailer_error = te.clone()
         c.remote_closed = true
@@ -774,7 +774,7 @@ pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_m
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { TransportError } {
     if c.remote_closed { fail .Closed }
-    let framed = try { bloodgate_core.try_encode_run_frame(payload, c.compress)? } catch {
+    let framed = try { connect_rpc.try_encode_run_frame(payload, c.compress)? } catch {
         e => fail .Framing { detail: std.text.show(e) },
     }
     let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
@@ -1024,45 +1024,45 @@ test "parse retry-after headers and grpc trailers" {
 
 
 @cold
-pub fn classify_transport_error(err: TransportError) -> bloodgate_core.HttpErrorResponse {
+pub fn classify_transport_error(err: TransportError) -> openai_responses.HttpErrorResponse {
     match err {
         .Rpc { code, detail, .. } => bloodgate_core.classify_connect_error(code, detail, .None),
-        .BadUrl { detail } => bloodgate_core.HttpErrorResponse {
+        .BadUrl { detail } => openai_responses.HttpErrorResponse {
             status: 400u16,
             should_retry: false,
             error_type: "invalid_request_error",
             error_code: "invalid_url",
             message: detail.clone(),
         },
-        .Tls { detail } => bloodgate_core.HttpErrorResponse {
+        .Tls { detail } => openai_responses.HttpErrorResponse {
             status: 502u16,
             should_retry: true,
             error_type: "server_error",
             error_code: "tls_error",
             message: detail.clone(),
         },
-        .Connect { detail } => bloodgate_core.HttpErrorResponse {
+        .Connect { detail } => openai_responses.HttpErrorResponse {
             status: 503u16,
             should_retry: true,
             error_type: "server_error",
             error_code: "upstream_connect_error",
             message: detail.clone(),
         },
-        .H2 { detail } => bloodgate_core.HttpErrorResponse {
+        .H2 { detail } => openai_responses.HttpErrorResponse {
             status: 502u16,
             should_retry: true,
             error_type: "server_error",
             error_code: "http2_error",
             message: detail.clone(),
         },
-        .Framing { detail } => bloodgate_core.HttpErrorResponse {
+        .Framing { detail } => openai_responses.HttpErrorResponse {
             status: 502u16,
             should_retry: true,
             error_type: "server_error",
             error_code: "framing_error",
             message: detail.clone(),
         },
-        .Closed => bloodgate_core.HttpErrorResponse {
+        .Closed => openai_responses.HttpErrorResponse {
             status: 502u16,
             should_retry: true,
             error_type: "server_error",

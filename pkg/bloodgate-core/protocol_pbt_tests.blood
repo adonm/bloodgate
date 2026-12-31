@@ -43,139 +43,6 @@ priv fn gen_json_text(mut t: std.Tape, max_len: u64) -> str {
 
 // ── 1. Framing PBT (replaces framing.blood inline tests) ──
 
-test "pbt: connect frame raw and gzip roundtrip across arbitrary chunk boundaries" {
-    verify.property(name: "connect_frame_roundtrip", seed: 101u64, trials: 80u64) { mut t =>
-        let payload = t.bytes(256u64)
-        let use_gzip = t.bool()
-        let flags: u8 = if use_gzip { FLAG_GZIP } else { FLAG_NONE }
-        let framed = encode_connect_frame(flags, payload.view_of())
-        let fb = FrameBuffer.new()
-        let pos: u64 = 0u64
-        while pos < framed.len() {
-            let step = t.uint_span(1u64, 17u64)
-            let end = std.num.min<u64>(framed.len(), pos + step)
-            fb.push(framed.view_of()[pos..end])
-            if end < framed.len() {
-                let mid = try { fb.next_frame()? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
-                if mid is .Some(_) { return false }
-            }
-            pos = end
-        }
-        let f = match (try { fb.next_frame()? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }) {
-            .Some(fr) => fr,
-            .None => return false,
-        }
-        if f.is_gzip() != use_gzip { return false }
-        let decoded = try {
-            if t.bool() {
-                decode_connect_payload(f)?
-            } else {
-                decode_connect_payload_owned(move f)?
-            }
-        } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
-        decoded == payload
-    }
-}
-
-test "pbt: frame buffer rejects every reserved Connect flag bit" {
-    verify.property(name: "frame_reserved_flags", seed: 102u64, trials: 80u64) { mut t =>
-        let raw_flags = t.uint_span(0u64, 255u64).to_u8()
-        let reserved = raw_flags & 0xFCu8
-        let flags: u8 = if reserved == 0u8 { raw_flags | 0x04u8 } else { raw_flags }
-        let payload = t.bytes(16u64)
-        let bad = std.bytes.Bytes.with_capacity(5u64 + payload.len())
-        bad.push_byte(flags)
-        bad.push_u32_be(payload.len().to_u32())
-        bad.push_bytes(payload.view_of())
-        let fb = FrameBuffer.new()
-        fb.push(bad.view_of())
-        match (try fb.next_frame()) {
-            .Err(.InvalidFlags { flags: got }) => got == flags,
-            _ => false,
-        }
-    }
-}
-
-test "pbt: try_encode_run_frame skips gzip on incompressible image headers and always decodes" {
-    verify.property(name: "run_frame_compression", seed: 103u64, trials: 60u64) { mut t =>
-        let kind = t.pick(4u64)
-        let extra = t.uint_span(1024u64, 1600u64)
-        let buf = std.bytes.Bytes.with_capacity(extra + 16u64)
-        if kind == 0u64 {
-            buf.push_bytes(b"\x89PNG\r\n\x1a\n")
-        } else if kind == 1u64 {
-            buf.push_bytes(b"\xFF\xD8\xFF\xE0")
-        } else if kind == 2u64 {
-            buf.push_bytes(b"RIFF1234WEBP")
-        }
-        let fill = (65u64 + t.pick(26u64)).to_u8()
-        for _ in 0u64..extra { buf.push_byte(fill) }
-        let framed = try { try_encode_run_frame(buf.view_of(), true)? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
-        if kind < 3u64 && framed[0] != FLAG_NONE { return false }
-        if kind == 3u64 && framed[0] != FLAG_GZIP { return false }
-        let fb = FrameBuffer.new()
-        fb.push(framed.view_of())
-        let f = match (try { fb.next_frame()? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }) {
-            .Some(fr) => fr,
-            .None => return false,
-        }
-        let back = try { decode_connect_payload_owned(move f)? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
-        back == buf.view_of()
-    }
-}
-
-test "pbt: parse_end_stream_error roundtrips Connect errors and ErrorDetails protobuf" {
-    verify.property(name: "end_stream_error_details", seed: 104u64, trials: 60u64) { mut t =>
-        let code = gen_ident_ascii(mut t, 3u64, 18u64)
-        let msg = gen_ident_ascii(mut t, 1u64, 24u64)
-        let title = gen_ident_ascii(mut t, 1u64, 16u64)
-        let detail = gen_ident_ascii(mut t, 1u64, 20u64)
-        let k = gen_ident_ascii(mut t, 1u64, 10u64)
-        let v = gen_ident_ascii(mut t, 1u64, 10u64)
-        let err_num = t.uint_span(1u64, 200u64)
-        let expected = t.bool()
-
-        // Plain error without details
-        let plain = "{\"error\":{\"code\":\"${code}\",\"message\":\"${msg}\"}}"
-        let p_err = match parse_end_stream_error(ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(plain) }) {
-            .Some(e) => e,
-            .None => return false,
-        }
-        if p_err.code != code || p_err.message != msg || p_err.cursor_error is .Some(_) {
-            return false
-        }
-
-        // Rich error with base64 aiserver.v1.ErrorDetails protobuf
-        let map_w = proto.Writer.new()
-        map_w.string(1u32, k)
-        map_w.string(2u32, v)
-        let cd_w = proto.Writer.new()
-        cd_w.string(1u32, title)
-        cd_w.string(2u32, detail)
-        cd_w.message(7u32, map_w.finish().view_of())
-        let ed_w = proto.Writer.new()
-        ed_w.uint64(1u32, err_num)
-        ed_w.message(2u32, cd_w.finish().view_of())
-        ed_w.present_bool(3u32, expected)
-        let ed_b64 = std.enc.base64_str(ed_w.finish().view_of(), std.enc.Base64.StandardNoPad)
-        let rich = "{\"error\":{\"code\":\"${code}\",\"message\":\"${msg}\",\"details\":[{\"type\":\"aiserver.v1.ErrorDetails\",\"value\":\"${ed_b64}\"}]}}"
-        let r_err = match parse_end_stream_error(ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(rich) }) {
-            .Some(e) => e,
-            .None => return false,
-        }
-        r_err.code == code
-            && r_err.cursor_error == .Some(err_num)
-            && r_err.title == title
-            && r_err.detail == detail
-            && r_err.is_expected == .Some(expected)
-            && r_err.additional_info.len() == 1u64
-            && r_err.additional_info[0].0 == k
-            && r_err.additional_info[0].1 == v
-    }
-}
-
-// ── 2. Cursor Protobuf PBT (replaces cursor_proto.blood inline tests) ──
-
 test "pbt: pb Value JSON roundtrip, NaN guard, oneof last-field-wins, and map overwrite" {
     verify.property(name: "pb_value_json_roundtrip", seed: 105u64, trials: 80u64) { mut t =>
         let s_val = gen_json_text(mut t, 20u64)
@@ -262,7 +129,7 @@ test "pbt: decode_server_message TextDelta, TurnEnded u64 counters, and parse_gr
         let asm2 = proto.Writer.new()
         asm2.message(1u32, iu2.finish().view_of())
         let m2 = try { decode_server_message(asm2.finish().view_of())? } catch { proto.Error => return false }
-        let want_end = ServerMessage.TurnEnded { usage: TurnUsage { input_tokens: inp, output_tokens: outp, cache_read: cr, cache_write: 0u64, reasoning_tokens: rt } }
+        let want_end = ServerMessage.TurnEnded { usage: openai_responses.TurnUsage { input_tokens: inp, output_tokens: outp, cache_read: cr, cache_write: 0u64, reasoning_tokens: rt } }
         if m2 != want_end {
             return false
         }
@@ -303,7 +170,7 @@ test "pbt: checkpoint ConversationTokenDetails decode and multi-step TurnEnded o
         let raw_cr = t.uint_span(0u64, raw_in)
         let raw_cw = t.uint_span(0u64, 10_000u64)
         let raw_rt = t.uint_span(0u64, raw_out + 1000u64)
-        let raw = TurnUsage {
+        let raw = openai_responses.TurnUsage {
             input_tokens: raw_in,
             output_tokens: raw_out,
             cache_read: raw_cr,
@@ -382,7 +249,7 @@ test "pbt: classify_connect_error status/retry laws and valid OpenAI error JSON"
             _ => .Some(t.uint_span(1u64, 50u64)),
         }
         let err = classify_connect_error(code, msg, ce)
-        let body = encode_openai_error_json(err)
+        let body = openai_responses.encode_openai_error_json(err)
         if !json_is_valid(body) { return false }
         if !body.contains(r#""param":null"#) { return false }
         if err.status < 400u16 || err.status > 599u16 { return false }
@@ -522,18 +389,18 @@ test "pbt: usage push_f64 finite/non-finite safety, event token sums, and snapsh
 // ── Hot-path @budget allocation & buffer-copy guards ──
 
 @budget(max_heap_allocs: 16, max_buffer_copies: 4)
-priv fn hot_stream_text_delta(mut b: ResponseStreamBuilder, chunk: str) -> u64 {
+priv fn hot_stream_text_delta(mut b: openai_responses.ResponseStreamBuilder, chunk: str) -> u64 {
     let evs = b.push_text_delta(chunk)
     evs.len()
 }
 
 @budget(max_heap_allocs: 8, max_buffer_copies: 4)
-priv fn hot_frame_feed_and_pop(mut fb: FrameBuffer, framed: [u8]) -> u64 {
+priv fn hot_frame_feed_and_pop(mut fb: connect_rpc.FrameBuffer, framed: [u8]) -> u64 {
     fb.push(framed)
     let f = try { fb.next_frame()? } catch {
-        FramingError.FrameTooLarge { .. } => return 0u64,
-        FramingError.DecompressFailed { .. } => return 0u64,
-        FramingError.InvalidFlags { .. } => return 0u64,
+        connect_rpc.FramingError.FrameTooLarge { .. } => return 0u64,
+        connect_rpc.FramingError.DecompressFailed { .. } => return 0u64,
+        connect_rpc.FramingError.InvalidFlags { .. } => return 0u64,
     }
     match f {
         .Some(fr) => fr.payload.len(),
@@ -542,8 +409,8 @@ priv fn hot_frame_feed_and_pop(mut fb: FrameBuffer, framed: [u8]) -> u64 {
 }
 
 test "budget: hot-path ResponseStreamBuilder delta and FrameBuffer decode stay within alloc/copy budgets" {
-    let req = ResponsesRequest { model: "default", stream: true }
-    let b = ResponseStreamBuilder.from_request("resp_budget", req, 100u64)
+    let req = openai_responses.ResponsesRequest { model: "default", stream: true }
+    let b = openai_responses.ResponseStreamBuilder.from_request("resp_budget", req, 100u64)
     let _ = b.start_events()
     let _ = b.push_text_delta("warmup")
     b.active_buf.reserve(4_096u64)
@@ -552,9 +419,9 @@ test "budget: hot-path ResponseStreamBuilder delta and FrameBuffer decode stay w
     }
 
     let payload = b"hello framed world"
-    let framed = encode_connect_frame(0u8, payload)
-    let fb = FrameBuffer.new()
-    fb.buf.reserve(1_024u64)
+    let framed = connect_rpc.encode_connect_frame(0u8, payload)
+    let fb = connect_rpc.FrameBuffer.new()
+    fb.reserve(1_024u64)
     for _ in 0u64..16u64 {
         assert hot_frame_feed_and_pop(mut fb, framed.view_of()) == payload.len()
     }
@@ -575,7 +442,7 @@ test "budget: hot-path ResponseStreamBuilder delta and FrameBuffer decode stay w
         assert hot_cursor_decode_text_delta(wire.view_of()) == 18u64
     }
 
-    let sample_ev = ResponsesEvent {
+    let sample_ev = openai_responses.ResponsesEvent {
         event_type: "response.output_text.delta",
         json: r#"{"type":"response.output_text.delta","delta":"ok"}"#,
     }
@@ -601,6 +468,6 @@ priv fn hot_cursor_decode_text_delta(wire: [u8]) -> u64 {
 }
 
 @budget(max_heap_allocs: 4, max_buffer_copies: 2)
-priv fn hot_format_sse_delta(ev: ResponsesEvent) -> u64 {
-    format_sse_event(ev).len()
+priv fn hot_format_sse_delta(ev: openai_responses.ResponsesEvent) -> u64 {
+    openai_responses.format_sse_event(ev).len()
 }

@@ -34,7 +34,7 @@ priv fn mock_asm_mcp_call(exec_id: u32, tool_name: str, call_id: str, arg_key: s
 
 test "cursor code mode preserves declared function and custom execute source" {
     let code = "\r\n  const text = \"café\\\\n\";\n\treturn { text };\n  "
-    let req = bloodgate_core.parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute","parameters":{"properties":{"code":{"type":"string"}}}}],"input":"test"}"#)?
+    let req = openai_responses.parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute","parameters":{"properties":{"code":{"type":"string"}}}}],"input":"test"}"#)?
     let msg = mock_asm_mcp_call(7u32, "execute", "call_code", "code", code)
     let .Exec(exec) = bloodgate_core.decode_server_message(msg.view_of())? else { assert false; return }
     let .Ok(call) = exec_to_pending_tool_call(move exec, req.tools) else { assert false; return }
@@ -43,13 +43,13 @@ test "cursor code mode preserves declared function and custom execute source" {
     assert !call.is_custom
     assert std.json.Cursor.new(call.args_json).opt_str("code")? == .Some(code.clone())
 
-    let custom_req = bloodgate_core.parse_responses_request(r#"{"model":"test","tools":[{"type":"custom","name":"execute"}],"input":"test"}"#)?
+    let custom_req = openai_responses.parse_responses_request(r#"{"model":"test","tools":[{"type":"custom","name":"execute"}],"input":"test"}"#)?
     let custom_msg = mock_asm_mcp_call(8u32, "execute", "call_custom", "input", code, true)
     let .Exec(custom_exec) = bloodgate_core.decode_server_message(custom_msg.view_of())? else { assert false; return }
     let .Ok(custom_call) = exec_to_pending_tool_call(move custom_exec, custom_req.tools) else { assert false; return }
     assert custom_call.name == "execute"
     assert custom_call.is_custom
-    let builder = bloodgate_core.ResponseStreamBuilder.from_request("resp_code", custom_req, 0u64)
+    let builder = openai_responses.ResponseStreamBuilder.from_request("resp_code", custom_req, 0u64)
     let events = builder.push_tool_call(custom_call.call_id, custom_call.name, custom_call.args_json, custom_call.is_custom)
     assert events[1].event_type == "response.custom_tool_call_input.delta"
     assert std.json.Cursor.new(events[1].json).opt_str("delta")? == .Some(code.clone())
@@ -58,7 +58,7 @@ test "cursor code mode preserves declared function and custom execute source" {
 }
 
 test "cursor code mode rejects undeclared native and MCP calls with typed errors" {
-    let req = bloodgate_core.parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute"},{"type":"function","name":"shell"}],"tool_choice":{"type":"function","name":"execute"},"input":"test"}"#)?
+    let req = openai_responses.parse_responses_request(r#"{"model":"test","tools":[{"type":"function","name":"execute"},{"type":"function","name":"shell"}],"tool_choice":{"type":"function","name":"execute"},"input":"test"}"#)?
     let tools = req.tools
     let read = bloodgate_core.ExecRequest { id: 7u32, exec_id: "exec-read", kind: .Read { path: "README.md", offset: 0i32, limit: 0u32, tool_call_id: "call_read" } }
     let .Err(read_frames) = exec_to_pending_tool_call(move read, tools) else { assert false; return }
@@ -222,17 +222,17 @@ priv fn mock_h2_poll_stream(mut sock: http.H2Socket, dl: u64) -> Option<http.H2P
     }
 }
 
-priv fn mock_decode_payload(fr: bloodgate_core.ConnectFrame) -> Option<Vec<u8>> {
+priv fn mock_decode_payload(fr: connect_rpc.ConnectFrame) -> Option<Vec<u8>> {
     try {
-        .Some(bloodgate_core.decode_connect_payload(fr)?)
+        .Some(connect_rpc.decode_connect_payload(fr)?)
     } catch {
-        bloodgate_core.FramingError.FrameTooLarge { .. } | bloodgate_core.FramingError.DecompressFailed { .. } | bloodgate_core.FramingError.InvalidFlags { .. } => .None,
+        connect_rpc.FramingError.FrameTooLarge { .. } | connect_rpc.FramingError.DecompressFailed { .. } | connect_rpc.FramingError.InvalidFlags { .. } => .None,
     }
 }
 
 priv fn mock_h2_send_frame(mut sock: http.H2Socket, stream_id: u32, flags: u8, payload: [u8], end_stream: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let framed = bloodgate_core.encode_connect_frame(flags, payload)
+    let framed = connect_rpc.encode_connect_frame(flags, payload)
     let _ = mock_h2_send_data(mut sock, stream_id, framed.view_of(), end_stream)
     let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
     let _ = mock_h2_flush(mut sock, dl)
@@ -243,12 +243,12 @@ priv fn mock_h2_send_frame(mut sock: http.H2Socket, stream_id: u32, flags: u8, p
     }
 }
 
-priv fn mock_h2_wait_frame(mut sock: http.H2Socket, mut fb: bloodgate_core.FrameBuffer, stream_id: u32) -> Option<bloodgate_core.ConnectFrame>
+priv fn mock_h2_wait_frame(mut sock: http.H2Socket, mut fb: connect_rpc.FrameBuffer, stream_id: u32) -> Option<connect_rpc.ConnectFrame>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let ticks: u64 = 0u64
     while ticks < 100u64 {
         ticks += 1u64
-        let next_f = try { fb.next_frame()? } catch { bloodgate_core.FramingError.FrameTooLarge { .. } | bloodgate_core.FramingError.DecompressFailed { .. } | bloodgate_core.FramingError.InvalidFlags { .. } => .None }
+        let next_f = try { fb.next_frame()? } catch { connect_rpc.FramingError.FrameTooLarge { .. } | connect_rpc.FramingError.DecompressFailed { .. } | connect_rpc.FramingError.InvalidFlags { .. } => .None }
         if next_f is .Some(f) { return .Some(f) }
         let dl = http.read_deadline(std.sys.Clock.now(), 100u64)
         let .Some(step) = mock_h2_poll_stream(mut sock, dl) else { return .None }
@@ -270,7 +270,7 @@ priv fn mock_h2_wait_frame(mut sock: http.H2Socket, mut fb: bloodgate_core.Frame
     .None
 }
 
-priv fn mock_h2_accept_stream(mut sock: http.H2Socket, mut fb: bloodgate_core.FrameBuffer) -> Option<u32>
+priv fn mock_h2_accept_stream(mut sock: http.H2Socket, mut fb: connect_rpc.FrameBuffer) -> Option<u32>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let ticks: u64 = 0u64
     while ticks < 100u64 {
@@ -534,19 +534,19 @@ priv fn run_mock_sse_server(port_tx: view std.sync.Channel<u16>)
     let .Some(cfd) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     std.sys.Net.close_quiet(move listener)
     let .Some(h2) = mock_h2_accept(move cfd) else { return }
-    let fb = bloodgate_core.FrameBuffer.new()
+    let fb = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
         let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // AgentRunRequest
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_request_context(1u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_request_context(1u32).view_of(), false)
         let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // RequestContextResult
         let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // ExecStreamClose
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_kv_set(10u32, b"blob-k1", b"blob-v1").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_kv_set(10u32, b"blob-k1", b"blob-v1").view_of(), false)
         let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // SetBlobResult
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_thinking("step by step").view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("Hello from Blood!").view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(b"cp-1").view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(100u32, 25u32, 42u32, 17u32).view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_thinking("step by step").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Hello from Blood!").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(b"cp-1").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(100u32, 25u32, 42u32, 17u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2)
 }
@@ -559,10 +559,10 @@ priv fn run_mock_tools_server(
     let .Some(cfd) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     std.sys.Net.close_quiet(move listener)
     let .Some(h2) = mock_h2_accept(move cfd) else { return }
-    let fb = bloodgate_core.FrameBuffer.new()
+    let fb = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
         let _ = mock_h2_wait_frame(mut h2, mut fb, sid) // AgentRunRequest
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_tool_1", "path", "README.md").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_tool_1", "path", "README.md").view_of(), false)
         let got_output: str = ""
         let tries: u64 = 0u64
         while tries < 20u64 && got_output.is_empty() {
@@ -574,9 +574,9 @@ priv fn run_mock_tools_server(
             }
         }
         std.sync.Shared.with_mutex(out_ref) { mut s => s = got_output }
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("Done reading README!").view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(50u32, 10u32, 0u32, 0u32).view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Done reading README!").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(50u32, 10u32, 0u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2)
 }
@@ -589,7 +589,7 @@ priv fn run_mock_readonly_server(
     for turn in 0u64..3u64 {
         let .Some(cfd) = mock_net_accept(listener) else { break }
         let .Some(h2) = mock_h2_accept(move cfd) else { break }
-        let fb = bloodgate_core.FrameBuffer.new()
+        let fb = connect_rpc.FrameBuffer.new()
         if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
             if mock_h2_wait_frame(mut h2, mut fb, sid) is .Some(fr) {
                 let pl = mock_decode_payload(fr) ?? []
@@ -598,10 +598,10 @@ priv fn run_mock_readonly_server(
                 std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp_str) }
             }
             let next_cp = if turn == 0u64 { "cp-v1" } else if turn == 1u64 { "cp-ephemeral" } else { "cp-v2" }
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str(next_cp).view_of()).view_of(), false)
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("ok-${turn}").view_of(), false)
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str(next_cp).view_of()).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("ok-${turn}").view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
         }
         http.H2Socket.close(move h2)
     }
@@ -614,11 +614,11 @@ priv fn run_mock_refusal_server(port_tx: view std.sync.Channel<u16>)
     let .Some(cfd) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     std.sys.Net.close_quiet(move listener)
     let .Some(h2) = mock_h2_accept(move cfd) else { return }
-    let fb = bloodgate_core.FrameBuffer.new()
+    let fb = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
         let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
         let err_json = r#"{"error":{"code":"unauthenticated","message":"Provider refused to serve this request based on its content"}}"#
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, std.bytes.of_str(err_json).view_of(), true)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, std.bytes.of_str(err_json).view_of(), true)
     }
     http.H2Socket.close(move h2)
 }
@@ -629,13 +629,13 @@ priv fn run_mock_ws_server(port_tx: view std.sync.Channel<u16>)
     for turn in 0u64..2u64 {
         let .Some(cfd) = mock_net_accept(listener) else { break }
         let .Some(h2) = mock_h2_accept(move cfd) else { break }
-        let fb = bloodgate_core.FrameBuffer.new()
+        let fb = connect_rpc.FrameBuffer.new()
         if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
             let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str("ws-cp-${turn}").view_of()).view_of(), false)
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("WS reply ${turn}").view_of(), false)
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(20u32, 8u32, 0u32, 0u32).view_of(), false)
-            mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str("ws-cp-${turn}").view_of()).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("WS reply ${turn}").view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(20u32, 8u32, 0u32, 0u32).view_of(), false)
+            mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
         }
         http.H2Socket.close(move h2)
     }
@@ -959,7 +959,7 @@ priv fn run_mock_stateless_multistep_server(
     // Turn 1: ONE live H2 Run with TWO sequential tool steps (call_1 -> call_2 -> TurnEnded + checkpoint "cp-t1")
     let .Some(cfd1) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     let .Some(h2_1) = mock_h2_accept(move cfd1) else { std.sys.Net.close_quiet(move listener); return }
-    let fb1 = bloodgate_core.FrameBuffer.new()
+    let fb1 = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2_1, mut fb1) is .Some(sid) {
         if mock_h2_wait_frame(mut h2_1, mut fb1, sid) is .Some(fr) {
             let pl = mock_decode_payload(fr) ?? []
@@ -967,7 +967,7 @@ priv fn run_mock_stateless_multistep_server(
             let cp_str = bloodgate_core.utf8_slice_or(cp.view_of(), "")
             std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp_str) }
         }
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_mcp_call(1u32, "read_file", "call_step_1", "path", "a.blood").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(1u32, "read_file", "call_step_1", "path", "a.blood").view_of(), false)
         let got1: str = ""
         let t1: u64 = 0u64
         while t1 < 20u64 && got1.is_empty() {
@@ -978,7 +978,7 @@ priv fn run_mock_stateless_multistep_server(
         }
         std.sync.Shared.with_mutex(out_ref) { mut v => v.push(got1) }
 
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_mcp_call(2u32, "read_file", "call_step_2", "path", "b.blood").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(2u32, "read_file", "call_step_2", "path", "b.blood").view_of(), false)
         let got2: str = ""
         let t2: u64 = 0u64
         while t2 < 20u64 && got2.is_empty() {
@@ -989,10 +989,10 @@ priv fn run_mock_stateless_multistep_server(
         }
         std.sync.Shared.with_mutex(out_ref) { mut v => v.push(got2) }
 
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(b"cp-t1").view_of(), false)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_text("Turn 1 complete!").view_of(), false)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(100u32, 20u32, 80u32, 5u32).view_of(), false)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(b"cp-t1").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_text("Turn 1 complete!").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(100u32, 20u32, 80u32, 5u32).view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2_1)
 
@@ -1000,7 +1000,7 @@ priv fn run_mock_stateless_multistep_server(
     let .Some(cfd2) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     std.sys.Net.close_quiet(move listener)
     let .Some(h2_2) = mock_h2_accept(move cfd2) else { return }
-    let fb2 = bloodgate_core.FrameBuffer.new()
+    let fb2 = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2_2, mut fb2) is .Some(sid) {
         if mock_h2_wait_frame(mut h2_2, mut fb2, sid) is .Some(fr) {
             let pl = mock_decode_payload(fr) ?? []
@@ -1008,10 +1008,10 @@ priv fn run_mock_stateless_multistep_server(
             let cp_str = bloodgate_core.utf8_slice_or(cp.view_of(), "")
             std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp_str) }
         }
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(b"cp-t2").view_of(), false)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("Turn 2 resumed!").view_of(), false)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(120u32, 15u32, 110u32, 0u32).view_of(), false)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(b"cp-t2").view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Turn 2 resumed!").view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(120u32, 15u32, 110u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2_2)
 }
@@ -1164,12 +1164,12 @@ priv fn run_mock_occupancy_server(port_tx: view std.sync.Channel<u16>)
     let .Some(cfd) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     std.sys.Net.close_quiet(move listener)
     let .Some(h2) = mock_h2_accept(move cfd) else { return }
-    let fb = bloodgate_core.FrameBuffer.new()
+    let fb = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
         let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
         let cp1 = mock_make_checkpoint_with_tokens("step1", 54_000u32, 1_000_000u32)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(cp1.view_of()).view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_occ_1", "path", "a.blood").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(cp1.view_of()).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_occ_1", "path", "a.blood").view_of(), false)
         let got: str = ""
         let tries: u64 = 0u64
         while tries < 20u64 && got.is_empty() {
@@ -1179,11 +1179,11 @@ priv fn run_mock_occupancy_server(port_tx: view std.sync.Channel<u16>)
             if mock_extract_mcp_output(pl.view_of()) is .Some(txt) { got = txt }
         }
         let cp2 = mock_make_checkpoint_with_tokens("step2", 61_000u32, 1_000_000u32)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(cp2.view_of()).view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("Occupancy verified!").view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(cp2.view_of()).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Occupancy verified!").view_of(), false)
         // Inflated multi-step cumulative TurnEnded totals (1.41M input + 1.29M cache_read)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(1_411_976u32, 3_156u32, 1_289_451u32, 1_000u32).view_of(), false)
-        mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(1_411_976u32, 3_156u32, 1_289_451u32, 1_000u32).view_of(), false)
+        mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2)
 }
@@ -1245,15 +1245,15 @@ priv fn run_mock_persist_server(
     // Turn 1: store checkpoint + KV blob
     let .Some(cfd1) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     let .Some(h2_1) = mock_h2_accept(move cfd1) else { std.sys.Net.close_quiet(move listener); return }
-    let fb1 = bloodgate_core.FrameBuffer.new()
+    let fb1 = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2_1, mut fb1) is .Some(sid) {
         let _ = mock_h2_wait_frame(mut h2_1, mut fb1, sid)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_kv_set(1u32, b"persist-k1", b"persist-val-1").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_kv_set(1u32, b"persist-k1", b"persist-val-1").view_of(), false)
         let _ = mock_h2_wait_frame(mut h2_1, mut fb1, sid)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(b"persisted-cp-v1").view_of(), false)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_text("saved turn 1").view_of(), false)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(100u32, 10u32, 0u32, 0u32).view_of(), false)
-        mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(b"persisted-cp-v1").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_text("saved turn 1").view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(100u32, 10u32, 0u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2_1)
 
@@ -1261,7 +1261,7 @@ priv fn run_mock_persist_server(
     let .Some(cfd2) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     std.sys.Net.close_quiet(move listener)
     let .Some(h2_2) = mock_h2_accept(move cfd2) else { return }
-    let fb2 = bloodgate_core.FrameBuffer.new()
+    let fb2 = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2_2, mut fb2) is .Some(sid) {
         if mock_h2_wait_frame(mut h2_2, mut fb2, sid) is .Some(fr) {
             let pl = mock_decode_payload(fr) ?? []
@@ -1269,15 +1269,15 @@ priv fn run_mock_persist_server(
             let cp_str = bloodgate_core.utf8_slice_or(cp.view_of(), "")
             std.sync.Shared.with_mutex(results_ref) { mut v => v.push(cp_str) }
         }
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_kv_get(2u32, b"persist-k1").view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_kv_get(2u32, b"persist-k1").view_of(), false)
         if mock_h2_wait_frame(mut h2_2, mut fb2, sid) is .Some(fr) {
             let pl = mock_decode_payload(fr) ?? []
             let val = mock_extract_kv_get_data(pl.view_of()) ?? ""
             std.sync.Shared.with_mutex(results_ref) { mut v => v.push(val) }
         }
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("hydrated turn 2").view_of(), false)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(120u32, 10u32, 100u32, 0u32).view_of(), false)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_text("hydrated turn 2").view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(120u32, 10u32, 100u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2_2)
 }
@@ -1364,12 +1364,12 @@ priv fn run_mock_reset_retry_server(port_tx: view std.sync.Channel<u16>)
     let .Some(cfd2) = mock_net_accept(listener) else { std.sys.Net.close_quiet(move listener); return }
     std.sys.Net.close_quiet(move listener)
     let .Some(h2_2) = mock_h2_accept(move cfd2) else { return }
-    let fb2 = bloodgate_core.FrameBuffer.new()
+    let fb2 = connect_rpc.FrameBuffer.new()
     if mock_h2_accept_stream(mut h2_2, mut fb2) is .Some(sid) {
         let _ = mock_h2_wait_frame(mut h2_2, mut fb2, sid)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("Recovered after H2 reset!").view_of(), false)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(15u32, 5u32, 0u32, 0u32).view_of(), false)
-        mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_text("Recovered after H2 reset!").view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(15u32, 5u32, 0u32, 0u32).view_of(), false)
+        mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
     }
     http.H2Socket.close(move h2_2)
 }
@@ -1461,12 +1461,12 @@ priv fn run_mock_http_endpoints_server(
     match move cfd1_opt {
         .Some(cfd1) => {
             let .Some(h2_1) = mock_h2_accept(move cfd1) else { return }
-            let fb1 = bloodgate_core.FrameBuffer.new()
+            let fb1 = connect_rpc.FrameBuffer.new()
             if mock_h2_accept_stream(mut h2_1, mut fb1) is .Some(sid) {
                 let _ = mock_h2_wait_frame(mut h2_1, mut fb1, sid)
-                mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_text("Continue OK!").view_of(), false)
-                mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(20u32, 6u32, 0u32, 0u32).view_of(), false)
-                mock_h2_send_frame(mut h2_1, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+                mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_text("Continue OK!").view_of(), false)
+                mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(20u32, 6u32, 0u32, 0u32).view_of(), false)
+                mock_h2_send_frame(mut h2_1, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
             }
             http.H2Socket.close(move h2_1)
         },
@@ -1478,10 +1478,10 @@ priv fn run_mock_http_endpoints_server(
     match move cfd2_opt {
         .Some(cfd2) => {
             let .Some(h2_2) = mock_h2_accept(move cfd2) else { return }
-            let fb2 = bloodgate_core.FrameBuffer.new()
+            let fb2 = connect_rpc.FrameBuffer.new()
             if mock_h2_accept_stream(mut h2_2, mut fb2) is .Some(sid) {
                 let _ = mock_h2_wait_frame(mut h2_2, mut fb2, sid)
-                mock_h2_send_frame(mut h2_2, sid, bloodgate_core.FLAG_NONE, mock_asm_mcp_call(3u32, "read_file", "call_cancel_1", "path", "x.txt").view_of(), false)
+                mock_h2_send_frame(mut h2_2, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(3u32, "read_file", "call_cancel_1", "path", "x.txt").view_of(), false)
                 let ticks: u64 = 0u64
                 while ticks < 100u64 && !(stop.with { a => a.load(.Acquire) }) {
                     ticks += 1u64
@@ -1682,10 +1682,10 @@ priv fn run_mock_ws_slow_interrupt_server(
     match move cfd_opt {
         .Some(cfd) => {
             let .Some(h2) = mock_h2_accept(move cfd) else { return }
-            let fb = bloodgate_core.FrameBuffer.new()
+            let fb = connect_rpc.FrameBuffer.new()
             if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
                 let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("first-delta").view_of(), false)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("first-delta").view_of(), false)
                 // Keep backend stalled until the WS client confirms `response.interrupt.accepted` arrived!
                 let ticks: u64 = 0u64
                 while ticks < 400u64
@@ -1694,9 +1694,9 @@ priv fn run_mock_ws_slow_interrupt_server(
                     ticks += 1u64
                     std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
                 }
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("late-delta").view_of(), false)
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("late-delta").view_of(), false)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
             }
             http.H2Socket.close(move h2)
         },
@@ -1938,10 +1938,10 @@ priv fn run_mock_cross_backend_cursor_server(
     match move cfd_opt {
         .Some(cfd) => {
             let .Some(h2) = mock_h2_accept(move cfd) else { return }
-            let fb = bloodgate_core.FrameBuffer.new()
+            let fb = connect_rpc.FrameBuffer.new()
             if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
                 let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_cur_iso_1", "path", "cur.txt").view_of(), false)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_cur_iso_1", "path", "cur.txt").view_of(), false)
                 let got_output: str = ""
                 let tries: u64 = 0u64
                 while tries < 20u64 && got_output.is_empty() {
@@ -1953,9 +1953,9 @@ priv fn run_mock_cross_backend_cursor_server(
                     }
                 }
                 std.sync.Shared.with_mutex(out_ref) { mut s => s = got_output }
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("CUR_DONE").view_of(), false)
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(40u32, 12u32, 0u32, 0u32).view_of(), false)
-                mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("CUR_DONE").view_of(), false)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(40u32, 12u32, 0u32, 0u32).view_of(), false)
+                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
             }
             http.H2Socket.close(move h2)
         },
@@ -2117,7 +2117,7 @@ priv fn run_mock_history_edit_server(
         match move cfd_opt {
             .Some(cfd) => {
                 let .Some(h2) = mock_h2_accept(move cfd) else { break }
-                let fb = bloodgate_core.FrameBuffer.new()
+                let fb = connect_rpc.FrameBuffer.new()
                 if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
                     if mock_h2_wait_frame(mut h2, mut fb, sid) is .Some(fr) {
                         let pl = mock_decode_payload(fr) ?? []
@@ -2127,10 +2127,10 @@ priv fn run_mock_history_edit_server(
                         std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp_str) }
                         std.sync.Shared.with_mutex(cid_ref) { mut v => v.push(cid_str) }
                     }
-                    mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str("cp-fp-${turn}").view_of()).view_of(), false)
-                    mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_text("fp-reply-${turn}").view_of(), false)
-                    mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
-                    mock_h2_send_frame(mut h2, sid, bloodgate_core.FLAG_END_STREAM, b"{}", true)
+                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str("cp-fp-${turn}").view_of()).view_of(), false)
+                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("fp-reply-${turn}").view_of(), false)
+                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
+                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
                 }
                 http.H2Socket.close(move h2)
             },

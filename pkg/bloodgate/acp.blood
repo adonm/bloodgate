@@ -6,7 +6,8 @@ namespace bloodgate
 
 pub linear struct SpawnAcpRunRequest {
     pub backend: bloodgate_core.BackendKind,
-    pub req: bloodgate_core.ResponsesRequest,
+    pub req: openai_responses.ResponsesRequest,
+    pub trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
     pub response_id: str,
     pub conversation_id: str,
     pub cursor_token: Option<str>,
@@ -15,7 +16,7 @@ pub linear struct SpawnAcpRunRequest {
 }
 
 pub fn SpawnAcpRunRequest.drop_unused(move r: SpawnAcpRunRequest) {
-    let SpawnAcpRunRequest { backend: _, req: _, response_id: _, conversation_id: _, cursor_token: _, cmd_rx, ev_tx } = move r
+    let SpawnAcpRunRequest { backend: _, req: _, trace: _, response_id: _, conversation_id: _, cursor_token: _, cmd_rx, ev_tx } = move r
     std.sync.Channel.close(cmd_rx)
     std.sync.Channel.release(move cmd_rx)
     std.sync.Sink.close(ev_tx)
@@ -26,7 +27,7 @@ pub fn encode_acp_session_cancel_json(session_id: str) -> str {
     bloodgate_core.jsonrpc_encode_notification_typed("session/cancel", bloodgate_core.AcpSessionIdParams { session_id: session_id.clone() })
 }
 
-pub fn hash_tools_spec(tools: Vec<bloodgate_core.ToolSpec>) -> u64 {
+pub fn hash_tools_spec(tools: Vec<openai_responses.ToolSpec>) -> u64 {
     let h = std.hash.Xxh64.new(0x544F4F4Cu64)
     for i in 0u64..tools.len() {
         let t = tools[i]
@@ -129,7 +130,7 @@ pub fn AcpPromptCounters.flush_assistant(mut counters: AcpPromptCounters) {
 pub fn AcpPromptCounters.record_tool_call(mut counters: AcpPromptCounters, call: bloodgate_core.PendingToolCall) {
     counters.flush_assistant()
     if call.is_custom {
-        let input = bloodgate_core.unwrap_custom_tool_input(call.args_json)
+        let input = openai_responses.unwrap_custom_tool_input(call.args_json)
         counters.history.append("assistant", "[Custom tool call ${call.name} (${call.call_id})]: ${input}")
     } else {
         counters.history.append("assistant", "[Tool call ${call.name} (${call.call_id})]: ${call.args_json}")
@@ -282,7 +283,7 @@ priv fn emit_acp_tool_pause_batch(
 priv fn apply_acp_continue_outputs(
     mut batch: Vec<McpToolInvocation>,
     next_response_id: str,
-    outputs: Vec<bloodgate_core.SubmittedToolOutput>,
+    outputs: Vec<openai_responses.SubmittedToolOutput>,
     replays_history: bool,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     mut counters: AcpPromptCounters,
@@ -321,7 +322,7 @@ priv fn apply_acp_continue_outputs(
     }
     counters.last_activity_ms = acp_monotonic_ms()
     if !batch.is_empty() {
-        let _ = ev_tx.try_send(.StepPaused { pending: remaining_pending, usage: bloodgate_core.TurnUsage {}, checkpoint: [] })
+        let _ = ev_tx.try_send(.StepPaused { pending: remaining_pending, usage: openai_responses.TurnUsage {}, checkpoint: [] })
         return false
     }
     true
@@ -333,7 +334,7 @@ priv fn process_acp_stdout_line(
     mut acp: AcpChild,
     prompt_id: u64,
     line: str,
-    registered_tools: Vec<bloodgate_core.ToolSpec>,
+    registered_tools: Vec<openai_responses.ToolSpec>,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     mut counters: AcpPromptCounters,
 ) -> AcpLineAction needs { std.Log, std.sys.Clock } {
@@ -485,7 +486,7 @@ priv fn acp_config_id_ok(res_map: Map<u64, bool>, id_opt: Option<u64>) -> bool {
 priv fn apply_antigravity_session_config(
     mut acp: AcpChild,
     session_id: str,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     req_model_trimmed: str,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> bool needs { std.sys.Clock } {
@@ -514,7 +515,7 @@ priv fn apply_antigravity_session_config(
 priv fn apply_cursor_acp_session_config(
     mut acp: AcpChild,
     session_id: str,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     req_model_trimmed: str,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> bool needs { std.sys.Clock } {
@@ -546,7 +547,7 @@ priv fn apply_cursor_acp_session_config(
 priv fn apply_grok_session_config(
     mut acp: AcpChild,
     session_id: str,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     req_model_trimmed: str,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> bool needs { std.sys.Clock } {
@@ -613,7 +614,7 @@ priv fn apply_acp_session_config(
     backend: bloodgate_core.BackendKind,
     mut acp: AcpChild,
     session_id: str,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> bool needs { std.sys.Clock } {
     let req_model_trimmed = req.model.trim().clone()
@@ -660,8 +661,8 @@ priv fn acp_stream_idle_poll_ms(has_tools: bool, idle_polls: u64, no_tools_ms: u
 }
 
 @cold
-priv fn acp_held_timeout_error(backend: bloodgate_core.BackendKind) -> bloodgate_core.HttpErrorResponse {
-    bloodgate_core.HttpErrorResponse {
+priv fn acp_held_timeout_error(backend: bloodgate_core.BackendKind) -> openai_responses.HttpErrorResponse {
+    openai_responses.HttpErrorResponse {
         status: 504u16,
         should_retry: true,
         error_type: "timeout_error",
@@ -789,7 +790,7 @@ priv fn acp_checkout_or_spawn_child(
 priv fn acp_try_reuse_warm_session(
     backend: bloodgate_core.BackendKind,
     acp: AcpChild,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cwd: str,
     has_tools: bool,
     cur_tools_hash: u64,
@@ -829,7 +830,8 @@ priv fn acp_try_reuse_warm_session(
 priv fn acp_try_resume_saved_session(
     backend: bloodgate_core.BackendKind,
     move acp: AcpChild,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     cli_bin: str,
     cwd: str,
@@ -872,7 +874,7 @@ priv fn acp_try_resume_saved_session(
     let res_id = acp.next_id
     acp.next_id += 1u64
     let res_json_req = bloodgate_core.encode_acp_session_resume_json(
-        backend, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools, req.trace,
+        backend, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools, trace,
     )
     let res_opt: Option<str> = if acp.send_line(res_json_req) {
         try { Option.Some(acp_wait_for_response(mut acp, res_id, 25_000u64)?) } catch {
@@ -916,7 +918,8 @@ priv fn acp_try_resume_saved_session(
 priv fn acp_open_fresh_session(
     backend: bloodgate_core.BackendKind,
     move acp: AcpChild,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     cwd: str,
     bridge_id: str,
     mcp_url_opt: Option<str>,
@@ -932,7 +935,7 @@ priv fn acp_open_fresh_session(
 ) -> (Option<AcpChild>, Option<AcpSessionLease>, AcpAttemptOutcome) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
     let new_id = acp.next_id
     acp.next_id += 1u64
-    let new_json = bloodgate_core.encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools, req.trace)
+    let new_json = bloodgate_core.encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools, trace)
     if !acp.send_line(new_json) {
         let err_msg = acp.with_stderr_context("Failed to send ACP session/new")
         AcpChild.abort(move acp)
@@ -974,7 +977,7 @@ priv fn acp_coalesce_tool_invocations(
     backend: bloodgate_core.BackendKind,
     mut acp: AcpChild,
     prompt_id: u64,
-    registered_tools: Vec<bloodgate_core.ToolSpec>,
+    registered_tools: Vec<openai_responses.ToolSpec>,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     invoke_ch: view std.sync.Channel<McpToolInvocation>,
     mut batch: Vec<McpToolInvocation>,
@@ -1014,7 +1017,7 @@ priv fn acp_poll_held_child_line(
     mut acp: AcpChild,
     prompt_id: u64,
     wait_ms: u64,
-    registered_tools: Vec<bloodgate_core.ToolSpec>,
+    registered_tools: Vec<openai_responses.ToolSpec>,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     mut counters: AcpPromptCounters,
     mut clean_finish: bool,
@@ -1053,7 +1056,7 @@ priv fn acp_wait_held_tool_outputs(
     session_id: str,
     prompt_id: u64,
     hold_ttl: u64,
-    registered_tools: Vec<bloodgate_core.ToolSpec>,
+    registered_tools: Vec<openai_responses.ToolSpec>,
     cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     move batch: Vec<McpToolInvocation>,
@@ -1105,7 +1108,7 @@ priv fn acp_handle_tool_invocation_batch(
     mut acp: AcpChild,
     session_id: str,
     prompt_id: u64,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cfg: bloodgate_core.ProxyConfig,
     cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
@@ -1132,7 +1135,7 @@ priv fn acp_poll_stream_step(
     backend: bloodgate_core.BackendKind,
     mut acp: AcpChild,
     prompt_id: u64,
-    registered_tools: Vec<bloodgate_core.ToolSpec>,
+    registered_tools: Vec<openai_responses.ToolSpec>,
     trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     has_tools: bool,
@@ -1256,7 +1259,8 @@ priv fn acp_establish_session(
     backend: bloodgate_core.BackendKind,
     move acp: AcpChild,
     move initial_lease: Option<AcpSessionLease>,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     cli_bin: str,
     cwd: str,
@@ -1290,7 +1294,7 @@ priv fn acp_establish_session(
         }
     }
     let (after_resume_acp, resumed_opt) = acp_try_resume_saved_session(
-        backend, move acp, req, cfg, cli_bin, cwd, bridge_id, mcp_url_opt, cursor_token, cached_agy_dir,
+        backend, move acp, req, trace, cfg, cli_bin, cwd, bridge_id, mcp_url_opt, cursor_token, cached_agy_dir,
         has_tools, cur_tools_hash, cur_instructions_hash, allow_warm, warm_mismatch, ev_tx, acp_meta,
         mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision, mut invoke_close_reason,
     )
@@ -1303,7 +1307,7 @@ priv fn acp_establish_session(
     }
     release_opt_session_lease(move resumed_opt, acp_meta)
     acp_open_fresh_session(
-        backend, move live_acp, req, cwd, bridge_id, mcp_url_opt, has_tools, cur_tools_hash, cur_instructions_hash,
+        backend, move live_acp, req, trace, cwd, bridge_id, mcp_url_opt, has_tools, cur_tools_hash, cur_instructions_hash,
         can_retry_warm, concurrent_collision, ev_tx, acp_meta, mut session_id, mut invoke_close_reason,
     )
 }
@@ -1313,7 +1317,8 @@ priv fn acp_run_prompt_loop(
     mut acp: AcpChild,
     session_id: str,
     prompt_id: u64,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     has_tools: bool,
     can_retry_warm: bool,
@@ -1344,7 +1349,7 @@ priv fn acp_run_prompt_loop(
             break
         }
         if !acp_poll_stream_step(
-            backend, mut acp, prompt_id, req.tools, req.trace, cfg, has_tools, can_retry_warm, turn_start_ms,
+            backend, mut acp, prompt_id, req.tools, trace, cfg, has_tools, can_retry_warm, turn_start_ms,
             ev_tx, mut counters, mut idle_polls, mut clean_finish, mut should_retry_fresh,
         ) {
             break
@@ -1355,7 +1360,8 @@ priv fn acp_run_prompt_loop(
 
 priv fn run_live_acp_attempt(
     backend: bloodgate_core.BackendKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     response_id: str,
     mut finish: Option<bloodgate_core.RunStepEvent>,
     cfg: bloodgate_core.ProxyConfig,
@@ -1399,7 +1405,7 @@ priv fn run_live_acp_attempt(
     } else {
         new_uuid_v4()
     }
-    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp, req.trace)
+    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp, trace)
     let invoke_close_reason: str = "turn ended"
     defer {
         if has_tools {
@@ -1411,7 +1417,7 @@ priv fn run_live_acp_attempt(
     let session_id: str = ""
     let is_fresh_session: bool = !can_reuse_session
     let (est_acp, session_lease, est_outcome) = acp_establish_session(
-        backend, move acp, move initial_lease, req, cfg, cli_bin, cwd, bridge_id, mcp_url_opt,
+        backend, move acp, move initial_lease, req, trace, cfg, cli_bin, cwd, bridge_id, mcp_url_opt,
         cursor_token, cached_agy_dir, has_tools, cur_tools_hash, cur_instructions_hash,
         allow_warm, can_retry_warm, warm_mismatch, ev_tx, acp_meta,
         mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision, mut invoke_close_reason,
@@ -1448,7 +1454,7 @@ priv fn run_live_acp_attempt(
     let prompt_id = acp.next_id
     acp.next_id += 1u64
     let prompt_text = bloodgate_core.build_acp_prompt_text(backend, prompt_req, is_fresh_session, .Some(replay_from))
-    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images, req.trace)
+    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images, trace)
     if !acp.send_line(prompt_json) {
         let err_msg = acp.with_stderr_context("Failed to send ACP session/prompt")
         release_opt_session_lease(move session_lease, acp_meta)
@@ -1463,7 +1469,7 @@ priv fn run_live_acp_attempt(
     history.advance(prompt_req, replay_from, response_id)
     let counters = AcpPromptCounters { last_activity_ms: turn_start_ms, history }
     let (clean_finish, should_retry_fresh) = acp_run_prompt_loop(
-        backend, mut acp, session_id, prompt_id, req, cfg, has_tools, can_retry_warm, turn_start_ms,
+        backend, mut acp, session_id, prompt_id, req, trace, cfg, has_tools, can_retry_warm, turn_start_ms,
         cmd_rx, ev_tx, invoke_ch, mut counters,
     )
 
@@ -1485,7 +1491,7 @@ pub fn run_live_acp_worker(
     acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
     acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let SpawnAcpRunRequest { backend, req, response_id, conversation_id: _, cursor_token, cmd_rx, ev_tx } = move spawn
+    let SpawnAcpRunRequest { backend, req, trace, response_id, conversation_id: _, cursor_token, cmd_rx, ev_tx } = move spawn
     let cache_lease: Option<AcpCacheLease> = if req.prompt_cache_key is .Some(key) {
         match try_acquire_acp_cache_lease(acp_meta, backend, key) {
             .Some(l) => .Some(move l),
@@ -1513,7 +1519,7 @@ pub fn run_live_acp_worker(
     let cli_bin_opt = resolve_acp_bin_cached(backend, cfg, acp_meta)
     match cli_bin_opt {
         .None => {
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+            let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
                 status: 503u16,
                 should_retry: false,
                 error_type: "server_error",
@@ -1529,7 +1535,7 @@ pub fn run_live_acp_worker(
             }
             if (backend is .Antigravity) && cfg.acp_multiplex {
                 let first_outcome = run_live_acp_mux_attempt(
-                    req,
+                    req, trace,
                     response_id,
                     mut finish,
                     cfg.clone(),
@@ -1547,7 +1553,7 @@ pub fn run_live_acp_worker(
                 )
                 if first_outcome is .RetryFresh {
                     let _ = run_live_acp_mux_attempt(
-                        req,
+                        req, trace,
                         response_id,
                         mut finish,
                         cfg,
@@ -1568,6 +1574,7 @@ pub fn run_live_acp_worker(
                 let first_outcome = run_live_acp_attempt(
                     backend,
                     req,
+                    trace,
                     response_id,
                     mut finish,
                     cfg.clone(),
@@ -1587,6 +1594,7 @@ pub fn run_live_acp_worker(
                     let _ = run_live_acp_attempt(
                         backend,
                         req,
+                        trace,
                         response_id,
                         mut finish,
                         cfg,
@@ -1633,7 +1641,7 @@ pub fn acp_worker_loop(
 /// Execute one OpenAI Responses API turn against any ACP backend (`antigravity`, `cursor-acp`, `grok`),
 /// sharing the unified `drive_responses_stream` loop and `HeldRunPool` with Cursor.
 /// An explicit response link provides context by reference. Replay it only if the binding is lost.
-pub fn acp_prompt_request(backend: bloodgate_core.BackendKind, req: bloodgate_core.ResponsesRequest, cfg: bloodgate_core.ProxyConfig, fresh: bool) -> Option<bloodgate_core.ResponsesRequest>
+pub fn acp_prompt_request(backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest, cfg: bloodgate_core.ProxyConfig, fresh: bool) -> Option<openai_responses.ResponsesRequest>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let .Some(prev_id) = req.previous_response_id else { return .Some(req.clone()) }
     if !req.store && req.tools.is_empty() && req.tool_outputs.is_empty() { return .Some(req.clone()) }
@@ -1652,12 +1660,12 @@ pub fn acp_prompt_request(backend: bloodgate_core.BackendKind, req: bloodgate_co
 
 priv fn prepare_fresh_acp_request(
     backend: bloodgate_core.BackendKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cfg: bloodgate_core.ProxyConfig,
     handles: view ProxyHandles,
     now_ms: u64,
     read_only: bool,
-) -> Result<bloodgate_core.ResponsesRequest, bloodgate_core.HttpErrorResponse> needs { std.sys.Env, std.sys.Fs } {
+) -> Result<openai_responses.ResponsesRequest, openai_responses.HttpErrorResponse> needs { std.sys.Env, std.sys.Fs } {
     // A tool-output-only delta cannot seed a fresh prompt without the lost live tool calls.
     if !req.tool_outputs.is_empty() && !has_tool_replay_history(req) {
         return .Err(missing_previous_response())
@@ -1686,14 +1694,14 @@ priv fn prepare_fresh_acp_request(
 
 priv fn spawn_fresh_acp_held_entry(
     backend: bloodgate_core.BackendKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cfg: bloodgate_core.ProxyConfig,
     handles: view ProxyHandles,
     response_id: str,
     now_ms: u64,
     read_only: bool,
     max_held: u64,
-) -> Result<HeldRunEntry, bloodgate_core.HttpErrorResponse>
+) -> Result<HeldRunEntry, openai_responses.HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let effective_req = match prepare_fresh_acp_request(backend, req, cfg, handles, now_ms, read_only) {
         .Ok(r) => r,
@@ -1733,7 +1741,7 @@ priv fn spawn_fresh_acp_held_entry(
         std.sync.Sink.release(move c_tx)
         std.sync.Channel.close(ev_ch)
         std.sync.Channel.release(move ev_ch)
-        return .Err(bloodgate_core.HttpErrorResponse {
+        return .Err(openai_responses.HttpErrorResponse {
             status: 503u16,
             should_retry: true,
             error_type: "server_error",
@@ -1757,10 +1765,11 @@ priv fn spawn_fresh_acp_held_entry(
 
 pub fn execute_acp_responses_turn(
     backend: bloodgate_core.BackendKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
-) -> Result<str, bloodgate_core.HttpErrorResponse>
+    on_event: openai_responses.ResponsesEvent -> bool,
+) -> Result<str, openai_responses.HttpErrorResponse>
     needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let now_ms = wall_epoch_ms()
     let created_s: u64 = now_ms / 1_000u64
@@ -1772,7 +1781,7 @@ pub fn execute_acp_responses_turn(
         (ttl, mh, backend_is_enabled(backend, cfg), cfg.cache_dir_override.clone())
     }
     if !enabled {
-        return .Err(bloodgate_core.HttpErrorResponse {
+        return .Err(openai_responses.HttpErrorResponse {
             status: 503u16,
             should_retry: false,
             error_type: "server_error",
@@ -1809,6 +1818,7 @@ pub fn execute_acp_responses_turn(
         response_id,
         created_s,
         StreamDriverOptions {
+            trace: trace.clone(),
             backend,
             read_only,
             is_fresh_cursor_run: false,

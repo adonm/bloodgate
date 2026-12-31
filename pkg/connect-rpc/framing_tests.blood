@@ -1,0 +1,232 @@
+namespace connect_rpc
+
+test "connect frame roundtrip raw and gzip" {
+    let raw = encode_connect_frame(FLAG_NONE, b"hello cursor")
+    let fb = FrameBuffer.new()
+    fb.push(raw.view_of()[0..3])
+    assert fb.next_frame()? is .None
+    fb.push(raw.view_of()[3..raw.len()])
+    let .Some(f) = fb.next_frame()? else { assert false; return }
+    assert !f.is_gzip()
+    assert std.text.from_utf8(decode_connect_payload(f)?)? == "hello cursor"
+
+    let gz = encode_connect_frame(FLAG_GZIP, b"compressed payload 1234567890")
+    fb.push(gz.view_of())
+    let .Some(f2) = fb.next_frame()? else { assert false; return }
+    assert f2.is_gzip()
+    assert std.text.from_utf8(decode_connect_payload_owned(move f2)?)? == "compressed payload 1234567890"
+}
+
+test "frame buffer rejects reserved flag bits" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(0x04u8)
+    bad.push_u32_be(2u32)
+    bad.push_bytes(b"hi")
+    let fb = FrameBuffer.new()
+    fb.push(bad.view_of())
+    let res = try fb.next_frame()
+    assert res is .Err(.InvalidFlags { flags: 0x04u8 })
+}
+
+test "try_encode_run_frame skips gzip on incompressible PNG payload" {
+    let png = std.bytes.Bytes.with_capacity(2048u64)
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    for _ in 0u64..2040u64 {
+        png.push_byte(0x41u8)
+    }
+    let framed = try_encode_run_frame(png.view_of(), true)?
+    assert framed[0] == FLAG_NONE
+}
+
+test "parse end stream connect error and ErrorDetails protobuf" {
+    let json = r#"{"error":{"code":"resource_exhausted","message":"rate limit reached"}}"#
+    let f = ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(json) }
+    let .Some(err) = parse_end_stream_error(f) else { assert false; return }
+    assert err.code == "resource_exhausted"
+    assert err.message == "rate limit reached"
+    assert err.cursor_error is .None
+
+    // Build aiserver.v1.ErrorDetails protobuf: error=9, details={title, detail, additional_info}, is_expected=true
+    let map_w = proto.Writer.new()
+    map_w.string(1u32, "plan")
+    map_w.string(2u32, "pro")
+    let cd_w = proto.Writer.new()
+    cd_w.string(1u32, "Limit reached")
+    cd_w.string(2u32, "Usage limit exceeded")
+    cd_w.message(7u32, map_w.finish().view_of())
+    let ed_w = proto.Writer.new()
+    ed_w.uint64(1u32, 9u64)
+    ed_w.message(2u32, cd_w.finish().view_of())
+    ed_w.bool(3u32, true)
+    let ed_b64 = std.enc.base64_str(ed_w.finish().view_of(), std.enc.Base64.StandardNoPad)
+    let rich_json = r#"{"error":{"code":"resource_exhausted","message":"slow down","details":[{"type":"aiserver.v1.ErrorDetails","value":""#
+    let full_json = "${rich_json}${ed_b64}\"}]}}"
+    let f2 = ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(full_json) }
+    let .Some(err2) = parse_end_stream_error(f2) else { assert false; return }
+    assert err2.code == "resource_exhausted"
+    assert err2.cursor_error == .Some(9u64)
+    assert err2.title == "Limit reached"
+    assert err2.detail == "Usage limit exceeded"
+    assert err2.is_expected == .Some(true)
+    assert err2.additional_info.len() == 1u64
+    assert err2.additional_info[0].0 == "plan"
+    assert err2.additional_info[0].1 == "pro"
+}
+
+
+// ── Shared Tape Generators for Protocol PBT ──
+
+priv fn gen_ident_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let n = t.uint_span(min_len, max_len)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let pick = t.pick(38u64)
+        let ch: u8 = if pick < 26u64 {
+            (97u64 + pick).to_u8()
+        } else if pick < 36u64 {
+            (48u64 + (pick - 26u64)).to_u8()
+        } else if pick == 36u64 {
+            '_'
+        } else {
+            '-'
+        }
+        out.push_byte(ch)
+    }
+    std.bytes.Bytes.into_str(move out) ?? "a"
+}
+
+
+// ── 1. Framing PBT (replaces framing.blood inline tests) ──
+
+test "pbt: connect frame raw and gzip roundtrip across arbitrary chunk boundaries" {
+    verify.property(name: "connect_frame_roundtrip", seed: 101u64, trials: 80u64) { mut t =>
+        let payload = t.bytes(256u64)
+        let use_gzip = t.bool()
+        let flags: u8 = if use_gzip { FLAG_GZIP } else { FLAG_NONE }
+        let framed = encode_connect_frame(flags, payload.view_of())
+        let fb = FrameBuffer.new()
+        let pos: u64 = 0u64
+        while pos < framed.len() {
+            let step = t.uint_span(1u64, 17u64)
+            let end = std.num.min<u64>(framed.len(), pos + step)
+            fb.push(framed.view_of()[pos..end])
+            if end < framed.len() {
+                let mid = try { fb.next_frame()? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
+                if mid is .Some(_) { return false }
+            }
+            pos = end
+        }
+        let f = match (try { fb.next_frame()? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }) {
+            .Some(fr) => fr,
+            .None => return false,
+        }
+        if f.is_gzip() != use_gzip { return false }
+        let decoded = try {
+            if t.bool() {
+                decode_connect_payload(f)?
+            } else {
+                decode_connect_payload_owned(move f)?
+            }
+        } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
+        decoded == payload
+    }
+}
+
+test "pbt: frame buffer rejects every reserved Connect flag bit" {
+    verify.property(name: "frame_reserved_flags", seed: 102u64, trials: 80u64) { mut t =>
+        let raw_flags = t.uint_span(0u64, 255u64).to_u8()
+        let reserved = raw_flags & 0xFCu8
+        let flags: u8 = if reserved == 0u8 { raw_flags | 0x04u8 } else { raw_flags }
+        let payload = t.bytes(16u64)
+        let bad = std.bytes.Bytes.with_capacity(5u64 + payload.len())
+        bad.push_byte(flags)
+        bad.push_u32_be(payload.len().to_u32())
+        bad.push_bytes(payload.view_of())
+        let fb = FrameBuffer.new()
+        fb.push(bad.view_of())
+        match (try fb.next_frame()) {
+            .Err(.InvalidFlags { flags: got }) => got == flags,
+            _ => false,
+        }
+    }
+}
+
+test "pbt: try_encode_run_frame skips gzip on incompressible image headers and always decodes" {
+    verify.property(name: "run_frame_compression", seed: 103u64, trials: 60u64) { mut t =>
+        let kind = t.pick(4u64)
+        let extra = t.uint_span(1024u64, 1600u64)
+        let buf = std.bytes.Bytes.with_capacity(extra + 16u64)
+        if kind == 0u64 {
+            buf.push_bytes(b"\x89PNG\r\n\x1a\n")
+        } else if kind == 1u64 {
+            buf.push_bytes(b"\xFF\xD8\xFF\xE0")
+        } else if kind == 2u64 {
+            buf.push_bytes(b"RIFF1234WEBP")
+        }
+        let fill = (65u64 + t.pick(26u64)).to_u8()
+        for _ in 0u64..extra { buf.push_byte(fill) }
+        let framed = try { try_encode_run_frame(buf.view_of(), true)? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
+        if kind < 3u64 && framed[0] != FLAG_NONE { return false }
+        if kind == 3u64 && framed[0] != FLAG_GZIP { return false }
+        let fb = FrameBuffer.new()
+        fb.push(framed.view_of())
+        let f = match (try { fb.next_frame()? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }) {
+            .Some(fr) => fr,
+            .None => return false,
+        }
+        let back = try { decode_connect_payload_owned(move f)? } catch { FramingError.FrameTooLarge { .. } => return false, FramingError.DecompressFailed { .. } => return false, FramingError.InvalidFlags { .. } => return false }
+        back == buf.view_of()
+    }
+}
+
+test "pbt: parse_end_stream_error roundtrips Connect errors and ErrorDetails protobuf" {
+    verify.property(name: "end_stream_error_details", seed: 104u64, trials: 60u64) { mut t =>
+        let code = gen_ident_ascii(mut t, 3u64, 18u64)
+        let msg = gen_ident_ascii(mut t, 1u64, 24u64)
+        let title = gen_ident_ascii(mut t, 1u64, 16u64)
+        let detail = gen_ident_ascii(mut t, 1u64, 20u64)
+        let k = gen_ident_ascii(mut t, 1u64, 10u64)
+        let v = gen_ident_ascii(mut t, 1u64, 10u64)
+        let err_num = t.uint_span(1u64, 200u64)
+        let expected = t.bool()
+
+        // Plain error without details
+        let plain = "{\"error\":{\"code\":\"${code}\",\"message\":\"${msg}\"}}"
+        let p_err = match parse_end_stream_error(ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(plain) }) {
+            .Some(e) => e,
+            .None => return false,
+        }
+        if p_err.code != code || p_err.message != msg || p_err.cursor_error is .Some(_) {
+            return false
+        }
+
+        // Rich error with base64 aiserver.v1.ErrorDetails protobuf
+        let map_w = proto.Writer.new()
+        map_w.string(1u32, k)
+        map_w.string(2u32, v)
+        let cd_w = proto.Writer.new()
+        cd_w.string(1u32, title)
+        cd_w.string(2u32, detail)
+        cd_w.message(7u32, map_w.finish().view_of())
+        let ed_w = proto.Writer.new()
+        ed_w.uint64(1u32, err_num)
+        ed_w.message(2u32, cd_w.finish().view_of())
+        ed_w.present_bool(3u32, expected)
+        let ed_b64 = std.enc.base64_str(ed_w.finish().view_of(), std.enc.Base64.StandardNoPad)
+        let rich = "{\"error\":{\"code\":\"${code}\",\"message\":\"${msg}\",\"details\":[{\"type\":\"aiserver.v1.ErrorDetails\",\"value\":\"${ed_b64}\"}]}}"
+        let r_err = match parse_end_stream_error(ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(rich) }) {
+            .Some(e) => e,
+            .None => return false,
+        }
+        r_err.code == code
+            && r_err.cursor_error == .Some(err_num)
+            && r_err.title == title
+            && r_err.detail == detail
+            && r_err.is_expected == .Some(expected)
+            && r_err.additional_info.len() == 1u64
+            && r_err.additional_info[0].0 == k
+            && r_err.additional_info[0].1 == v
+    }
+}
+
+// ── 2. Cursor Protobuf PBT (replaces cursor_proto.blood inline tests) ──

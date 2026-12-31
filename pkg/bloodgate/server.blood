@@ -18,7 +18,7 @@ priv fn load_cursor_catalog_cache(
 ) -> Result<bloodgate_core.ModelCatalogCache, bool>
     needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
     if !cfg.cursor_enabled {
-        return .Err(send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        return .Err(send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 503u16,
             should_retry: false,
             error_type: "server_error",
@@ -60,7 +60,7 @@ priv fn handle_public_mcp_route(
     let ka = req.keep_alive
     if !allow_public_mcp {
         log_event_traced(.Warn, "http", trace, "rejected public request to internal MCP route ${req.path}")
-        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        return send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
@@ -174,7 +174,7 @@ priv fn send_published_model_lookup(
 ) -> bool needs { std.sys.Net } {
     match find_published_model_json(published, want_id, created_s) {
         .Some(body) => send_json_response(fd, 200u16, body, [], ka, trace) && ka,
-        .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        .None => send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
@@ -288,7 +288,7 @@ priv fn handle_get_custom_usage(
     trace: bloodgate_core.TraceContext,
 ) -> bool needs { AcpRuntime, std.sys.Net } {
     let .Some(spec) = bloodgate_core.custom_acp_spec(backend, cfg) else {
-        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        return send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
@@ -326,7 +326,7 @@ priv fn handle_get_usage(
     }
     if backend is .Antigravity {
         let .Some(bin) = AcpRuntime.resolve_bin(.Antigravity, cfg) else {
-            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            return send_error_response(fd, openai_responses.HttpErrorResponse {
                 status: 503u16,
                 should_retry: false,
                 error_type: "server_error",
@@ -348,7 +348,7 @@ priv fn handle_get_usage(
     }
     if backend is .Grok {
         let .Some(bin) = AcpRuntime.resolve_bin(.Grok, cfg) else {
-            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            return send_error_response(fd, openai_responses.HttpErrorResponse {
                 status: 503u16,
                 should_retry: false,
                 error_type: "server_error",
@@ -393,7 +393,7 @@ priv fn handle_get_response_input_items(
     if exists {
         return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka, trace) && ka
     }
-    send_error_response(fd, bloodgate_core.HttpErrorResponse {
+    send_error_response(fd, openai_responses.HttpErrorResponse {
         status: 404u16,
         should_retry: false,
         error_type: "invalid_request_error",
@@ -437,7 +437,7 @@ priv fn handle_get_response_by_id(
     }
     match found_json {
         .Some(body) => send_json_response(fd, 200u16, body, [], ka, trace) && ka,
-        .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        .None => send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
@@ -471,7 +471,7 @@ priv fn handle_backend_get_route(
     if sub.starts_with("/responses/") && sub.len() > 11u64 {
         return handle_get_response_by_id(fd, backend, sub[11u64..sub.len()], ka, trace, handles)
     }
-    send_error_response(fd, bloodgate_core.HttpErrorResponse {
+    send_error_response(fd, openai_responses.HttpErrorResponse {
         status: 405u16,
         should_retry: false,
         error_type: "invalid_request_error",
@@ -518,7 +518,7 @@ priv fn handle_delete_response(
         .None => false,
     }
     if !removed && !had_held {
-        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        return send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
@@ -564,7 +564,7 @@ priv fn handle_cancel_response(
         }
     }
     if !had_held && stored_json is .None {
-        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        return send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
@@ -588,7 +588,7 @@ priv fn handle_cancel_response(
 priv fn handle_post_responses_stream(
     fd: std.os.Fd,
     backend: bloodgate_core.BackendKind,
-    parsed: bloodgate_core.ResponsesRequest,
+    parsed: openai_responses.ResponsesRequest,
     metric_slug: str,
     turn_start_ns: u64,
     ka: bool,
@@ -598,14 +598,14 @@ priv fn handle_post_responses_stream(
 ) -> bool needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
     let sent_head: bool = false
     let write_ok: bool = true
-    let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+    let turn_res = execute_turn_for_backend(backend, parsed, trace, handles) { ev =>
         if ev.event_type == "poll" {
             return !is_stop_requested(stop)
         }
         if is_stop_requested(stop) {
             return false
         }
-        let frame = bloodgate_core.format_sse_event(ev)
+        let frame = openai_responses.format_sse_event(ev)
         if !sent_head {
             sent_head = true
             let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
@@ -656,12 +656,11 @@ priv fn handle_post_responses(
     let body_str = try { std.text.from_utf8(req.body)? } catch {
         std.Malformed => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_utf8", "Request body is not valid UTF-8"), ka, trace) && ka,
     }
-    let parsed = try { bloodgate_core.parse_responses_request(body_str)? } catch {
+    let parsed = try { openai_responses.parse_responses_request(body_str)? } catch {
         e => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_request", e.message), ka, trace) && ka,
     }
     // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
     parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
-    parsed.trace = trace.clone()
     let metric_slug = handles.config.with { cfg => bloodgate_core.backend_slug_for_config(backend, cfg) }
     let turn_start_ns = std.sys.Clock.now()
 
@@ -670,7 +669,7 @@ priv fn handle_post_responses(
     }
 
     let got_first_ev: bool = false
-    let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+    let turn_res = execute_turn_for_backend(backend, parsed, trace, handles) { ev =>
         if ev.event_type == "poll" {
             return !is_stop_requested(stop)
         }
@@ -733,7 +732,7 @@ priv fn dispatch_http_request(
     // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
     let route_opt = handles.config.with { cfg => bloodgate_core.parse_backend_route_with_config(req.path, cfg) }
     let .Some((backend, sub)) = route_opt else {
-        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        return send_error_response(fd, openai_responses.HttpErrorResponse {
             status: 404u16,
             should_retry: false,
             error_type: "invalid_request_error",
@@ -761,7 +760,7 @@ priv fn dispatch_http_request(
         return handle_post_responses(fd, req, backend, ka, trace, handles, stop)
     }
 
-    send_error_response(fd, bloodgate_core.HttpErrorResponse {
+    send_error_response(fd, openai_responses.HttpErrorResponse {
         status: 405u16,
         should_retry: false,
         error_type: "invalid_request_error",
@@ -826,7 +825,7 @@ priv fn handle_client_connection(
                 if !keep_open || requests_served >= 256u64 { return }
             },
             .Error { status, code, message } => {
-                let _ = send_error_response(fd, bloodgate_core.HttpErrorResponse {
+                let _ = send_error_response(fd, openai_responses.HttpErrorResponse {
                     status,
                     should_retry: false,
                     error_type: "invalid_request_error",
@@ -888,7 +887,7 @@ priv fn handle_mcp_connection(
             }
         },
         .Error { status, code, message } => {
-            let _ = send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            let _ = send_error_response(fd, openai_responses.HttpErrorResponse {
                 status,
                 should_retry: false,
                 error_type: "invalid_request_error",

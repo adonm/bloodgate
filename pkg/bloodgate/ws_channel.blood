@@ -20,7 +20,7 @@ priv fn send_ws_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
 }
 
 @cold
-priv fn send_ws_error(fd: std.os.Fd, err: bloodgate_core.HttpErrorResponse) -> bool needs { std.sys.Net } {
+priv fn send_ws_error(fd: std.os.Fd, err: openai_responses.HttpErrorResponse) -> bool needs { std.sys.Net } {
     let out = std.bytes.Bytes.new()
     out.push_str(r#"{"type":"error","status":"#)
     out.push_u64(err.status.to_u64())
@@ -41,9 +41,9 @@ priv fn send_ws_error(fd: std.os.Fd, err: bloodgate_core.HttpErrorResponse) -> b
 }
 
 priv enum WsTurnMsg {
-    Event(bloodgate_core.ResponsesEvent),
+    Event(openai_responses.ResponsesEvent),
     Done,
-    Failed(bloodgate_core.HttpErrorResponse),
+    Failed(openai_responses.HttpErrorResponse),
 }
 
 priv fn handle_ws_interrupt_event(
@@ -78,15 +78,16 @@ priv fn handle_ws_interrupt_event(
 
 priv fn execute_turn_for_backend(
     backend: bloodgate_core.BackendKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
-) -> Result<str, bloodgate_core.HttpErrorResponse>
+    on_event: openai_responses.ResponsesEvent -> bool,
+) -> Result<str, openai_responses.HttpErrorResponse>
     needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     if backend is .Cursor {
         let cursor_enabled = handles.config.with { cfg => cfg.cursor_enabled }
         if !cursor_enabled {
-            return .Err(bloodgate_core.HttpErrorResponse {
+            return .Err(openai_responses.HttpErrorResponse {
                 status: 503u16,
                 should_retry: false,
                 error_type: "server_error",
@@ -94,9 +95,9 @@ priv fn execute_turn_for_backend(
                 message: "Cursor native backend is disabled",
             })
         }
-        return execute_responses_turn(req, handles, on_event)
+        return execute_responses_turn(req, trace, handles, on_event)
     }
-    execute_acp_responses_turn(backend, req, handles, on_event)
+    execute_acp_responses_turn(backend, req, trace, handles, on_event)
 }
 
 /// Resolve the authoritative per-session isolation key for HTTP and WebSocket `/responses` requests.
@@ -135,7 +136,8 @@ pub fn resolve_session_cache_key(
 
 priv fn run_ws_turn_worker(
     backend: bloodgate_core.BackendKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
     cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
     tx: view std.sync.Sink<WsTurnMsg>,
@@ -143,7 +145,7 @@ priv fn run_ws_turn_worker(
     let turn_start_ns = std.sys.Clock.now()
     let metric_slug = backend.slug()
     let recorded_ttft: bool = false
-    let turn_res = execute_turn_for_backend(backend, req, handles) { ev =>
+    let turn_res = execute_turn_for_backend(backend, req, trace, handles) { ev =>
         if (cancel_flag.with { a => a.load(.Acquire) }) {
             return false
         }
@@ -182,7 +184,7 @@ priv fn ws_terminal_event(event_type: str) -> bool {
     event_type == "response.completed" || event_type == "response.incomplete" || event_type == "response.failed"
 }
 
-priv fn discard_undelivered_ws_event(ev: bloodgate_core.ResponsesEvent, backend: bloodgate_core.BackendKind, handles: view ProxyHandles)
+priv fn discard_undelivered_ws_event(ev: openai_responses.ResponsesEvent, backend: bloodgate_core.BackendKind, handles: view ProxyHandles)
     needs { std.sys.Clock } {
     if ev.event_type != "response.completed" { return }
     let event = std.json.Cursor.new(ev.json)
@@ -509,13 +511,13 @@ priv fn run_ws_response_create_turn(
         .Some(rc) => bloodgate_core.json_raw_str(rc, msg_str),
         .None => msg_str.clone(),
     }
-    let parsed = try { bloodgate_core.parse_responses_request(payload_str)? } catch {
+    let parsed = try { openai_responses.parse_responses_request(payload_str)? } catch {
         e => {
             return send_ws_error(fd, bloodgate_core.bad_request_error("invalid_request", e.message))
         },
     }
     parsed.prompt_cache_key = resolve_session_cache_key(req_headers, parsed.prompt_cache_key)
-    parsed.trace = resolve_trace_context(req_headers)
+    let ws_trace = resolve_trace_context(req_headers)
     parsed.stream = true
 
     // Run the turn on a scoped worker task so the WS loop remains live for
@@ -570,7 +572,7 @@ priv fn run_ws_response_create_turn(
             defer std.sync.Shared.release_atomic(move c_ref)
             let tx_ref = std.sync.Sink.share(turn_ev_tx)
             defer std.sync.Sink.release(move tx_ref)
-            provide { AcpRuntime.Live } { run_ws_turn_worker(backend, ws_req, h_ref, c_ref, tx_ref) }
+            provide { AcpRuntime.Live } { run_ws_turn_worker(backend, ws_req, ws_trace, h_ref, c_ref, tx_ref) }
         }
 
         let turn_done: bool = false

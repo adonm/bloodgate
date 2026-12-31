@@ -9,7 +9,7 @@ pub fn resolve_proxy_token(
     force_refresh: bool,
 ) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
-    fails { bloodgate_core.HttpErrorResponse } {
+    fails { openai_responses.HttpErrorResponse } {
     std.sync.Shared.with_mutex(auth_shared) { mut auth =>
         try { auth.resolve_token(force_refresh)? } catch {
             e => fail classify_auth_error(e),
@@ -23,7 +23,7 @@ pub fn resolve_proxy_token_for_account(
     force_refresh: bool,
 ) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
-    fails { bloodgate_core.HttpErrorResponse } {
+    fails { openai_responses.HttpErrorResponse } {
     match account_name {
         .Some(acct) => std.sync.Shared.with_mutex(auth_shared) { mut auth =>
             try { auth.resolve_token_for_account(acct, force_refresh)? } catch {
@@ -82,7 +82,7 @@ pub fn resolve_proxy_agent_origin(
     token: str,
 ) -> str
     needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
-    fails { bloodgate_core.HttpErrorResponse } {
+    fails { openai_responses.HttpErrorResponse } {
     let now_ms = wall_epoch_ms()
     let (cached, api_base, ids) = std.sync.Shared.with_mutex(state_shared) { mut st =>
         let valid: Option<str> = if st.config.agent_origin_override is .Some(ov) {
@@ -152,7 +152,7 @@ priv fn fetch_cursor_models_with_retry(
     ids: bloodgate_core.DeviceIds,
 ) -> Vec<bloodgate_core.ModelCatalogEntry>
     needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
-    fails { bloodgate_core.HttpErrorResponse } {
+    fails { openai_responses.HttpErrorResponse } {
     try {
         Upstream.fetch_models(api_base, token, ids)?
     } catch {
@@ -176,7 +176,7 @@ pub fn resolve_proxy_catalog_cache(
     token: str,
 ) -> bloodgate_core.ModelCatalogCache
     needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
-    fails { bloodgate_core.HttpErrorResponse } {
+    fails { openai_responses.HttpErrorResponse } {
     if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
 
     // Single-flight cold-cache refresh using `catalog_lock` (`0` = idle, `1` = leader refreshing)
@@ -249,7 +249,7 @@ priv fn resolve_proxy_model_selection_with_handles(
     let models: Vec<bloodgate_core.ModelCatalogEntry> = match cached_models {
         .Some(m) => m,
         .None => {
-            let _ = try { let _ = resolve_proxy_catalog_cache(handles, token)?; true } catch { bloodgate_core.HttpErrorResponse => false }
+            let _ = try { let _ = resolve_proxy_catalog_cache(handles, token)?; true } catch { openai_responses.HttpErrorResponse => false }
             std.sync.Shared.with_mutex(handles.state) { mut st => st.catalog.models.clone() }
         },
     }
@@ -376,9 +376,9 @@ priv fn open_run_stream(
 priv fn classify_non200_run_error(
     status: u16,
     raw_body: str,
-    trailer_error: Option<bloodgate_core.EndStreamError>,
+    trailer_error: Option<connect_rpc.EndStreamError>,
     retry_after_ms: Option<u64>,
-) -> bloodgate_core.HttpErrorResponse {
+) -> openai_responses.HttpErrorResponse {
     let trimmed = raw_body.trim()
     if !trimmed.is_empty() && trimmed.starts_with("{") {
         let cur = std.json.Cursor.new(trimmed)
@@ -386,7 +386,7 @@ priv fn classify_non200_run_error(
             .Some(ec) => ec,
             .None => cur,
         }
-        let parsed = bloodgate_core.parse_connect_error_json(err_cur)
+        let parsed = connect_rpc.parse_connect_error_json(err_cur)
         let msg = if parsed.message.is_empty() { trimmed.clone() } else { parsed.message }
         if !parsed.code.is_empty() || parsed.cursor_error.is_some() || bloodgate_core.is_content_refusal_message(msg) {
             let out = bloodgate_core.classify_connect_error(parsed.code, msg, parsed.cursor_error)
@@ -415,7 +415,7 @@ priv fn classify_non200_run_error(
     } else {
         "server_error"
     }
-    bloodgate_core.HttpErrorResponse {
+    openai_responses.HttpErrorResponse {
         status,
         should_retry: status >= 500u16 || status == 429u16,
         error_type: err_type,
@@ -446,7 +446,7 @@ priv fn reopen_stale_cursor_stream(
     cached_roots: Option<tls.TrustStore>,
     h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
     trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
-) -> Result<BidiRunClient, bloodgate_core.HttpErrorResponse>
+) -> Result<BidiRunClient, openai_responses.HttpErrorResponse>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     BidiRunClient.close(move client)
     match open_run_stream(
@@ -477,12 +477,12 @@ priv struct CursorWorkerState {
     pub conv_id: str,
     pub read_only: bool,
     pub held_run_ttl_ms: u64,
-    pub tools: Vec<bloodgate_core.ToolSpec>,
+    pub tools: Vec<openai_responses.ToolSpec>,
     pub req_ctx: Vec<u8>,
     pub run_blobs: std.SecureMap<str, Vec<u8>>,
     pub latest_checkpoint: Vec<u8>,
     pub prior_used_tokens: u64,
-    pub last_usage: bloodgate_core.TurnUsage,
+    pub last_usage: openai_responses.TurnUsage,
     pub pending_calls: Vec<bloodgate_core.PendingToolCall>,
     pub late_calls: Vec<bloodgate_core.PendingToolCall>,
     pub late_events: Vec<bloodgate_core.RunStepEvent>,
@@ -498,7 +498,7 @@ priv struct CursorWorkerState {
 }
 
 priv fn handle_worker_continue_cmd(
-    outputs: Vec<bloodgate_core.SubmittedToolOutput>,
+    outputs: Vec<openai_responses.SubmittedToolOutput>,
     mut ws: CursorWorkerState,
     mut client: BidiRunClient,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
@@ -536,7 +536,7 @@ priv fn handle_worker_continue_cmd(
         ws.last_heartbeat_ms = ws.hold_start_ms
         let _ = ev_tx.try_send(.StepPaused {
             pending: ws.pending_calls.clone(),
-            usage: bloodgate_core.TurnUsage {},
+            usage: openai_responses.TurnUsage {},
             checkpoint: ws.latest_checkpoint.clone(),
         })
         return .ContinueLoop
@@ -611,7 +611,7 @@ priv fn tick_worker_hold_or_idle(
         if now_ms >= ws.hold_start_ms && (now_ms - ws.hold_start_ms) > ws.held_run_ttl_ms {
             let cancel_msg = bloodgate_core.encode_cancel_action("held run timed out waiting for tool output")
             let _ = (try client.send_message(cancel_msg.view_of(), 1_000u64)).is_ok()
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+            let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
                 status: 504u16,
                 should_retry: true,
                 error_type: "server_error",
@@ -639,7 +639,7 @@ priv fn tick_worker_hold_or_idle(
             ws.hold_start_ms = now_ms
             ws.last_heartbeat_ms = now_ms
             let cp_details = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
-            let step_usage = bloodgate_core.normalize_turn_usage(bloodgate_core.TurnUsage {}, cp_details, ws.prior_used_tokens, true)
+            let step_usage = bloodgate_core.normalize_turn_usage(openai_responses.TurnUsage {}, cp_details, ws.prior_used_tokens, true)
             if cp_details is .Some(td) {
                 if td.used_tokens > 0u64 { ws.prior_used_tokens = td.used_tokens }
             }
@@ -652,7 +652,7 @@ priv fn tick_worker_hold_or_idle(
         }
     }
     if now_ms >= ws.last_inbound_ms && (now_ms - ws.last_inbound_ms) > bloodgate_core.RUN_READ_IDLE_TIMEOUT_MS {
-        let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+        let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
             status: 504u16,
             should_retry: true,
             error_type: "server_error",
@@ -681,7 +681,7 @@ priv fn compute_worker_poll_ms(ws: CursorWorkerState, now_ms: u64) -> u64 {
 priv fn maybe_reopen_or_fail_worker(
     move client: BidiRunClient,
     can_reopen: bool,
-    fallback_err: bloodgate_core.HttpErrorResponse,
+    fallback_err: openai_responses.HttpErrorResponse,
     origin: str,
     token: str,
     device_ids: bloodgate_core.DeviceIds,
@@ -720,7 +720,7 @@ priv fn maybe_reopen_or_fail_worker(
 }
 
 priv fn drain_turn_ended_tail(
-    usage: bloodgate_core.TurnUsage,
+    usage: openai_responses.TurnUsage,
     mut ws: CursorWorkerState,
     mut client: BidiRunClient,
     state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
@@ -741,7 +741,7 @@ priv fn drain_turn_ended_tail(
                 if tf.is_end_stream() {
                     break
                 }
-                let .Ok(t_payload) = try bloodgate_core.decode_connect_payload_owned(move tf) else { continue }
+                let .Ok(t_payload) = try connect_rpc.decode_connect_payload_owned(move tf) else { continue }
                 let t_msg = try { bloodgate_core.decode_server_message(t_payload.view_of())? } catch { proto.Error => continue }
                 if t_msg is .Checkpoint { bytes } {
                     ws.latest_checkpoint = bytes.clone()
@@ -861,7 +861,7 @@ priv fn handle_worker_server_message(
             let _ = remove_pending_exec(mut ws.pending_calls, id)
             let _ = remove_pending_exec(mut ws.late_calls, id)
             if ws.is_holding && ws.pending_calls.is_empty() && ws.late_calls.is_empty() {
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+                let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
                     status: 499u16,
                     should_retry: true,
                     error_type: "server_error",
@@ -883,7 +883,7 @@ priv fn handle_worker_server_message(
 }
 
 priv fn handle_worker_frame(
-    move frame: bloodgate_core.ConnectFrame,
+    move frame: connect_rpc.ConnectFrame,
     mut ws: CursorWorkerState,
     mut client: BidiRunClient,
     state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
@@ -892,7 +892,7 @@ priv fn handle_worker_frame(
     ws.saw_headers = true
     ws.last_inbound_ms = wall_epoch_ms()
     if frame.is_end_stream() {
-        if bloodgate_core.parse_end_stream_error(frame) is .Some(err) {
+        if connect_rpc.parse_end_stream_error(frame) is .Some(err) {
             let http_err = bloodgate_core.classify_connect_error(err.code, err.message, err.cursor_error)
             if client.retry_after_ms is .Some(ms) { http_err.retry_after_ms = .Some(ms) }
             let _ = ev_tx.try_send(.Failed(http_err))
@@ -904,7 +904,7 @@ priv fn handle_worker_frame(
         }
         return false
     }
-    let payload = try { bloodgate_core.decode_connect_payload_owned(move frame)? } catch {
+    let payload = try { connect_rpc.decode_connect_payload_owned(move frame)? } catch {
         e => {
             let _ = ev_tx.try_send(.Failed(classify_transport_error(.Framing { detail: std.text.show(e) })))
             return false
@@ -975,7 +975,7 @@ pub fn run_live_cursor_worker(
         run_blobs: std.SecureMap.with_key(random_sip_key()),
         latest_checkpoint,
         prior_used_tokens,
-        last_usage: bloodgate_core.TurnUsage {},
+        last_usage: openai_responses.TurnUsage {},
         pending_calls: [],
         late_calls: [],
         late_events: [],
@@ -1008,7 +1008,7 @@ pub fn run_live_cursor_worker(
         }
 
         let poll_ms = compute_worker_poll_ms(ws, now_ms)
-        let reopen_err: Option<bloodgate_core.HttpErrorResponse> = .None
+        let reopen_err: Option<openai_responses.HttpErrorResponse> = .None
         let ev_res: Result<BidiEvent, TransportError> = try { .Ok(client.poll_event(poll_ms)?) } catch { e => .Err(e) }
         match ev_res {
             .Err(e) => {
@@ -1031,7 +1031,7 @@ pub fn run_live_cursor_worker(
                 }
             },
             .Ok(.Reset { code }) => {
-                reopen_err = .Some(bloodgate_core.HttpErrorResponse {
+                reopen_err = .Some(openai_responses.HttpErrorResponse {
                     status: 502u16,
                     should_retry: true,
                     error_type: "server_error",
@@ -1040,7 +1040,7 @@ pub fn run_live_cursor_worker(
                 })
             },
             .Ok(.EndOfStream) => {
-                reopen_err = .Some(bloodgate_core.HttpErrorResponse {
+                reopen_err = .Some(openai_responses.HttpErrorResponse {
                     status: 502u16,
                     should_retry: true,
                     error_type: "server_error",
@@ -1117,7 +1117,7 @@ pub fn run_worker_loop(
 
 /// Check if any submitted tool output matches a call_id pending on `held_entry`
 /// (scanning from the end since full-history clients append newest outputs last).
-priv fn outputs_match_pending(pending_ids: Vec<str>, outputs: Vec<bloodgate_core.SubmittedToolOutput>) -> bool {
+priv fn outputs_match_pending(pending_ids: Vec<str>, outputs: Vec<openai_responses.SubmittedToolOutput>) -> bool {
     if outputs.is_empty() || pending_ids.is_empty() { return false }
     let n = outputs.len()
     for i in 0..n {
@@ -1127,7 +1127,7 @@ priv fn outputs_match_pending(pending_ids: Vec<str>, outputs: Vec<bloodgate_core
     false
 }
 
-pub fn has_tool_replay_history(req: bloodgate_core.ResponsesRequest) -> bool {
+pub fn has_tool_replay_history(req: openai_responses.ResponsesRequest) -> bool {
     // Output deltas may contain user context too. A replay includes the assistant/tool-call side.
     for i in 0..req.history.len() {
         if req.history[i].role == "assistant" { return true }
@@ -1136,18 +1136,18 @@ pub fn has_tool_replay_history(req: bloodgate_core.ResponsesRequest) -> bool {
 }
 
 @cold
-pub fn missing_previous_response() -> bloodgate_core.HttpErrorResponse {
+pub fn missing_previous_response() -> openai_responses.HttpErrorResponse {
     bloodgate_core.bad_request_error("previous_response_not_found", "Cannot resume this response. Retry with the full conversation and tool results.")
 }
 
 /// Take a matching run exactly once; a repeated submission must not start a second backend turn.
 pub fn resume_held_turn(
     backend: bloodgate_core.BackendKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     handles: view ProxyHandles,
     response_id: str,
     now_ms: u64,
-) -> Result<Option<HeldRunEntry>, bloodgate_core.HttpErrorResponse> needs { std.sys.Clock } {
+) -> Result<Option<HeldRunEntry>, openai_responses.HttpErrorResponse> needs { std.sys.Clock } {
     if req.tool_outputs.is_empty() || (req.previous_response_id.is_none() && !req.tool_output_tail) {
         return .Ok(.None)
     }
@@ -1248,7 +1248,7 @@ priv fn save_conversation_checkpoint(
 
 priv fn all_outputs_already_delivered(
     delivered: std.SecureMap<str, bool>,
-    outputs: Vec<bloodgate_core.SubmittedToolOutput>,
+    outputs: Vec<openai_responses.SubmittedToolOutput>,
 ) -> bool {
     for i in 0..outputs.len() {
         if !delivered.contains_str(outputs[i].call_id) { return false }
@@ -1256,11 +1256,11 @@ priv fn all_outputs_already_delivered(
     true
 }
 
-priv fn is_pre_output_retryable_auth(err: bloodgate_core.HttpErrorResponse) -> bool {
+priv fn is_pre_output_retryable_auth(err: openai_responses.HttpErrorResponse) -> bool {
     err.status == 401u16 && err.error_code != "content_filter"
 }
 
-priv fn is_pre_output_retryable_transport(err: bloodgate_core.HttpErrorResponse) -> bool {
+priv fn is_pre_output_retryable_transport(err: openai_responses.HttpErrorResponse) -> bool {
     err.error_code == "upstream_connect_error"
         || err.error_code == "http2_error"
         || err.error_code == "tls_error"
@@ -1368,7 +1368,7 @@ priv fn persist_conversation_snapshot(
 
 priv fn resolve_cursor_prev_response_conv(
     st: ProxyState,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     now_ms: u64,
     read_only: bool,
 ) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
@@ -1391,7 +1391,7 @@ priv fn resolve_cursor_prev_response_conv(
 
 priv fn resolve_cursor_sticky_conv(
     mut st: ProxyState,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     read_only: bool,
 ) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
     let .Some(pck) = req.prompt_cache_key else { return ("", [], .None) }
@@ -1431,7 +1431,7 @@ priv fn resolve_cursor_sticky_conv(
 
 priv fn resolve_or_create_cursor_conv(
     mut st: ProxyState,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     wire_model_id: str,
     now_ms: u64,
     read_only: bool,
@@ -1463,7 +1463,7 @@ priv fn resolve_or_create_cursor_conv(
 priv fn enqueue_spawn_run_request(
     handles: view ProxyHandles,
     move spawn_req: SpawnRunRequest,
-) -> Result<(), bloodgate_core.HttpErrorResponse> {
+) -> Result<(), openai_responses.HttpErrorResponse> {
     match handles.spawn_tx.try_send(move spawn_req) {
         .Ok(()) => .Ok(()),
         .Err(se) => {
@@ -1477,7 +1477,7 @@ priv fn enqueue_spawn_run_request(
                     ("proxy_shutting_down", false, "Proxy is shutting down")
                 },
             }
-            .Err(bloodgate_core.HttpErrorResponse {
+            .Err(openai_responses.HttpErrorResponse {
                 status: 503u16,
                 should_retry: retry,
                 error_type: "server_error",
@@ -1489,7 +1489,8 @@ priv fn enqueue_spawn_run_request(
 }
 
 priv fn spawn_fresh_run_entry(
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
     response_id: str,
     now_ms: u64,
@@ -1498,7 +1499,7 @@ priv fn spawn_fresh_run_entry(
     read_only: bool,
     force_refresh_token: bool,
     exclude_accounts: Vec<str> = [],
-) -> Result<HeldRunEntry, bloodgate_core.HttpErrorResponse>
+) -> Result<HeldRunEntry, openai_responses.HttpErrorResponse>
     needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let selected_account = select_cursor_pool_account(handles, req.prompt_cache_key, exclude_accounts, now_ms)
     let token = try { resolve_proxy_token_for_account(handles.auth, selected_account, force_refresh_token)? } catch { e => return .Err(e) }
@@ -1568,7 +1569,7 @@ priv fn spawn_fresh_run_entry(
         held_run_ttl_ms: ttl_ms,
         read_only,
         req_spec: run_spec,
-        trace: req.trace.clone(),
+        trace: trace.clone(),
         cmd_rx: move cmd_ch,
         ev_tx: move ev_tx,
     }
@@ -1596,8 +1597,8 @@ priv fn spawn_fresh_run_entry(
 priv const MAX_STORED_RESPONSE_JSON_BYTES: u64 = 2 * 1024 * 1024u64
 priv const SSE_KEEPALIVE_INTERVAL_NS: u64 = 15_000_000_000u64
 
-@derive(Copy, Eq, Show)
 pub struct StreamDriverOptions {
+    pub trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
     pub backend: bloodgate_core.BackendKind = .Cursor,
     pub read_only: bool = false,
     pub is_fresh_cursor_run: bool = false,
@@ -1609,7 +1610,7 @@ pub struct StreamDriverOptions {
 priv fn store_terminal_response_record(
     mut st: ProxyState,
     opts: StreamDriverOptions,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     response_id: str,
     conv_id: str,
     checkpoint: Vec<u8>,
@@ -1636,19 +1637,19 @@ priv fn store_terminal_response_record(
 priv fn persist_acp_terminal_response(
     cache_dir: Option<str>,
     opts: StreamDriverOptions,
-    req: bloodgate_core.ResponsesRequest,
-    builder: bloodgate_core.ResponseStreamBuilder,
+    req: openai_responses.ResponsesRequest,
+    builder: openai_responses.ResponseStreamBuilder,
     response_id: str,
     final_json: str,
     finish_ms: u64,
 ) needs { std.sys.Env, std.sys.Fs } {
-    let transcript: Vec<bloodgate_core.HistoryEntry> = req.history.clone()
+    let transcript: Vec<openai_responses.HistoryEntry> = req.history.clone()
     if !req.latest_user_text.is_empty() {
-        transcript.push(bloodgate_core.HistoryEntry { role: "user", content: req.latest_user_text.clone() })
+        transcript.push(openai_responses.HistoryEntry { role: "user", content: req.latest_user_text.clone() })
     }
     let asst = builder.assistant_text()
     if !asst.is_empty() {
-        transcript.push(bloodgate_core.HistoryEntry { role: "assistant", content: asst })
+        transcript.push(openai_responses.HistoryEntry { role: "assistant", content: asst })
     }
     let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
     save_acp_response_disk(cache_dir, PersistedAcpResponse {
@@ -1670,8 +1671,8 @@ priv enum PreOutputRetryKind {
 }
 
 priv fn emit_responses_events(
-    evs: Vec<bloodgate_core.ResponsesEvent>,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
+    evs: Vec<openai_responses.ResponsesEvent>,
+    on_event: openai_responses.ResponsesEvent -> bool,
 ) -> bool {
     for i in 0..evs.len() {
         if !on_event(evs[i]) { return false }
@@ -1680,9 +1681,9 @@ priv fn emit_responses_events(
 }
 
 priv fn ensure_stream_started(
-    mut builder: bloodgate_core.ResponseStreamBuilder,
+    mut builder: openai_responses.ResponseStreamBuilder,
     mut emitted_start: bool,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
+    on_event: openai_responses.ResponsesEvent -> bool,
 ) -> bool {
     if !emitted_start {
         emitted_start = true
@@ -1693,13 +1694,13 @@ priv fn ensure_stream_started(
 
 @cold
 priv fn finish_stream_failed(
-    mut builder: bloodgate_core.ResponseStreamBuilder,
+    mut builder: openai_responses.ResponseStreamBuilder,
     emitted_start: bool,
     backend_slug: str,
-    err: bloodgate_core.HttpErrorResponse,
+    err: openai_responses.HttpErrorResponse,
     handles: view ProxyHandles,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
-) -> Result<str, bloodgate_core.HttpErrorResponse> {
+    on_event: openai_responses.ResponsesEvent -> bool,
+) -> Result<str, openai_responses.HttpErrorResponse> {
     if !emitted_start {
         return .Err(err.clone())
     }
@@ -1711,11 +1712,11 @@ priv fn finish_stream_failed(
 
 @cold
 priv fn plan_pre_output_cursor_retry(
-    err: bloodgate_core.HttpErrorResponse,
+    err: openai_responses.HttpErrorResponse,
     failed_acct_opt: Option<str>,
     emitted_start: bool,
     opts: StreamDriverOptions,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     handles: view ProxyHandles,
     mut tried_accounts: Vec<str>,
     mut quota_failovers: u64,
@@ -1769,15 +1770,15 @@ priv fn plan_pre_output_cursor_retry(
 priv fn handle_stream_step_paused(
     move active_entry: HeldRunEntry,
     pending: Vec<bloodgate_core.PendingToolCall>,
-    usage: bloodgate_core.TurnUsage,
+    usage: openai_responses.TurnUsage,
     checkpoint: Vec<u8>,
-    mut builder: bloodgate_core.ResponseStreamBuilder,
+    mut builder: openai_responses.ResponseStreamBuilder,
     mut emitted_start: bool,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     handles: view ProxyHandles,
     response_id: str,
     opts: StreamDriverOptions,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
+    on_event: openai_responses.ResponsesEvent -> bool,
 ) -> str needs { std.sys.Clock } {
     let client_alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
     let call_ids: Vec<str> = []
@@ -1831,12 +1832,12 @@ priv fn persist_terminal_turn_state(
     checkpoint: Vec<u8>,
     final_json: str,
     is_completed: bool,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     handles: view ProxyHandles,
     response_id: str,
     opts: StreamDriverOptions,
     cache_dir: Option<str>,
-    builder: bloodgate_core.ResponseStreamBuilder,
+    builder: openai_responses.ResponseStreamBuilder,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if ok_acct is .Some(acct) {
         std.sync.Shared.with_mutex(handles.state) { mut st =>
@@ -1880,15 +1881,15 @@ priv fn persist_terminal_turn_state(
 priv fn handle_stream_poll_timeout(
     emitted_start: bool,
     mut last_keepalive_ns: u64,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
+    on_event: openai_responses.ResponsesEvent -> bool,
 ) -> Option<str> needs { std.sys.Clock } {
-    if !on_event(bloodgate_core.ResponsesEvent { event_type: "poll", json: "" }) {
+    if !on_event(openai_responses.ResponsesEvent { event_type: "poll", json: "" }) {
         return .Some("client disconnected or shutdown")
     }
     let now_ka = std.sys.Clock.now()
     if now_ka >= last_keepalive_ns && (now_ka - last_keepalive_ns) >= SSE_KEEPALIVE_INTERVAL_NS {
         last_keepalive_ns = now_ka
-        if emitted_start && !on_event(bloodgate_core.ResponsesEvent { event_type: "keepalive", json: "" }) {
+        if emitted_start && !on_event(openai_responses.ResponsesEvent { event_type: "keepalive", json: "" }) {
             return .Some("client disconnected")
         }
     }
@@ -1898,17 +1899,17 @@ priv fn handle_stream_poll_timeout(
 @cold
 priv fn spawn_retry_entry_for_plan(
     retry_plan: PreOutputRetryKind,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     handles: view ProxyHandles,
     response_id: str,
     opts: StreamDriverOptions,
     tried_accounts: Vec<str>,
-) -> Result<Option<HeldRunEntry>, bloodgate_core.HttpErrorResponse>
+) -> Result<Option<HeldRunEntry>, openai_responses.HttpErrorResponse>
     needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let res = match retry_plan {
-        .QuotaFailover { now_ms } => spawn_fresh_run_entry(req, handles, response_id, now_ms, opts.ttl_ms, opts.max_held, opts.read_only, false, tried_accounts),
-        .AuthRefresh => spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, true),
-        .TransportReset => spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, false),
+        .QuotaFailover { now_ms } => spawn_fresh_run_entry(req, opts.trace, handles, response_id, now_ms, opts.ttl_ms, opts.max_held, opts.read_only, false, tried_accounts),
+        .AuthRefresh => spawn_fresh_run_entry(req, opts.trace, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, true),
+        .TransportReset => spawn_fresh_run_entry(req, opts.trace, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, false),
         .None => return .Ok(.None),
     }
     match move res {
@@ -1921,16 +1922,16 @@ priv fn finish_stream_terminal(
     move active_entry: HeldRunEntry,
     is_completed: bool,
     incomplete_reason: str,
-    usage: bloodgate_core.TurnUsage,
+    usage: openai_responses.TurnUsage,
     checkpoint: Vec<u8>,
-    mut builder: bloodgate_core.ResponseStreamBuilder,
+    mut builder: openai_responses.ResponseStreamBuilder,
     mut emitted_start: bool,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     handles: view ProxyHandles,
     response_id: str,
     opts: StreamDriverOptions,
     cache_dir: Option<str>,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
+    on_event: openai_responses.ResponsesEvent -> bool,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let client_alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
     let (term_evs, final_json) = if is_completed {
@@ -1958,16 +1959,16 @@ priv fn finish_stream_terminal(
 /// Handles SSE/WS event emission, client-disconnect abort, held-run parking, and `ResponseRecord` persistence.
 pub fn drive_responses_stream(
     move active_entry: HeldRunEntry,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     handles: view ProxyHandles,
     response_id: str,
     created_s: u64,
     opts: StreamDriverOptions,
     cache_dir: Option<str>,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
-) -> Result<str, bloodgate_core.HttpErrorResponse>
+    on_event: openai_responses.ResponsesEvent -> bool,
+) -> Result<str, openai_responses.HttpErrorResponse>
     needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let builder = bloodgate_core.ResponseStreamBuilder.from_request(response_id, req, created_s)
+    let builder = openai_responses.ResponseStreamBuilder.from_request(response_id, req, created_s)
     let emitted_start: bool = false
     let retried_auth: bool = false
     let retried_transport: bool = false
@@ -1986,7 +1987,7 @@ pub fn drive_responses_stream(
                 continue
             },
             .Err(.Closed) => {
-                let err = bloodgate_core.HttpErrorResponse {
+                let err = openai_responses.HttpErrorResponse {
                     status: 502u16,
                     should_retry: true,
                     error_type: "server_error",
@@ -2111,7 +2112,7 @@ priv fn is_existing_session_explicitly_stored(st: ProxyState, prompt_cache_key: 
 
 priv fn is_known_cursor_previous_response(
     st: ProxyState,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     prev_id: str,
     now_ms: u64,
 ) -> bool {
@@ -2128,10 +2129,11 @@ priv fn is_known_cursor_previous_response(
 /// Execute one OpenAI Responses API turn (either continuing a held live Cursor Run or opening a fresh
 /// checkpointed / seeded Run), invoking `on_event` for every OpenAI Responses event as it streams!
 pub fn execute_responses_turn(
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     handles: view ProxyHandles,
-    on_event: bloodgate_core.ResponsesEvent -> bool,
-) -> Result<str, bloodgate_core.HttpErrorResponse>
+    on_event: openai_responses.ResponsesEvent -> bool,
+) -> Result<str, openai_responses.HttpErrorResponse>
     needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let now_ms = wall_epoch_ms()
     let created_s: u64 = now_ms / 1_000u64
@@ -2174,7 +2176,7 @@ pub fn execute_responses_turn(
                     if !known { return .Err(missing_previous_response()) }
                 }
             }
-            match spawn_fresh_run_entry(req, handles, response_id, now_ms, ttl_ms, max_held, read_only, false) {
+            match spawn_fresh_run_entry(req, trace, handles, response_id, now_ms, ttl_ms, max_held, read_only, false) {
                 .Ok(e) => move e,
                 .Err(err) => return .Err(err),
             }
@@ -2188,6 +2190,7 @@ pub fn execute_responses_turn(
         response_id,
         created_s,
         StreamDriverOptions {
+            trace: trace.clone(),
             backend: .Cursor,
             read_only,
             is_fresh_cursor_run: is_fresh_run,
@@ -2201,11 +2204,11 @@ pub fn execute_responses_turn(
 }
 
 test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode V2 schemas" {
-    let oc2_tools: Vec<bloodgate_core.ToolSpec> = [
-        bloodgate_core.ToolSpec { name: "read", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}}"# },
-        bloodgate_core.ToolSpec { name: "grep", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"}}}"# },
-        bloodgate_core.ToolSpec { name: "glob", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}}}"# },
-        bloodgate_core.ToolSpec { name: "shell", parameters_json: r#"{"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"},"timeout":{"type":"integer"}}}"# },
+    let oc2_tools: Vec<openai_responses.ToolSpec> = [
+        openai_responses.ToolSpec { name: "read", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}}"# },
+        openai_responses.ToolSpec { name: "grep", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"}}}"# },
+        openai_responses.ToolSpec { name: "glob", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}}}"# },
+        openai_responses.ToolSpec { name: "shell", parameters_json: r#"{"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"},"timeout":{"type":"integer"}}}"# },
     ]
 
     // 1. Empty-pattern Grep with glob -> remaps to `glob` (prevents empty-pattern grep loop!).
@@ -2322,13 +2325,13 @@ test "backend isolation, tool error detection, and history fingerprint divergenc
     assert !is_tool_error_output("normal text mentioning error: 0")
 
     // 3. History fingerprint detects same-length in-place edits
-    let h1: Vec<bloodgate_core.HistoryEntry> = [
-        bloodgate_core.HistoryEntry { role: "user", content: "hello" },
-        bloodgate_core.HistoryEntry { role: "assistant", content: "world" },
+    let h1: Vec<openai_responses.HistoryEntry> = [
+        openai_responses.HistoryEntry { role: "user", content: "hello" },
+        openai_responses.HistoryEntry { role: "assistant", content: "world" },
     ]
-    let h2: Vec<bloodgate_core.HistoryEntry> = [
-        bloodgate_core.HistoryEntry { role: "user", content: "edited" },
-        bloodgate_core.HistoryEntry { role: "assistant", content: "world" },
+    let h2: Vec<openai_responses.HistoryEntry> = [
+        openai_responses.HistoryEntry { role: "user", content: "edited" },
+        openai_responses.HistoryEntry { role: "assistant", content: "world" },
     ]
     let fp1 = compute_history_fingerprint(h1, 2u64)
     let fp2 = compute_history_fingerprint(h2, 2u64)

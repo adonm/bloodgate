@@ -1,0 +1,682 @@
+namespace openai_responses
+
+/// Construct a `ResponseStreamBuilder` populated with request metadata fields to echo in Responses objects.
+pub fn ResponseStreamBuilder.from_request(
+    response_id: str,
+    req: ResponsesRequest,
+    created_at_s: u64,
+) -> ResponseStreamBuilder {
+    ResponseStreamBuilder {
+        response_id: response_id.clone(),
+        model: req.model.clone(),
+        created_at_s,
+        active_buf: std.bytes.Bytes.new(),
+        usage: TurnUsage {},
+        max_output_tokens: req.max_output_tokens,
+        parallel_tool_calls: req.parallel_tool_calls,
+        previous_response_id: req.previous_response_id.clone(),
+        temperature: req.temperature,
+        top_p: req.top_p,
+        truncation: req.truncation.clone() ?? "disabled",
+        store: req.store,
+        metadata_json: req.metadata_json.clone() ?? "{}",
+    }
+}
+
+/// Extract concatenated assistant message text from completed items (for cross-restart ACP transcript persistence).
+pub fn ResponseStreamBuilder.assistant_text(b: ResponseStreamBuilder) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.completed_items.len() {
+        if b.completed_items[i] is .Message { text, .. } {
+            if !text.is_empty() {
+                if !out.is_empty() { out.push_byte('\n') }
+                out.push_str(text)
+            }
+        }
+    }
+    (std.bytes.Bytes.into_str(move out) ?? "")
+}
+
+priv fn ResponseStreamBuilder.next_seq(mut b: ResponseStreamBuilder) -> u64 {
+    let s = b.seq
+    b.seq += 1u64
+    s
+}
+
+priv fn push_usage_json(mut out: std.bytes.Bytes, u: TurnUsage) {
+    // OpenAI Responses API `input_tokens` already includes `input_tokens_details.cached_tokens`,
+    // matching Cursor's normalized `TurnUsage.input_tokens` (never add `cache_read` on top).
+    let total_in: u64 = u.input_tokens
+    let cached: u64 = std.num.min<u64>(u.cache_read, total_in)
+    let total_out: u64 = u.output_tokens
+    let reasoning: u64 = std.num.min<u64>(u.reasoning_tokens, total_out)
+    let total: u64 = total_in + total_out
+    out.push_str(r#"{"input_tokens":"#)
+    out.push_u64(total_in)
+    out.push_str(r#","input_tokens_details":{"cached_tokens":"#)
+    out.push_u64(cached)
+    out.push_str(r#"},"output_tokens":"#)
+    out.push_u64(total_out)
+    out.push_str(r#","output_tokens_details":{"reasoning_tokens":"#)
+    out.push_u64(reasoning)
+    out.push_str(r#"},"total_tokens":"#)
+    out.push_u64(total)
+    out.push_byte('}')
+}
+
+priv fn push_completed_item_json(mut out: std.bytes.Bytes, item: CompletedOutputItem) {
+    match item {
+        .Reasoning { id, summary } => {
+            out.push_str(r#"{"id":"#)
+            std.json.push_str(mut out, id)
+            out.push_str(r#","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"#)
+            std.json.push_str(mut out, summary)
+            out.push_str(r#"}]}"#)
+        },
+        .Message { id, text } => {
+            out.push_str(r#"{"id":"#)
+            std.json.push_str(mut out, id)
+            out.push_str(r#","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"#)
+            std.json.push_str(mut out, text)
+            out.push_str(r#","annotations":[]}]}"#)
+        },
+        .FunctionCall { id, call_id, name, arguments } => {
+            out.push_str(r#"{"id":"#)
+            std.json.push_str(mut out, id)
+            out.push_str(r#","type":"function_call","status":"completed","call_id":"#)
+            std.json.push_str(mut out, call_id)
+            out.push_str(r#","name":"#)
+            std.json.push_str(mut out, name)
+            out.push_str(r#","arguments":"#)
+            std.json.push_str(mut out, arguments)
+            out.push_byte('}')
+        },
+        .CustomToolCall { id, call_id, name, input } => {
+            out.push_str(r#"{"id":"#)
+            std.json.push_str(mut out, id)
+            out.push_str(r#","type":"custom_tool_call","status":"completed","call_id":"#)
+            std.json.push_str(mut out, call_id)
+            out.push_str(r#","name":"#)
+            std.json.push_str(mut out, name)
+            out.push_str(r#","input":"#)
+            std.json.push_str(mut out, input)
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn ResponseStreamBuilder.build_response_object_json(
+    b: ResponseStreamBuilder,
+    status: str,
+    error_opt: Option<HttpErrorResponse>,
+) -> str {
+    let cap: u64 = 384u64 + b.metadata_json.len() + b.completed_items.len() * 128u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str(r#"{"id":"#)
+    std.json.push_str(mut out, b.response_id)
+    out.push_str(r#","object":"response","created_at":"#)
+    out.push_u64(b.created_at_s)
+    out.push_str(r#","status":"#)
+    std.json.push_str(mut out, status)
+    match error_opt {
+        .Some(err) => {
+            out.push_str(r#","error":{"code":"#)
+            std.json.push_str(mut out, err.error_code)
+            out.push_str(r#","message":"#)
+            std.json.push_str(mut out, err.message)
+            out.push_byte('}')
+        },
+        .None => out.push_str(r#","error":null"#),
+    }
+    if status == "incomplete" {
+        let reason: str = match b.incomplete_reason {
+            .Some(r) => r.clone(),
+            .None => "incomplete",
+        }
+        out.push_str(r#","incomplete_details":{"reason":"#)
+        std.json.push_str(mut out, reason)
+        out.push_byte('}')
+    } else {
+        out.push_str(r#","incomplete_details":null"#)
+    }
+    out.push_str(r#","model":"#)
+    std.json.push_str(mut out, b.model)
+    out.push_str(r#","output":["#)
+    for i in 0..b.completed_items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_completed_item_json(mut out, b.completed_items[i])
+    }
+    out.push_str(r#"],"parallel_tool_calls":"#)
+    if b.parallel_tool_calls { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(r#","previous_response_id":"#)
+    match b.previous_response_id {
+        .Some(pid) => std.json.push_str(mut out, pid),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","max_output_tokens":"#)
+    match b.max_output_tokens {
+        .Some(m) => out.push_u64(m),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","temperature":"#)
+    match b.temperature {
+        .Some(t) => push_f64_json_val(mut out, t),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","top_p":"#)
+    match b.top_p {
+        .Some(p) => push_f64_json_val(mut out, p),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","truncation":"#)
+    let trunc = if b.truncation.is_empty() { "disabled" } else { b.truncation }
+    std.json.push_str(mut out, trunc)
+    out.push_str(r#","store":"#)
+    if b.store { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(r#","metadata":"#)
+    if b.metadata_json.is_empty() { out.push_str("{}") } else { out.push_str(b.metadata_json) }
+    out.push_str(r#","usage":"#)
+    if status == "in_progress" || status == "queued" {
+        out.push_str("null")
+    } else {
+        push_usage_json(mut out, b.usage)
+    }
+    out.push_byte('}')
+    (std.bytes.Bytes.into_str(move out) ?? "{}")
+}
+
+pub fn ResponseStreamBuilder.start_events(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
+    let out: Vec<ResponsesEvent> = Vec.with_capacity(2u64)
+    let resp_json = b.build_response_object_json("in_progress", .None)
+    let s1 = b.next_seq()
+    let j1 = std.bytes.Bytes.with_capacity(64u64 + resp_json.len())
+    j1.push_str(r#"{"type":"response.created","sequence_number":"#)
+    j1.push_u64(s1)
+    j1.push_str(r#","response":"#)
+    j1.push_str(resp_json)
+    j1.push_byte('}')
+    out.push(ResponsesEvent {
+        event_type: "response.created",
+        json: (std.bytes.Bytes.into_str(move j1) ?? "{}"),
+    })
+    let s2 = b.next_seq()
+    let j2 = std.bytes.Bytes.with_capacity(68u64 + resp_json.len())
+    j2.push_str(r#"{"type":"response.in_progress","sequence_number":"#)
+    j2.push_u64(s2)
+    j2.push_str(r#","response":"#)
+    j2.push_str(resp_json)
+    j2.push_byte('}')
+    out.push(ResponsesEvent {
+        event_type: "response.in_progress",
+        json: (std.bytes.Bytes.into_str(move j2) ?? "{}"),
+    })
+    out
+}
+
+priv fn ResponseStreamBuilder.close_active(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
+    match b.active {
+        .Idle => [],
+        .Reasoning { .. } => b.close_reasoning(),
+        .Message { .. } => b.close_message(),
+    }
+}
+
+pub fn ResponseStreamBuilder.push_thinking_delta(mut b: ResponseStreamBuilder, delta: str) -> Vec<ResponsesEvent> {
+    if delta.is_empty() { return [] }
+    let out = b.close_message()
+    if !(b.active is .Reasoning { .. }) {
+        let idx = b.output_index
+        b.output_index += 1u64
+        let id = "rs_${b.response_id}_${idx}"
+        let q_id = json_encode_str(id)
+        b.active = .Reasoning { item_id: move id, output_index: idx }
+        b.active_buf.clear()
+        let s1 = b.next_seq()
+        let jb1 = std.bytes.Bytes.with_capacity(144u64 + q_id.len())
+        jb1.push_str(r#"{"type":"response.output_item.added","sequence_number":"#)
+        jb1.push_u64(s1)
+        jb1.push_str(r#","output_index":"#)
+        jb1.push_u64(idx)
+        jb1.push_str(r#","item":{"id":"#)
+        jb1.push_str(q_id)
+        jb1.push_str(r#","type":"reasoning","status":"in_progress","summary":[]}}"#)
+        out.push(ResponsesEvent {
+            event_type: "response.output_item.added",
+            json: (std.bytes.Bytes.into_str(move jb1) ?? "{}"),
+        })
+        let s2 = b.next_seq()
+        let jb2 = std.bytes.Bytes.with_capacity(160u64 + q_id.len())
+        jb2.push_str(r#"{"type":"response.reasoning_summary_part.added","sequence_number":"#)
+        jb2.push_u64(s2)
+        jb2.push_str(r#","item_id":"#)
+        jb2.push_str(q_id)
+        jb2.push_str(r#","output_index":"#)
+        jb2.push_u64(idx)
+        jb2.push_str(r#","summary_index":0,"part":{"type":"summary_text","text":""}}"#)
+        out.push(ResponsesEvent {
+            event_type: "response.reasoning_summary_part.added",
+            json: (std.bytes.Bytes.into_str(move jb2) ?? "{}"),
+        })
+    }
+    b.active_buf.push_str(delta)
+    let s3 = b.next_seq()
+    if b.active is .Reasoning { item_id, output_index } {
+        let jb3 = std.bytes.Bytes.with_capacity(144u64 + item_id.len() + delta.len() + 16u64)
+        jb3.push_str(r#"{"type":"response.reasoning_summary_text.delta","sequence_number":"#)
+        jb3.push_u64(s3)
+        jb3.push_str(r#","item_id":"#)
+        std.json.push_str(mut jb3, item_id)
+        jb3.push_str(r#","output_index":"#)
+        jb3.push_u64(output_index)
+        jb3.push_str(r#","summary_index":0,"delta":"#)
+        std.json.push_str(mut jb3, delta)
+        jb3.push_byte('}')
+        out.push(ResponsesEvent {
+            event_type: "response.reasoning_summary_text.delta",
+            json: (std.bytes.Bytes.into_str(move jb3) ?? "{}"),
+        })
+    }
+    out
+}
+
+pub fn ResponseStreamBuilder.close_reasoning(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
+    if !(b.active is .Reasoning { .. }) { return [] }
+    let prev = std.mem.replace(mut b.active, ActiveOutputItem.Idle)
+    let .Reasoning { item_id, output_index } = prev else { return [] }
+    let full = (b.active_buf.to_str() ?? "")
+    b.active_buf.clear()
+    let q_id = json_encode_str(item_id)
+    let q_full = json_encode_str(full)
+    b.completed_items.push(CompletedOutputItem.Reasoning {
+        id: move item_id,
+        summary: move full,
+    })
+    let out: Vec<ResponsesEvent> = Vec.with_capacity(3u64)
+
+    let s1 = b.next_seq()
+    let j1 = std.bytes.Bytes.with_capacity(136u64 + q_id.len() + q_full.len())
+    j1.push_str(r#"{"type":"response.reasoning_summary_text.done","sequence_number":"#)
+    j1.push_u64(s1)
+    j1.push_str(r#","item_id":"#)
+    j1.push_str(q_id)
+    j1.push_str(r#","output_index":"#)
+    j1.push_u64(output_index)
+    j1.push_str(r#","summary_index":0,"text":"#)
+    j1.push_str(q_full)
+    j1.push_byte('}')
+    out.push(ResponsesEvent { event_type: "response.reasoning_summary_text.done", json: (std.bytes.Bytes.into_str(move j1) ?? "{}") })
+
+    let s2 = b.next_seq()
+    let j2 = std.bytes.Bytes.with_capacity(168u64 + q_id.len() + q_full.len())
+    j2.push_str(r#"{"type":"response.reasoning_summary_part.done","sequence_number":"#)
+    j2.push_u64(s2)
+    j2.push_str(r#","item_id":"#)
+    j2.push_str(q_id)
+    j2.push_str(r#","output_index":"#)
+    j2.push_u64(output_index)
+    j2.push_str(r#","summary_index":0,"part":{"type":"summary_text","text":"#)
+    j2.push_str(q_full)
+    j2.push_str(r#"}}"#)
+    out.push(ResponsesEvent { event_type: "response.reasoning_summary_part.done", json: (std.bytes.Bytes.into_str(move j2) ?? "{}") })
+
+    let s3 = b.next_seq()
+    let j3 = std.bytes.Bytes.with_capacity(176u64 + q_id.len() + q_full.len())
+    j3.push_str(r#"{"type":"response.output_item.done","sequence_number":"#)
+    j3.push_u64(s3)
+    j3.push_str(r#","output_index":"#)
+    j3.push_u64(output_index)
+    j3.push_str(r#","item":{"id":"#)
+    j3.push_str(q_id)
+    j3.push_str(r#","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"#)
+    j3.push_str(q_full)
+    j3.push_str(r#"}]}}"#)
+    out.push(ResponsesEvent { event_type: "response.output_item.done", json: (std.bytes.Bytes.into_str(move j3) ?? "{}") })
+    out
+}
+
+pub fn ResponseStreamBuilder.push_text_delta(mut b: ResponseStreamBuilder, delta: str) -> Vec<ResponsesEvent> {
+    if delta.is_empty() { return [] }
+    let out = b.close_reasoning()
+    if !(b.active is .Message { .. }) {
+        let idx = b.output_index
+        b.output_index += 1u64
+        let id = "msg_${b.response_id}_${idx}"
+        let q_id = json_encode_str(id)
+        b.active = .Message { item_id: move id, output_index: idx }
+        b.active_buf.clear()
+
+        let s1 = b.next_seq()
+        let j1 = std.bytes.Bytes.with_capacity(160u64 + q_id.len())
+        j1.push_str(r#"{"type":"response.output_item.added","sequence_number":"#)
+        j1.push_u64(s1)
+        j1.push_str(r#","output_index":"#)
+        j1.push_u64(idx)
+        j1.push_str(r#","item":{"id":"#)
+        j1.push_str(q_id)
+        j1.push_str(r#","type":"message","status":"in_progress","role":"assistant","content":[]}}"#)
+        out.push(ResponsesEvent { event_type: "response.output_item.added", json: (std.bytes.Bytes.into_str(move j1) ?? "{}") })
+
+        let s2 = b.next_seq()
+        let j2 = std.bytes.Bytes.with_capacity(168u64 + q_id.len())
+        j2.push_str(r#"{"type":"response.content_part.added","sequence_number":"#)
+        j2.push_u64(s2)
+        j2.push_str(r#","item_id":"#)
+        j2.push_str(q_id)
+        j2.push_str(r#","output_index":"#)
+        j2.push_u64(idx)
+        j2.push_str(r#","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}"#)
+        out.push(ResponsesEvent { event_type: "response.content_part.added", json: (std.bytes.Bytes.into_str(move j2) ?? "{}") })
+    }
+    b.active_buf.push_str(delta)
+    let s3 = b.next_seq()
+    if b.active is .Message { item_id, output_index } {
+        let j3 = std.bytes.Bytes.with_capacity(136u64 + item_id.len() + delta.len() + 16u64)
+        j3.push_str(r#"{"type":"response.output_text.delta","sequence_number":"#)
+        j3.push_u64(s3)
+        j3.push_str(r#","item_id":"#)
+        std.json.push_str(mut j3, item_id)
+        j3.push_str(r#","output_index":"#)
+        j3.push_u64(output_index)
+        j3.push_str(r#","content_index":0,"delta":"#)
+        std.json.push_str(mut j3, delta)
+        j3.push_byte('}')
+        out.push(ResponsesEvent { event_type: "response.output_text.delta", json: (std.bytes.Bytes.into_str(move j3) ?? "{}") })
+    }
+    out
+}
+
+pub fn ResponseStreamBuilder.close_message(mut b: ResponseStreamBuilder) -> Vec<ResponsesEvent> {
+    if !(b.active is .Message { .. }) { return [] }
+    let prev = std.mem.replace(mut b.active, ActiveOutputItem.Idle)
+    let .Message { item_id, output_index } = prev else { return [] }
+    let full = (b.active_buf.to_str() ?? "")
+    b.active_buf.clear()
+    let q_id = json_encode_str(item_id)
+    let q_full = json_encode_str(full)
+    b.completed_items.push(CompletedOutputItem.Message {
+        id: move item_id,
+        text: move full,
+    })
+    let out: Vec<ResponsesEvent> = Vec.with_capacity(3u64)
+
+    let s1 = b.next_seq()
+    let j1 = std.bytes.Bytes.with_capacity(128u64 + q_id.len() + q_full.len())
+    j1.push_str(r#"{"type":"response.output_text.done","sequence_number":"#)
+    j1.push_u64(s1)
+    j1.push_str(r#","item_id":"#)
+    j1.push_str(q_id)
+    j1.push_str(r#","output_index":"#)
+    j1.push_u64(output_index)
+    j1.push_str(r#","content_index":0,"text":"#)
+    j1.push_str(q_full)
+    j1.push_byte('}')
+    out.push(ResponsesEvent { event_type: "response.output_text.done", json: (std.bytes.Bytes.into_str(move j1) ?? "{}") })
+
+    let s2 = b.next_seq()
+    let j2 = std.bytes.Bytes.with_capacity(176u64 + q_id.len() + q_full.len())
+    j2.push_str(r#"{"type":"response.content_part.done","sequence_number":"#)
+    j2.push_u64(s2)
+    j2.push_str(r#","item_id":"#)
+    j2.push_str(q_id)
+    j2.push_str(r#","output_index":"#)
+    j2.push_u64(output_index)
+    j2.push_str(r#","content_index":0,"part":{"type":"output_text","text":"#)
+    j2.push_str(q_full)
+    j2.push_str(r#","annotations":[]}}"#)
+    out.push(ResponsesEvent { event_type: "response.content_part.done", json: (std.bytes.Bytes.into_str(move j2) ?? "{}") })
+
+    let s3 = b.next_seq()
+    let j3 = std.bytes.Bytes.with_capacity(200u64 + q_id.len() + q_full.len())
+    j3.push_str(r#"{"type":"response.output_item.done","sequence_number":"#)
+    j3.push_u64(s3)
+    j3.push_str(r#","output_index":"#)
+    j3.push_u64(output_index)
+    j3.push_str(r#","item":{"id":"#)
+    j3.push_str(q_id)
+    j3.push_str(r#","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"#)
+    j3.push_str(q_full)
+    j3.push_str(r#","annotations":[]}]}}"#)
+    out.push(ResponsesEvent { event_type: "response.output_item.done", json: (std.bytes.Bytes.into_str(move j3) ?? "{}") })
+    out
+}
+
+/// Only unwrap `{"input":"..."}` for custom tools when `"input"` is the sole JSON object key.
+pub fn unwrap_custom_tool_input(args_json: str) -> str {
+    let cur = std.json.Cursor.new(args_json)
+    if !((cur.kind() ?? std.json.Kind.Null) is .Object) { return args_json.clone() }
+    let it = cur
+    let .Some(f1) = (it.next_field() ?? .None) else { return args_json.clone() }
+    if (std.text.from_utf8_slice(f1.key_raw) ?? "") != "input" { return args_json.clone() }
+    let val_opt = (try { Option.Some(f1.value.as_str()?) } catch { std.json.Bad => .None })
+    if (it.next_field() ?? .None).is_some() { return args_json.clone() }
+    val_opt ?? args_json.clone()
+}
+
+pub fn ResponseStreamBuilder.push_tool_call(
+    mut b: ResponseStreamBuilder,
+    call_id: str,
+    name: str,
+    args_json: str,
+    is_custom: bool,
+) -> Vec<ResponsesEvent> {
+    let out = b.close_active()
+
+    let idx = b.output_index
+    b.output_index += 1u64
+    let item_id = if is_custom { "ct_${b.response_id}_${idx}" } else { "fc_${b.response_id}_${idx}" }
+    let q_item_id = json_encode_str(item_id)
+    let q_call_id = json_encode_str(call_id)
+    let q_name = json_encode_str(name)
+
+    if is_custom {
+        let raw_input: str = unwrap_custom_tool_input(args_json)
+        let q_input = json_encode_str(raw_input)
+        let has_delta = !raw_input.is_empty()
+        b.completed_items.push(CompletedOutputItem.CustomToolCall {
+            id: item_id,
+            call_id: call_id.clone(),
+            name: name.clone(),
+            input: move raw_input,
+        })
+
+        let s1 = b.next_seq()
+        let j1 = std.bytes.Bytes.with_capacity(176u64 + q_item_id.len() + q_call_id.len() + q_name.len())
+        j1.push_str(r#"{"type":"response.output_item.added","sequence_number":"#)
+        j1.push_u64(s1)
+        j1.push_str(r#","output_index":"#)
+        j1.push_u64(idx)
+        j1.push_str(r#","item":{"id":"#)
+        j1.push_str(q_item_id)
+        j1.push_str(r#","type":"custom_tool_call","status":"in_progress","call_id":"#)
+        j1.push_str(q_call_id)
+        j1.push_str(r#","name":"#)
+        j1.push_str(q_name)
+        j1.push_str(r#","input":""}}"#)
+        out.push(ResponsesEvent { event_type: "response.output_item.added", json: (std.bytes.Bytes.into_str(move j1) ?? "{}") })
+
+        if has_delta {
+            let s2 = b.next_seq()
+            let j2 = std.bytes.Bytes.with_capacity(128u64 + q_item_id.len() + q_input.len())
+            j2.push_str(r#"{"type":"response.custom_tool_call_input.delta","sequence_number":"#)
+            j2.push_u64(s2)
+            j2.push_str(r#","item_id":"#)
+            j2.push_str(q_item_id)
+            j2.push_str(r#","output_index":"#)
+            j2.push_u64(idx)
+            j2.push_str(r#","delta":"#)
+            j2.push_str(q_input)
+            j2.push_byte('}')
+            out.push(ResponsesEvent { event_type: "response.custom_tool_call_input.delta", json: (std.bytes.Bytes.into_str(move j2) ?? "{}") })
+        }
+
+        let s3 = b.next_seq()
+        let j3 = std.bytes.Bytes.with_capacity(128u64 + q_item_id.len() + q_input.len())
+        j3.push_str(r#"{"type":"response.custom_tool_call_input.done","sequence_number":"#)
+        j3.push_u64(s3)
+        j3.push_str(r#","item_id":"#)
+        j3.push_str(q_item_id)
+        j3.push_str(r#","output_index":"#)
+        j3.push_u64(idx)
+        j3.push_str(r#","input":"#)
+        j3.push_str(q_input)
+        j3.push_byte('}')
+        out.push(ResponsesEvent { event_type: "response.custom_tool_call_input.done", json: (std.bytes.Bytes.into_str(move j3) ?? "{}") })
+
+        let s4 = b.next_seq()
+        let j4 = std.bytes.Bytes.with_capacity(176u64 + q_item_id.len() + q_call_id.len() + q_name.len() + q_input.len())
+        j4.push_str(r#"{"type":"response.output_item.done","sequence_number":"#)
+        j4.push_u64(s4)
+        j4.push_str(r#","output_index":"#)
+        j4.push_u64(idx)
+        j4.push_str(r#","item":{"id":"#)
+        j4.push_str(q_item_id)
+        j4.push_str(r#","type":"custom_tool_call","status":"completed","call_id":"#)
+        j4.push_str(q_call_id)
+        j4.push_str(r#","name":"#)
+        j4.push_str(q_name)
+        j4.push_str(r#","input":"#)
+        j4.push_str(q_input)
+        j4.push_str(r#"}}"#)
+        out.push(ResponsesEvent { event_type: "response.output_item.done", json: (std.bytes.Bytes.into_str(move j4) ?? "{}") })
+        return out
+    }
+
+    let q_args = json_encode_str(args_json)
+    let has_delta = !args_json.is_empty()
+    b.completed_items.push(CompletedOutputItem.FunctionCall {
+        id: item_id,
+        call_id: call_id.clone(),
+        name: name.clone(),
+        arguments: args_json.clone(),
+    })
+
+    let s1 = b.next_seq()
+    let j1 = std.bytes.Bytes.with_capacity(176u64 + q_item_id.len() + q_call_id.len() + q_name.len())
+    j1.push_str(r#"{"type":"response.output_item.added","sequence_number":"#)
+    j1.push_u64(s1)
+    j1.push_str(r#","output_index":"#)
+    j1.push_u64(idx)
+    j1.push_str(r#","item":{"id":"#)
+    j1.push_str(q_item_id)
+    j1.push_str(r#","type":"function_call","status":"in_progress","call_id":"#)
+    j1.push_str(q_call_id)
+    j1.push_str(r#","name":"#)
+    j1.push_str(q_name)
+    j1.push_str(r#","arguments":""}}"#)
+    out.push(ResponsesEvent { event_type: "response.output_item.added", json: (std.bytes.Bytes.into_str(move j1) ?? "{}") })
+
+    if has_delta {
+        let s2 = b.next_seq()
+        let j2 = std.bytes.Bytes.with_capacity(128u64 + q_item_id.len() + q_args.len())
+        j2.push_str(r#"{"type":"response.function_call_arguments.delta","sequence_number":"#)
+        j2.push_u64(s2)
+        j2.push_str(r#","item_id":"#)
+        j2.push_str(q_item_id)
+        j2.push_str(r#","output_index":"#)
+        j2.push_u64(idx)
+        j2.push_str(r#","delta":"#)
+        j2.push_str(q_args)
+        j2.push_byte('}')
+        out.push(ResponsesEvent { event_type: "response.function_call_arguments.delta", json: (std.bytes.Bytes.into_str(move j2) ?? "{}") })
+    }
+
+    let s3 = b.next_seq()
+    let j3 = std.bytes.Bytes.with_capacity(136u64 + q_item_id.len() + q_name.len() + q_args.len())
+    j3.push_str(r#"{"type":"response.function_call_arguments.done","sequence_number":"#)
+    j3.push_u64(s3)
+    j3.push_str(r#","item_id":"#)
+    j3.push_str(q_item_id)
+    j3.push_str(r#","output_index":"#)
+    j3.push_u64(idx)
+    j3.push_str(r#","name":"#)
+    j3.push_str(q_name)
+    j3.push_str(r#","arguments":"#)
+    j3.push_str(q_args)
+    j3.push_byte('}')
+    out.push(ResponsesEvent { event_type: "response.function_call_arguments.done", json: (std.bytes.Bytes.into_str(move j3) ?? "{}") })
+
+    let s4 = b.next_seq()
+    let j4 = std.bytes.Bytes.with_capacity(176u64 + q_item_id.len() + q_call_id.len() + q_name.len() + q_args.len())
+    j4.push_str(r#"{"type":"response.output_item.done","sequence_number":"#)
+    j4.push_u64(s4)
+    j4.push_str(r#","output_index":"#)
+    j4.push_u64(idx)
+    j4.push_str(r#","item":{"id":"#)
+    j4.push_str(q_item_id)
+    j4.push_str(r#","type":"function_call","status":"completed","call_id":"#)
+    j4.push_str(q_call_id)
+    j4.push_str(r#","name":"#)
+    j4.push_str(q_name)
+    j4.push_str(r#","arguments":"#)
+    j4.push_str(q_args)
+    j4.push_str(r#"}}"#)
+    out.push(ResponsesEvent { event_type: "response.output_item.done", json: (std.bytes.Bytes.into_str(move j4) ?? "{}") })
+    out
+}
+
+pub fn ResponseStreamBuilder.finish_completed_with_json(
+    mut b: ResponseStreamBuilder,
+    usage: TurnUsage,
+) -> (Vec<ResponsesEvent>, str) {
+    let out = b.close_active()
+    b.usage = usage
+    let resp_json = b.build_response_object_json("completed", .None)
+    let seq = b.next_seq()
+    let jb = std.bytes.Bytes.with_capacity(64u64 + resp_json.len())
+    jb.push_str(r#"{"type":"response.completed","sequence_number":"#)
+    jb.push_u64(seq)
+    jb.push_str(r#","response":"#)
+    jb.push_str(resp_json)
+    jb.push_byte('}')
+    out.push(ResponsesEvent {
+        event_type: "response.completed",
+        json: (std.bytes.Bytes.into_str(move jb) ?? "{}"),
+    })
+    (out, resp_json)
+}
+
+pub fn ResponseStreamBuilder.finish_incomplete(mut b: ResponseStreamBuilder, reason: str) -> Vec<ResponsesEvent> {
+    let out = b.close_active()
+    let r = if reason.trim().is_empty() { "incomplete" } else { reason.clone() }
+    b.incomplete_reason = .Some(r)
+    let resp_json = b.build_response_object_json("incomplete", .None)
+    let seq = b.next_seq()
+    let jb = std.bytes.Bytes.with_capacity(68u64 + resp_json.len())
+    jb.push_str(r#"{"type":"response.incomplete","sequence_number":"#)
+    jb.push_u64(seq)
+    jb.push_str(r#","response":"#)
+    jb.push_str(resp_json)
+    jb.push_byte('}')
+    out.push(ResponsesEvent {
+        event_type: "response.incomplete",
+        json: (std.bytes.Bytes.into_str(move jb) ?? "{}"),
+    })
+    out
+}
+
+pub fn ResponseStreamBuilder.finish_failed(mut b: ResponseStreamBuilder, err: HttpErrorResponse) -> Vec<ResponsesEvent> {
+    let out = b.close_active()
+    let resp_json = b.build_response_object_json("failed", .Some(err.clone()))
+    let s1 = b.next_seq()
+    let ebuf = std.bytes.Bytes.with_capacity(96u64 + err.error_code.len() + err.message.len())
+    ebuf.push_str(r#"{"type":"error","sequence_number":"#)
+    ebuf.push_u64(s1)
+    ebuf.push_str(r#","code":"#)
+    std.json.push_str(mut ebuf, err.error_code)
+    ebuf.push_str(r#","message":"#)
+    std.json.push_str(mut ebuf, err.message)
+    ebuf.push_str(r#","param":null}"#)
+    out.push(ResponsesEvent { event_type: "error", json: (std.bytes.Bytes.into_str(move ebuf) ?? "{}") })
+    let s2 = b.next_seq()
+    let jb = std.bytes.Bytes.with_capacity(64u64 + resp_json.len())
+    jb.push_str(r#"{"type":"response.failed","sequence_number":"#)
+    jb.push_u64(s2)
+    jb.push_str(r#","response":"#)
+    jb.push_str(resp_json)
+    jb.push_byte('}')
+    out.push(ResponsesEvent {
+        event_type: "response.failed",
+        json: (std.bytes.Bytes.into_str(move jb) ?? "{}"),
+    })
+    out
+}

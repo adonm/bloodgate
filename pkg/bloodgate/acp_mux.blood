@@ -82,7 +82,7 @@ pub linear enum AcpMuxCmd {
         session_id: str,
         prompt_id: u64,
         json_line: str,
-        registered_tools: Vec<bloodgate_core.ToolSpec>,
+        registered_tools: Vec<openai_responses.ToolSpec>,
         ev_tx: std.sync.Sink<AcpMuxStreamMsg>,
     },
     EndPrompt {
@@ -151,7 +151,7 @@ priv fn MuxRpcWaiter.reply_and_release(move w: MuxRpcWaiter, res: Result<str, bl
 priv linear struct MuxPromptSub {
     pub session_id: str,
     pub prompt_id: u64,
-    pub registered_tools: Vec<bloodgate_core.ToolSpec>,
+    pub registered_tools: Vec<openai_responses.ToolSpec>,
     pub ev_tx: std.sync.Sink<AcpMuxStreamMsg>,
 }
 
@@ -797,7 +797,7 @@ pub fn acp_mux_discover_models(
 
 priv fn apply_acp_mux_session_config(
     session_id: str,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     mut cur_model: str,
     mut cur_thought: str,
     cli_bin: str,
@@ -919,7 +919,7 @@ priv fn mux_take_live_session_record(
 }
 
 priv fn mux_try_reuse_resident_session(
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cwd: str,
     has_tools: bool,
     cur_tools_hash: u64,
@@ -969,7 +969,8 @@ priv fn mux_try_reuse_resident_session(
 }
 
 priv fn mux_try_resume_saved_session(
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     cli_bin: str,
     cwd: str,
@@ -1005,7 +1006,7 @@ priv fn mux_try_resume_saved_session(
 
     let res_id = acp_mux_alloc_id(mux_state)
     let res_json_req = bloodgate_core.encode_acp_session_resume_json(
-        .Antigravity, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools, req.trace,
+        .Antigravity, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools, trace,
     )
     let res_json = try { acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, res_id, res_json_req, 30_000u64)? } catch {
         bloodgate_core.AcpError.Spawn { .. } | bloodgate_core.AcpError.Io { .. } | bloodgate_core.AcpError.Auth { .. } | bloodgate_core.AcpError.Timeout { .. } | bloodgate_core.AcpError.Rpc { .. } | bloodgate_core.AcpError.Closed { .. } | bloodgate_core.AcpError.Usage { .. } => {
@@ -1029,7 +1030,8 @@ priv fn mux_try_resume_saved_session(
 }
 
 priv fn mux_open_fresh_session(
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     cli_bin: str,
     cwd: str,
@@ -1045,7 +1047,7 @@ priv fn mux_open_fresh_session(
     mut invoke_close_reason: str,
 ) -> (Option<AcpSessionLease>, Option<AcpAttemptOutcome>) needs { std.sys.Clock, std.sys.Random } {
     let new_id = acp_mux_alloc_id(mux_state)
-    let new_json = bloodgate_core.encode_acp_session_new_json(.Antigravity, new_id, cwd, mcp_url_opt, req.instructions, has_tools, req.trace)
+    let new_json = bloodgate_core.encode_acp_session_new_json(.Antigravity, new_id, cwd, mcp_url_opt, req.instructions, has_tools, trace)
     let res_json = try { acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, new_id, new_json, 30_000u64)? } catch {
         err => {
             let err_msg = err.detail()
@@ -1070,7 +1072,7 @@ priv fn mux_open_fresh_session(
         .None => {
             invoke_close_reason = "session lease collision"
             if allow_retry { return (.None, .Some(.RetryFresh)) }
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+            let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
                 status: 503u16,
                 should_retry: true,
                 error_type: "server_error",
@@ -1084,7 +1086,8 @@ priv fn mux_open_fresh_session(
 
 priv fn mux_establish_session(
     move initial_lease: Option<AcpSessionLease>,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     cfg: bloodgate_core.ProxyConfig,
     cli_bin: str,
     cwd: str,
@@ -1110,7 +1113,7 @@ priv fn mux_establish_session(
         return (.Some(move l), .None)
     }
     let resumed_opt = mux_try_resume_saved_session(
-        req, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir, has_tools, cur_tools_hash, cur_instructions_hash,
+        req, trace, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir, has_tools, cur_tools_hash, cur_instructions_hash,
         allow_retry, warm_mismatch, acp_meta, mux_tx, mux_state,
         mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision,
     )
@@ -1119,7 +1122,7 @@ priv fn mux_establish_session(
     }
     release_opt_session_lease(move resumed_opt, acp_meta)
     mux_open_fresh_session(
-        req, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir, has_tools, allow_retry,
+        req, trace, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir, has_tools, allow_retry,
         ev_tx, acp_meta, mux_tx, mux_state, mut session_id, mut invoke_close_reason,
     )
 }
@@ -1248,7 +1251,7 @@ priv fn mux_wait_held_tool_outputs(
 
 priv fn mux_handle_tool_invocation_batch(
     prompt_id: u64,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cfg: bloodgate_core.ProxyConfig,
     cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
     ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
@@ -1394,7 +1397,7 @@ priv fn mux_poll_stream_step(
 priv fn mux_run_prompt_loop(
     session_id: str,
     prompt_id: u64,
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cfg: bloodgate_core.ProxyConfig,
     has_tools: bool,
     allow_retry: bool,
@@ -1434,7 +1437,7 @@ priv fn mux_run_prompt_loop(
 }
 
 priv fn mux_finalize_session(
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
     cfg: bloodgate_core.ProxyConfig,
     session_id: str,
     session_epoch: u64,
@@ -1498,7 +1501,8 @@ priv fn mux_finalize_session(
 }
 
 pub fn run_live_acp_mux_attempt(
-    req: bloodgate_core.ResponsesRequest,
+    req: openai_responses.ResponsesRequest,
+    trace: bloodgate_core.TraceContext,
     response_id: str,
     mut finish: Option<bloodgate_core.RunStepEvent>,
     cfg: bloodgate_core.ProxyConfig,
@@ -1538,7 +1542,7 @@ pub fn run_live_acp_mux_attempt(
 
     let invoke_ch = std.sync.Channel.unbounded<McpToolInvocation>()
     let invoke_tx = invoke_ch.sink()
-    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp, req.trace)
+    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp, trace)
     let invoke_close_reason: str = "turn ended"
     defer {
         if has_tools {
@@ -1549,7 +1553,7 @@ pub fn run_live_acp_mux_attempt(
 
     let is_fresh_session: bool = !can_reuse_session
     let (session_lease, est_fail) = mux_establish_session(
-        move initial_lease, req, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir,
+        move initial_lease, req, trace, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir,
         has_tools, cur_tools_hash, cur_instructions_hash, allow_retry, warm_mismatch,
         ev_tx, acp_meta, mux_tx, mux_state,
         mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision, mut invoke_close_reason,
@@ -1588,7 +1592,7 @@ pub fn run_live_acp_mux_attempt(
 
     let prompt_id = acp_mux_alloc_id(mux_state)
     let prompt_text = bloodgate_core.build_acp_prompt_text(backend, prompt_req, is_fresh_session, .Some(replay_from))
-    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images, req.trace)
+    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images, trace)
     let stream_ch = std.sync.Channel.unbounded<AcpMuxStreamMsg>()
     defer {
         std.sync.Channel.close(stream_ch)
