@@ -2,697 +2,198 @@ namespace bloodgate
 
 @tag("slow")
 test "multi-backend ACP E2E: lazy isolation, per-backend routes, 404 on /v1, MCP tool loop, and idle reaping" {
-    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-e2e-")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let dir = td.path()
-
-        let ag_bin = "${dir}/mock_agy.py"
-        let cacp_bin = "${dir}/mock_cursor_agent.py"
-        let grok_bin = "${dir}/mock_grok.py"
-        let ag_spawned = "${dir}/ag.spawned"
-        let cacp_spawned = "${dir}/cacp.spawned"
-        let grok_spawned = "${dir}/grok.spawned"
-        let ag_pidfile = "${dir}/ag.pid"
-
-        // 1. Mock Antigravity CLI (writes spawn sentinel + pidfile, tests native permission denial + MCP loop)
-        let ag_script = r#"#!/usr/bin/env python3
-import sys, os, json, urllib.request
-open(os.path.join(os.path.dirname(__file__), "ag.spawned"), "w").write("1")
-open(os.path.join(os.path.dirname(__file__), "ag.pid"), "w").write(str(os.getpid()))
-
-if len(sys.argv) > 1 and sys.argv[1] == "usage":
-    print(json.dumps({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"g5h","name":"5h","window":"5h","remaining_fraction":0.85}]}]}}}))
-    sys.exit(0)
-
-mcp_url = None
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
-def mcp_post(payload):
-    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        b = r.read().decode()
-        return r.status, (json.loads(b) if b else None)
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    msg = json.loads(line)
-    m, rid = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy","version":"1.6.4"}}})
-    elif m == "session/new":
-        svs = msg.get("params", {}).get("mcpServers", [])
-        if svs:
-            mcp_url = svs[0]["url"]
-            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
-            mcp_post({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})
-            _, tl = mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-            assert any(t["name"] == "read_file" for t in tl["result"]["tools"])
-        send({"jsonrpc":"2.0","id":rid,"result":{
-            "sessionId":"ag-s1",
-            "models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},
-            "configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]
-        }})
-    elif m == "session/set_config_option":
-        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
-    elif m == "session/prompt":
-        send({"jsonrpc":"2.0","id":9001,"method":"session/request_permission","params":{"sessionId":"ag-s1","toolCall":{"toolCallId":"n1","name":"run_command","title":"Run shell"},"options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"reject_once","kind":"reject_once"}]}})
-        pr = json.loads(sys.stdin.readline().strip())
-        assert pr["result"]["outcome"]["optionId"] == "reject_once"
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-s1","update":{"sessionUpdate":"usage_update","used":14119,"_meta":{"antigravity":{"turnUsage":{"inputTokens":13878,"outputTokens":241,"cachedReadTokens":0,"thoughtTokens":158}}}}}})
-        _, cres = mcp_post({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/x.txt","toolSummary":"Read x"}}})
-        txt = cres["result"]["content"][0]["text"]
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AG:" + txt}}}})
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-s1","update":{"sessionUpdate":"usage_update","used":14350,"_meta":{"antigravity":{"turnUsage":{"inputTokens":16449,"outputTokens":357,"cachedReadTokens":11663,"thoughtTokens":241}}}}}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":16449,"outputTokens":357,"cachedReadTokens":11663,"thoughtTokens":241}}})
-"#
-
-        // 2. Mock Cursor ACP CLI (requires `authenticate` with methodId `cursor_login` + bracketed model)
-        let cacp_script = r#"#!/usr/bin/env python3
-import sys, os, json
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } { provide { std.sys.Env.Snapshot } {
+    let td = std.r#test.TempDir.with_prefix("bloodgate-acp-e2e-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir = td.path()
+    let ag_bin = acp_test_write_agy(dir, "multi")?
+    let cacp_bin = "${dir}/mock_cursor_agent.py"
+    let grok_bin = "${dir}/mock_grok.py"
+    acp_test_write_script(cacp_bin, r#"#!/usr/bin/env python3
+import json, os, sys
 open(os.path.join(os.path.dirname(__file__), "cacp.spawned"), "w").write("1")
-authed = False
-chosen_model = ""
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
+authed, chosen = False, ""
+send = lambda o: (sys.stdout.write(json.dumps(o) + "\n"), sys.stdout.flush())
 for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    msg = json.loads(line)
-    m, rid = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
-    elif m == "authenticate":
-        assert msg["params"]["methodId"] == "cursor_login"
-        authed = True
-        send({"jsonrpc":"2.0","id":rid,"result":{}})
-    elif m == "session/new":
-        assert authed
-        send({"jsonrpc":"2.0","id":rid,"result":{
-            "sessionId":"ca-s1",
-            "models":{"availableModels":[{"modelId":"gemini-4-neon[context=300k,reasoning_effort=high]","name":"Gemini Neon High"}]}
-        }})
-    elif m == "session/set_config_option":
-        chosen_model = msg["params"]["value"]
-        send({"jsonrpc":"2.0","id":rid,"result":{}})
-    elif m == "session/prompt":
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ca-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CACP:" + chosen_model}}}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
-"#
-
-        // 3. Mock Grok Build ACP CLI (requires `authenticate` with methodId `grok.com`, supports `-fast` & `reasoning_effort`)
-        let grok_script = r#"#!/usr/bin/env python3
-import sys, os, json
+    if not line.strip(): continue
+    msg = json.loads(line); m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "authenticate": assert msg["params"]["methodId"] == "cursor_login"; authed = True; send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/new": assert authed; send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ca-s1","models":{"availableModels":[{"modelId":"gemini-4-neon[context=300k,reasoning_effort=high]","name":"Gemini Neon High"}]}}})
+    elif m == "session/set_config_option": chosen = msg["params"]["value"]; send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt": send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ca-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CACP:"+chosen}}}}); send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#)?
+    acp_test_write_script(grok_bin, r#"#!/usr/bin/env python3
+import json, os, sys
 open(os.path.join(os.path.dirname(__file__), "grok.spawned"), "w").write("1")
-if len(sys.argv) > 1 and sys.argv[1] == "usage":
-    print(json.dumps({"backend":"grok","remaining":90}))
-    sys.exit(0)
-authed = False
-state = {}
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
+if len(sys.argv) > 1 and sys.argv[1] == "usage": print(json.dumps({"backend":"grok","remaining":90})); sys.exit(0)
+authed, st = False, {}
+send = lambda o: (sys.stdout.write(json.dumps(o) + "\n"), sys.stdout.flush())
 for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    msg = json.loads(line)
-    m, rid = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
-    elif m == "authenticate":
-        assert msg["params"]["methodId"] == "grok.com"
-        authed = True
-        send({"jsonrpc":"2.0","id":rid,"result":{}})
-    elif m == "session/new":
-        assert authed
-        send({"jsonrpc":"2.0","id":rid,"result":{
-            "sessionId":"gk-s1",
-            "models":{"availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7","_meta":{"totalContextTokens":256000,"contextWindows":[256000,500000],"supportsReasoningEffort":True,"reasoningEfforts":[{"value":"low"},{"value":"high","default":True}],"modelOptions":[{"id":"fast"}]}}]}
-        }})
-    elif m == "session/set_config_option":
-        state[msg["params"]["configId"]] = msg["params"]["value"]
-        send({"jsonrpc":"2.0","id":rid,"result":{}})
-    elif m == "session/prompt":
-        reply = f"GROK:{state.get('model')}:{state.get('reasoning_effort')}:{state.get('fast')}"
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gk-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
-"#
+    if not line.strip(): continue
+    msg = json.loads(line); m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "authenticate": assert msg["params"]["methodId"] == "grok.com"; authed = True; send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/new": assert authed; send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"gk-s1","models":{"availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7","_meta":{"totalContextTokens":256000,"contextWindows":[256000,500000],"supportsReasoningEffort":True,"reasoningEfforts":[{"value":"low"},{"value":"high","default":True}],"modelOptions":[{"id":"fast"}]}}]}}})
+    elif m == "session/set_config_option": st[msg["params"]["configId"]] = msg["params"]["value"]; send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt": send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gk-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"GROK:{st.get('model')}:{st.get('reasoning_effort')}:{st.get('fast')}"}}}}); send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#)?
 
-        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
-        std.sys.Fs.write(cacp_bin, std.bytes.of_str(cacp_script))?
-        std.sys.Fs.write(grok_bin, std.bytes.of_str(grok_script))?
-        let chmod_cmd = std.sys.command("chmod")
-        chmod_cmd.args = ["+x", ag_bin.clone(), cacp_bin.clone(), grok_bin.clone()]
-        let _ = std.sys.Process.run(chmod_cmd)?
-
-        let no_auth_path = "${dir}/nonexistent-auth.json"
-        with_acp_test_proxy(bloodgate_core.ProxyConfig {
-                            host: "127.0.0.1",
-                            api_base: "http://127.0.0.1:1",
-                            auth_file_override: .Some(no_auth_path.clone()),
-                            cache_dir_override: .Some(""),
-                            allow_insecure_local: true,
-                            run_workers: 2u64,
-                            conn_workers: 8u64,
-                            cursor_enabled: true,
-                            antigravity_enabled: true,
-                            cursor_acp_enabled: true,
-                            grok_enabled: true,
-                            agy_bin_override: .Some(ag_bin.clone()),
-                            cursor_acp_bin_override: .Some(cacp_bin.clone()),
-                            grok_bin_override: .Some(grok_bin.clone()),
-                            acp_workers: 3u64,
-                            acp_idle_ttl_ms: 800u64,
-                        }, { p =>
-
-            // 1. /health reports all 4 backends + per-backend endpoints with ZERO child processes spawned!
-            let health = acp_test_http_body(acp_test_http_get(p, "/health"))
-            assert health.contains(r#""backends":["cursor","antigravity","cursor-acp","grok"]"#)
-            assert health.contains("/cursor/v1")
-            assert health.contains("/antigravity/v1")
-            assert health.contains("/cursor-acp/v1")
-            assert health.contains("/grok/v1")
-            assert !acp_test_fs_exists(ag_spawned, true)
-            assert !acp_test_fs_exists(cacp_spawned, true)
-            assert !acp_test_fs_exists(grok_spawned, true)
-
-            // 2. Old combined `/v1/models` and `/v1/responses` return 404 with helpful hint
-            let old_resp = acp_test_http_get(p, "/v1/models")
-            assert old_resp.starts_with("HTTP/1.1 404 ")
-            assert old_resp.contains("/cursor/v1")
-
-            // 3. Lazy isolation: hitting `/antigravity/v1/models` ONLY spawns `agy`!
-            let ag_models = acp_test_http_body(acp_test_http_get(p, "/antigravity/v1/models"))
-            assert ag_models.contains(r#""id":"gemini-4-neon""#)
-            assert ag_models.contains(r#""owned_by":"antigravity""#)
-            assert acp_test_fs_exists(ag_spawned, false)
-            assert !acp_test_fs_exists(cacp_spawned, true)
-            assert !acp_test_fs_exists(grok_spawned, true)
-
-            // 4. Antigravity 2-turn MCP tool loop + permission denial + normalized usage
-            let t1_body = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "prompt_cache_key": "ag-s",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"Read /tmp/x.txt"}]
-            }"#))
-            let t1_cur = std.json.Cursor.new(t1_body)
-            let r1_id = bloodgate_core.json_str(t1_cur, "id", "")
-            assert !t1_body.contains("toolSummary")
-            let call_id: str = ""
-            if bloodgate_core.json_opt_field(t1_cur, "output") is .Some(oc) {
-                let oit = oc
-                while bloodgate_core.json_next_elem(mut oit) is .Some(it) {
-                    if bloodgate_core.json_str(it, "type", "") == "function_call" {
-                        call_id = bloodgate_core.json_str(it, "call_id", "")
-                    }
-                }
-            }
-            assert call_id.starts_with("call_acp_")
-            assert t1_body.contains(r#""input_tokens":13878"#)
-            assert t1_body.contains(r#""cached_tokens":0"#)
-            assert t1_body.contains(r#""output_tokens":241"#)
-            assert t1_body.contains(r#""reasoning_tokens":158"#)
-            let t2_body = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
-                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"ag-s\",\"previous_response_id\":\"${r1_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${call_id}\",\"output\":\"OK_88\"}]}"
-            ))
-            assert t2_body.contains("AG:OK_88")
-            assert t2_body.contains(r#""input_tokens":14234"#)
-            assert t2_body.contains(r#""cached_tokens":11663"#)
-            assert t2_body.contains(r#""output_tokens":116"#)
-            assert t2_body.contains(r#""reasoning_tokens":83"#)
-            let r2_id = bloodgate_core.json_str(std.json.Cursor.new(t2_body), "id", "")
-            assert r2_id.starts_with("resp_")
-
-            // 4b. GET & DELETE /antigravity/v1/responses/<id> conformance
-            let got_r2 = acp_test_http_get(p, "/antigravity/v1/responses/${r2_id}")
-            assert got_r2.starts_with("HTTP/1.1 200 ")
-            assert got_r2.contains("AG:OK_88")
-            let del_r2 = acp_test_http_delete(p, "/antigravity/v1/responses/${r2_id}")
-            assert del_r2.starts_with("HTTP/1.1 200 ")
-            assert del_r2.contains(r#""deleted":true"#)
-            let gone_r2 = acp_test_http_get(p, "/antigravity/v1/responses/${r2_id}")
-            assert gone_r2.starts_with("HTTP/1.1 404 ")
-
-            // 5. Lazy Cursor ACP: authenticate + bracketed model effort rewrite
-            let cacp_models = acp_test_http_body(acp_test_http_get(p, "/cursor-acp/v1/models"))
-            assert cacp_models.contains(r#""id":"gemini-4-neon""#)
-            assert cacp_models.contains(r#""owned_by":"cursor-acp""#)
-            let cacp_turn = acp_test_http_body(acp_test_http_post(p, "/cursor-acp/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "reasoning": {"effort": "low"},
-                "input": [{"role":"user","content":"hi"}]
-            }"#))
-            assert cacp_turn.contains("CACP:gemini-4-neon[context=300k,reasoning_effort=low]")
-
-            // 6. Lazy Grok Build ACP: authenticate + `-fast` + `reasoning_effort` + `/grok/v1/usage`
-            let grok_models = acp_test_http_body(acp_test_http_get(p, "/grok/v1/models"))
-            assert grok_models.contains(r#""id":"grok-4.7""#)
-            assert grok_models.contains(r#""id":"grok-4.7-fast""#)
-            let grok_turn = acp_test_http_body(acp_test_http_post(p, "/grok/v1/responses", r#"{
-                "model": "grok-4.7-fast",
-                "stream": false,
-                "reasoning": {"effort": "low"},
-                "input": [{"role":"user","content":"hi"}]
-            }"#))
-            assert grok_turn.contains("GROK:grok-4.7:low:true")
-            let grok_usage = acp_test_http_body(acp_test_http_get(p, "/grok/v1/usage"))
-            assert grok_usage.contains("grok") && grok_usage.contains("90")
-
-            // 7. Automatic idle reaper terminates warm `mock_agy.py` after `acp_idle_ttl_ms` (800ms)
-            let ag_pid = acp_test_read_u64_file(ag_pidfile)
-            assert ag_pid > 0u64
-            assert acp_test_wait_pid_exit(ag_pid, 30u64, 100i64)
-
-        })
+    let cfg = bloodgate_core.ProxyConfig {
+        host: "127.0.0.1", api_base: "http://127.0.0.1:1",
+        auth_file_override: .Some("${dir}/nonexistent-auth.json"), cache_dir_override: .Some(""),
+        allow_insecure_local: true, run_workers: 2u64, conn_workers: 8u64,
+        cursor_enabled: true, antigravity_enabled: true, cursor_acp_enabled: true, grok_enabled: true,
+        agy_bin_override: .Some(ag_bin), cursor_acp_bin_override: .Some(cacp_bin), grok_bin_override: .Some(grok_bin),
+        acp_workers: 3u64, acp_idle_ttl_ms: 800u64,
     }
+    with_acp_test_proxy(cfg, { p =>
+        // 1. /health reports all 4 backends with ZERO child spawns!
+        acp_assert_contains(acp_body_get(p, "/health"), [r#""backends":["cursor","antigravity","cursor-acp","grok"]"#, "/cursor/v1", "/antigravity/v1", "/cursor-acp/v1", "/grok/v1"])
+        assert !acp_test_fs_exists("${dir}/ag.spawned", true) && !acp_test_fs_exists("${dir}/cacp.spawned", true) && !acp_test_fs_exists("${dir}/grok.spawned", true)
+
+        // 2. Old combined /v1/models returns 404 with hint.
+        let old_resp = acp_test_http_get(p, "/v1/models")
+        assert old_resp.starts_with("HTTP/1.1 404 ") && old_resp.contains("/cursor/v1")
+
+        // 3. Lazy isolation: /antigravity/v1/models ONLY spawns agy.
+        acp_assert_contains(acp_body_get(p, "/antigravity/v1/models"), [r#""id":"gemini-4-neon""#, r#""owned_by":"antigravity""#])
+        assert acp_test_fs_exists("${dir}/ag.spawned", false) && !acp_test_fs_exists("${dir}/cacp.spawned", true) && !acp_test_fs_exists("${dir}/grok.spawned", true)
+
+        // 4. Antigravity 2-turn MCP tool loop + permission denial + normalized usage + GET/DELETE conformance.
+        let t1_body = acp_body_agy(p, acp_req_msg("ag-s", "Read /tmp/x.txt", true, ""))
+        let call_id = acp_test_call_id(t1_body, "")
+        assert !t1_body.contains("toolSummary") && call_id.starts_with("call_acp_")
+        acp_assert_contains(t1_body, [r#""input_tokens":13878"#, r#""cached_tokens":0"#, r#""output_tokens":241"#, r#""reasoning_tokens":158"#])
+        let t2_body = acp_body_agy(p, acp_req_tool_out("ag-s", acp_test_resp_id(t1_body), call_id, "OK_88", "", ""))
+        acp_assert_contains(t2_body, ["AG:OK_88", r#""input_tokens":14234"#, r#""cached_tokens":11663"#, r#""output_tokens":116"#, r#""reasoning_tokens":83"#])
+        let r2_id = acp_test_resp_id(t2_body)
+        assert r2_id.starts_with("resp_")
+        let got_r2 = acp_test_http_get(p, "/antigravity/v1/responses/${r2_id}")
+        assert got_r2.starts_with("HTTP/1.1 200 ") && got_r2.contains("AG:OK_88")
+        let del_r2 = acp_test_http_delete(p, "/antigravity/v1/responses/${r2_id}")
+        assert del_r2.starts_with("HTTP/1.1 200 ") && del_r2.contains(r#""deleted":true"#)
+        assert acp_test_http_get(p, "/antigravity/v1/responses/${r2_id}").starts_with("HTTP/1.1 404 ")
+
+        // 5. Lazy Cursor ACP: authenticate + bracketed model effort rewrite.
+        acp_assert_contains(acp_body_get(p, "/cursor-acp/v1/models"), [r#""id":"gemini-4-neon""#, r#""owned_by":"cursor-acp""#])
+        assert acp_body_post(p, "/cursor-acp/v1/responses", r#"{"model":"gemini-4-neon","stream":false,"reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"}]}"#).contains("CACP:gemini-4-neon[context=300k,reasoning_effort=low]")
+
+        // 6. Lazy Grok Build ACP: authenticate + -fast + reasoning_effort + /grok/v1/usage.
+        acp_assert_contains(acp_body_get(p, "/grok/v1/models"), [r#""id":"grok-4.7""#, r#""id":"grok-4.7-fast""#])
+        assert acp_body_post(p, "/grok/v1/responses", r#"{"model":"grok-4.7-fast","stream":false,"reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"}]}"#).contains("GROK:grok-4.7:low:true")
+        acp_assert_contains(acp_body_get(p, "/grok/v1/usage"), ["grok", "90"])
+
+        // 7. Automatic idle reaper terminates warm mock_agy after 800ms.
+        let ag_pid = acp_test_read_u64_file("${dir}/ag.pid")
+        assert ag_pid > 0u64 && acp_test_wait_pid_exit(ag_pid, 30u64, 100i64)
+    })
+    } }
 }
 
 @tag("slow")
 test "ACP resilience E2E: isolated MCP pool avoids conn_workers deadlock, synthetic tool continuation, and session/resume" {
-    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-resilience-")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let dir = td.path()
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } { provide { std.sys.Env.Snapshot } {
+    let td = std.r#test.TempDir.with_prefix("bloodgate-acp-resilience-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir = td.path()
+    let cfg = acp_test_agy_cfg(dir, acp_test_write_agy(dir, "resilience")?)
+    cfg.conn_workers = 2u64
+    cfg.acp_workers = 3u64
+    cfg.acp_idle_ttl_ms = 600u64
+    cfg.acp_multiplex = false
+    with_acp_test_proxy(cfg, { p =>
+        // Two simultaneous held MCP pauses equal to entire conn_workers=2 pool.
+        let t1_a = acp_body_agy(p, acp_req_msg("sess-A", "CALL_TOOL A", true, ""))
+        let t1_b = acp_body_agy(p, acp_req_msg("sess-B", "CALL_TOOL B", true, ""))
+        assert (fs_read_text_opt("${dir}/ag.args") ?? "").contains("--gemini-dir")
+        let mcp_port_val = acp_test_read_u64_file("${dir}/ag.mcp_port")
+        assert mcp_port_val > 0u64 && mcp_port_val != p.to_u64()
 
-        let ag_bin = "${dir}/mock_agy_resilience.py"
-        let ag_args_log = "${dir}/ag.args"
-        let ag_mcp_port_log = "${dir}/ag.mcp_port"
-        let ag_resume_log = "${dir}/ag.resumed"
-        let ag_pidfile = "${dir}/ag.pid"
+        let cid_a = acp_test_call_id(t1_a, "")
+        let cid_b = acp_test_call_id(t1_b, "")
+        assert cid_a.starts_with("call_acp_") && cid_b.starts_with("call_acp_")
 
-        // Mock Antigravity CLI verifying:
-        // - `--gemini-dir` isolation flag is passed by default
-        // - loopback MCP callback port is distinct from public HTTP port
-        // - `tools/call` blocks while Turn 1 returns, and receives synthetic `<additional_context>` in Turn 2
-        // - after idle eviction, a new child receives `session/resume` with the saved sessionId and no history replay
-        let ag_script = r#"#!/usr/bin/env python3
-import sys, os, json, urllib.request, urllib.parse
-d = os.path.dirname(__file__)
-open(os.path.join(d, "ag.args"), "w").write(" ".join(sys.argv[1:]))
-open(os.path.join(d, "ag.pid"), "w").write(str(os.getpid()))
+        // Continue sess-A with BOTH function_call_output and synthetic user message.
+        let t2_a = acp_body_agy(p, acp_req_tool_out("sess-A", acp_test_resp_id(t1_a), cid_a, "RES_A", "", r#",{"role":"user","content":"SYNTHETIC_AGENTS_MD"}"#))
+        acp_assert_contains(t2_a, ["TOOL_GOT:RES_A", "SYNTHETIC_AGENTS_MD"])
+        assert acp_body_agy(p, acp_req_tool_out("sess-B", acp_test_resp_id(t1_b), cid_b, "RES_B", "", "")).contains("TOOL_GOT:RES_B")
 
-mcp_url = None
-sid_counter = 0
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
-def mcp_post(payload):
-    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        b = r.read().decode()
-        return r.status, (json.loads(b) if b else None)
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    msg = json.loads(line)
-    m, rid = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy","version":"1.6.4"}}})
-    elif m == "session/new":
-        sid_counter += 1
-        svs = msg.get("params", {}).get("mcpServers", [])
-        if svs:
-            mcp_url = svs[0]["url"]
-            parsed = urllib.parse.urlparse(mcp_url)
-            open(os.path.join(d, "ag.mcp_port"), "w").write(str(parsed.port))
-            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
-            mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-        send({"jsonrpc":"2.0","id":rid,"result":{
-            "sessionId": f"ag-res-{os.getpid()}-{sid_counter}",
-            "models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},
-            "configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]
-        }})
-    elif m == "session/resume":
-        rsid = msg["params"]["sessionId"]
-        svs = msg.get("params", {}).get("mcpServers", [])
-        if svs:
-            mcp_url = svs[0]["url"]
-            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
-        open(os.path.join(d, "ag.resumed"), "w").write(rsid)
-        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId": rsid}})
-    elif m == "session/set_config_option":
-        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
-    elif m == "session/prompt":
-        ptxt = msg["params"]["prompt"][0]["text"]
-        if "CALL_TOOL" in ptxt:
-            _, cres = mcp_post({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/x"}}})
-            txt = cres["result"]["content"][0]["text"]
-            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":msg["params"]["sessionId"],"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"TOOL_GOT:" + txt}}}})
-        else:
-            has_hist = "<conversation_history>" in ptxt
-            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":msg["params"]["sessionId"],"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"ECHO:{ptxt}:HIST={has_hist}"}}}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
-"#
-        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
-        let chmod_cmd = std.sys.command("chmod")
-        chmod_cmd.args = ["+x", ag_bin.clone()]
-        let _ = std.sys.Process.run(chmod_cmd)?
-
-        with_acp_test_proxy(bloodgate_core.ProxyConfig {
-                            host: "127.0.0.1",
-                            auth_file_override: .Some("${dir}/no-auth.json"),
-                            cache_dir_override: .Some("${dir}/cache"),
-                            allow_insecure_local: true,
-                            run_workers: 1u64,
-                            conn_workers: 2u64,
-                            cursor_enabled: false,
-                            antigravity_enabled: true,
-                            cursor_acp_enabled: false,
-                            grok_enabled: false,
-                            agy_bin_override: .Some(ag_bin.clone()),
-                            acp_workers: 3u64,
-                            acp_idle_ttl_ms: 600u64,
-                            acp_multiplex: false,
-                        }, { p =>
-
-            // 1. Open TWO simultaneous held MCP tool pauses (2 blocked `/_internal/mcp/*` requests),
-            //    equal to the entire `conn_workers: 2` public pool!
-            let t1_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "prompt_cache_key": "sess-A",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"CALL_TOOL A"}]
-            }"#))
-            let t1_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "prompt_cache_key": "sess-B",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"CALL_TOOL B"}]
-            }"#))
-
-            // Verify `--gemini-dir` was passed and MCP used its dedicated loopback port (distinct from public port `p`).
-            let args_seen = fs_read_text_opt(ag_args_log) ?? ""
-            assert args_seen.contains("--gemini-dir")
-            let mcp_port_val = acp_test_read_u64_file(ag_mcp_port_log)
-            assert mcp_port_val > 0u64 && mcp_port_val != p.to_u64()
-
-            let r1_a = bloodgate_core.json_str(std.json.Cursor.new(t1_a), "id", "")
-            let r1_b = bloodgate_core.json_str(std.json.Cursor.new(t1_b), "id", "")
-            let cid_a: str = ""
-            if bloodgate_core.json_opt_field(std.json.Cursor.new(t1_a), "output") is .Some(oc) {
-                let it = oc
-                while bloodgate_core.json_next_elem(mut it) is .Some(el) {
-                    if bloodgate_core.json_str(el, "type", "") == "function_call" { cid_a = bloodgate_core.json_str(el, "call_id", "") }
-                }
-            }
-            let cid_b: str = ""
-            if bloodgate_core.json_opt_field(std.json.Cursor.new(t1_b), "output") is .Some(oc) {
-                let it = oc
-                while bloodgate_core.json_next_elem(mut it) is .Some(el) {
-                    if bloodgate_core.json_str(el, "type", "") == "function_call" { cid_b = bloodgate_core.json_str(el, "call_id", "") }
-                }
-            }
-            assert cid_a.starts_with("call_acp_")
-            assert cid_b.starts_with("call_acp_")
-
-            // 2. Continue sess-A with BOTH `function_call_output` AND a synthetic OpenCode user message!
-            //    Must NOT deadlock `conn_workers: 2`, must NOT abandon the held run, and must forward the synthetic note.
-            let t2_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
-                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"sess-A\",\"previous_response_id\":\"${r1_a}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"RES_A\"},{\"role\":\"user\",\"content\":\"SYNTHETIC_AGENTS_MD\"}]}"
-            ))
-            assert t2_a.contains("TOOL_GOT:RES_A")
-            assert t2_a.contains("SYNTHETIC_AGENTS_MD")
-
-            // Continue sess-B normally while sess-A was checked back into idle pool.
-            let t2_b = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
-                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"sess-B\",\"previous_response_id\":\"${r1_b}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_b}\",\"output\":\"RES_B\"}]}"
-            ))
-            assert t2_b.contains("TOOL_GOT:RES_B")
-
-            // 3. Wait for idle reaper (`acp_idle_ttl_ms = 600ms`) to terminate the warm mock `agy` child,
-            //    then send a follow-up turn for `sess-A` and verify `session/resume` is invoked with NO history replay!
-            let old_pid = acp_test_read_u64_file(ag_pidfile)
-            assert old_pid > 0u64
-            assert acp_test_wait_pid_exit(old_pid, 30u64, 100i64)
-
-            let t3_a = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "prompt_cache_key": "sess-A",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"AFTER_IDLE_EVICTION"}]
-            }"#))
-            assert t3_a.contains("ECHO:AFTER_IDLE_EVICTION:HIST=False")
-            let resumed_sid = fs_read_text_opt(ag_resume_log) ?? ""
-            assert resumed_sid.starts_with("ag-res-")
-
-        })
-    }
-}
-
-priv fn acp_test_extract_sid(body: str) -> str {
-    let .Some(pos) = bloodgate_core.str_find_opt(body, "SID=") else { return "" }
-    let rest = body[(pos + 4u64)..body.len()]
-    let .Some(end) = bloodgate_core.str_find_opt(rest, "|") else { return "" }
-    rest[0u64..end].clone()
+        // After idle reap, follow-up uses session/resume with no history replay.
+        let old_pid = acp_test_read_u64_file("${dir}/ag.pid")
+        assert old_pid > 0u64 && acp_test_wait_pid_exit(old_pid, 30u64, 100i64)
+        assert acp_body_agy(p, acp_req_msg("sess-A", "AFTER_IDLE_EVICTION", true, "")).contains("ECHO:AFTER_IDLE_EVICTION:HIST=False")
+        assert (fs_read_text_opt("${dir}/ag.resumed") ?? "").starts_with("ag-res-")
+    })
+    } }
 }
 
 @tag("slow")
 test "ACP subagent isolation: x-opencode-session-id overrides shared prompt_cache_key, dedicated idle children, read_only isolation, and active lease guard" {
-    // 1. Unit assertions for resolve_session_cache_key precedence
     let subagent_hdrs: Vec<(str, str)> = [
-        ("x-opencode-session-id", "ses_child_12b"),
-        ("x-opencode-parent-session-id", "ses_parent"),
-        ("x-session-affinity", "ses_parent"),
-        ("x-opencode-session", "ses_parent"),
+        ("x-opencode-session-id", "ses_child_12b"), ("x-opencode-parent-session-id", "ses_parent"),
+        ("x-session-affinity", "ses_parent"), ("x-opencode-session", "ses_parent"),
     ]
     assert resolve_session_cache_key(subagent_hdrs, .Some("ses_parent")) == .Some("ses_child_12b")
     assert resolve_session_cache_key([], .Some("body_key")) == .Some("body_key")
     assert resolve_session_cache_key([("x-opencode-session", "gen_1")], .None) == .Some("gen_1")
     assert resolve_session_cache_key([("x-session-affinity", "aff_1")], .None) == .Some("aff_1")
 
-    // 2. Full E2E: parallel subagents sharing parent `prompt_cache_key` but distinct `x-opencode-session-id`
-    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let td = std.r#test.TempDir.with_prefix("bloodgate-acp-iso-")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let dir = td.path()
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } { provide { std.sys.Env.Snapshot } {
+    let td = std.r#test.TempDir.with_prefix("bloodgate-acp-iso-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir = td.path()
+    let cfg = acp_test_agy_cfg(dir, acp_test_write_agy(dir, "iso")?)
+    cfg.acp_workers = 6u64
+    cfg.acp_multiplex = false
+    with_acp_test_proxy(cfg, { p =>
+        let hdr_a = "x-opencode-session-id: ses_12a\r\nx-session-affinity: ses_parent\r\n"
+        let hdr_b = "x-opencode-session-id: ses_12b\r\nx-session-affinity: ses_parent\r\n"
+        let sf = r#","store":false"#
 
-        let ag_bin = "${dir}/mock_agy_iso.py"
-        let ag_script = r#"#!/usr/bin/env python3
-import sys, os, json, urllib.request
-mcp_url = None
-sid_counter = 0
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
-def mcp_post(payload):
-    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        b = r.read().decode()
-        return r.status, (json.loads(b) if b else None)
+        let t1_a = acp_body_agy_hdr(p, hdr_a, acp_req_msg("ses_parent", "HOLD_TOOL 12A", true, sf))
+        let t1_b = acp_body_agy_hdr(p, hdr_b, acp_req_msg("ses_parent", "HOLD_TOOL 12B", true, sf))
+        let side_ro = acp_body_agy_hdr(p, hdr_a, acp_req_msg("ses_parent", "SIDE_TITLE", false, sf))
+        assert side_ro.contains("TXT=SIDE_TITLE")
 
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    msg = json.loads(line)
-    m, rid = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgyIso","version":"1.6.4"}}})
-    elif m == "session/new":
-        sid_counter += 1
-        svs = msg.get("params", {}).get("mcpServers", [])
-        if svs:
-            mcp_url = svs[0]["url"]
-            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
-            mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-        send({"jsonrpc":"2.0","id":rid,"result":{
-            "sessionId": f"iso-{os.getpid()}-{sid_counter}",
-            "models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},
-            "configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]
-        }})
-    elif m == "session/resume":
-        rsid = msg["params"]["sessionId"]
-        svs = msg.get("params", {}).get("mcpServers", [])
-        if svs:
-            mcp_url = svs[0]["url"]
-            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId": rsid}})
-    elif m == "session/set_config_option":
-        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
-    elif m == "session/prompt":
-        sid = msg["params"]["sessionId"]
-        ptxt = msg["params"]["prompt"][0]["text"]
-        if "HOLD_TOOL" in ptxt:
-            _, cres = mcp_post({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/x"}}})
-            txt = cres["result"]["content"][0]["text"]
-            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|GOT={txt}"}}}})
-        else:
-            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"SID={sid}|TXT={ptxt}"}}}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
-"#
-        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
-        let chmod_cmd = std.sys.command("chmod")
-        chmod_cmd.args = ["+x", ag_bin.clone()]
-        let _ = std.sys.Process.run(chmod_cmd)?
+        let cid_a = acp_test_call_id(t1_a, "")
+        let cid_b = acp_test_call_id(t1_b, "")
+        assert cid_a.starts_with("call_acp_") && cid_b.starts_with("call_acp_")
 
-        with_acp_test_proxy(bloodgate_core.ProxyConfig {
-                            host: "127.0.0.1",
-                            auth_file_override: .Some("${dir}/no-auth.json"),
-                            cache_dir_override: .Some("${dir}/cache"),
-                            allow_insecure_local: true,
-                            run_workers: 1u64,
-                            conn_workers: 8u64,
-                            cursor_enabled: false,
-                            antigravity_enabled: true,
-                            cursor_acp_enabled: false,
-                            grok_enabled: false,
-                            agy_bin_override: .Some(ag_bin.clone()),
-                            acp_workers: 6u64,
-                            acp_idle_ttl_ms: 30_000u64,
-                            acp_multiplex: false,
-                        }, { p =>
+        let t2_a = acp_body_agy_hdr(p, hdr_a, acp_req_tool_out("ses_parent", acp_test_resp_id(t1_a), cid_a, "OUT_12A", sf, ""))
+        let t2_b = acp_body_agy_hdr(p, hdr_b, acp_req_tool_out("ses_parent", acp_test_resp_id(t1_b), cid_b, "OUT_12B", sf, ""))
+        assert t2_a.contains("GOT=OUT_12A") && t2_b.contains("GOT=OUT_12B")
 
-            // Simulate OpenCode V2: parent + 12A + 12B all share `prompt_cache_key: "ses_parent"`,
-            // while each sends its own unique `x-opencode-session-id` header!
-            let hdr_a = "x-opencode-session-id: ses_12a\r\nx-session-affinity: ses_parent\r\n"
-            let hdr_b = "x-opencode-session-id: ses_12b\r\nx-session-affinity: ses_parent\r\n"
+        let sid_a = acp_test_extract_sid(t2_a)
+        let sid_b = acp_test_extract_sid(t2_b)
+        let sid_ro = acp_test_extract_sid(side_ro)
+        assert sid_a.starts_with("iso-") && sid_b.starts_with("iso-") && sid_ro.starts_with("iso-")
+        assert sid_a != sid_b && sid_a != sid_ro && sid_b != sid_ro
 
-            // Both 12A and 12B enter held MCP tool pauses simultaneously with `store: false` (OpenCode V2 default).
-            let t1_a = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a, r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "store": false,
-                "prompt_cache_key": "ses_parent",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"HOLD_TOOL 12A"}]
-            }"#))
-            let t1_b = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_b, r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "store": false,
-                "prompt_cache_key": "ses_parent",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"HOLD_TOOL 12B"}]
-            }"#))
+        assert acp_test_extract_sid(acp_body_agy_hdr(p, hdr_a, acp_req_msg("ses_parent", "FOLLOW_12A", true, sf))) == sid_a
+        assert acp_test_extract_sid(acp_body_agy_hdr(p, hdr_b, acp_req_msg("ses_parent", "FOLLOW_12B", true, sf))) == sid_b
 
-            // Side `read_only` (`store: false`, no tools) request carrying 12A's session header must NOT abort 12A's held run!
-            let side_ro = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a, r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "store": false,
-                "prompt_cache_key": "ses_parent",
-                "input": [{"role":"user","content":"SIDE_TITLE"}]
-            }"#))
-            assert side_ro.contains("TXT=SIDE_TITLE")
+        // Active lease guard E2E + unit check.
+        let dup_sid1 = acp_test_extract_sid(acp_body_agy(p, acp_req_msg("shared_no_hdr", "SEED_DUP", true, "")))
+        assert dup_sid1.starts_with("iso-")
+        let dup_hold = acp_body_agy(p, acp_req_msg("shared_no_hdr", "HOLD_TOOL DUP", true, ""))
+        let dup_cid = acp_test_call_id(dup_hold, "")
+        assert dup_cid.starts_with("call_acp_")
+        let dup_done = acp_body_agy(p, acp_req_tool_out("shared_no_hdr", acp_test_resp_id(dup_hold), dup_cid, "DUP_OK", "", ""))
+        assert acp_test_extract_sid(dup_done) == dup_sid1 && dup_done.contains("GOT=DUP_OK")
 
-            let r1_a = bloodgate_core.json_str(std.json.Cursor.new(t1_a), "id", "")
-            let r1_b = bloodgate_core.json_str(std.json.Cursor.new(t1_b), "id", "")
-            let cid_a: str = ""
-            if bloodgate_core.json_opt_field(std.json.Cursor.new(t1_a), "output") is .Some(oc) {
-                let it = oc
-                while bloodgate_core.json_next_elem(mut it) is .Some(el) {
-                    if bloodgate_core.json_str(el, "type", "") == "function_call" { cid_a = bloodgate_core.json_str(el, "call_id", "") }
-                }
-            }
-            let cid_b: str = ""
-            if bloodgate_core.json_opt_field(std.json.Cursor.new(t1_b), "output") is .Some(oc) {
-                let it = oc
-                while bloodgate_core.json_next_elem(mut it) is .Some(el) {
-                    if bloodgate_core.json_str(el, "type", "") == "function_call" { cid_b = bloodgate_core.json_str(el, "call_id", "") }
-                }
-            }
-            assert cid_a.starts_with("call_acp_")
-            assert cid_b.starts_with("call_acp_")
-
-            // Resume BOTH held runs; 12B must NOT have aborted 12A, and side_ro must NOT have aborted 12A!
-            let t2_a = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a,
-                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"store\":false,\"prompt_cache_key\":\"ses_parent\",\"previous_response_id\":\"${r1_a}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_a}\",\"output\":\"OUT_12A\"}]}"
-            ))
-            let t2_b = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_b,
-                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"store\":false,\"prompt_cache_key\":\"ses_parent\",\"previous_response_id\":\"${r1_b}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${cid_b}\",\"output\":\"OUT_12B\"}]}"
-            ))
-            assert t2_a.contains("GOT=OUT_12A")
-            assert t2_b.contains("GOT=OUT_12B")
-
-            // Extract `SID=iso-<pid>-<n>` from 12A, 12B, and side_ro — all three must have DISTINCT Antigravity sessionIds!
-            let sid_a = acp_test_extract_sid(t2_a)
-            let sid_b = acp_test_extract_sid(t2_b)
-            let sid_ro = acp_test_extract_sid(side_ro)
-            assert sid_a.starts_with("iso-")
-            assert sid_b.starts_with("iso-")
-            assert sid_ro.starts_with("iso-")
-            assert sid_a != sid_b
-            assert sid_a != sid_ro
-            assert sid_b != sid_ro
-
-            // Follow-up turns for 12A and 12B must reuse their OWN dedicated warm ACP child + sessionId (not steal each other's!).
-            let t3_a = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_a, r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "store": false,
-                "prompt_cache_key": "ses_parent",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"FOLLOW_12A"}]
-            }"#))
-            let t3_b = acp_test_http_body(acp_test_http_post_headers(p, "/antigravity/v1/responses", hdr_b, r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "store": false,
-                "prompt_cache_key": "ses_parent",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"FOLLOW_12B"}]
-            }"#))
-            assert acp_test_extract_sid(t3_a) == sid_a
-            assert acp_test_extract_sid(t3_b) == sid_b
-
-            // 3. Active lease guard: verify active session lease blocks concurrent dual-attach on same sessionId
-            let dup1 = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "prompt_cache_key": "shared_no_hdr",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"SEED_DUP"}]
-            }"#))
-            let dup_sid1 = acp_test_extract_sid(dup1)
-            assert dup_sid1.starts_with("iso-")
-
-            let dup_hold = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses", r#"{
-                "model": "gemini-4-neon",
-                "stream": false,
-                "prompt_cache_key": "shared_no_hdr",
-                "tools": [{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],
-                "input": [{"role":"user","content":"HOLD_TOOL DUP"}]
-            }"#))
-            let dup_hold_id = bloodgate_core.json_str(std.json.Cursor.new(dup_hold), "id", "")
-            let dup_cid: str = ""
-            if bloodgate_core.json_opt_field(std.json.Cursor.new(dup_hold), "output") is .Some(oc) {
-                let it = oc
-                while bloodgate_core.json_next_elem(mut it) is .Some(el) {
-                    if bloodgate_core.json_str(el, "type", "") == "function_call" { dup_cid = bloodgate_core.json_str(el, "call_id", "") }
-                }
-            }
-            assert dup_cid.starts_with("call_acp_")
-
-            let dup_done = acp_test_http_body(acp_test_http_post(p, "/antigravity/v1/responses",
-                "{\"model\":\"gemini-4-neon\",\"stream\":false,\"prompt_cache_key\":\"shared_no_hdr\",\"previous_response_id\":\"${dup_hold_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${dup_cid}\",\"output\":\"DUP_OK\"}]}"
-            ))
-            assert acp_test_extract_sid(dup_done) == dup_sid1
-            assert dup_done.contains("GOT=DUP_OK")
-
-            let meta_sh = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16, 8788u16))
-            defer std.sync.Shared.release_mutex(move meta_sh)
-            let lease1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            assert lease1.is_some()
-            let dup1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            assert dup1.is_none()
-            release_opt_session_lease(move dup1, meta_sh)
-            let lease2 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
-            assert lease2.is_some()
-            release_opt_session_lease(move lease1, meta_sh)
-            let lease1_re = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-            assert lease1_re.is_some()
-            release_opt_session_lease(move lease1_re, meta_sh)
-            release_opt_session_lease(move lease2, meta_sh)
-
-        })
-    }
+        let meta_sh = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16, 8788u16))
+        defer std.sync.Shared.release_mutex(move meta_sh)
+        let lease1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+        let dup_l1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+        let lease2 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
+        assert lease1.is_some() && dup_l1.is_none() && lease2.is_some()
+        release_opt_session_lease(move dup_l1, meta_sh)
+        release_opt_session_lease(move lease1, meta_sh)
+        let lease1_re = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
+        assert lease1_re.is_some()
+        release_opt_session_lease(move lease1_re, meta_sh)
+        release_opt_session_lease(move lease2, meta_sh)
+    })
+    } }
 }
