@@ -1,544 +1,147 @@
 namespace bloodgate
 
-priv fn run_mock_ws_slow_interrupt_server(
-    port_tx: view std.sync.Channel<u16>,
-    release_slow: view std.sync.Shared<std.sync.Atomic<bool>>,
-    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let .Some(listener) = mock_bind_server(port_tx) else { return }
-    defer std.sys.Net.close_quiet(move listener)
-
-    let cfd_opt = test_accept_bounded(listener, 10_000u64)
-    match move cfd_opt {
-        .Some(cfd) => {
-            let .Some(h2) = mock_h2_accept(move cfd) else { return }
-            let fb = connect_rpc.FrameBuffer.new()
-            if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
-                let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("first-delta").view_of(), false)
-                // Keep backend stalled until the WS client confirms `response.interrupt.accepted` arrived!
-                let ticks: u64 = 0u64
-                while ticks < 400u64
-                    && !(release_slow.with { a => a.load(.Acquire) })
-                    && !(stop.with { a => a.load(.Acquire) }) {
-                    ticks += 1u64
-                    std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
-                }
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("late-delta").view_of(), false)
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
-            }
-            http.H2Socket.close(move h2)
-        },
-        .None => (),
-    }
-}
-
-priv fn run_ws_pipelined_and_interrupt_client(
-    proxy_port: u16,
-    release_slow: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> (str, bool, str, bool, str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    defer release_slow.with { a => a.store(true, .Release) }
-    let .Some(ws_fd) = mock_net_connect(proxy_port) else { return ("", false, "", false, "", "") }
-    defer std.sys.Net.close_quiet(move ws_fd)
-    let poller_opt = open_fd_poller(ws_fd)
-    defer mock_close_poller(mut poller_opt)
-    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + TEST_SOCK_TOTAL_TIMEOUT_MS
-    let mask: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
-
-    // 1. Concatenate HTTP WebSocket upgrade + masked PING frame in the SAME TCP write!
-    let combined = std.bytes.Bytes.new()
-    combined.push_str("GET /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOpenAI-Beta: responses_websockets=2026-02-06\r\n\r\n")
-    let ping_f = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"pipe-ping", .Some(mask))
-    combined.push_bytes(ping_f.view_of())
-    if !mock_net_send(ws_fd, combined.view_of()) { return ("", false, "", false, "", "") }
-
-    let rx = std.bytes.Bytes.new()
-    let hs_end: u64 = 0u64
-    loop {
-        if find_header_end(rx.view_of()) is .Some(end) { hs_end = end; break }
-        match test_recv_bounded(ws_fd, mut poller_opt, mut poll_events, mut rx, 4096u64, deadline_ms) {
-            .Some(n) => if n == 0u64 { break },
-            .None => break,
-        }
-    }
-    let hs_text = bloodgate_core.utf8_slice_or(rx.view_range(0u64, hs_end), "")
-    if hs_end > 0u64 {
-        rx.consume(hs_end)
-    }
-
-    // Expect PONG for our pipelined PING frame!
-    let pong_ok: bool = false
-    let pong_payload: str = ""
-    if test_ws_read_frame(ws_fd, mut poller_opt, mut poll_events, mut rx, deadline_ms) is .Some((op, pl)) {
-        pong_ok = (op == http.WS_OPCODE_PONG)
-        pong_payload = bloodgate_core.utf8_slice_or(pl.view_of(), "")
-    }
-
-    // 2. Start slow streaming turn, wait for first delta, then send live mid-stream response.interrupt!
-    let req_f = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, r#"{"type":"response.create","model":"m","input":"slow stream"}"#, .Some(mask))
-    let _ = mock_net_send(ws_fd, req_f.view_of())
-
-    let rid: str = ""
-    let saw_first_delta: bool = false
-    loop {
-        let .Some((op, pl)) = test_ws_read_frame(ws_fd, mut poller_opt, mut poll_events, mut rx, deadline_ms) else { break }
-        if op != http.WS_OPCODE_TEXT { continue }
-        let s = bloodgate_core.utf8_slice_or(pl.view_of(), "")
-        if rid.is_empty() && s.contains("\"type\":\"response.created\"") {
-            rid = extract_any_response_id(s)
-        }
-        if s.contains("first-delta") {
-            saw_first_delta = true
-            break
-        }
-    }
-
-    // Send response.interrupt while release_slow is STILL false (slow backend is blocked!)
-    let int_f = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "{\"type\":\"response.interrupt\",\"response_id\":\"${rid}\"}", .Some(mask))
-    let _ = mock_net_send(ws_fd, int_f.view_of())
-
-    let ack_text: str = ""
-    let ack_deadline = (std.sys.Clock.now() / 1_000_000u64) + 5_000u64
-    loop {
-        let .Some((op, pl)) = test_ws_read_frame(ws_fd, mut poller_opt, mut poll_events, mut rx, ack_deadline) else { break }
-        if op != http.WS_OPCODE_TEXT { continue }
-        let s = bloodgate_core.utf8_slice_or(pl.view_of(), "")
-        if s.contains("\"type\":\"response.interrupt.accepted\"") {
-            ack_text = s
-            break
-        }
-    }
-
-    // Release slow backend now that interrupt ack arrived live mid-stream, and close WS cleanly.
-    release_slow.with { a => a.store(true, .Release) }
-    let close_f = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, b"", .Some(mask))
-    let _ = mock_net_send(ws_fd, close_f.view_of())
-    (hs_text, pong_ok, pong_payload, saw_first_delta, rid, ack_text)
-}
-
-priv fn run_ws_unmasked_rejection_client(proxy_port: u16) -> (str, bool, u64, bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(ws_fd) = mock_net_connect(proxy_port) else { return ("", false, 0u64, false) }
-    defer std.sys.Net.close_quiet(move ws_fd)
-    let poller_opt = open_fd_poller(ws_fd)
-    defer mock_close_poller(mut poller_opt)
-    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + TEST_SOCK_TOTAL_TIMEOUT_MS
-
-    let upgrade = "GET /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOpenAI-Beta: responses_websockets=2026-02-06\r\n\r\n"
-    if !mock_net_send(ws_fd, upgrade) { return ("", false, 0u64, false) }
-
-    let rx = std.bytes.Bytes.new()
-    let hs_end: u64 = 0u64
-    loop {
-        if find_header_end(rx.view_of()) is .Some(end) { hs_end = end; break }
-        match test_recv_bounded(ws_fd, mut poller_opt, mut poll_events, mut rx, 4096u64, deadline_ms) {
-            .Some(n) => if n == 0u64 { break },
-            .None => break,
-        }
-    }
-    let hs_text = bloodgate_core.utf8_slice_or(rx.view_range(0u64, hs_end), "")
-    if hs_end > 0u64 {
-        rx.consume(hs_end)
-    }
-
-    // Send UNMASKED client TEXT frame (violates RFC 6455 §5.1 -> must receive CLOSE 1002 + socket close)
-    let unmasked_f = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, r#"{"type":"response.create","model":"m","input":"unmasked"}"#, .None)
-    let _ = mock_net_send(ws_fd, unmasked_f.view_of())
-
-    let got_close: bool = false
-    let close_code: u64 = 0u64
-    if test_ws_read_frame(ws_fd, mut poller_opt, mut poll_events, mut rx, deadline_ms) is .Some((op, pl)) {
-        got_close = (op == http.WS_OPCODE_CLOSE)
-        if pl.len() >= 2u64 {
-            close_code = pl[0].to_u64() * 256u64 + pl[1].to_u64()
-        }
-    }
-    let never_stop = std.sync.Shared.new_atomic<bool>(false)
-    defer std.sync.Shared.release_atomic(move never_stop)
-    let closed_after = match recv_with_poller(ws_fd, mut poller_opt, mut poll_events, mut rx, 1024u64, 2_000u64, never_stop) {
-        .Eof => true,
-        .Error => true,
-        _ => false,
-    }
-    (hs_text, got_close, close_code, closed_after)
-}
-
 @tag("slow")
 test "e2e websocket rfc6455 pipelined post-upgrade frame unmasked 1002 and live mid-stream interrupt" {
+    let release_ch = std.sync.Channel.unbounded<u8>(); defer std.sync.Channel.release(move release_ch)
     provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-ws-rfc-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let auth_path = make_fake_auth_file(tmp.path())
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let release_slow = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move release_slow)
-        let mock_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move mock_port_ch)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let mock_task = fork {
-                let rel = std.sync.Shared.share(release_slow)
-                let st = std.sync.Shared.share(stop)
-                run_mock_ws_slow_interrupt_server(mock_port_ch, rel, st)
-                std.sync.Shared.release_atomic(move st)
-                std.sync.Shared.release_atomic(move rel)
-            }
-            let mock_port = mock_recv_port(mock_port_ch)
-
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
+        with_cursor_test_proxy("bcp-e2e-ws-rfc-", { ch, _ =>
+            mock_h2_serve(ch, 1u64, { _, mut s =>
+                let _ = mh2_wait(mut s)
+                mh2_send(mut s, mock_asm_text("first-delta").view_of())
+                let _ = (try release_ch.recv()).ok()
+                mh2_finish(mut s, "late-delta", 10u32, 5u32)
+            }, 10_000u64)
+        }, { port =>
+            defer { let _ = release_ch.try_send(1u8) }
 
             // 1. Unmasked client TEXT frame -> RFC 6455 close code 1002 + socket closed
-            let (u_hs, got_close, close_code, closed_after) = run_ws_unmasked_rejection_client(proxy_port)
+            let .Some((u_ws, u_hs)) = mws_open(port) else { assert false; return }
+            mws_text(u_ws, r#"{"type":"response.create","model":"m","input":"unmasked"}"#, false)
+            let close_code = mws_close_code(mut u_ws, TEST_SOCK_TOTAL_TIMEOUT_MS)
+            let closed_after = mws_eof(mut u_ws, 2_000u64)
+            mws_close(move u_ws)
+            assert u_hs.contains("101 Switching Protocols") && close_code == .Some(1002u64) && closed_after
 
             // 2. Pipelined upgrade + PING -> PONG, plus live mid-stream response.interrupt while backend is stalled
-            let (p_hs, pong_ok, pong_payload, saw_first_delta, rid, ack_text) = run_ws_pipelined_and_interrupt_client(proxy_port, release_slow)
-
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move mock_task)
-            std.tasks.Task.join_ok(move proxy_task)
-
-            assert u_hs.contains("101 Switching Protocols")
-            assert got_close
-            assert close_code == 1002u64
-            assert closed_after
-            assert p_hs.contains("101 Switching Protocols")
-            assert pong_ok
-            assert pong_payload == "pipe-ping"
-            assert saw_first_delta
-            assert rid.starts_with("resp_")
-            assert ack_text.contains("\"type\":\"response.interrupt.accepted\"")
-            assert ack_text.contains(rid)
-        }
-        }
-    }
-}
-
-priv fn run_proxy_cross_backend_for_test(
-    port_tx: view std.sync.Channel<u16>,
-    mock_port: u16,
-    auth_path: str,
-    ag_bin: str,
-    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
-    let .Some(listener) = mock_bind_listener(port_tx) else { return }
-    let p = mock_local_port(listener)
-    let cfg = bloodgate_core.ProxyConfig {
-        host: "127.0.0.1",
-        port: p,
-        api_base: "http://127.0.0.1:1",
-        agent_origin_override: .Some("http://127.0.0.1:${mock_port}"),
-        auth_file_override: .Some(auth_path.clone()),
-        cache_dir_override: .Some(""),
-        allow_insecure_local: true,
-        compress_runs: false,
-        run_workers: 4u64,
-        conn_workers: 8u64,
-        cursor_enabled: true,
-        antigravity_enabled: true,
-        cursor_acp_enabled: false,
-        grok_enabled: false,
-        agy_bin_override: .Some(ag_bin.clone()),
-        acp_workers: 2u64,
-    }
-    let _ = port_tx.try_send(p)
-    provide { Upstream.Live } { run_proxy_server_on_listener(move listener, cfg, stop) }
-}
-
-priv fn run_mock_cross_backend_cursor_server(
-    port_tx: view std.sync.Channel<u16>,
-    out_ref: view std.sync.Shared<std.sync.Mutex<str>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let .Some(listener) = mock_bind_server(port_tx) else { return }
-    defer std.sys.Net.close_quiet(move listener)
-
-    // Single live H2 stream: pauses on call_cur_iso_1, survives Antigravity start/delete, and resumes with tool_outputs + synthetic latest_user_text
-    let cfd_opt = test_accept_bounded(listener, 10_000u64)
-    match move cfd_opt {
-        .Some(cfd) => {
-            let .Some(h2) = mock_h2_accept(move cfd) else { return }
-            let fb = connect_rpc.FrameBuffer.new()
-            if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
-                let _ = mock_h2_wait_frame(mut h2, mut fb, sid)
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_mcp_call(7u32, "read_file", "call_cur_iso_1", "path", "cur.txt").view_of(), false)
-                let got_output: str = ""
-                let tries: u64 = 0u64
-                while tries < 20u64 && got_output.is_empty() {
-                    tries += 1u64
-                    let .Some(fr) = mock_h2_wait_frame(mut h2, mut fb, sid) else { break }
-                    let .Some(pl) = mock_decode_payload(fr) else { continue }
-                    if mock_extract_mcp_output(pl.view_of()) is .Some(txt) {
-                        got_output = txt
-                    }
-                }
-                std.sync.Shared.with_mutex(out_ref) { mut s => s = got_output }
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("CUR_DONE").view_of(), false)
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(40u32, 12u32, 0u32, 0u32).view_of(), false)
-                mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
+            let ping_f = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"pipe-ping", .Some(MOCK_WS_MASK))
+            let .Some((p_ws, p_hs)) = mws_open(port, "OpenAI-Beta: responses_websockets=2026-02-06\r\n", ping_f.view_of()) else { assert false; return }
+            defer mws_close(move p_ws)
+            let pong_ok = match mws_read(mut p_ws) {
+                .Some((op, pl)) => op == http.WS_OPCODE_PONG && bloodgate_core.utf8_slice_or(pl.view_of(), "") == "pipe-ping",
+                _ => false,
             }
-            http.H2Socket.close(move h2)
-        },
-        .None => (),
+            mws_text(p_ws, r#"{"type":"response.create","model":"m","input":"slow stream"}"#)
+            let (stream_so_far, first_frame) = mws_until(mut p_ws, "first-delta")
+            let rid = extract_any_response_id(stream_so_far)
+            mws_text(p_ws, "{\"type\":\"response.interrupt\",\"response_id\":\"${rid}\"}")
+            let (_, ack_text) = mws_until(mut p_ws, "\"type\":\"response.interrupt.accepted\"", mock_now_ms() + 5_000u64)
+            let _ = release_ch.try_send(1u8)
+            mws_send(p_ws, http.WS_OPCODE_CLOSE, b"")
+            assert p_hs.contains("101 Switching Protocols") && pong_ok && !first_frame.is_empty() && rid.starts_with("resp_")
+            assert ack_text.contains("\"type\":\"response.interrupt.accepted\"") && ack_text.contains(rid)
+        })?
     }
 }
 
 @tag("slow")
 test "e2e cross-backend isolation cursor and antigravity shared session id and synthetic user continuation" {
-    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-xiso-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = tmp.path()
-        let auth_path = make_fake_auth_file(dir)
-        let ag_bin = "${dir}/mock_agy_iso.py"
-        let ag_script = r#"#!/usr/bin/env python3
+    let ag_py = r#"#!/usr/bin/env python3
 import sys, json, urllib.request
 mcp_url = None
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
-def mcp_post(payload):
-    req = urllib.request.Request(mcp_url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        b = r.read().decode()
-        return r.status, (json.loads(b) if b else None)
+def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def mcp(p):
+    req = urllib.request.Request(mcp_url, data=json.dumps(p).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r: b = r.read().decode(); return json.loads(b) if b else None
 for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    msg = json.loads(line)
-    m, rid = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy","version":"1.6.4"}}})
-    elif m == "session/new":
-        svs = msg.get("params", {}).get("mcpServers", [])
+    if not line.strip(): continue
+    m = json.loads(line); meth, rid = m.get("method"), m.get("id")
+    if meth == "initialize": send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "MockAgy", "version": "1.6.4"}}})
+    elif meth == "session/new":
+        svs = m.get("params", {}).get("mcpServers", [])
         if svs:
             mcp_url = svs[0]["url"]
-            mcp_post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
-            mcp_post({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})
-            mcp_post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ag-iso-s1","models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}]}})
-    elif m == "session/set_config_option":
-        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}})
-    elif m == "session/prompt":
-        _, cres = mcp_post({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"ag.txt"}}})
-        txt = cres["result"]["content"][0]["text"]
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-iso-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AG_DONE:" + txt}}}})
-        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+            mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            mcp({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "ag-iso-s1", "models": {"availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"}]}, "configOptions": [{"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon", "name": "Gemini Neon"}]}]}})
+    elif meth == "session/set_config_option": send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": []}})
+    elif meth == "session/prompt":
+        txt = mcp({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "ag.txt"}}})["result"]["content"][0]["text"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ag-iso-s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "AG_DONE:" + txt}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
 "#
-        std.sys.Fs.write(ag_bin, std.bytes.of_str(ag_script))?
-        let chmod_cmd = std.sys.command("chmod")
-        chmod_cmd.args = ["+x", ag_bin.clone()]
-        let _ = std.sys.Process.run(chmod_cmd)?
+    let cur_out = std.sync.Shared.new_mutex<str>(""); defer std.sync.Shared.release_mutex(move cur_out)
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
+        with_cursor_test_proxy("bcp-e2e-xiso-", { ch, _ =>
+            let o_ref = std.sync.Shared.share(cur_out); defer std.sync.Shared.release_mutex(move o_ref)
+            mock_h2_serve(ch, 1u64, { _, mut s =>
+                let _ = mh2_wait(mut s)
+                mh2_send(mut s, mock_asm_mcp_call(7u32, "read_file", "call_cur_iso_1", "path", "cur.txt").view_of())
+                let got = mh2_mcp_out(mut s)
+                std.sync.Shared.with_mutex(o_ref) { mut dst => dst = got }
+                mh2_finish(mut s, "CUR_DONE", 40u32, 12u32)
+            }, 10_000u64)
+        }, { port =>
+            let sid = "ses_shared_x"
+            let tool = r#"[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]"#
+            let cur_r1 = mock_post(port, "{\"model\":\"claude-4.5-sonnet\",\"stream\":true,\"store\":true,\"tools\":${tool},\"input\":\"Read cur.txt\"}", sid)
+            let cur_id = extract_any_response_id(cur_r1)
+            let ag_r1 = mock_post(port, "{\"model\":\"gemini-4-neon\",\"stream\":true,\"store\":true,\"tools\":${tool},\"input\":\"Read ag.txt\"}", sid, "/antigravity/v1/responses")
+            let ag_id = extract_any_response_id(ag_r1)
+            let ag_call_id = extract_between(ag_r1, "\"call_id\":\"")
 
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let cur_out_ref = std.sync.Shared.new_mutex<str>("")
-        defer std.sync.Shared.release_mutex(move cur_out_ref)
-        let mock_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move mock_port_ch)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
+            assert mock_get(port, "/antigravity/v1/responses/${cur_id}").starts_with("HTTP/1.1 404 Not Found")
+            assert mock_del(port, "/antigravity/v1/responses/${cur_id}").starts_with("HTTP/1.1 404 Not Found")
+            assert mock_get(port, "/cursor/v1/responses/${ag_id}").starts_with("HTTP/1.1 404 Not Found")
+            assert mock_del(port, "/cursor/v1/responses/${ag_id}").starts_with("HTTP/1.1 404 Not Found")
+            assert mock_get(port, "/cursor/v1/responses/${cur_id}").starts_with("HTTP/1.1 200 OK")
 
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let mock_task = fork {
-                let o_ref = std.sync.Shared.share(cur_out_ref)
-                run_mock_cross_backend_cursor_server(mock_port_ch, o_ref)
-                std.sync.Shared.release_mutex(move o_ref)
-            }
-            let mock_port = mock_recv_port(mock_port_ch)
+            let cur_r2 = mock_post(port, "{\"model\":\"claude-4.5-sonnet\",\"stream\":true,\"store\":true,\"previous_response_id\":\"${cur_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_cur_iso_1\",\"output\":\"CUR_TOOL_OUT\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<background-result>synth ok</background-result>\"}]}]}", sid)
+            let ag_r2 = mock_post(port, "{\"model\":\"gemini-4-neon\",\"stream\":true,\"store\":true,\"previous_response_id\":\"${ag_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${ag_call_id}\",\"output\":\"AG_TOOL_OUT\"}]}", sid, "/antigravity/v1/responses")
 
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_cross_backend_for_test(proxy_port_ch, mock_port, auth_path, ag_bin, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
-
-            let shared_sid = "ses_shared_x"
-
-            // 1. Park held run on /cursor/v1/responses with ses_shared_x
-            let cur_req1 = r#"{"model":"claude-4.5-sonnet","stream":true,"store":true,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],"input":"Read cur.txt"}"#
-            let cur_r1 = http_raw_exchange(proxy_port, make_post_req_with_session("/cursor/v1/responses", shared_sid, cur_req1))
-            let cur_resp_id = extract_any_response_id(cur_r1)
-
-            // 2. Park held run on /antigravity/v1/responses with the EXACT SAME ses_shared_x!
-            let ag_req1 = r#"{"model":"gemini-4-neon","stream":true,"store":true,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],"input":"Read ag.txt"}"#
-            let ag_r1 = http_raw_exchange(proxy_port, make_post_req_with_session("/antigravity/v1/responses", shared_sid, ag_req1))
-            let ag_resp_id = extract_any_response_id(ag_r1)
-            let ag_call_id = extract_json_field_str(ag_r1, "call_id")
-
-            // 3. Backend isolation on GET and DELETE /responses/:id
-            let ag_get_cur = http_raw_exchange(proxy_port, make_get_req("/antigravity/v1/responses/${cur_resp_id}"))
-            let ag_del_cur = http_raw_exchange(proxy_port, make_delete_req("/antigravity/v1/responses/${cur_resp_id}"))
-            let cur_get_ag = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/${ag_resp_id}"))
-            let cur_del_ag = http_raw_exchange(proxy_port, make_delete_req("/cursor/v1/responses/${ag_resp_id}"))
-            let cur_get_cur = http_raw_exchange(proxy_port, make_get_req("/cursor/v1/responses/${cur_resp_id}"))
-
-            // 4. Resume Cursor held run with BOTH tool_outputs AND synthetic latest_user_text arriving together!
-            let cur_req2 = "{\"model\":\"claude-4.5-sonnet\",\"stream\":true,\"store\":true,\"previous_response_id\":\"${cur_resp_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_cur_iso_1\",\"output\":\"CUR_TOOL_OUT\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<background-result>synth ok</background-result>\"}]}]}"
-            let cur_r2 = http_raw_exchange(proxy_port, make_post_req_with_session("/cursor/v1/responses", shared_sid, cur_req2))
-
-            // 5. Resume Antigravity held run (proves neither Cursor's start/resume nor cross-backend DELETE aborted it!)
-            let ag_req2 = "{\"model\":\"gemini-4-neon\",\"stream\":true,\"store\":true,\"previous_response_id\":\"${ag_resp_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${ag_call_id}\",\"output\":\"AG_TOOL_OUT\"}]}"
-            let ag_r2 = http_raw_exchange(proxy_port, make_post_req_with_session("/antigravity/v1/responses", shared_sid, ag_req2))
-
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move mock_task)
-            std.tasks.Task.join_ok(move proxy_task)
-
-            let seen_cur_out = std.sync.Shared.with_mutex(cur_out_ref) { mut s => s.clone() }
-            assert cur_r1.contains("HTTP/1.1 200 OK")
-            assert cur_r1.contains("call_cur_iso_1")
-            assert cur_resp_id.starts_with("resp_")
-            assert ag_r1.contains("HTTP/1.1 200 OK")
-            assert ag_resp_id.starts_with("resp_")
-            assert !ag_call_id.is_empty()
-            assert ag_get_cur.starts_with("HTTP/1.1 404 Not Found")
-            assert ag_del_cur.starts_with("HTTP/1.1 404 Not Found")
-            assert cur_get_ag.starts_with("HTTP/1.1 404 Not Found")
-            assert cur_del_ag.starts_with("HTTP/1.1 404 Not Found")
-            assert cur_get_cur.starts_with("HTTP/1.1 200 OK")
-            assert cur_r2.contains("HTTP/1.1 200 OK")
-            assert cur_r2.contains("CUR_DONE")
-            assert ag_r2.contains("HTTP/1.1 200 OK")
-            assert ag_r2.contains("AG_DONE:AG_TOOL_OUT")
-            assert seen_cur_out.contains("CUR_TOOL_OUT")
-            assert seen_cur_out.contains("<additional_context>\n<background-result>synth ok</background-result>\n</additional_context>")
-        }
-        }
+            assert cur_r1.contains("HTTP/1.1 200 OK") && cur_r1.contains("call_cur_iso_1") && cur_id.starts_with("resp_")
+            assert ag_r1.contains("HTTP/1.1 200 OK") && ag_id.starts_with("resp_") && !ag_call_id.is_empty()
+            assert cur_r2.contains("HTTP/1.1 200 OK") && cur_r2.contains("CUR_DONE")
+            assert ag_r2.contains("HTTP/1.1 200 OK") && ag_r2.contains("AG_DONE:AG_TOOL_OUT")
+        }, .Some(ag_py))?
     }
-}
-
-priv fn mock_extract_conv_id_from_run_req(payload: [u8]) -> str {
-    let .Some(r) = bloodgate_core.proto_reader_opt(payload, bloodgate_core.cursor_proto_opts()) else { return "" }
-    while bloodgate_core.proto_next_opt(mut r, payload) is .Some(f) {
-        if f.number() == 1u32 {
-            let .Some(rr) = bloodgate_core.proto_child_opt(r, payload, f) else { return "" }
-            while bloodgate_core.proto_next_opt(mut rr, payload) is .Some(rf) {
-                if rf.number() == 5u32 {
-                    return bloodgate_core.proto_str_opt(rr, payload, rf) ?? ""
-                }
-            }
-        }
-    }
-    ""
-}
-
-priv fn run_mock_history_edit_server(
-    port_tx: view std.sync.Channel<u16>,
-    cp_ref: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-    cid_ref: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let .Some(listener) = mock_bind_server(port_tx) else { return }
-    defer std.sys.Net.close_quiet(move listener)
-    for turn in 0u64..3u64 {
-        let cfd_opt = test_accept_bounded(listener, 10_000u64)
-        match move cfd_opt {
-            .Some(cfd) => {
-                let .Some(h2) = mock_h2_accept(move cfd) else { break }
-                let fb = connect_rpc.FrameBuffer.new()
-                if mock_h2_accept_stream(mut h2, mut fb) is .Some(sid) {
-                    if mock_h2_wait_frame(mut h2, mut fb, sid) is .Some(fr) {
-                        let pl = mock_decode_payload(fr) ?? []
-                        let cp = mock_extract_checkpoint_from_run_req(pl.view_of())
-                        let cp_str = bloodgate_core.utf8_slice_or(cp.view_of(), "")
-                        let cid_str = mock_extract_conv_id_from_run_req(pl.view_of())
-                        std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp_str) }
-                        std.sync.Shared.with_mutex(cid_ref) { mut v => v.push(cid_str) }
-                    }
-                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_checkpoint(std.bytes.of_str("cp-fp-${turn}").view_of()).view_of(), false)
-                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_text("fp-reply-${turn}").view_of(), false)
-                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_NONE, mock_asm_turn_ended(10u32, 5u32, 0u32, 0u32).view_of(), false)
-                    mock_h2_send_frame(mut h2, sid, connect_rpc.FLAG_END_STREAM, b"{}", true)
-                }
-                http.H2Socket.close(move h2)
-            },
-            .None => break,
-        }
-    }
+    let seen = std.sync.Shared.with_mutex(cur_out) { mut s => s.clone() }
+    assert seen.contains("CUR_TOOL_OUT") && seen.contains("<additional_context>\n<background-result>synth ok</background-result>\n</additional_context>")
 }
 
 @tag("slow")
 test "e2e history_fingerprint detects same-length in-place history edit and re-seeds fresh conversation" {
+    let seen_cps = std.sync.Shared.new_mutex<Vec<str>>([]); defer std.sync.Shared.release_mutex(move seen_cps)
+    let seen_cids = std.sync.Shared.new_mutex<Vec<str>>([]); defer std.sync.Shared.release_mutex(move seen_cids)
     provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } {
-        let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-fp-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let auth_path = make_fake_auth_file(tmp.path())
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let seen_cps = std.sync.Shared.new_mutex<Vec<str>>([])
-        defer std.sync.Shared.release_mutex(move seen_cps)
-        let seen_cids = std.sync.Shared.new_mutex<Vec<str>>([])
-        defer std.sync.Shared.release_mutex(move seen_cids)
-        let mock_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move mock_port_ch)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
-
-        provide { std.sys.Env.Snapshot } {
-        scope {
-            let mock_task = fork {
-                let cp_ref = std.sync.Shared.share(seen_cps)
-                let cid_ref = std.sync.Shared.share(seen_cids)
-                run_mock_history_edit_server(mock_port_ch, cp_ref, cid_ref)
-                std.sync.Shared.release_mutex(move cid_ref)
-                std.sync.Shared.release_mutex(move cp_ref)
-            }
-            let mock_port = mock_recv_port(mock_port_ch)
-
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_for_test(proxy_port_ch, mock_port, auth_path, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
-
+        with_cursor_test_proxy("bcp-e2e-fp-", { ch, _ =>
+            let cp_ref = std.sync.Shared.share(seen_cps); defer std.sync.Shared.release_mutex(move cp_ref)
+            let cid_ref = std.sync.Shared.share(seen_cids); defer std.sync.Shared.release_mutex(move cid_ref)
+            mock_h2_serve(ch, 3u64, { turn, mut s =>
+                let pl = mh2_payload(mut s)
+                let cp = mock_proto_str(pl.view_of(), [1u32, 1u32]) ?? ""
+                let cid = mock_proto_str(pl.view_of(), [1u32, 5u32]) ?? ""
+                std.sync.Shared.with_mutex(cp_ref) { mut v => v.push(cp) }
+                std.sync.Shared.with_mutex(cid_ref) { mut v => v.push(cid) }
+                mh2_finish(mut s, "fp-reply-${turn}", 10u32, 5u32, 0u32, 0u32, "cp-fp-${turn}")
+            }, 10_000u64)
+        }, { port =>
             let sid = "ses_fp_edit"
-
-            // Turn 1: seeds history [Alpha question, Alpha answer] (len=2) -> stores cp-fp-0 + history_fingerprint
-            let req1 = r#"{"model":"m","stream":false,"store":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Alpha question"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha answer"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Followup 1"}]}]}"#
-            let r1 = http_raw_exchange(proxy_port, make_post_req_with_session("/cursor/v1/responses", sid, req1))
-
-            // Turn 2: appends cleanly (len=4, prefix len=2 matches) -> resumes cp-fp-0 on SAME conversation_id!
-            let req2 = r#"{"model":"m","stream":false,"store":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Alpha question"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha answer"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Followup 1"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fp-reply-0"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Followup 2"}]}]}"#
-            let r2 = http_raw_exchange(proxy_port, make_post_req_with_session("/cursor/v1/responses", sid, req2))
-
-            // Turn 3: SAME history length (len=4) AND same byte length, but edited in-place ("Alpha question" -> "Gamma question")!
-            // history_fingerprint MUST detect the edit and mint a fresh conversation with empty checkpoint!
-            let req3 = r#"{"model":"m","stream":false,"store":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Gamma question"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha answer"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Followup 1"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fp-reply-0"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Followup 3"}]}]}"#
-            let r3 = http_raw_exchange(proxy_port, make_post_req_with_session("/cursor/v1/responses", sid, req3))
-
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move mock_task)
-            std.tasks.Task.join_ok(move proxy_task)
-
-            let cps = std.sync.Shared.with_mutex(seen_cps) { mut v => v.clone() }
-            let cids = std.sync.Shared.with_mutex(seen_cids) { mut v => v.clone() }
-            assert r1.contains("fp-reply-0")
-            assert r2.contains("fp-reply-1")
-            assert r3.contains("fp-reply-2")
-            assert cps.len() == 3u64
-            assert cps[0] == ""
-            assert cps[1] == "cp-fp-0"
-            assert cps[2] == ""
-            assert cids.len() == 3u64
-            assert !cids[0].is_empty()
-            assert cids[1] == cids[0]
-            assert cids[2] != cids[1]
-        }
-        }
+            let msg: fn(str, str, str) -> str = { role, kind, txt => "{\"type\":\"message\",\"role\":\"${role}\",\"content\":[{\"type\":\"${kind}\",\"text\":\"${txt}\"}]}" }
+            let hist: fn(str) -> str = { items => "{\"model\":\"m\",\"stream\":false,\"store\":true,\"input\":[${items}]}" }
+            let a_ans = msg("assistant", "output_text", "Alpha answer")
+            let f1 = msg("user", "input_text", "Followup 1")
+            let r0 = msg("assistant", "output_text", "fp-reply-0")
+            let r1 = mock_post(port, hist("${msg("user", "input_text", "Alpha question")},${a_ans},${f1}"), sid)
+            let r2 = mock_post(port, hist("${msg("user", "input_text", "Alpha question")},${a_ans},${f1},${r0},${msg("user", "input_text", "Followup 2")}"), sid)
+            let r3 = mock_post(port, hist("${msg("user", "input_text", "Gamma question")},${a_ans},${f1},${r0},${msg("user", "input_text", "Followup 3")}"), sid)
+            assert r1.contains("fp-reply-0") && r2.contains("fp-reply-1") && r3.contains("fp-reply-2")
+        })?
     }
+    let cps = std.sync.Shared.with_mutex(seen_cps) { mut v => v.clone() }
+    let cids = std.sync.Shared.with_mutex(seen_cids) { mut v => v.clone() }
+    assert cps.len() == 3u64 && cps[0] == "" && cps[1] == "cp-fp-0" && cps[2] == ""
+    assert cids.len() == 3u64 && !cids[0].is_empty() && cids[1] == cids[0] && cids[2] != cids[1]
 }
 
 @tag("slow")
@@ -547,105 +150,48 @@ test "e2e graceful shutdown drains idle keepalive HTTP and idle WebSocket client
         let tmp = std.r#test.TempDir.with_prefix("bcp-e2e-shutdown-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let auth_path = make_fake_auth_file(tmp.path())
-        let stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move stop)
-        let proxy_port_ch = std.sync.Channel.unbounded<u16>()
-        defer std.sync.Channel.release(move proxy_port_ch)
-
+        let stop = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move stop)
+        let proxy_ch = std.sync.Channel.unbounded<u16>(); defer std.sync.Channel.release(move proxy_ch)
         provide { std.sys.Env.Snapshot } {
-        scope {
-            let proxy_task = fork {
-                let st = std.sync.Shared.share(stop)
-                run_proxy_for_test(proxy_port_ch, 1u16, auth_path, st)
-                std.sync.Shared.release_atomic(move st)
-            }
-            let proxy_port = mock_recv_port(proxy_port_ch)
-            assert proxy_port > 0u16
+            scope {
+                let proxy_task = fork {
+                    let st = std.sync.Shared.share(stop)
+                    run_test_proxy(proxy_ch, 1u16, auth_path, st)
+                    std.sync.Shared.release_atomic(move st)
+                }
+                let port = mock_recv_port(proxy_ch)
+                assert port > 0u16
+                let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
-            // 1. Open an HTTP/1.1 keep-alive connection, read `/health` (checking version + runtime stats),
-            //    and deliberately keep the TCP socket open so the worker blocks in keep-alive read.
-            let ka_opt = mock_net_connect(proxy_port)
-            let health_text: str = ""
-            let ws_hs_ok: bool = false
-            let ws_rx = std.bytes.Bytes.new()
-            let ws_hs_text: str = ""
-            if ka_opt is .Some(ka_fd) {
-                let _ = mock_net_send(ka_fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Request-Id: req-e2e-health\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nConnection: keep-alive\r\n\r\n")
+                let .Some(ka_fd) = mock_net_connect(port) else { assert false; return }
+                defer std.sys.Net.close_quiet(move ka_fd)
+                let _ = mock_net_send(ka_fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Request-Id: req-e2e-health\r\ntraceparent: ${tp}\r\nConnection: keep-alive\r\n\r\n")
                 let ka_poller = open_fd_poller(ka_fd)
                 let ka_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
                 let ka_rx = std.bytes.Bytes.new()
-                let ka_deadline = (std.sys.Clock.now() / 1_000_000u64) + 5_000u64
+                let ka_dl = mock_now_ms() + 5_000u64
                 while !bloodgate_core.utf8_slice_or(ka_rx.view_of(), "").contains("\"runtime\":{") {
-                    match test_recv_bounded(ka_fd, mut ka_poller, mut ka_evs, mut ka_rx, 8_192u64, ka_deadline) {
-                        .Some(n) if n > 0u64 => (),
-                        _ => break,
-                    }
+                    match test_recv_bounded(ka_fd, mut ka_poller, mut ka_evs, mut ka_rx, 8_192u64, ka_dl) { .Some(n) if n > 0u64 => (), _ => break }
                 }
-                mock_close_poller(mut ka_poller)
-                health_text = bloodgate_core.bytes_into_str_or(move ka_rx, "")
+                close_poller_opt(mut ka_poller)
+                let health = bloodgate_core.bytes_into_str_or(move ka_rx, "")
+
+                let .Some((ws, ws_hs)) = mws_open(port, "X-Request-Id: req-e2e-ws\r\ntraceparent: ${tp}\r\n", b"", 5_000u64) else { assert false; return }
+                defer mws_close(move ws)
+
+                let t0 = mock_now_ms()
+                stop.with { a => a.store(true, .Release) }
+                std.tasks.Task.join_ok(move proxy_task)
+                let elapsed_ms = mock_now_ms() - t0
+                let close_code = mws_close_code(mut ws, 2_000u64)
+
+                assert health.contains("200 OK") && health.contains("X-Request-Id: req-e2e-health")
+                assert health.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-") && !health.contains("00f067aa0ba902b7")
+                assert health.contains("\"version\":\"${BLOODGATE_VERSION}\"") && health.contains("\"runtime\":{")
+                assert ws_hs.contains("101 Switching Protocols") && ws_hs.contains("X-Request-Id: req-e2e-ws")
+                assert ws_hs.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-")
+                assert elapsed_ms < 2_000u64 && close_code == .Some(1001u64)
             }
-
-            // 2. Open an idle WebSocket connection and leave it open (previously blocked 30-300s on shutdown!).
-            let ws_conn = mock_net_connect(proxy_port)
-            let ws_poller: Option<std.sys.Poller> = .None
-            let ws_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-            if ws_conn is .Some(wfd) {
-                let _ = mock_net_send(wfd, "GET /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Request-Id: req-e2e-ws\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
-                ws_poller = open_fd_poller(wfd)
-                let ws_deadline = (std.sys.Clock.now() / 1_000_000u64) + 5_000u64
-                let hs_end: u64 = 0u64
-                while hs_end == 0u64 {
-                    if find_header_end_from(ws_rx.view_of(), 0u64) is .Some(e) {
-                        hs_end = e
-                        break
-                    }
-                    match test_recv_bounded(wfd, mut ws_poller, mut ws_evs, mut ws_rx, 4_096u64, ws_deadline) {
-                        .Some(n) if n > 0u64 => (),
-                        _ => break,
-                    }
-                }
-                if hs_end > 0u64 {
-                    ws_hs_text = bloodgate_core.utf8_slice_or(ws_rx.view_range(0u64, hs_end), "")
-                    if ws_hs_text.contains("101 Switching Protocols") {
-                        ws_hs_ok = true
-                        ws_rx.consume(hs_end)
-                    }
-                }
-            }
-
-            // 3. Trigger graceful shutdown while both keep-alive HTTP and idle WS sockets remain open!
-            let t0 = std.sys.Clock.now() / 1_000_000u64
-            stop.with { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move proxy_task)
-            let elapsed_ms = (std.sys.Clock.now() / 1_000_000u64) - t0
-
-            // 4. Idle WS client must have received a Going Away (1001) Close frame.
-            let got_going_away: bool = false
-            if ws_conn is .Some(wfd) {
-                let close_deadline = (std.sys.Clock.now() / 1_000_000u64) + 2_000u64
-                if test_ws_read_frame(wfd, mut ws_poller, mut ws_evs, mut ws_rx, close_deadline) is .Some((op, pl)) {
-                    if op == http.WS_OPCODE_CLOSE && pl.len() >= 2u64 {
-                        let code = pl[0].to_u64() * 256u64 + pl[1].to_u64()
-                        got_going_away = (code == 1001u64)
-                    }
-                }
-            }
-            mock_close_poller(mut ws_poller)
-            if move ws_conn is .Some(wfd) { std.sys.Net.close_quiet(move wfd) }
-            if move ka_opt is .Some(kfd) { std.sys.Net.close_quiet(move kfd) }
-
-            assert health_text.contains("200 OK")
-            assert health_text.contains("X-Request-Id: req-e2e-health")
-            assert health_text.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-")
-            assert !health_text.contains("00f067aa0ba902b7")
-            assert health_text.contains("\"version\":\"${BLOODGATE_VERSION}\"")
-            assert health_text.contains("\"runtime\":{")
-            assert ws_hs_ok
-            assert ws_hs_text.contains("X-Request-Id: req-e2e-ws")
-            assert ws_hs_text.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-")
-            assert elapsed_ms < 2_000u64
-            assert got_going_away
-        }
         }
     }
 }
