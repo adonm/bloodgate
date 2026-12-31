@@ -1,12 +1,9 @@
 namespace bloodgate_core
 
 // Native `blood bench` microbenchmarks for pure hot-path codecs and state builders.
-// Run: `blood bench pkg/bloodgate-core --samples 5 --min-ms 25`
 
-/// Benchmark Connect-RPC 5-byte frame encode + FrameBuffer push/decode round-trip.
 pub fn bench_frame_buffer_roundtrip(mut b: std.perf.Bencher) -> u64 {
-    let payload = b"{\"delta\":\"hello from bloodgate benchmark payload\"}"
-    let framed = connect_rpc.encode_connect_frame(0u8, payload)
+    let framed = connect_rpc.encode_connect_frame(0u8, b"{\"delta\":\"hello from bloodgate benchmark payload\"}")
     let fb = connect_rpc.FrameBuffer.new()
     fb.reserve(1_024u64)
     let acc: u64 = 0u64
@@ -15,39 +12,30 @@ pub fn bench_frame_buffer_roundtrip(mut b: std.perf.Bencher) -> u64 {
         let f = try { fb.next_frame()? } catch {
             connect_rpc.FramingError.FrameTooLarge { .. } | connect_rpc.FramingError.DecompressFailed { .. } | connect_rpc.FramingError.InvalidFlags { .. } => .None,
         }
-        if f is .Some(fr) {
-            acc = acc.wrapping_add(fr.payload.len())
-        }
+        if f is .Some(fr) { acc = acc.wrapping_add(fr.payload.len()) }
     }
     acc
 }
 
-/// Benchmark Responses API SSE `ResponseStreamBuilder` text delta emission.
 pub fn bench_response_stream_text_delta(mut b: std.perf.Bencher) -> u64 {
-    let req = openai_responses.ResponsesRequest { model: "default", stream: true }
-    let stream = openai_responses.ResponseStreamBuilder.from_request("resp_bench", req, 1_700_000_000u64)
+    let stream = openai_responses.ResponseStreamBuilder.from_request("resp_bench", openai_responses.ResponsesRequest { model: "default", stream: true }, 1_700_000_000u64)
     let _ = stream.start_events()
     let _ = stream.push_text_delta("warmup")
     stream.active_buf.reserve(8_192u64)
     let acc: u64 = 0u64
     while b.step() {
-        let evs = stream.push_text_delta("The quick brown fox jumps over the lazy dog. ")
-        acc = acc.wrapping_add(evs.len())
-        if stream.active_buf.len() > 4_096u64 {
-            stream.active_buf.clear()
-        }
+        acc = acc.wrapping_add(stream.push_text_delta("The quick brown fox jumps over the lazy dog. ").len())
+        if stream.active_buf.len() > 4_096u64 { stream.active_buf.clear() }
     }
     acc
 }
 
-/// Benchmark Cursor `google.protobuf.Value` JSON -> protobuf -> JSON round-trip.
 pub fn bench_cursor_pb_value_roundtrip(mut b: std.perf.Bencher) -> u64 {
-    let sample_json = r#"{"path":"pkg/bloodgate-core/framing.blood","offset":1,"limit":200,"recursive":false,"tags":["core","codec","bench"]}"#
-    let out = std.bytes.Bytes.new()
-    out.reserve(512u64)
+    let sample = r#"{"path":"pkg/bloodgate-core/framing.blood","offset":1,"limit":200,"recursive":false,"tags":["core","codec","bench"]}"#
+    let out = std.bytes.Bytes.with_capacity(512u64)
     let acc: u64 = 0u64
     while b.step() {
-        let pb = encode_json_str_as_pb_value(sample_json)
+        let pb = encode_json_str_as_pb_value(sample)
         out.clear()
         let n = try { decode_pb_value_bytes_into_json(pb.view_of(), mut out, 0u64)?; out.len() } catch { proto.Error => 0u64 }
         acc = acc.wrapping_add(n)
@@ -55,20 +43,11 @@ pub fn bench_cursor_pb_value_roundtrip(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// Benchmark `AcpUsageTracker` cumulative observation + step-delta extraction.
 pub fn bench_acp_usage_tracker_step(mut b: std.perf.Bencher) -> u64 {
-    let tracker = AcpUsageTracker {}
-    let step: u64 = 1u64
-    let acc: u64 = 0u64
+    let (tracker, step, acc) = (AcpUsageTracker {}, 1u64, 0u64)
     while b.step() {
         let base = step * 100u64
-        tracker.observe_raw(
-            .Some(base + 50u64),
-            .Some(base),
-            .Some(step * 40u64),
-            .Some(base / 2u64),
-            .Some(step * 10u64),
-        )
+        tracker.observe_raw(.Some(base + 50u64), .Some(base), .Some(step * 40u64), .Some(base / 2u64), .Some(step * 10u64))
         let u = tracker.take_step_usage()
         acc = acc.wrapping_add(u.input_tokens).wrapping_add(u.output_tokens)
         step += 1u64
@@ -76,60 +55,47 @@ pub fn bench_acp_usage_tracker_step(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// Benchmark `ResponseStreamBuilder.push_tool_call` + `format_sse_event` serialization.
 pub fn bench_response_stream_tool_call_and_sse(mut b: std.perf.Bencher) -> u64 {
     let req = openai_responses.ResponsesRequest { model: "default", stream: true }
     let acc: u64 = 0u64
     while b.step() {
         let stream = openai_responses.ResponseStreamBuilder.from_request("resp_tc", req, 1_700_000_000u64)
         let evs = stream.push_tool_call("call_1", "execute", r#"{"code":"return 42"}"#, false)
-        for i in 0u64..evs.len() {
-            let sse = openai_responses.format_sse_event(evs[i])
-            acc = acc.wrapping_add(sse.len())
-        }
+        for i in 0u64..evs.len() { acc = acc.wrapping_add(openai_responses.format_sse_event(evs[i]).len()) }
     }
     acc
 }
 
-/// Benchmark Cursor `decode_server_message` protobuf TextDelta hot path.
 pub fn bench_cursor_decode_server_message(mut b: std.perf.Bencher) -> u64 {
-    let td_w = proto.Writer.new()
+    let (td_w, iu_w, asm_w) = (proto.Writer.new(), proto.Writer.new(), proto.Writer.new())
     td_w.string(1u32, "Streaming token chunk from Cursor backend.")
-    let iu_w = proto.Writer.new()
     iu_w.message(1u32, td_w.finish().view_of())
-    let asm_w = proto.Writer.new()
     asm_w.message(1u32, iu_w.finish().view_of())
     let wire = asm_w.finish()
     let acc: u64 = 0u64
     while b.step() {
         let m = try { decode_server_message(wire.view_of())? } catch { proto.Error => .Ignored }
-        if m is .TextDelta { text } {
-            acc = acc.wrapping_add(text.len())
-        }
+        if m is .TextDelta { text } { acc = acc.wrapping_add(text.len()) }
     }
     acc
 }
 
-/// Benchmark ACP `encode_acp_prompt_json` + `AcpHistoryPrefix.reuse` prefix matching.
 pub fn bench_acp_prompt_encode(mut b: std.perf.Bencher) -> u64 {
     let prefix = AcpHistoryPrefix {}
     prefix.append("user", "Inspect pkg/bloodgate-core/framing.blood")
     prefix.append("assistant", "Checked framing.blood contracts and Arena usage.")
     let req = openai_responses.ResponsesRequest {
-        model: "antigravity",
-        stream: true,
+        model: "antigravity", stream: true,
         history: [
             openai_responses.HistoryEntry { role: "user", content: "Inspect pkg/bloodgate-core/framing.blood" },
             openai_responses.HistoryEntry { role: "assistant", content: "Checked framing.blood contracts and Arena usage." },
             openai_responses.HistoryEntry { role: "user", content: "Now add microbenchmarks." },
         ],
     }
-    let step: u64 = 1u64
-    let acc: u64 = 0u64
+    let (step, acc) = (1u64, 0u64)
     while b.step() {
         let start_idx = prefix.reuse(req) ?? 0u64
-        let wire = encode_acp_prompt_json(step, "sess_bench_01", "Now add microbenchmarks.", [])
-        acc = acc.wrapping_add(wire.len()).wrapping_add(start_idx)
+        acc = acc.wrapping_add(encode_acp_prompt_json(step, "sess_bench_01", "Now add microbenchmarks.", []).len()).wrapping_add(start_idx)
         step += 1u64
     }
     acc

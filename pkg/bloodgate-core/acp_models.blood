@@ -1,46 +1,42 @@
 namespace bloodgate_core
 
-priv fn agy_model_context_length(base_id: str) -> u64 {
-    let lower = std.text.ascii_lower_str(base_id)
-    if lower.starts_with("gemini") { return 1_000_000u64 }
-    200_000u64
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpSessionNewModelsWire { models: Option<AcpModelsBlockWire> = .None, config_options: Option<Vec<AcpConfigOptWire>> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpModelsBlockWire { available_models: Vec<AcpAvailModelWire> = [] }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpAvailModelWire { model_id: Option<str> = .None, name: Option<str> = .None, @std.Json(rename: "_meta", raw: true) meta_raw: str = "null" }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpConfigChoiceWire { value: Option<str> = .None, name: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpConfigOptWire { id: Option<str> = .None, category: Option<str> = .None, current_value: Option<str> = .None, options: Option<Vec<AcpConfigChoiceWire>> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GrokEffortWire { value: Option<str> = .None, id: Option<str> = .None, @std.Json(rename: "default") is_default: Option<bool> = .None }
+@derive(std.Json) priv struct GrokModelOptWire { id: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GrokModelMetaWire {
+    total_context_tokens: Option<u64> = .None, context_windows: Option<Vec<u64>> = .None,
+    supports_reasoning_effort: Option<bool> = .None, reasoning_effort: Option<str> = .None,
+    reasoning_efforts: Option<Vec<GrokEffortWire>> = .None, model_options: Option<Vec<GrokModelOptWire>> = .None,
 }
 
-priv fn push_unique_str(mut list: Vec<str>, val: str) {
-    for i in 0..list.len() {
-        if list[i] == val { return }
-    }
-    list.push(val.clone())
+priv fn decode_acp_session_wire(raw: str) -> AcpSessionNewModelsWire {
+    try { std.json.decode<AcpSessionNewModelsWire>(raw)? } catch { std.json.Bad => AcpSessionNewModelsWire {} }
+}
+priv fn push_unique_str(mut list: Vec<str>, val: str) { if !list.contains(val) { list.push(val.clone()) } }
+priv fn strip_zero_width(raw: str) -> str { raw.replace("\u{200B}", "").trim().clone() }
+priv fn acp_max_output_tokens(ctx: u64) -> u64 { if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 } }
+
+priv fn sort_acp_efforts(raw_effs: Vec<str>) -> Vec<str> {
+    let ordered: [str; 4] = ["low", "medium", "high", "xhigh"]
+    let sorted: Vec<str> = []
+    for i in 0u64..4u64 { if raw_effs.contains(ordered[i]) { sorted.push(ordered[i].clone()) } }
+    sorted
 }
 
-priv fn strip_zero_width(raw: str) -> str {
-    if std.bytes.find_byte_opt(raw, 0xE2u8).is_none() {
-        return raw.trim().clone()
-    }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
-    let i: u64 = 0u64
-    while i < n {
-        // Strip UTF-8 U+200B (0xE2 0x80 0x8B) zero-width space emitted by cursor-agent model names.
-        if i + 2u64 < n && raw.byte(i) == 0xE2u8 && raw.byte(i + 1u64) == 0x80u8 && raw.byte(i + 2u64) == 0x8Bu8 {
-            i += 3u64
-            continue
-        }
-        out.push_byte(raw.byte(i))
-        i += 1u64
-    }
-    let cleaned = bytes_into_str_or(move out, raw)
-    cleaned.trim().clone()
-}
-
-/// Extract base model id + bracket params from Cursor ACP `modelId` like `gemini-4-neon[context=300k,reasoning_effort=high]`.
 priv fn split_bracket_model_id(raw: str) -> (str, str) {
     match str_find_opt(raw, "[") {
-        .Some(idx) => {
-            let base = raw[0u64..idx].trim().clone()
-            let rest = raw[idx..raw.len()].trim().clone()
-            (base, rest)
-        },
+        .Some(idx) => (raw[0u64..idx].trim().clone(), raw[idx..raw.len()].trim().clone()),
         .None => (raw.trim().clone(), ""),
     }
 }
@@ -48,591 +44,285 @@ priv fn split_bracket_model_id(raw: str) -> (str, str) {
 priv fn parse_scaled_token_count(raw: str) -> Option<u64> {
     let s = std.text.ascii_lower_str(raw.trim())
     if s.is_empty() { return .None }
-    let last = s.byte(s.len() - 1u64)
-    let (num_s, mult): (str, u64) = if last == 'k' {
-        (s[0u64..(s.len() - 1u64)].clone(), 1_000u64)
-    } else if last == 'm' {
-        (s[0u64..(s.len() - 1u64)].clone(), 1_000_000u64)
-    } else {
-        (s.clone(), 1u64)
+    let (num_s, mult): (str, u64) = match s.byte(s.len() - 1u64) {
+        'k' => (s[0u64..(s.len() - 1u64)].clone(), 1_000u64),
+        'm' => (s[0u64..(s.len() - 1u64)].clone(), 1_000_000u64),
+        _ => (s, 1u64),
     }
-    if num_s.is_empty() { return .None }
-    let int_part: u64 = 0u64
-    let frac_part: u64 = 0u64
-    let frac_scale: u64 = 1u64
-    let seen_dot: bool = false
-    let seen_digit: bool = false
+    let (int_p, frac_p, frac_s, dot, digit) = (0u64, 0u64, 1u64, false, false)
     for i in 0u64..num_s.len() {
         let ch = num_s.byte(i)
-        if ch == '.' && !seen_dot {
-            seen_dot = true
-            continue
-        }
+        if ch == '.' && !dot { dot = true; continue }
         if ch < '0' || ch > '9' { return .None }
-        seen_digit = true
+        digit = true
         let d = (ch - '0').to_u64()
-        if !seen_dot {
-            int_part = int_part * 10u64 + d
-        } else if frac_scale < 1_000_000u64 {
-            frac_part = frac_part * 10u64 + d
-            frac_scale *= 10u64
-        }
+        if !dot { int_p = int_p * 10u64 + d } else if frac_s < 1_000_000u64 { frac_p = frac_p * 10u64 + d; frac_s *= 10u64 }
     }
-    if !seen_digit { return .None }
-    let total = int_part * mult + (frac_part * mult) / frac_scale
-    if total > 0u64 { .Some(total) } else { .None }
+    let total = int_p * mult + (frac_p * mult) / frac_s
+    if digit && total > 0u64 { .Some(total) } else { .None }
 }
 
-priv fn bracket_params_context_label(params: str) -> str {
-    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
-        return ""
-    }
+priv struct BracketParams { ctx: u64 = 200_000u64, ctx_label: str = "", is_fast: bool = false, has_eff: bool = false, default_effort: Option<str> = .None }
+
+priv fn parse_bracket_params(params: str) -> BracketParams {
+    let bp = BracketParams {}
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 { return bp }
     let inner = params[1u64..(params.len() - 1u64)].clone()
-    let parts = inner.split(",")
-    for i in 0..parts.len() {
+    let (parts, seen_fast) = (inner.split(","), false)
+    for i in 0u64..parts.len() {
         let kv = parts[i].trim()
-        if str_find_opt(kv, "=") is .Some(eq) {
-            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
-            if k == "context" || k == "ctx" || k == "context_window" {
-                return std.text.ascii_lower_str(kv[(eq + 1u64)..kv.len()].trim())
-            }
+        let .Some(eq) = str_find_opt(kv, "=") else { continue }
+        let (k, v) = (std.text.ascii_lower_str(kv[0u64..eq].trim()), kv[(eq + 1u64)..kv.len()].trim())
+        match k {
+            "context" | "ctx" | "context_window" if bp.ctx_label.is_empty() => {
+                bp.ctx_label = std.text.ascii_lower_str(v)
+                if parse_scaled_token_count(bp.ctx_label) is .Some(n) { bp.ctx = n }
+            },
+            "fast" if !seen_fast => {
+                seen_fast = true
+                let vl = std.text.ascii_lower_str(v)
+                bp.is_fast = vl == "true" || vl == "1" || vl == "yes"
+            },
+            "reasoning_effort" | "effort" | "reasoning" => {
+                if !bp.has_eff { let norm = normalize_acp_thought_level(v); if !norm.is_empty() { bp.default_effort = .Some(norm) } }
+                bp.has_eff = true
+            },
+            _ => (),
         }
     }
-    ""
+    bp
 }
 
-priv fn bracket_params_is_fast(params: str) -> bool {
-    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
-        return false
-    }
-    let inner = params[1u64..(params.len() - 1u64)].clone()
-    let parts = inner.split(",")
-    for i in 0..parts.len() {
-        let kv = parts[i].trim()
-        if str_find_opt(kv, "=") is .Some(eq) {
-            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
-            if k == "fast" {
-                let v = std.text.ascii_lower_str(kv[(eq + 1u64)..kv.len()].trim())
-                return v == "true" || v == "1" || v == "yes"
-            }
-        }
-    }
-    false
-}
-
-priv fn parse_context_from_bracket_params(params: str) -> u64 {
-    let label = bracket_params_context_label(params)
-    if !label.is_empty() {
-        if parse_scaled_token_count(label) is .Some(n) {
-            return n
-        }
-    }
-    200_000u64
-}
-
-priv fn bracket_params_support_effort(params: str) -> bool {
-    let lower = std.text.ascii_lower_str(params)
-    lower.contains("reasoning_effort=") || lower.contains("effort=") || lower.contains("reasoning=")
-}
-
-priv fn bracket_params_default_effort(params: str) -> Option<str> {
-    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
-        return .None
-    }
-    let inner = params[1u64..(params.len() - 1u64)].clone()
-    let parts = inner.split(",")
-    for i in 0..parts.len() {
-        let kv = parts[i].trim()
-        if str_find_opt(kv, "=") is .Some(eq) {
-            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
-            let v = kv[(eq + 1u64)..kv.len()].trim()
-            if k == "reasoning_effort" || k == "effort" || k == "reasoning" {
-                let norm = normalize_acp_thought_level(v)
-                return if norm.is_empty() { .None } else { .Some(norm) }
-            }
-        }
-    }
-    .None
-}
-
-/// Rewrite the effort parameter inside a Cursor ACP bracketed model ID (e.g. `...[effort=medium]` -> `...[effort=high]`).
+/// Rewrite the effort parameter inside a Cursor ACP bracketed model ID (preserving original key casing).
 pub fn rewrite_cursor_acp_effort(wire_id: str, target_effort: str) -> str {
     let (base, params) = split_bracket_model_id(wire_id)
-    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
-        return wire_id.clone()
-    }
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 { return wire_id.clone() }
     let inner = params[1u64..(params.len() - 1u64)].clone()
     let parts = inner.split(",")
     let out = std.bytes.Bytes.with_capacity(wire_id.len() + target_effort.len() + 8u64)
-    out.push_str(base)
-    out.push_byte('[')
-    let replaced: bool = false
-    for i in 0..parts.len() {
+    out.push_str("${base}[")
+    let replaced = false
+    for i in 0u64..parts.len() {
         if i > 0u64 { out.push_byte(',') }
         let kv = parts[i].trim()
         if str_find_opt(kv, "=") is .Some(eq) {
             let k = kv[0u64..eq].trim()
-            let kl = std.text.ascii_lower_str(k)
-            if kl == "reasoning_effort" || kl == "effort" || kl == "reasoning" {
-                out.push_str(k)
-                out.push_byte('=')
-                out.push_str(target_effort)
-                replaced = true
-                continue
+            match std.text.ascii_lower_str(k) {
+                "reasoning_effort" | "effort" | "reasoning" => { out.push_str("${k}=${target_effort}"); replaced = true; continue },
+                _ => (),
             }
         }
         out.push_str(kv)
     }
     out.push_byte(']')
-    if !replaced { return wire_id.clone() }
-    bytes_into_str_or(move out, wire_id)
+    if replaced { bytes_into_str_or(move out, wire_id) } else { wire_id.clone() }
 }
 
-priv fn acp_available_models_cursor(cur: std.json.Cursor) -> Option<std.json.Cursor> {
-    let .Some(mcur) = json_opt_field(cur, "models") else { return .None }
-    json_opt_field(mcur, "availableModels")
-}
-
-priv fn sort_acp_efforts(raw_effs: Vec<str>) -> Vec<str> {
-    let ordered_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
-    let sorted: Vec<str> = []
-    for oi in 0u64..ordered_ref.len() {
-        let cand = ordered_ref[oi]
-        if raw_effs.contains(cand) {
-            sorted.push(cand.clone())
-        }
-    }
-    sorted
-}
-
-priv fn acp_max_output_tokens(ctx: u64) -> u64 {
-    if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
-}
-
-priv fn collect_agy_available_models(
-    cur: std.json.Cursor,
-    mut avail_order: Vec<str>,
-    mut avail_names: std.SecureMap<str, str>,
-    mut efforts_by_base: std.SecureMap<str, Vec<str>>,
-) {
-    let .Some(acur) = acp_available_models_cursor(cur) else { return }
-    let iter = acur
-    while json_next_elem(mut iter) is .Some(item) {
-        let mid = json_str(item, "modelId", "")
-        if mid.is_empty() { continue }
-        let dname = json_opt_str(item, "name") ?? mid.clone()
-        let (base_id, eff_opt) = split_trailing_effort_suffix(mid)
-        if !avail_names.contains_str(base_id) {
-            avail_names.insert(base_id.clone(), dname)
-            avail_order.push(base_id.clone())
-        }
-        if eff_opt is .Some(eff) {
-            let existing = efforts_by_base.get_cloned_str(base_id) ?? []
-            push_unique_str(mut existing, eff)
-            efforts_by_base.insert(base_id, existing)
-        }
-    }
-}
-
-priv fn collect_agy_thought_option(
-    opt: std.json.Cursor,
-    mut config_thought_efforts: Vec<str>,
+priv fn apply_agy_config_opt(
+    opt: AcpConfigOptWire, mut base_ids: Vec<str>, mut base_names: std.SecureMap<str, str>, mut cfg_efforts: Vec<str>,
 ) -> Option<str> {
-    let default_thought: Option<str> = .None
-    if json_opt_str(opt, "currentValue") is .Some(cv) {
-        let norm = normalize_acp_thought_level(cv)
-        if !norm.is_empty() { default_thought = .Some(norm) }
-    }
-    let .Some(ocur) = json_opt_field(opt, "options") else { return default_thought }
-    let oiter = ocur
-    while json_next_elem(mut oiter) is .Some(oitem) {
-        let val = json_str(oitem, "value", "")
-        if val.is_empty() { continue }
-        let norm = normalize_acp_thought_level(val)
-        if !norm.is_empty() {
-            push_unique_str(mut config_thought_efforts, norm)
-        }
-    }
-    default_thought
-}
-
-priv fn collect_agy_model_option(
-    opt: std.json.Cursor,
-    mut base_ids: Vec<str>,
-    mut base_names: std.SecureMap<str, str>,
-) {
-    let .Some(ocur) = json_opt_field(opt, "options") else { return }
-    let oiter = ocur
-    while json_next_elem(mut oiter) is .Some(oitem) {
-        let val = json_str(oitem, "value", "")
-        if val.is_empty() { continue }
-        let name = json_opt_str(oitem, "name") ?? val.clone()
-        base_ids.push(val.clone())
-        base_names.insert(val, name)
-    }
-}
-
-priv fn collect_agy_config_options(
-    cur: std.json.Cursor,
-    mut base_ids: Vec<str>,
-    mut base_names: std.SecureMap<str, str>,
-    mut config_thought_efforts: Vec<str>,
-) -> Option<str> {
-    let default_thought: Option<str> = .None
-    let .Some(ccur) = json_opt_field(cur, "configOptions") else { return default_thought }
-    let iter = ccur
-    while json_next_elem(mut iter) is .Some(opt) {
-        let cat = json_opt_str(opt, "category") ?? json_str(opt, "id", "")
-        if cat == "thought_level" {
-            if collect_agy_thought_option(opt, mut config_thought_efforts) is .Some(dt) {
-                default_thought = .Some(dt)
+    let cat = opt.category ?? (opt.id ?? "")
+    let def_t: Option<str> = .None
+    if cat == "thought_level" {
+        if opt.current_value is .Some(cv) { let n = normalize_acp_thought_level(cv); if !n.is_empty() { def_t = .Some(n) } }
+        if opt.options is .Some(choices) {
+            for ci in 0u64..choices.len() {
+                let n = normalize_acp_thought_level(choices[ci].value ?? "")
+                if !n.is_empty() { push_unique_str(mut cfg_efforts, n) }
             }
-        } else if cat == "model" {
-            collect_agy_model_option(opt, mut base_ids, mut base_names)
+        }
+    } else if cat == "model" && opt.options is .Some(choices) {
+        for ci in 0u64..choices.len() {
+            let val = (choices[ci].value ?? "").clone()
+            if !val.is_empty() {
+                let nm = (choices[ci].name ?? val).clone()
+                base_ids.push(val.clone())
+                base_names.insert(val, nm)
+            }
         }
     }
-    default_thought
-}
-
-priv fn pick_agy_default_effort(sorted_effs: Vec<str>, default_thought: Option<str>) -> Option<str> {
-    if sorted_effs.is_empty() { return .None }
-    if default_thought is .Some(dt) {
-        if sorted_effs.contains(dt) {
-            return .Some(dt.clone())
-        }
-    }
-    .Some(sorted_effs[sorted_effs.len() - 1u64].clone())
+    def_t
 }
 
 /// Parse Antigravity ACP `session/new` result into clean unprefixed `PublishedModelEntry` items (`owned_by: "antigravity"`).
-pub fn parse_antigravity_acp_models(
-    result_json: str,
-    key: std.crypto.SipKey = default_sip_key(),
-) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
-    let cur = std.json.Cursor.new(result_json)
+pub fn parse_antigravity_acp_models(result_json: str, key: std.crypto.SipKey = default_sip_key()) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+    let wire = decode_acp_session_wire(result_json)
     let efforts_by_base: std.SecureMap<str, Vec<str>> = std.SecureMap.with_key(key)
     let avail_names: std.SecureMap<str, str> = std.SecureMap.with_key(key)
     let avail_order: Vec<str> = []
-    collect_agy_available_models(cur, mut avail_order, mut avail_names, mut efforts_by_base)
+    if wire.models is .Some(mblk) {
+        for i in 0u64..mblk.available_models.len() {
+            let mid = (mblk.available_models[i].model_id ?? "").clone()
+            if mid.is_empty() { continue }
+            let (base_id, eff_opt) = split_trailing_effort_suffix(mid)
+            if !avail_names.contains_str(base_id) {
+                avail_names.insert(base_id.clone(), (mblk.available_models[i].name ?? mid).clone())
+                avail_order.push(base_id.clone())
+            }
+            if eff_opt is .Some(eff) {
+                let existing = efforts_by_base.get_cloned_str(base_id) ?? []
+                push_unique_str(mut existing, eff)
+                efforts_by_base.insert(base_id, existing)
+            }
+        }
+    }
 
-    let base_ids: Vec<str> = []
+    let (base_ids, cfg_efforts): (Vec<str>, Vec<str>) = ([], [])
     let base_names: std.SecureMap<str, str> = std.SecureMap.with_key(key)
-    let config_thought_efforts: Vec<str> = []
-    let default_thought = collect_agy_config_options(cur, mut base_ids, mut base_names, mut config_thought_efforts)
-
+    let default_thought: Option<str> = .None
+    if wire.config_options is .Some(opts) {
+        for i in 0u64..opts.len() {
+            if apply_agy_config_opt(opts[i], mut base_ids, mut base_names, mut cfg_efforts) is .Some(dt) { default_thought = .Some(dt) }
+        }
+    }
     if base_ids.is_empty() {
-        for i in 0..avail_order.len() {
+        for i in 0u64..avail_order.len() {
             let bid = avail_order[i].clone()
             base_ids.push(bid.clone())
-            if avail_names.get_cloned_str(bid) is .Some(nm) {
-                base_names.insert(bid, nm)
-            }
+            if avail_names.get_cloned_str(bid) is .Some(nm) { base_names.insert(bid, nm) }
         }
     }
 
     let out: Vec<PublishedModelEntry> = []
     let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
-    for i in 0..base_ids.len() {
+    for i in 0u64..base_ids.len() {
         let bid = base_ids[i].clone()
-        let raw_name = base_names.get_cloned_str(bid) ?? bid.clone()
-        let sorted_effs = match efforts_by_base.get_cloned_str(bid) {
-            .Some(es) => if !es.is_empty() { sort_acp_efforts(es) } else { sort_acp_efforts(config_thought_efforts) },
-            .None => sort_acp_efforts(config_thought_efforts),
-        }
-        let ctx = agy_model_context_length(bid)
-        let def_eff = pick_agy_default_effort(sorted_effs, default_thought)
+        let es = efforts_by_base.get_cloned_str(bid) ?? []
+        let sorted = sort_acp_efforts(if !es.is_empty() { es } else { cfg_efforts })
+        let def_eff: Option<str> = if sorted.is_empty() { .None }
+            else if default_thought is .Some(dt) && sorted.contains(dt) { .Some(dt.clone()) }
+            else { .Some(sorted[sorted.len() - 1u64].clone()) }
         wire_map.insert(bid.clone(), bid.clone())
         out.push(PublishedModelEntry {
-            id: bid.clone(),
-            base_id: bid,
-            name: raw_name,
-            owned_by: "antigravity",
-            context_length: ctx,
-            max_output_tokens: 64_000u64,
-            supports_reasoning: !sorted_effs.is_empty(),
-            efforts: sorted_effs,
-            default_effort: def_eff,
+            id: bid.clone(), base_id: bid.clone(), name: base_names.get_cloned_str(bid) ?? bid.clone(), owned_by: "antigravity",
+            context_length: if std.text.ascii_lower_str(bid).starts_with("gemini") { 1_000_000u64 } else { 200_000u64 },
+            max_output_tokens: 64_000u64, supports_reasoning: !sorted.is_empty(), efforts: sorted, default_effort: def_eff,
         })
     }
     (out, wire_map)
 }
 
-priv struct CursorAcpTierAccum {
-    pub base_id: str,
-    pub ctx: u64,
-    pub ctx_label: str,
-    pub is_fast: bool,
-    pub wire_id: str,
-    pub name: str,
-    pub has_eff_param: bool,
-    pub efforts: Vec<str>,
-    pub default_effort: Option<str>,
+priv struct CursorAcpTier {
+    base_id: str, ctx: u64, ctx_label: str, is_fast: bool, wire_id: str, name: str,
+    has_eff: bool, efforts: Vec<str>, default_effort: Option<str>,
 }
 
-priv fn merge_cursor_acp_tier(
-    mut tiers: Vec<CursorAcpTierAccum>,
-    mut tier_index_by_key: std.SecureMap<str, u64>,
-    mut base_tier_counts: std.SecureMap<str, u64>,
-    item: std.json.Cursor,
-) {
-    let wire_id = json_str(item, "modelId", "")
-    if wire_id.is_empty() { return }
-    let raw_name = strip_zero_width(json_opt_str(item, "name") ?? wire_id)
-    let (base_id, params) = split_bracket_model_id(wire_id)
-    if base_id.is_empty() { return }
-
-    let ctx = parse_context_from_bracket_params(params)
-    let ctx_label = bracket_params_context_label(params)
-    let is_fast = bracket_params_is_fast(params)
-    let has_eff = bracket_params_support_effort(params)
-    let eff_opt = bracket_params_default_effort(params)
-    let fast_tag = if is_fast { "1" } else { "0" }
-    let tier_key = "${base_id}|${ctx}|${fast_tag}"
-
-    if tier_index_by_key.get_cloned_str(tier_key) is .Some(tidx) {
-        if has_eff { tiers[tidx].has_eff_param = true }
-        if eff_opt is .Some(eff) {
-            let cur_effs = tiers[tidx].efforts.clone()
-            push_unique_str(mut cur_effs, eff)
-            tiers[tidx].efforts = cur_effs
-            if tiers[tidx].default_effort.is_none() {
-                tiers[tidx].default_effort = .Some(eff.clone())
-            }
-        }
-        return
-    }
-
-    let effs: Vec<str> = []
-    if eff_opt is .Some(eff) {
-        effs.push(eff.clone())
-    }
-    let tidx = tiers.len()
-    tier_index_by_key.insert(tier_key, tidx)
-    let prev_cnt = base_tier_counts.get_cloned_str(base_id) ?? 0u64
-    base_tier_counts.insert(base_id.clone(), prev_cnt + 1u64)
-    tiers.push(CursorAcpTierAccum {
-        base_id,
-        ctx,
-        ctx_label,
-        is_fast,
-        wire_id: wire_id.clone(),
-        name: raw_name,
-        has_eff_param: has_eff,
-        efforts: effs,
-        default_effort: eff_opt,
-    })
-}
-
-priv fn resolve_cursor_acp_pub_id(
-    t: CursorAcpTierAccum,
-    tier_count: u64,
-    idx: u64,
-    used_ids: std.SecureMap<str, bool>,
-) -> str {
-    if tier_count == 1u64 { return t.base_id.clone() }
-    if !t.is_fast && !used_ids.contains_str(t.base_id) { return t.base_id.clone() }
+priv fn resolve_cursor_acp_pub_id(t: CursorAcpTier, tier_count: u64, idx: u64, used: std.SecureMap<str, bool>) -> str {
+    if tier_count == 1u64 || (!t.is_fast && !used.contains_str(t.base_id)) { return t.base_id.clone() }
     let fast_id = "${t.base_id}-fast"
-    if t.is_fast && !used_ids.contains_str(fast_id) { return fast_id }
+    if t.is_fast && !used.contains_str(fast_id) { return fast_id }
     if !t.ctx_label.is_empty() {
         let ctx_id = if t.is_fast { "${t.base_id}-${t.ctx_label}-fast" } else { "${t.base_id}-${t.ctx_label}" }
-        if !used_ids.contains_str(ctx_id) { return ctx_id }
+        if !used.contains_str(ctx_id) { return ctx_id }
     }
-    if !used_ids.contains_str(t.base_id) { return t.base_id.clone() }
-    "${t.base_id}-${idx}"
+    if !used.contains_str(t.base_id) { t.base_id.clone() } else { "${t.base_id}-${idx}" }
 }
 
 /// Parse Cursor ACP (`cursor-agent acp`) `session/new` models into clean unprefixed entries + bracket wire map.
-/// Preserves distinct `(context, fast)` tiers and records only the reasoning efforts actually observed in brackets.
-pub fn parse_cursor_acp_models(
-    result_json: str,
-    key: std.crypto.SipKey = default_sip_key(),
-) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
-    let cur = std.json.Cursor.new(result_json)
-    let tiers: Vec<CursorAcpTierAccum> = []
-    let tier_index_by_key: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
-    let base_tier_counts: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
-
-    if acp_available_models_cursor(cur) is .Some(acur) {
-        let iter = acur
-        while json_next_elem(mut iter) is .Some(item) {
-            merge_cursor_acp_tier(mut tiers, mut tier_index_by_key, mut base_tier_counts, item)
+pub fn parse_cursor_acp_models(result_json: str, key: std.crypto.SipKey = default_sip_key()) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+    let wire = decode_acp_session_wire(result_json)
+    let tiers: Vec<CursorAcpTier> = []
+    let tier_idx: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let base_counts: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    if wire.models is .Some(mblk) {
+        for i in 0u64..mblk.available_models.len() {
+            let wire_id = (mblk.available_models[i].model_id ?? "").clone()
+            let (base_id, params) = split_bracket_model_id(wire_id)
+            if wire_id.is_empty() || base_id.is_empty() { continue }
+            let bp = parse_bracket_params(params)
+            let tkey = "${base_id}|${bp.ctx}|${if bp.is_fast { "1" } else { "0" }}"
+            if tier_idx.get_cloned_str(tkey) is .Some(ti) {
+                if bp.has_eff { tiers[ti].has_eff = true }
+                if bp.default_effort is .Some(eff) {
+                    let cur = tiers[ti].efforts.clone(); push_unique_str(mut cur, eff); tiers[ti].efforts = cur
+                    if tiers[ti].default_effort.is_none() { tiers[ti].default_effort = .Some(eff) }
+                }
+                continue
+            }
+            let effs: Vec<str> = if bp.default_effort is .Some(eff) { [eff.clone()] } else { [] }
+            tier_idx.insert(tkey, tiers.len())
+            base_counts.insert(base_id.clone(), (base_counts.get_cloned_str(base_id) ?? 0u64) + 1u64)
+            tiers.push(CursorAcpTier {
+                base_id, ctx: bp.ctx, ctx_label: bp.ctx_label, is_fast: bp.is_fast, wire_id: wire_id.clone(),
+                name: strip_zero_width(mblk.available_models[i].name ?? wire_id),
+                has_eff: bp.has_eff, efforts: effs, default_effort: bp.default_effort,
+            })
         }
     }
 
     let out: Vec<PublishedModelEntry> = []
     let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
-    let used_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
-
+    let used: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
     for i in 0u64..tiers.len() {
         let t = tiers[i]
-        let tier_count = base_tier_counts.get_cloned_str(t.base_id) ?? 1u64
-        let pub_id = resolve_cursor_acp_pub_id(t, tier_count, i, used_ids)
-        used_ids.insert(pub_id.clone(), true)
-        wire_map.insert(pub_id.clone(), t.wire_id.clone())
-
-        let sorted_effs = sort_acp_efforts(t.efforts)
-        let max_out = acp_max_output_tokens(t.ctx)
-        let supports_r = !sorted_effs.is_empty() || t.has_eff_param
+        let pub_id = resolve_cursor_acp_pub_id(t, base_counts.get_cloned_str(t.base_id) ?? 1u64, i, used)
+        used.insert(pub_id.clone(), true); wire_map.insert(pub_id.clone(), t.wire_id.clone())
+        let sorted = sort_acp_efforts(t.efforts)
         out.push(PublishedModelEntry {
-            id: pub_id,
-            base_id: t.base_id.clone(),
-            name: t.name.clone(),
-            owned_by: "cursor-acp",
-            context_length: t.ctx,
-            max_output_tokens: max_out,
-            supports_reasoning: supports_r,
-            efforts: sorted_effs,
-            default_effort: t.default_effort.clone(),
+            id: pub_id, base_id: t.base_id.clone(), name: t.name.clone(), owned_by: "cursor-acp",
+            context_length: t.ctx, max_output_tokens: acp_max_output_tokens(t.ctx),
+            supports_reasoning: !sorted.is_empty() || t.has_eff, efforts: sorted, default_effort: t.default_effort.clone(),
         })
     }
     (out, wire_map)
 }
 
-priv struct GrokModelMeta {
-    pub ctx: u64 = 256_000u64,
-    pub supports_reasoning: bool = false,
-    pub efforts: Vec<str>,
-    pub default_effort: Option<str> = .None,
-    pub has_fast: bool = false,
-}
-
-priv fn parse_grok_context_windows(meta: std.json.Cursor, initial_ctx: u64) -> u64 {
-    let ctx = initial_ctx
-    if json_opt_u64(meta, "totalContextTokens") is .Some(t) {
-        if t > 0u64 { ctx = t }
-    }
-    if json_opt_field(meta, "contextWindows") is .Some(cw) {
-        let cw_it = cw
-        while json_next_elem(mut cw_it) is .Some(el) {
-            let v = json_as_u64(el) ?? 0u64
-            if v > ctx { ctx = v }
-        }
-    }
-    ctx
-}
-
-priv fn parse_grok_reasoning_efforts(meta: std.json.Cursor, mut efforts: Vec<str>) -> Option<str> {
-    let def_eff: Option<str> = .None
-    if json_opt_str(meta, "reasoningEffort") is .Some(re) {
-        let norm = normalize_acp_thought_level(re)
-        if !norm.is_empty() { def_eff = .Some(norm) }
-    }
-    let .Some(re_arr) = json_opt_field(meta, "reasoningEfforts") else { return def_eff }
-    let re_it = re_arr
-    while json_next_elem(mut re_it) is .Some(el) {
-        let ev = json_opt_str(el, "value") ?? json_str(el, "id", "")
-        if ev.is_empty() { continue }
-        let norm = normalize_acp_thought_level(ev)
-        if norm.is_empty() { continue }
-        push_unique_str(mut efforts, norm)
-        if json_opt_bool(el, "default") ?? false {
-            def_eff = .Some(norm)
-        }
-    }
-    def_eff
-}
-
-priv fn grok_meta_has_fast_option(meta: std.json.Cursor) -> bool {
-    let .Some(mopts) = json_opt_field(meta, "modelOptions") else { return false }
-    let mo_it = mopts
-    while json_next_elem(mut mo_it) is .Some(el) {
-        if json_str(el, "id", "") == "fast" { return true }
-    }
-    false
-}
-
-priv fn parse_grok_model_meta(item: std.json.Cursor) -> GrokModelMeta {
+priv fn parse_grok_meta(raw: str) -> (u64, bool, Vec<str>, Option<str>, bool) {
+    let m = try { std.json.decode<GrokModelMetaWire>(raw)? } catch { std.json.Bad => GrokModelMetaWire {} }
+    let ctx: u64 = match m.total_context_tokens { .Some(t) if t > 0u64 => t, _ => 256_000u64 }
+    if m.context_windows is .Some(cws) { for ci in 0u64..cws.len() { if cws[ci] > ctx { ctx = cws[ci] } } }
     let efforts: Vec<str> = []
-    let .Some(meta) = json_opt_field(item, "_meta") else {
-        return GrokModelMeta { efforts }
+    let def_eff: Option<str> = match m.reasoning_effort {
+        .Some(re) => { let n = normalize_acp_thought_level(re); if n.is_empty() { .None } else { .Some(n) } },
+        .None => .None,
     }
-    let ctx = parse_grok_context_windows(meta, 256_000u64)
-    let supports_reasoning = json_opt_bool(meta, "supportsReasoningEffort") ?? false
-    let default_effort = parse_grok_reasoning_efforts(meta, mut efforts)
-    let has_fast = grok_meta_has_fast_option(meta)
-    GrokModelMeta {
-        ctx,
-        supports_reasoning,
-        efforts,
-        default_effort,
-        has_fast,
+    if m.reasoning_efforts is .Some(res) {
+        for ri in 0u64..res.len() {
+            let n = normalize_acp_thought_level(res[ri].value ?? (res[ri].id ?? ""))
+            if n.is_empty() { continue }
+            push_unique_str(mut efforts, n)
+            if res[ri].is_default ?? false { def_eff = .Some(n) }
+        }
     }
-}
-
-priv fn push_grok_model_entries(
-    mut out: Vec<PublishedModelEntry>,
-    mut wire_map: std.SecureMap<str, str>,
-    mid: str,
-    name: str,
-    move meta: GrokModelMeta,
-) {
-    let GrokModelMeta { ctx, supports_reasoning, efforts, default_effort, has_fast } = move meta
-    let max_out = acp_max_output_tokens(ctx)
-    let supports_r = supports_reasoning || !efforts.is_empty()
-    wire_map.insert(mid.clone(), mid.clone())
-    out.push(PublishedModelEntry {
-        id: mid.clone(),
-        base_id: mid.clone(),
-        name: name.clone(),
-        owned_by: "grok",
-        context_length: ctx,
-        max_output_tokens: max_out,
-        supports_reasoning: supports_r,
-        efforts: efforts.clone(),
-        default_effort: default_effort.clone(),
-    })
-    if has_fast {
-        let fast_id = "${mid}-fast"
-        wire_map.insert(fast_id.clone(), mid.clone())
-        out.push(PublishedModelEntry {
-            id: fast_id,
-            base_id: mid.clone(),
-            name: "${name} Fast",
-            owned_by: "grok",
-            context_length: ctx,
-            max_output_tokens: max_out,
-            supports_reasoning: supports_r,
-            efforts,
-            default_effort,
-        })
+    let has_fast = match m.model_options {
+        .Some(mos) => for mi in 0u64..mos.len() { if (mos[mi].id ?? "") == "fast" { break true } } else { false },
+        .None => false,
     }
+    (ctx, (m.supports_reasoning_effort ?? false) || !efforts.is_empty(), efforts, def_eff, has_fast)
 }
 
 /// Parse Grok Build ACP (`grok agent stdio`) `session/new` models with `_meta.contextWindows`, `reasoningEfforts`, and `fast`.
-pub fn parse_grok_acp_models(
-    result_json: str,
-    key: std.crypto.SipKey = default_sip_key(),
-) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
-    let cur = std.json.Cursor.new(result_json)
+pub fn parse_grok_acp_models(result_json: str, key: std.crypto.SipKey = default_sip_key()) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+    let wire = decode_acp_session_wire(result_json)
     let out: Vec<PublishedModelEntry> = []
     let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
-
-    let .Some(acur) = acp_available_models_cursor(cur) else {
-        return (out, wire_map)
-    }
-    let iter = acur
-    while json_next_elem(mut iter) is .Some(item) {
-        let mid = json_str(item, "modelId", "")
+    let .Some(mblk) = wire.models else { return (out, wire_map) }
+    for i in 0u64..mblk.available_models.len() {
+        let item = mblk.available_models[i]
+        let mid = (item.model_id ?? "").clone()
         if mid.is_empty() { continue }
-        let name = strip_zero_width(json_opt_str(item, "name") ?? mid)
-        let meta = parse_grok_model_meta(item)
-        push_grok_model_entries(mut out, mut wire_map, mid, name, move meta)
+        let name = strip_zero_width(item.name ?? mid)
+        let (ctx, supports_reasoning, efforts, default_effort, has_fast) = parse_grok_meta(item.meta_raw)
+        let entry = PublishedModelEntry {
+            id: mid.clone(), base_id: mid.clone(), name: name.clone(), owned_by: "grok",
+            context_length: ctx, max_output_tokens: acp_max_output_tokens(ctx),
+            supports_reasoning, efforts, default_effort,
+        }
+        wire_map.insert(mid.clone(), mid.clone())
+        if has_fast {
+            let fast = entry.clone(); fast.id = "${mid}-fast"; fast.name = "${name} Fast"
+            wire_map.insert(fast.id.clone(), mid.clone())
+            out.push(move entry); out.push(move fast)
+        } else { out.push(move entry) }
     }
     (out, wire_map)
 }
 
-pub fn parse_acp_models(
-    backend: BackendKind,
-    result_json: str,
-    key: std.crypto.SipKey = default_sip_key(),
-) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+pub fn parse_acp_models(backend: BackendKind, result_json: str, key: std.crypto.SipKey = default_sip_key()) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
     match backend {
-        .Antigravity => parse_antigravity_acp_models(result_json, key),
+        .Antigravity | .Custom(_) => parse_antigravity_acp_models(result_json, key),
         .CursorAcp => parse_cursor_acp_models(result_json, key),
         .Grok => parse_grok_acp_models(result_json, key),
-        .Custom(_) => parse_antigravity_acp_models(result_json, key),
         .Cursor => ([], std.SecureMap.with_key(key)),
     }
 }
-
-
