@@ -1,26 +1,16 @@
 namespace bloodgate
 
-// Live ACP Run worker, stdout JSON-RPC line processor, and ACP Responses API entrypoint.
-// Protocol codecs live in `acp_proto.blood`, loopback MCP bridge in `acp_mcp.blood`,
-// and warm child pooling / lazy catalog discovery in `acp_pool.blood`.
-
 pub linear struct SpawnAcpRunRequest {
-    pub backend: bloodgate_core.BackendKind,
-    pub req: openai_responses.ResponsesRequest,
+    pub backend: bloodgate_core.BackendKind, pub req: openai_responses.ResponsesRequest,
     pub trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
-    pub response_id: str,
-    pub conversation_id: str,
-    pub cursor_token: Option<str>,
+    pub response_id: str, pub conversation_id: str, pub cursor_token: Option<str>,
     pub cmd_rx: std.sync.Channel<bloodgate_core.RunCommand>,
     pub ev_tx: std.sync.Sink<bloodgate_core.RunStepEvent>,
 }
 
 pub fn SpawnAcpRunRequest.drop_unused(move r: SpawnAcpRunRequest) {
-    let SpawnAcpRunRequest { backend: _, req: _, trace: _, response_id: _, conversation_id: _, cursor_token: _, cmd_rx, ev_tx } = move r
-    std.sync.Channel.close(cmd_rx)
-    std.sync.Channel.release(move cmd_rx)
-    std.sync.Sink.close(ev_tx)
-    std.sync.Sink.release(move ev_tx)
+    let SpawnAcpRunRequest { cmd_rx, ev_tx, .. } = move r
+    std.sync.Channel.close(cmd_rx); std.sync.Channel.release(move cmd_rx); close_sink(move ev_tx)
 }
 
 pub fn encode_acp_session_cancel_json(session_id: str) -> str {
@@ -31,606 +21,336 @@ pub fn hash_tools_spec(tools: Vec<openai_responses.ToolSpec>) -> u64 {
     let h = std.hash.Xxh64.new(0x544F4F4Cu64)
     for i in 0u64..tools.len() {
         let t = tools[i]
-        h.update(t.name)
-        h.update(b"\x00")
-        h.update(t.description)
-        h.update(b"\x00")
-        h.update(t.parameters_json)
-        h.update(if t.is_custom { b"\x01" } else { b"\x02" })
+        h.update(t.name); h.update(b"\x00"); h.update(t.description); h.update(b"\x00")
+        h.update(t.parameters_json); h.update(if t.is_custom { b"\x01" } else { b"\x02" })
     }
     h.finish()
 }
 
-pub fn hash_instructions_str(instructions: str) -> u64 {
-    std.hash.xxh64(instructions.trim(), 0x494E5354u64)
-}
+pub fn hash_instructions_str(instructions: str) -> u64 { std.hash.xxh64(instructions.trim(), 0x494E5354u64) }
 
 @cold
 pub fn abort_all_pending_invocations(move pending: Vec<McpToolInvocation>, reason: str) {
     Vec.drain_with(move pending) { move inv => McpToolInvocation.abort_and_release(move inv, reason) }
 }
 
-priv fn resolve_wire_model_from_meta(
-    backend: bloodgate_core.BackendKind,
-    requested: str,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> str {
+priv fn resolve_wire_model_from_meta(backend: bloodgate_core.BackendKind, requested: str, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>) -> str {
     let slug = backend.slug()
     let mapped: Option<str> = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        if st.catalogs.get_view_str(slug) is .Some(cat) {
-            cat.wire_model_map.get_cloned_str(requested)
-        } else {
-            .None
-        }
+        if st.catalogs.get_view_str(slug) is .Some(cat) { cat.wire_model_map.get_cloned_str(requested) } else { .None }
     }
     mapped ?? requested.clone()
 }
 
-pub fn resolve_default_effort_from_meta(
-    backend: bloodgate_core.BackendKind,
-    model_id: str,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> Option<str> {
+pub fn resolve_default_effort_from_meta(backend: bloodgate_core.BackendKind, model_id: str, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>) -> Option<str> {
     let slug = backend.slug()
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let found: Option<str> = .None
         if st.catalogs.get_view_str(slug) is .Some(cat) {
             for i in 0u64..cat.models.len() {
-                if cat.models[i].id == model_id || cat.models[i].base_id == model_id {
-                    found = cat.models[i].default_effort.clone()
-                    break
-                }
+                if cat.models[i].id == model_id || cat.models[i].base_id == model_id { return cat.models[i].default_effort.clone() }
             }
         }
-        found
-    }
-}
-
-pub fn update_opportunistic_catalog(
-    backend: bloodgate_core.BackendKind,
-    parsed_models: Vec<bloodgate_core.PublishedModelEntry>,
-    move wire_map: std.SecureMap<str, str>,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) needs { std.sys.Clock } {
-    if parsed_models.is_empty() { return }
-    let now_ms = wall_epoch_ms()
-    let wire_opt: Option<std.SecureMap<str, str>> = .Some(move wire_map)
-    std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let need_update: bool = match st.catalogs.get_view_str(backend.slug()) {
-            .None => true,
-            .Some(cat) => !cat.is_fresh(now_ms),
-        }
-        if need_update {
-            if std.mem.take(mut wire_opt) is .Some(wm) {
-                st.catalogs.insert(backend.slug(), AcpBackendCatalog {
-                    models: parsed_models.clone(),
-                    wire_model_map: move wm,
-                    fetched_at_ms: now_ms,
-                })
-            }
-        }
+        .None
     }
 }
 
 pub struct AcpPromptCounters {
     pub usage: bloodgate_core.AcpUsageTracker = bloodgate_core.AcpUsageTracker {},
-    pub last_activity_ms: u64 = 0u64,
-    pub emitted_output: bool = false,
-    pub failed_msg: str = "",
+    pub last_activity_ms: u64 = 0u64, pub emitted_output: bool = false, pub failed_msg: str = "",
     pub history: bloodgate_core.AcpHistoryPrefix = bloodgate_core.AcpHistoryPrefix {},
-    pub prompt_text: str = "",
-    pub output_text_for_bpe: str = "",
-    pub thinking_text: str = "",
-    pub assistant_text: str = "",
-    pub finish: Option<bloodgate_core.RunStepEvent> = .None,
+    pub assistant_text: str = "", pub finish: Option<bloodgate_core.RunStepEvent> = .None,
 }
 
 pub fn AcpPromptCounters.flush_assistant(mut counters: AcpPromptCounters) {
-    counters.history.append("assistant", counters.assistant_text)
-    counters.assistant_text = ""
+    counters.history.append("assistant", counters.assistant_text); counters.assistant_text = ""
 }
 
 pub fn AcpPromptCounters.record_tool_call(mut counters: AcpPromptCounters, call: bloodgate_core.PendingToolCall) {
     counters.flush_assistant()
-    if call.is_custom {
-        let input = openai_responses.unwrap_custom_tool_input(call.args_json)
-        counters.history.append("assistant", "[Custom tool call ${call.name} (${call.call_id})]: ${input}")
-    } else {
-        counters.history.append("assistant", "[Tool call ${call.name} (${call.call_id})]: ${call.args_json}")
-    }
+    let entry = if call.is_custom { "[Custom tool call ${call.name} (${call.call_id})]: ${openai_responses.unwrap_custom_tool_input(call.args_json)}" }
+        else { "[Tool call ${call.name} (${call.call_id})]: ${call.args_json}" }
+    counters.history.append("assistant", entry)
 }
 
 @derive(Copy, Eq, Show)
-pub enum AcpLineAction {
-    Continue,
-    TurnDone,
-    TurnIncomplete,
-    Failed,
-}
+pub enum AcpLineAction { Continue, TurnDone, TurnIncomplete, Failed }
 
-priv fn emit_acp_content_delta(
-    text: str,
-    is_thinking: bool,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
-) {
+priv fn emit_acp_content_delta(text: str, is_thinking: bool, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters) {
     if text.is_empty() { return }
-    if is_thinking {
-        counters.flush_assistant()
-        let _ = ev_tx.try_send(.ThinkingDelta { text: text.clone() })
-    } else {
-        if counters.history.known { counters.assistant_text.push(text) }
-        let _ = ev_tx.try_send(.TextDelta { text: text.clone() })
-    }
+    if is_thinking { counters.flush_assistant(); let _ = ev_tx.try_send(.ThinkingDelta { text: text.clone() }) }
+    else { if counters.history.known { counters.assistant_text.push(text) }; let _ = ev_tx.try_send(.TextDelta { text: text.clone() }) }
     counters.emitted_output = true
 }
 
-pub fn emit_acp_content_deltas(
-    ccur: std.json.Cursor,
-    is_thinking: bool,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
-) {
-    let ck = bloodgate_core.json_kind(ccur)
-    if ck is .Array {
-        let iter = ccur
-        while bloodgate_core.json_next_elem(mut iter) is .Some(elem) {
-            emit_acp_content_delta(bloodgate_core.json_str(elem, "text", ""), is_thinking, ev_tx, mut counters)
-        }
-    } else if ck is .Object {
-        emit_acp_content_delta(bloodgate_core.json_str(ccur, "text", ""), is_thinking, ev_tx, mut counters)
-    } else if ck is .Str {
-        emit_acp_content_delta(bloodgate_core.json_as_str(ccur) ?? "", is_thinking, ev_tx, mut counters)
+pub fn emit_acp_content_deltas(ccur: std.json.Cursor, is_thinking: bool, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters) {
+    match bloodgate_core.json_kind(ccur) {
+        .Array => { let iter = ccur; while bloodgate_core.json_next_elem(mut iter) is .Some(e) { emit_acp_content_delta(bloodgate_core.json_str(e, "text", ""), is_thinking, ev_tx, mut counters) } },
+        .Object => emit_acp_content_delta(bloodgate_core.json_str(ccur, "text", ""), is_thinking, ev_tx, mut counters),
+        .Str => emit_acp_content_delta(bloodgate_core.json_as_str(ccur) ?? "", is_thinking, ev_tx, mut counters),
+        _ => (),
     }
 }
 
 priv fn finish_acp_prompt(cur: std.json.Cursor, mut counters: AcpPromptCounters) -> AcpLineAction {
-    if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
-        counters.failed_msg = emsg
-        return .Failed
-    }
+    if extract_jsonrpc_error_msg(cur) is .Some(emsg) { counters.failed_msg = emsg; return .Failed }
     let stop_reason: str = ""
     if bloodgate_core.json_opt_field(cur, "result") is .Some(rc) {
         stop_reason = std.text.ascii_lower_str(bloodgate_core.json_str(rc, "stopReason", ""))
-        if bloodgate_core.json_opt_field(rc, "usage") is .Some(uc) {
-            counters.usage.observe_cursor(.None, uc)
-        }
+        if bloodgate_core.json_opt_field(rc, "usage") is .Some(uc) { counters.usage.observe_cursor(.None, uc) }
     }
-    if bloodgate_core.is_context_overflow(stop_reason) {
-        counters.failed_msg = "ACP prompt failed: ${stop_reason}"
-        return .Failed
-    }
+    if bloodgate_core.is_context_overflow(stop_reason) { counters.failed_msg = "ACP prompt failed: ${stop_reason}"; return .Failed }
     counters.flush_assistant()
-    let final_usage = bloodgate_core.fallback_acp_usage_with_bpe(
-        counters.usage.take_step_usage(),
-        counters.prompt_text,
-        counters.output_text_for_bpe,
-        counters.thinking_text,
-    )
+    let final_usage = counters.usage.take_step_usage()
     counters.emitted_output = true
-    if stop_reason == "max_tokens" || stop_reason == "length" {
-        counters.finish = .Some(.TurnIncomplete { reason: "max_output_tokens", usage: final_usage, checkpoint: [] })
-        return .TurnIncomplete
+    let incomplete_reason: Option<str> = match stop_reason {
+        "max_tokens" | "length" => .Some("max_output_tokens"),
+        "refusal" | "content_filter" => .Some("content_filter"),
+        "cancelled" | "canceled" => .Some("cancelled"),
+        _ => .None,
     }
-    if stop_reason == "refusal" || stop_reason == "content_filter" {
-        counters.finish = .Some(.TurnIncomplete { reason: "content_filter", usage: final_usage, checkpoint: [] })
-        return .TurnIncomplete
-    }
-    if stop_reason == "cancelled" || stop_reason == "canceled" {
-        counters.finish = .Some(.TurnIncomplete { reason: "cancelled", usage: final_usage, checkpoint: [] })
+    if incomplete_reason is .Some(reason) {
+        counters.finish = .Some(.TurnIncomplete { reason, usage: final_usage, checkpoint: [] })
         return .TurnIncomplete
     }
     counters.finish = .Some(.TurnDone { usage: final_usage, checkpoint: [] })
-    return .TurnDone
-}
-
-priv fn apply_acp_session_update(
-    cur: std.json.Cursor,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
-) {
-    let .Some(pcur) = bloodgate_core.json_opt_field(cur, "params") else { return }
-    let .Some(ucur) = bloodgate_core.json_opt_field(pcur, "update") else { return }
-    let kind = bloodgate_core.json_str(ucur, "sessionUpdate", "")
-
-    if kind == "agent_message_chunk" {
-        if bloodgate_core.json_opt_field(ucur, "content") is .Some(ccur) {
-            emit_acp_content_deltas(ccur, false, ev_tx, mut counters)
-        }
-    } else if kind == "agent_thought_chunk" {
-        if bloodgate_core.json_opt_field(ucur, "content") is .Some(ccur) {
-            emit_acp_content_deltas(ccur, true, ev_tx, mut counters)
-        }
-    } else if kind == "usage_update" {
-        acp_observe_usage_update(ucur, mut counters.usage)
-    }
+    .TurnDone
 }
 
 priv fn acp_observe_usage_update(ucur: std.json.Cursor, mut usage: bloodgate_core.AcpUsageTracker) {
     let used_opt = bloodgate_core.json_opt_u64(ucur, "used")
     if bloodgate_core.json_opt_field(ucur, "_meta") is .Some(mc) {
         if bloodgate_core.json_opt_field(mc, "antigravity") is .Some(agc) {
-            if bloodgate_core.json_opt_field(agc, "turnUsage") is .Some(tuc) {
-                usage.observe_cursor(used_opt, tuc)
-                return
-            }
+            if bloodgate_core.json_opt_field(agc, "turnUsage") is .Some(tuc) { usage.observe_cursor(used_opt, tuc); return }
         }
     }
-    if bloodgate_core.json_opt_field(ucur, "usage") is .Some(tuc) {
-        usage.observe_cursor(used_opt, tuc)
-    } else {
-        usage.observe_raw(used_opt, .None, .None, .None, .None)
+    if bloodgate_core.json_opt_field(ucur, "usage") is .Some(tuc) { usage.observe_cursor(used_opt, tuc) }
+    else { usage.observe_raw(used_opt, .None, .None, .None, .None) }
+}
+
+priv fn apply_acp_session_update(cur: std.json.Cursor, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters) {
+    let .Some(pcur) = bloodgate_core.json_opt_field(cur, "params") else { return }
+    let .Some(ucur) = bloodgate_core.json_opt_field(pcur, "update") else { return }
+    match bloodgate_core.json_str(ucur, "sessionUpdate", "") {
+        "agent_message_chunk" => if bloodgate_core.json_opt_field(ucur, "content") is .Some(ccur) { emit_acp_content_deltas(ccur, false, ev_tx, mut counters) },
+        "agent_thought_chunk" => if bloodgate_core.json_opt_field(ucur, "content") is .Some(ccur) { emit_acp_content_deltas(ccur, true, ev_tx, mut counters) },
+        "usage_update" => acp_observe_usage_update(ucur, mut counters.usage),
+        _ => (),
     }
 }
 
-priv fn emit_acp_tool_pause_batch(
-    batch: Vec<McpToolInvocation>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
-) {
+priv fn emit_acp_tool_pause_batch(batch: Vec<McpToolInvocation>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters) {
     let pending_calls: Vec<bloodgate_core.PendingToolCall> = []
     for bi in 0u64..batch.len() {
-        let ptc = bloodgate_core.PendingToolCall {
-            call_id: batch[bi].call_id.clone(),
-            name: batch[bi].tool_name.clone(),
-            args_json: batch[bi].args_json.clone(),
-            is_custom: batch[bi].is_custom,
-            exec_id: 0u32,
-            exec_id_str: batch[bi].call_id.clone(),
-            reply_kind: .Mcp,
-        }
+        let ptc = mcp_inv_to_pending_call(batch[bi])
         counters.record_tool_call(ptc)
         let _ = ev_tx.try_send(.ToolCall(ptc.clone()))
         pending_calls.push(ptc)
     }
     counters.emitted_output = true
-    let pause_usage = counters.usage.take_step_usage()
-    let _ = ev_tx.try_send(.StepPaused { pending: pending_calls, usage: pause_usage, checkpoint: [] })
+    let _ = ev_tx.try_send(.StepPaused { pending: pending_calls, usage: counters.usage.take_step_usage(), checkpoint: [] })
 }
 
 priv fn apply_acp_continue_outputs(
-    mut batch: Vec<McpToolInvocation>,
-    next_response_id: str,
-    outputs: Vec<openai_responses.SubmittedToolOutput>,
-    replays_history: bool,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
+    mut batch: Vec<McpToolInvocation>, next_response_id: str, outputs: Vec<openai_responses.SubmittedToolOutput>,
+    replays_history: bool, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters,
 ) -> bool needs { std.sys.Clock } {
     counters.history.response_id = next_response_id.clone()
     counters.history.full = counters.history.full || replays_history
     let cur_batch = std.mem.replace(mut batch, Vec.new_linear())
-    let remaining_pending: Vec<bloodgate_core.PendingToolCall> = []
+    let remaining: Vec<bloodgate_core.PendingToolCall> = []
     Vec.drain_with(move cur_batch) { move inv =>
         let matched: Option<str> = for oi in 0..outputs.len() {
-            if outputs[oi].call_id == inv.call_id {
-                break .Some(outputs[oi].output.clone())
-            }
-        } else {
-            .None
-        }
+            if outputs[oi].call_id == inv.call_id { break .Some(outputs[oi].output.clone()) }
+        } else { .None }
         match matched {
             .Some(out_s) => {
                 counters.history.append("user", "[Tool result for ${inv.call_id}]\n${out_s}")
-                let is_err = is_tool_error_output(out_s)
-                McpToolInvocation.reply_and_release(move inv, out_s, is_err)
+                McpToolInvocation.reply_and_release(move inv, out_s, is_tool_error_output(out_s))
             },
-            .None => {
-                remaining_pending.push(bloodgate_core.PendingToolCall {
-                    call_id: inv.call_id.clone(),
-                    name: inv.tool_name.clone(),
-                    args_json: inv.args_json.clone(),
-                    is_custom: inv.is_custom,
-                    exec_id: 0u32,
-                    exec_id_str: inv.call_id.clone(),
-                    reply_kind: .Mcp,
-                })
-                Vec.push_linear(mut batch, move inv)
-            },
+            .None => { remaining.push(mcp_inv_to_pending_call(inv)); Vec.push_linear(mut batch, move inv) },
         }
     }
     counters.last_activity_ms = acp_monotonic_ms()
     if !batch.is_empty() {
-        let _ = ev_tx.try_send(.StepPaused { pending: remaining_pending, usage: openai_responses.TurnUsage {}, checkpoint: [] })
+        let _ = ev_tx.try_send(.StepPaused { pending: remaining, usage: openai_responses.TurnUsage {}, checkpoint: [] })
         return false
     }
     true
 }
 
-/// Process a single JSON-RPC line emitted by an ACP child during `session/prompt`.
-/// Used across streaming, tool-coalescing, and held-tool-wait loops so no line is ever dropped.
-priv fn process_acp_stdout_line(
-    mut acp: AcpChild,
-    prompt_id: u64,
-    line: str,
-    registered_tools: Vec<openai_responses.ToolSpec>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
-) -> AcpLineAction needs { std.Log, std.sys.Clock } {
-    if line.is_empty() || !line.starts_with("{") { return .Continue }
+priv fn process_acp_common_line(prompt_id: u64, line: str, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters) -> Option<AcpLineAction> needs { std.sys.Clock } {
+    if line.is_empty() || !line.starts_with("{") { return .Some(.Continue) }
     counters.last_activity_ms = acp_monotonic_ms()
     let cur = std.json.Cursor.new(line)
     let method = bloodgate_core.json_str(cur, "method", "")
-
     if method.is_empty() {
-        if bloodgate_core.json_opt_u64(cur, "id") is .Some(rid) {
-            if rid == prompt_id {
-                return finish_acp_prompt(cur, mut counters)
-            }
-        }
-        return .Continue
+        return .Some(if bloodgate_core.json_opt_u64(cur, "id") == .Some(prompt_id) { finish_acp_prompt(cur, mut counters) } else { .Continue })
     }
+    if method == "session/update" { apply_acp_session_update(cur, ev_tx, mut counters); return .Some(.Continue) }
+    .None
+}
 
+priv fn process_acp_stdout_line(
+    mut acp: AcpChild, prompt_id: u64, line: str, registered_tools: Vec<openai_responses.ToolSpec>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters,
+) -> AcpLineAction needs { std.Log, std.sys.Clock } {
+    if process_acp_common_line(prompt_id, line, ev_tx, mut counters) is .Some(action) { return action }
+    let cur = std.json.Cursor.new(line)
+    let method = bloodgate_core.json_str(cur, "method", "")
+    let .Some(ic) = bloodgate_core.json_get_field(cur, "id") else { return .Continue }
+    let id_raw = bloodgate_core.json_raw_str(ic, "")
     if method == "session/request_permission" {
-        if bloodgate_core.json_get_field(cur, "id") is .Some(ic) {
-            let id_raw = bloodgate_core.json_raw_str(ic, "")
-            let params_str = match bloodgate_core.json_opt_field(cur, "params") {
-                .Some(pc) => bloodgate_core.json_raw_str(pc, "{}"),
-                .None => "{}",
-            }
-            let appr = should_approve_acp_permission_for_tools(params_str, registered_tools)
-            if !appr {
-                log_event(.Warn, "acp", "denied permission request on ${acp.backend.slug()}: ${params_str}")
-            } else {
-                log_event(.Debug, "acp", "approved MCP permission request on ${acp.backend.slug()}")
-            }
-            send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, appr))
-        }
-        return .Continue
-    }
-
-    if method == "session/update" {
-        apply_acp_session_update(cur, ev_tx, mut counters)
-        return .Continue
-    }
-
-    // Any other server-to-client request (non-empty method + id) gets a JSON-RPC -32601 reply so the child never hangs.
-    if bloodgate_core.json_get_field(cur, "id") is .Some(ic) {
-        let id_raw = bloodgate_core.json_raw_str(ic, "")
-        send_acp_method_not_found(mut acp, id_raw, method)
-    }
+        let p = match bloodgate_core.json_opt_field(cur, "params") { .Some(pc) => bloodgate_core.json_raw_str(pc, "{}"), .None => "{}" }
+        let appr = should_approve_acp_permission_for_tools(p, registered_tools)
+        if appr { log_event(.Debug, "acp", "approved MCP permission request on ${acp.backend.slug()}") }
+        else { log_event(.Warn, "acp", "denied permission request on ${acp.backend.slug()}: ${p}") }
+        send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(p, appr))
+    } else { send_acp_method_not_found(mut acp, id_raw, method) }
     .Continue
 }
 
-priv fn acp_record_config_reply_line(
-    mut acp: AcpChild,
-    line: str,
-    expected_ids: Vec<u64>,
-    mut results: Map<u64, bool>,
-) {
-    if line.is_empty() || !line.starts_with("{") { return }
-    let cur = std.json.Cursor.new(line)
-    let method = bloodgate_core.json_str(cur, "method", "")
-    if !method.is_empty() {
-        acp_reply_unsolicited_request(mut acp, cur, method)
-        return
-    }
-    let .Some(rid) = bloodgate_core.json_opt_u64(cur, "id") else { return }
-    if expected_ids.contains(rid) {
-        results.insert(rid, extract_jsonrpc_error_msg(cur).is_none())
-    }
+priv fn process_acp_transport_line(
+    mut tr: AcpTurnTransport, prompt_id: u64, line: str, registered_tools: Vec<openai_responses.ToolSpec>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters,
+) -> AcpLineAction needs { std.Log, std.sys.Clock } {
+    if tr_is_mux(tr) { process_acp_common_line(prompt_id, line, ev_tx, mut counters) ?? .Continue }
+    else { process_acp_stdout_line(mut tr.direct[0], prompt_id, line, registered_tools, ev_tx, mut counters) }
 }
 
-priv fn acp_wait_for_config_ids(
-    mut acp: AcpChild,
-    expected_ids: Vec<u64>,
-    timeout_ms: u64,
-) -> Option<Map<u64, bool>> needs { std.sys.Clock } {
-    let results: Map<u64, bool> = Map.new()
-    if expected_ids.is_empty() { return .Some(results) }
-    let start_ms = acp_monotonic_ms()
-    while results.len() < expected_ids.len() {
-        let .Some(step) = acp_remaining_poll_ms(start_ms, timeout_ms, 250u64) else {
-            return .None
-        }
-        match acp.read_line(step) {
-            .Timeout => continue,
-            .Eof => return .None,
-            .Error(_) => return .None,
-            .Line(line) => acp_record_config_reply_line(mut acp, line, expected_ids, mut results),
-        }
-    }
-    .Some(results)
-}
-
-priv fn resolve_requested_acp_effort(
-    req_effort: Option<str>,
-    suffix_eff: Option<str>,
-    empty_fallback: Option<str>,
-) -> Option<str> {
+priv fn resolve_requested_acp_effort(req_effort: Option<str>, suffix_eff: Option<str>, empty_fallback: Option<str>) -> Option<str> {
     let .Some(e) = req_effort else { return suffix_eff.clone() }
     if e.trim().is_empty() { return suffix_eff.clone() }
     let norm = bloodgate_core.normalize_acp_thought_level(e)
     if norm.is_empty() { empty_fallback.clone() } else { .Some(norm) }
 }
 
-priv fn resolve_antigravity_effective_effort(
-    req_effort: Option<str>,
-    suffix_eff: Option<str>,
-    current_thought: str,
-    base_model: str,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+priv fn resolve_effective_effort(
+    backend: bloodgate_core.BackendKind, req_effort: Option<str>, suffix_eff: Option<str>,
+    cur_thought: str, base_model: str, fallback_default: Option<str>, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> Option<str> {
-    let desired = resolve_requested_acp_effort(req_effort, suffix_eff, .Some("low"))
-    if desired.is_some() { return desired }
-    if current_thought.is_empty() { return .None }
-    let def = resolve_default_effort_from_meta(.Antigravity, base_model, acp_meta) ?? "high"
-    if current_thought != def { .Some(def) } else { .None }
+    if resolve_requested_acp_effort(req_effort, suffix_eff, .Some("low")) is .Some(eff) { return .Some(eff) }
+    if cur_thought.is_empty() { return .None }
+    let def_opt: Option<str> = match resolve_default_effort_from_meta(backend, base_model, acp_meta) { .Some(d) => .Some(d), .None => fallback_default.clone() }
+    if def_opt is .Some(def) && cur_thought != def { .Some(def) } else { .None }
 }
 
-priv fn acp_queue_config_option(
-    mut acp: AcpChild,
-    session_id: str,
-    key: str,
-    value: str,
-    mut expected_ids: Vec<u64>,
-) -> Option<u64> {
-    let req_id = acp.next_id
-    acp.next_id += 1u64
-    if !acp.send_line(bloodgate_core.encode_acp_set_config_json(req_id, session_id, key, value)) {
-        return .None
-    }
-    expected_ids.push(req_id)
-    .Some(req_id)
-}
-
-priv fn acp_try_set_single_model(mut acp: AcpChild, session_id: str, model: str) -> Option<bool>
-    needs { std.sys.Clock } {
-    let mid = acp.next_id
-    acp.next_id += 1u64
-    if !acp.send_line(bloodgate_core.encode_acp_set_config_json(mid, session_id, "model", model)) {
-        return .None
-    }
-    let .Some(res_map) = acp_wait_for_config_ids(mut acp, [mid], 10_000u64) else {
-        return .None
-    }
-    .Some(res_map.lookup(mid) ?? false)
-}
-
-priv fn acp_config_id_ok(res_map: Map<u64, bool>, id_opt: Option<u64>) -> bool {
-    let .Some(id) = id_opt else { return false }
-    res_map.lookup(id) ?? false
-}
-
-priv fn apply_antigravity_session_config(
-    mut acp: AcpChild,
-    session_id: str,
-    req: openai_responses.ResponsesRequest,
-    req_model_trimmed: str,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> bool needs { std.sys.Clock } {
-    let (base_model, suffix_eff) = bloodgate_core.split_trailing_effort_suffix(req_model_trimmed)
-    let effective_eff = resolve_antigravity_effective_effort(req.reasoning_effort, suffix_eff, acp.thought_level, base_model, acp_meta)
-    let expected_ids: Vec<u64> = []
-    let mid_opt: Option<u64> = .None
-    let tid_opt: Option<u64> = .None
-
-    if !base_model.is_empty() && acp.model != base_model {
-        let .Some(mid) = acp_queue_config_option(mut acp, session_id, "model", base_model, mut expected_ids) else { return false }
-        mid_opt = .Some(mid)
-    }
-    if effective_eff is .Some(eff) && acp.thought_level != eff {
-        let .Some(tid) = acp_queue_config_option(mut acp, session_id, "thought_level", eff, mut expected_ids) else { return false }
-        tid_opt = .Some(tid)
-    }
-    let .Some(res_map) = acp_wait_for_config_ids(mut acp, expected_ids, 10_000u64) else { return false }
-    if acp_config_id_ok(res_map, mid_opt) { acp.model = base_model.clone() }
-    if effective_eff is .Some(eff) && acp_config_id_ok(res_map, tid_opt) {
-        acp.thought_level = eff.clone()
-    }
-    true
-}
-
-priv fn apply_cursor_acp_session_config(
-    mut acp: AcpChild,
-    session_id: str,
-    req: openai_responses.ResponsesRequest,
-    req_model_trimmed: str,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> bool needs { std.sys.Clock } {
-    let (stripped_model, suffix_eff) = bloodgate_core.split_trailing_effort_suffix(req_model_trimmed)
-    let direct_wire = resolve_wire_model_from_meta(.CursorAcp, req_model_trimmed, acp_meta)
-    let base_wire = if direct_wire == req_model_trimmed && suffix_eff.is_some() {
-        resolve_wire_model_from_meta(.CursorAcp, stripped_model, acp_meta)
-    } else {
-        direct_wire
-    }
-    let target_eff = resolve_requested_acp_effort(req.reasoning_effort, suffix_eff, .None)
-    let desired_wire: str = match target_eff {
-        .Some(eff) => bloodgate_core.rewrite_cursor_acp_effort(base_wire, eff),
-        .None => base_wire.clone(),
-    }
-    if desired_wire.is_empty() || acp.model == desired_wire { return true }
-    let .Some(ok1) = acp_try_set_single_model(mut acp, session_id, desired_wire) else { return false }
-    if ok1 {
-        acp.model = desired_wire.clone()
-        return true
-    }
-    if desired_wire != base_wire {
-        let .Some(ok2) = acp_try_set_single_model(mut acp, session_id, base_wire) else { return false }
-        if ok2 { acp.model = base_wire.clone() }
-    }
-    true
-}
-
-priv fn apply_grok_session_config(
-    mut acp: AcpChild,
-    session_id: str,
-    req: openai_responses.ResponsesRequest,
-    req_model_trimmed: str,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> bool needs { std.sys.Clock } {
-    let lower_m = std.text.ascii_lower_str(req_model_trimmed)
-    let want_fast = lower_m.ends_with("-fast") && req_model_trimmed.len() > 5u64
-    let no_fast = if want_fast {
-        req_model_trimmed[0u64..(req_model_trimmed.len() - 5u64)].clone()
-    } else {
-        req_model_trimmed.clone()
-    }
-    let (base_model, suffix_eff) = bloodgate_core.split_trailing_effort_suffix(no_fast)
-    let wire_model = resolve_wire_model_from_meta(.Grok, base_model, acp_meta)
-    let desired_eff = resolve_requested_acp_effort(req.reasoning_effort, suffix_eff, .Some("low"))
-    let effective_eff: Option<str> = if desired_eff.is_some() {
-        desired_eff
-    } else if !acp.thought_level.is_empty() {
-        match resolve_default_effort_from_meta(.Grok, base_model, acp_meta) {
-            .Some(def) => if acp.thought_level != def { .Some(def) } else { .None },
-            .None => .None,
+priv fn acp_apply_config_pairs(mut tr: AcpTurnTransport, sid: str, pairs: Vec<(str, str)>) -> Option<Vec<bool>> needs { std.sys.Clock } {
+    if pairs.is_empty() { return .Some([]) }
+    if !tr_is_mux(tr) {
+        let ids: Vec<u64> = Vec.with_capacity(pairs.len())
+        for i in 0u64..pairs.len() {
+            let (k, v) = pairs[i]
+            let id = acp_alloc_id(mut tr.direct[0])
+            if !tr.direct[0].send_line(bloodgate_core.encode_acp_set_config_json(id, sid, k, v)) { return .None }
+            ids.push(id)
         }
-    } else {
-        .None
+        let .Ok(res_map) = try acp_wait_for_responses(mut tr.direct[0], ids, 10_000u64) else { return .None }
+        let oks: Vec<bool> = Vec.with_capacity(ids.len())
+        for i in 0u64..ids.len() { oks.push(res_map.lookup(ids[i]) is .Some(.Ok(_))) }
+        return .Some(oks)
     }
-
-    let expected_ids: Vec<u64> = []
-    let mid_opt: Option<u64> = .None
-    let tid_opt: Option<u64> = .None
-    let fid_opt: Option<u64> = .None
-
-    if !wire_model.is_empty() && acp.model != wire_model {
-        let .Some(mid) = acp_queue_config_option(mut acp, session_id, "model", wire_model, mut expected_ids) else { return false }
-        mid_opt = .Some(mid)
+    let oks: Vec<bool> = Vec.with_capacity(pairs.len())
+    let sp = tr.mux[0].spawn.clone()
+    for i in 0u64..pairs.len() {
+        let (k, v) = pairs[i]
+        let id = acp_mux_alloc_id(tr.mux[0].mux_state)
+        let ok: bool = try {
+            let _ = acp_mux_call_rpc(tr.mux[0].mux_tx, tr.mux[0].mux_state, sp.cli_bin, sp.cfg, sp.cached_agy_dir, id, bloodgate_core.encode_acp_set_config_json(id, sid, k, v), 10_000u64)?
+            true
+        } catch {
+            bloodgate_core.AcpError.Closed { .. } | bloodgate_core.AcpError.Io { .. } | bloodgate_core.AcpError.Spawn { .. } => return .None,
+            err => { let d = err.detail(); if d.contains("host") || d.contains("exited") || d.contains("closed") { return .None }; false },
+        }
+        oks.push(ok)
     }
-    if effective_eff is .Some(eff) && acp.thought_level != eff {
-        let .Some(tid) = acp_queue_config_option(mut acp, session_id, "reasoning_effort", eff, mut expected_ids) else { return false }
-        tid_opt = .Some(tid)
-    }
-    if acp.fast_mode != want_fast {
-        let fval = if want_fast { "true" } else { "false" }
-        let .Some(fid) = acp_queue_config_option(mut acp, session_id, "fast", fval, mut expected_ids) else { return false }
-        fid_opt = .Some(fid)
-    }
-    let .Some(res_map) = acp_wait_for_config_ids(mut acp, expected_ids, 10_000u64) else { return false }
-    if acp_config_id_ok(res_map, mid_opt) { acp.model = wire_model.clone() }
-    if effective_eff is .Some(eff) && acp_config_id_ok(res_map, tid_opt) {
-        acp.thought_level = eff.clone()
-    }
-    if acp_config_id_ok(res_map, fid_opt) { acp.fast_mode = want_fast }
-    true
+    .Some(oks)
 }
 
-priv fn apply_custom_session_config(
-    mut acp: AcpChild,
-    session_id: str,
-    req_model_trimmed: str,
-) -> bool needs { std.sys.Clock } {
-    if req_model_trimmed.is_empty() || acp.model == req_model_trimmed { return true }
-    let .Some(ok) = acp_try_set_single_model(mut acp, session_id, req_model_trimmed) else { return false }
-    if ok { acp.model = req_model_trimmed.clone() }
-    true
+priv struct AcpConfigPlan {
+    desired_model: str = "", desired_effort: str = "", desired_fast: bool = false, fallback_model: Option<str> = .None,
+}
+
+priv fn plan_acp_session_config(
+    backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest,
+    cur_thought: str, cur_fast: bool, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) -> AcpConfigPlan {
+    let trimmed = req.model.trim().clone()
+    match backend {
+        .Antigravity => {
+            let (base, suf) = bloodgate_core.split_trailing_effort_suffix(trimmed)
+            let eff = resolve_effective_effort(.Antigravity, req.reasoning_effort, suf, cur_thought, base, .Some("high"), acp_meta) ?? ""
+            AcpConfigPlan { desired_model: base, desired_effort: eff, desired_fast: cur_fast }
+        },
+        .CursorAcp => {
+            let (stripped, suf) = bloodgate_core.split_trailing_effort_suffix(trimmed)
+            let direct = resolve_wire_model_from_meta(.CursorAcp, trimmed, acp_meta)
+            let base_wire = if direct == trimmed && suf.is_some() { resolve_wire_model_from_meta(.CursorAcp, stripped, acp_meta) } else { direct }
+            let desired = match resolve_requested_acp_effort(req.reasoning_effort, suf, .None) {
+                .Some(eff) => bloodgate_core.rewrite_cursor_acp_effort(base_wire, eff),
+                .None => base_wire.clone(),
+            }
+            AcpConfigPlan { desired_model: desired.clone(), desired_fast: cur_fast, fallback_model: if desired != base_wire { .Some(base_wire) } else { .None } }
+        },
+        .Grok => {
+            let want_fast = std.text.ascii_lower_str(trimmed).ends_with("-fast") && trimmed.len() > 5u64
+            let no_fast = if want_fast { trimmed[0u64..(trimmed.len() - 5u64)].clone() } else { trimmed.clone() }
+            let (base, suf) = bloodgate_core.split_trailing_effort_suffix(no_fast)
+            let eff = resolve_effective_effort(.Grok, req.reasoning_effort, suf, cur_thought, base, .None, acp_meta) ?? ""
+            AcpConfigPlan { desired_model: resolve_wire_model_from_meta(.Grok, base, acp_meta), desired_effort: eff, desired_fast: want_fast }
+        },
+        .Custom(_) => AcpConfigPlan { desired_model: trimmed, desired_fast: cur_fast },
+        .Cursor => AcpConfigPlan { desired_fast: cur_fast },
+    }
+}
+
+priv fn commit_acp_config_state(mut tr: AcpTurnTransport, model: Option<str>, effort: Option<str>, fast: Option<bool>) {
+    if tr_is_mux(tr) {
+        if model is .Some(m) { tr.mux[0].cur_model = m.clone() }
+        if effort is .Some(e) { tr.mux[0].cur_thought = e.clone() }
+        return
+    }
+    if model is .Some(m) { tr.direct[0].model = m.clone() }
+    if effort is .Some(e) { tr.direct[0].thought_level = e.clone() }
+    if fast is .Some(f) { tr.direct[0].fast_mode = f }
+}
+
+priv fn push_config_if_changed(mut pairs: Vec<(str, str)>, key: str, cur: str, desired: str) -> Option<u64> {
+    if desired.is_empty() || cur == desired { return .None }
+    let idx = pairs.len()
+    pairs.push((key.clone(), desired.clone()))
+    .Some(idx)
 }
 
 priv fn apply_acp_session_config(
-    backend: bloodgate_core.BackendKind,
-    mut acp: AcpChild,
-    session_id: str,
-    req: openai_responses.ResponsesRequest,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    backend: bloodgate_core.BackendKind, mut tr: AcpTurnTransport, sid: str,
+    req: openai_responses.ResponsesRequest, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> bool needs { std.sys.Clock } {
-    let req_model_trimmed = req.model.trim().clone()
-    match backend {
-        .Antigravity => apply_antigravity_session_config(mut acp, session_id, req, req_model_trimmed, acp_meta),
-        .CursorAcp => apply_cursor_acp_session_config(mut acp, session_id, req, req_model_trimmed, acp_meta),
-        .Grok => apply_grok_session_config(mut acp, session_id, req, req_model_trimmed, acp_meta),
-        .Custom(_) => apply_custom_session_config(mut acp, session_id, req_model_trimmed),
-        .Cursor => true,
+    if backend is .Cursor { return true }
+    let (cur_model, cur_thought, cur_fast) = if tr_is_mux(tr) {
+        (tr.mux[0].cur_model.clone(), tr.mux[0].cur_thought.clone(), false)
+    } else {
+        (tr.direct[0].model.clone(), tr.direct[0].thought_level.clone(), tr.direct[0].fast_mode)
     }
+    let plan = plan_acp_session_config(backend, req, cur_thought, cur_fast, acp_meta)
+    let pairs: Vec<(str, str)> = []
+    let m_idx = push_config_if_changed(mut pairs, "model", cur_model, plan.desired_model)
+    let eff_key = if backend is .Grok { "reasoning_effort" } else { "thought_level" }
+    let e_idx = push_config_if_changed(mut pairs, eff_key, cur_thought, plan.desired_effort)
+    let f_idx: Option<u64> = if backend is .Grok && cur_fast != plan.desired_fast {
+        let i = pairs.len(); pairs.push(("fast", if plan.desired_fast { "true" } else { "false" })); .Some(i)
+    } else { .None }
+    let .Some(oks) = acp_apply_config_pairs(mut tr, sid, pairs) else { return false }
+    let mut_model: Option<str> = .None
+    if m_idx is .Some(mi) {
+        if oks[mi] {
+            mut_model = .Some(plan.desired_model)
+        } else if plan.fallback_model is .Some(fb) {
+            let .Some(fb_oks) = acp_apply_config_pairs(mut tr, sid, [("model", fb.clone())]) else { return false }
+            if fb_oks[0] { mut_model = .Some(fb) }
+        }
+    }
+    let applied_eff: Option<str> = if e_idx is .Some(ei) && oks[ei] { .Some(plan.desired_effort) } else { .None }
+    let applied_fast: Option<bool> = if f_idx is .Some(fi) && oks[fi] { .Some(plan.desired_fast) } else { .None }
+    commit_acp_config_state(mut tr, mut_model, applied_eff, applied_fast)
+    true
 }

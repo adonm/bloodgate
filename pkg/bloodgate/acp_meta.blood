@@ -21,8 +21,7 @@ pub struct AcpSavedSession {
 
 pub fn AcpSavedSession.reuse(s: AcpSavedSession, req: openai_responses.ResponsesRequest, cwd: str, tools_hash: u64, instructions_hash: u64) -> Option<u64> {
     if s.cwd != cwd || s.session_id.is_empty() { return .None }
-    if s.tools_hash != .None && s.tools_hash != .Some(tools_hash) { return .None }
-    if s.instructions_hash != .None && s.instructions_hash != .Some(instructions_hash) { return .None }
+    if (s.tools_hash != .None && s.tools_hash != .Some(tools_hash)) || (s.instructions_hash != .None && s.instructions_hash != .Some(instructions_hash)) { return .None }
     s.history.reuse(req)
 }
 
@@ -41,536 +40,291 @@ pub struct AcpMetaState {
 }
 
 pub fn AcpMetaState.new(
-    bind_host: str,
-    actual_port: u16,
-    mcp_port: u16 = 0u16,
+    bind_host: str, actual_port: u16, mcp_port: u16 = 0u16,
     sip_key: std.crypto.SipKey = bloodgate_core.default_sip_key(),
 ) -> AcpMetaState {
-    let eff_mcp = if mcp_port == 0u16 { actual_port } else { mcp_port }
     AcpMetaState {
-        sip_key,
-        catalogs: std.SecureMap.with_key(sip_key),
+        sip_key, catalogs: std.SecureMap.with_key(sip_key),
         saved_sessions: bloodgate_core.must_new_cache<str, AcpSavedSession>(cache.Config {
-            max_entries: ACP_MAX_SAVED_SESSIONS,
-            ttl_ns: bloodgate_core.CONVERSATION_TTL_MS * 1_000_000u64,
-            policy: .Lru,
+            max_entries: ACP_MAX_SAVED_SESSIONS, ttl_ns: bloodgate_core.CONVERSATION_TTL_MS * 1_000_000u64, policy: .Lru,
         }),
-        active_session_ids: std.SecureMap.with_key(sip_key),
-        active_cache_keys: std.SecureMap.with_key(sip_key),
-        discovering_backends: std.SecureMap.with_key(sip_key),
-        resolved_bins: std.SecureMap.with_key(sip_key),
-        isolated_agy_dir_cache: .None,
-        actual_port,
-        mcp_port: eff_mcp,
-        bind_host: bind_host.clone(),
+        active_session_ids: std.SecureMap.with_key(sip_key), active_cache_keys: std.SecureMap.with_key(sip_key),
+        discovering_backends: std.SecureMap.with_key(sip_key), resolved_bins: std.SecureMap.with_key(sip_key),
+        actual_port, mcp_port: if mcp_port == 0u16 { actual_port } else { mcp_port }, bind_host: bind_host.clone(),
     }
 }
 
-pub fn resolve_cached_isolated_agy_dir(
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let cached = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        st.isolated_agy_dir_cache.clone()
+priv fn acp_backend_503(error_code: str, message: str, should_retry: bool = false) -> openai_responses.HttpErrorResponse {
+    openai_responses.HttpErrorResponse { status: 503u16, should_retry, error_type: "server_error", error_code: error_code.clone(), message: message.clone() }
+}
+
+pub fn resolve_cached_isolated_agy_dir(acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (std.sync.Shared.with_mutex(acp_meta) { mut st => st.isolated_agy_dir_cache.clone() }) is .Some(full_gemini) {
+        if fs_exists_quiet(std.path.join(std.path.join(full_gemini, "antigravity-cli"), "antigravity-oauth-token")) { return .Some(full_gemini) }
     }
-    if cached is .Some(full_gemini) {
-        let dst_tok = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "antigravity-oauth-token")
-        if fs_exists_quiet(dst_tok) {
-            return .Some(full_gemini)
-        }
-        // Re-check OAuth symlink when token was not yet present (e.g. post-startup `bloodgate login`).
-    }
-    let prepared = prepare_isolated_agy_gemini_dir()
-    if prepared is .Some(full_gemini) {
-        std.sync.Shared.with_mutex(acp_meta) { mut st =>
-            st.isolated_agy_dir_cache = .Some(full_gemini.clone())
-        }
-        return .Some(full_gemini)
-    }
-    .None
+    let .Some(full_gemini) = prepare_isolated_agy_gemini_dir() else { return .None }
+    std.sync.Shared.with_mutex(acp_meta) { mut st => st.isolated_agy_dir_cache = .Some(full_gemini.clone()) }
+    .Some(full_gemini)
 }
 
 pub fn resolve_acp_bin_cached(
-    backend: bloodgate_core.BackendKind,
-    cfg: bloodgate_core.ProxyConfig,
+    backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let slug = backend.slug()
     let has_override = match backend {
-        .Antigravity => cfg.agy_bin_override.is_some(),
-        .CursorAcp => cfg.cursor_acp_bin_override.is_some(),
-        .Grok => cfg.grok_bin_override.is_some(),
-        .Custom(_) => true,
-        .Cursor => false,
+        .Antigravity => cfg.agy_bin_override.is_some(), .CursorAcp => cfg.cursor_acp_bin_override.is_some(),
+        .Grok => cfg.grok_bin_override.is_some(), .Custom(_) => true, .Cursor => false,
     }
     if !has_override {
-        let cached = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-            st.resolved_bins.get_cloned_str(slug)
-        }
-        if cached is .Some(p) {
-            if !p.is_empty() && fs_is_file_quiet(p) {
-                return .Some(p)
-            }
+        if (std.sync.Shared.with_mutex(acp_meta) { mut st => st.resolved_bins.get_cloned_str(slug) }) is .Some(p) {
+            if !p.is_empty() && fs_is_file_quiet(p) { return .Some(p) }
         }
     }
     let resolved = resolve_acp_bin(backend, cfg)
-    if !has_override {
-        if resolved is .Some(p) {
-            std.sync.Shared.with_mutex(acp_meta) { mut st =>
-                st.resolved_bins.insert(slug, p.clone())
-            }
-        }
-    }
+    if !has_override && resolved is .Some(p) { std.sync.Shared.with_mutex(acp_meta) { mut st => st.resolved_bins.insert(slug, p.clone()) } }
     resolved
 }
 
-pub linear struct AcpSessionLease {
-    pub backend: bloodgate_core.BackendKind,
-    pub session_id: str,
-}
-
-pub linear struct AcpCacheLease {
-    pub backend: bloodgate_core.BackendKind,
-    pub key: str,
-}
+pub linear struct AcpSessionLease { pub backend: bloodgate_core.BackendKind, pub session_id: str }
+pub linear struct AcpCacheLease { pub backend: bloodgate_core.BackendKind, pub key: str }
 
 priv fn write_private_atomic_quiet(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    try {
-        write_private_atomic(path, bytes)?
-        true
-    } catch { std.sys.IoError => false }
+    try { write_private_atomic(path, bytes)?; true } catch { std.sys.IoError => false }
 }
 
-priv fn acp_active_session_lease_key(backend: bloodgate_core.BackendKind, session_id: str) -> str {
-    "${backend.slug()}:${session_id}"
-}
+priv fn acp_meta_map_key(backend: bloodgate_core.BackendKind, id: str) -> str { "${backend.slug()}:${id}" }
 
-pub fn try_acquire_acp_session_lease(
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    backend: bloodgate_core.BackendKind,
-    session_id: str,
-) -> Option<AcpSessionLease> {
-    if session_id.is_empty() { return .None }
-    let key = acp_active_session_lease_key(backend, session_id)
-    let acquired = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        if st.active_session_ids.contains_str(key) {
-            false
-        } else {
-            st.active_session_ids.insert(key, true)
+priv fn try_acquire_meta_key(acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, is_session: bool, backend: bloodgate_core.BackendKind, id: str) -> bool {
+    if id.is_empty() { return false }
+    let key = acp_meta_map_key(backend, id)
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        let exists = if is_session { st.active_session_ids.contains_str(key) } else { st.active_cache_keys.contains_str(key) }
+        if exists { false } else {
+            if is_session { st.active_session_ids.insert(key, true) } else { st.active_cache_keys.insert(key, true) }
             true
         }
     }
-    if acquired {
-        .Some(AcpSessionLease { backend, session_id: session_id.clone() })
-    } else {
-        .None
-    }
 }
 
-pub fn AcpSessionLease.release(
-    move lease: AcpSessionLease,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) {
-    let AcpSessionLease { backend, session_id } = move lease
-    if session_id.is_empty() { return }
-    let key = acp_active_session_lease_key(backend, session_id)
+priv fn release_meta_key(acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, is_session: bool, backend: bloodgate_core.BackendKind, id: str) {
+    if id.is_empty() { return }
+    let key = acp_meta_map_key(backend, id)
     std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let _ = st.active_session_ids.remove(key)
+        if is_session { let _ = st.active_session_ids.remove(key) } else { let _ = st.active_cache_keys.remove(key) }
     }
 }
 
-priv fn release_opt_session_lease(
-    move opt: Option<AcpSessionLease>,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) {
-    match move opt {
-        .Some(l) => AcpSessionLease.release(move l, acp_meta),
-        .None => (),
-    }
+pub fn try_acquire_acp_session_lease(acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: bloodgate_core.BackendKind, session_id: str) -> Option<AcpSessionLease> {
+    if try_acquire_meta_key(acp_meta, true, backend, session_id) { .Some(AcpSessionLease { backend, session_id: session_id.clone() }) } else { .None }
+}
+pub fn AcpSessionLease.release(move lease: AcpSessionLease, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>) {
+    let AcpSessionLease { backend, session_id } = move lease; release_meta_key(acp_meta, true, backend, session_id)
+}
+priv fn release_opt_session_lease(move opt: Option<AcpSessionLease>, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>) {
+    if move opt is .Some(l) { AcpSessionLease.release(move l, acp_meta) }
 }
 
-priv fn acp_saved_session_map_key(backend: bloodgate_core.BackendKind, cache_key: str) -> str {
-    "${backend.slug()}:${cache_key}"
+pub fn try_acquire_acp_cache_lease(acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: bloodgate_core.BackendKind, key: str) -> Option<AcpCacheLease> {
+    if try_acquire_meta_key(acp_meta, false, backend, key) { .Some(AcpCacheLease { backend, key: key.clone() }) } else { .None }
+}
+pub fn AcpCacheLease.release(move lease: AcpCacheLease, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>) {
+    let AcpCacheLease { backend, key } = move lease; release_meta_key(acp_meta, false, backend, key)
+}
+priv fn release_opt_cache_lease(move opt: Option<AcpCacheLease>, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>) {
+    if move opt is .Some(l) { AcpCacheLease.release(move l, acp_meta) }
 }
 
-// Keep a single owner of the cached branch. Overlapping calls may use independent ACP sessions.
-pub fn try_acquire_acp_cache_lease(
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: bloodgate_core.BackendKind, key: str,
-) -> Option<AcpCacheLease> {
-    if key.is_empty() { return .None }
-    let map_key = acp_saved_session_map_key(backend, key)
-    let acquired = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        if st.active_cache_keys.contains_str(map_key) {
-            false
-        } else {
-            st.active_cache_keys.insert(map_key, true)
-            true
-        }
-    }
-    if acquired {
-        .Some(AcpCacheLease { backend, key: key.clone() })
-    } else {
-        .None
-    }
-}
-
-pub fn AcpCacheLease.release(
-    move lease: AcpCacheLease,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) {
-    let AcpCacheLease { backend, key } = move lease
-    std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let _ = st.active_cache_keys.remove(acp_saved_session_map_key(backend, key))
-    }
-}
-
-priv fn release_opt_cache_lease(
-    move opt: Option<AcpCacheLease>,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) {
-    match move opt {
-        .Some(l) => AcpCacheLease.release(move l, acp_meta),
-        .None => (),
-    }
-}
-
-priv fn acp_saved_session_disk_path(dir: str, map_key: str) -> str {
-    let digest: [u8; 32] = std.crypto.sha256(map_key)
-    let hex = std.enc.hex_32(digest)
-    std.path.join(dir, "acp-${hex}.json")
-}
-
-priv fn acp_ms_to_ns(ms: u64) -> u64 {
-    if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 }
-}
-
-priv fn unlink_acp_saved_session_disk(cache_dir_override: Option<str>, mkey: str) needs { std.sys.Env, std.sys.Fs } {
-    let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
-    let path = acp_saved_session_disk_path(dir, mkey)
-    if fs_exists_quiet(path) {
-        let _ = fs_remove_quiet(path)
-    }
-}
+priv fn acp_saved_session_disk_path(dir: str, map_key: str) -> str { std.path.join(dir, "acp-${std.enc.hex_32(std.crypto.sha256(map_key))}.json") }
+priv fn acp_ms_to_ns(ms: u64) -> u64 { if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 } }
 
 @derive(std.Json)
 priv struct AcpSavedSessionWire {
-    session_id: str = "",
-    cwd: str = "",
-    updated_ms: u64 = 0u64,
+    session_id: str = "", cwd: str = "", updated_ms: u64 = 0u64,
     @std.Json(omit_empty: true) tools_hash: Option<u64> = .None,
     @std.Json(omit_empty: true) instructions_hash: Option<u64> = .None,
-    history_version: u64 = 0u64,
-    history_len: Option<u64> = .None,
-    history_digest: str = "",
-    history_known: u64 = 0u64,
-    history_full: u64 = 0u64,
-    response_id: str = "",
+    history_version: u64 = 0u64, history_len: Option<u64> = .None,
+    history_digest: str = "", history_known: u64 = 0u64, history_full: u64 = 0u64, response_id: str = "",
+}
+
+priv fn decode_valid_saved_session_wire(raw: str, now_ms: u64) -> Option<(AcpSavedSession, u64)> {
+    if raw.trim().is_empty() { return .None }
+    let wire = try { std.json.decode<AcpSavedSessionWire>(raw)? } catch { std.json.Bad => return .None }
+    if wire.session_id.is_empty() { return .None }
+    let elapsed_ms = if now_ms > 0u64 && wire.updated_ms > 0u64 { std.u64.saturating_sub(now_ms, wire.updated_ms) } else { 0u64 }
+    if elapsed_ms >= bloodgate_core.CONVERSATION_TTL_MS { return .None }
+    let history = if wire.history_version == 1u64 {
+        let len = wire.history_len ?? 0u64
+        bloodgate_core.AcpHistoryPrefix {
+            known: wire.history_len.is_some() && wire.history_known == 1u64 && (if len == 0u64 { wire.history_digest.is_empty() } else { wire.history_digest.len() == 64u64 }),
+            full: wire.history_full == 1u64, len, digest: wire.history_digest, response_id: wire.response_id,
+        }
+    } else { bloodgate_core.AcpHistoryPrefix {} }
+    .Some((AcpSavedSession {
+        session_id: wire.session_id, cwd: wire.cwd, updated_ms: wire.updated_ms,
+        tools_hash: wire.tools_hash, instructions_hash: wire.instructions_hash, history,
+    }, acp_ms_to_ns(bloodgate_core.CONVERSATION_TTL_MS - elapsed_ms)))
 }
 
 pub fn load_acp_saved_session(
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    backend: bloodgate_core.BackendKind,
-    cache_key: str,
-    cache_dir_override: Option<str>,
-    now_ms: u64,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: bloodgate_core.BackendKind,
+    cache_key: str, cache_dir_override: Option<str>, now_ms: u64,
 ) -> Option<AcpSavedSession> needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() { return .None }
-    let mkey = acp_saved_session_map_key(backend, cache_key)
+    let mkey = acp_meta_map_key(backend, cache_key)
     let now_ns = acp_ms_to_ns(now_ms)
-    let mem_opt: Option<AcpSavedSession> = std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        st.saved_sessions.get_at(mkey, now_ns)
-    }
-    if mem_opt is .Some(s) {
-        if !s.session_id.is_empty() {
-            return .Some(s)
-        }
+    if (std.sync.Shared.with_mutex(acp_meta) { mut st => st.saved_sessions.get_at(mkey, now_ns) }) is .Some(s) && !s.session_id.is_empty() {
+        return .Some(s)
     }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return .None }
     let path = acp_saved_session_disk_path(dir, mkey)
     if !fs_exists_quiet(path) { return .None }
     let .Some(raw) = fs_read_text_opt(path) else { return .None }
-    if raw.trim().is_empty() {
-        let _ = fs_remove_quiet(path)
-        return .None
-    }
-    let wire = try { std.json.decode<AcpSavedSessionWire>(raw)? } catch {
-        std.json.Bad => {
-            let _ = fs_remove_quiet(path)
-            return .None
-        },
-    }
-    if wire.session_id.is_empty() {
-        let _ = fs_remove_quiet(path)
-        return .None
-    }
-    let elapsed_ms: u64 = if now_ms > 0u64 && wire.updated_ms > 0u64 {
-        std.u64.saturating_sub(now_ms, wire.updated_ms)
-    } else {
-        0u64
-    }
-    if elapsed_ms >= bloodgate_core.CONVERSATION_TTL_MS {
-        let _ = fs_remove_quiet(path)
-        return .None
-    }
-    let rem_ttl_ns = acp_ms_to_ns(bloodgate_core.CONVERSATION_TTL_MS - elapsed_ms)
-    let history = if wire.history_version == 1u64 {
-        let len = wire.history_len ?? 0u64
-        bloodgate_core.AcpHistoryPrefix {
-            known: wire.history_len.is_some() && wire.history_known == 1u64
-                && (if len == 0u64 { wire.history_digest.is_empty() } else { wire.history_digest.len() == 64u64 }),
-            full: wire.history_full == 1u64,
-            len,
-            digest: wire.history_digest,
-            response_id: wire.response_id,
-        }
-    } else {
-        bloodgate_core.AcpHistoryPrefix {}
-    }
-    let saved = AcpSavedSession {
-        session_id: wire.session_id,
-        cwd: wire.cwd,
-        updated_ms: wire.updated_ms,
-        tools_hash: wire.tools_hash,
-        instructions_hash: wire.instructions_hash,
-        history,
-    }
-    std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let _ = st.saved_sessions.put_with_ttl(mkey, saved.clone(), rem_ttl_ns, now_ns)
-    }
+    let .Some((saved, rem_ttl_ns)) = decode_valid_saved_session_wire(raw, now_ms) else { let _ = fs_remove_quiet(path); return .None }
+    std.sync.Shared.with_mutex(acp_meta) { mut st => let _ = st.saved_sessions.put_with_ttl(mkey, saved.clone(), rem_ttl_ns, now_ns) }
     .Some(saved)
 }
 
 pub fn save_acp_saved_session(
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    backend: bloodgate_core.BackendKind,
-    cache_key: str,
-    saved: AcpSavedSession,
-    cache_dir_override: Option<str>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: bloodgate_core.BackendKind,
+    cache_key: str, saved: AcpSavedSession, cache_dir_override: Option<str>,
 ) needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() || saved.session_id.is_empty() { return }
-    let mkey = acp_saved_session_map_key(backend, cache_key)
-    let now_ns = acp_ms_to_ns(saved.updated_ms)
-    std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let _ = st.saved_sessions.put_at(mkey.clone(), saved.clone(), now_ns)
-    }
+    let mkey = acp_meta_map_key(backend, cache_key)
+    std.sync.Shared.with_mutex(acp_meta) { mut st => let _ = st.saved_sessions.put_at(mkey.clone(), saved.clone(), acp_ms_to_ns(saved.updated_ms)) }
     let .Some(dir) = resolve_session_cache_dir(cache_dir_override) else { return }
     if !ensure_private_cache_dir(dir) { return }
     let enc = std.json.encode<AcpSavedSessionWire>(AcpSavedSessionWire {
-        session_id: saved.session_id.clone(),
-        cwd: saved.cwd.clone(),
-        updated_ms: saved.updated_ms,
-        tools_hash: saved.tools_hash,
-        instructions_hash: saved.instructions_hash,
-        history_version: 1u64,
-        history_len: .Some(saved.history.len),
-        history_digest: saved.history.digest.clone(),
-        history_known: if saved.history.known { 1u64 } else { 0u64 },
-        history_full: if saved.history.full { 1u64 } else { 0u64 },
+        session_id: saved.session_id.clone(), cwd: saved.cwd.clone(), updated_ms: saved.updated_ms,
+        tools_hash: saved.tools_hash, instructions_hash: saved.instructions_hash, history_version: 1u64,
+        history_len: .Some(saved.history.len), history_digest: saved.history.digest.clone(),
+        history_known: if saved.history.known { 1u64 } else { 0u64 }, history_full: if saved.history.full { 1u64 } else { 0u64 },
         response_id: saved.history.response_id.clone(),
     })
-    let path = acp_saved_session_disk_path(dir, mkey)
-    let _ = write_private_atomic_quiet(path, enc)
+    let _ = write_private_atomic_quiet(acp_saved_session_disk_path(dir, mkey), enc)
 }
 
 pub fn forget_acp_saved_session(
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    backend: bloodgate_core.BackendKind,
-    cache_key: str,
-    cache_dir_override: Option<str>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: bloodgate_core.BackendKind,
+    cache_key: str, cache_dir_override: Option<str>,
 ) needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() { return }
-    let mkey = acp_saved_session_map_key(backend, cache_key)
-    std.sync.Shared.with_mutex(acp_meta) { mut st =>
-        let _ = st.saved_sessions.remove(mkey)
+    let mkey = acp_meta_map_key(backend, cache_key)
+    std.sync.Shared.with_mutex(acp_meta) { mut st => let _ = st.saved_sessions.remove(mkey) }
+    if resolve_session_cache_dir(cache_dir_override) is .Some(dir) {
+        let path = acp_saved_session_disk_path(dir, mkey)
+        if fs_exists_quiet(path) { let _ = fs_remove_quiet(path) }
     }
-    unlink_acp_saved_session_disk(cache_dir_override, mkey)
 }
 
 pub fn best_effort_cursor_token(
-    backend: bloodgate_core.BackendKind,
-    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
+    backend: bloodgate_core.BackendKind, auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
     if !(backend is .CursorAcp) { return .None }
     try { Option.Some(resolve_proxy_token(auth_shared, false)?) } catch { openai_responses.HttpErrorResponse => .None }
 }
 
-/// Lazily discover models for a single ACP backend on first `/<backend>/v1/models` request (cached 10 min).
-/// Uses single-flight coordination so concurrent cold `/models` calls do not spawn duplicate children,
-/// and returns the warm `AcpChild` to `idle_pool` so the very first user turn is instant!
-priv fn checkin_or_abort_acp_child(
-    move acp: AcpChild,
-    idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
-    max_idle: u64,
-) needs { std.sys.Clock, std.sys.Process } {
-    if acp.is_alive() {
-        let evicted_opt = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
-            pool.checkin_evicting(move acp, acp_monotonic_ms(), max_idle)
+priv fn checkin_or_abort_acp_child(move acp: AcpChild, idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>, max_idle: u64)
+    needs { std.sys.Clock, std.sys.Process } {
+    if !acp.is_alive() { AcpChild.abort(move acp); return }
+    let evicted = std.sync.Shared.with_mutex(idle_shared) { mut pool => pool.checkin_evicting(move acp, acp_monotonic_ms(), max_idle) }
+    if move evicted is .Some(ev) { AcpChild.abort(move ev) }
+}
+
+priv fn store_acp_catalog(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, backend: bloodgate_core.BackendKind,
+    models: Vec<bloodgate_core.PublishedModelEntry>, move wire_map: std.SecureMap<str, str>, force_overwrite: bool,
+) needs { std.sys.Clock } {
+    if models.is_empty() { return }
+    let now_ms = wall_epoch_ms()
+    let slug = backend.slug()
+    let wire_opt: Option<std.SecureMap<str, str>> = .Some(move wire_map)
+    std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        let write_ok = force_overwrite || match st.catalogs.get_view_str(slug) { .None => true, .Some(cat) => !cat.is_fresh(now_ms) }
+        if write_ok && std.mem.take(mut wire_opt) is .Some(wm) {
+            st.catalogs.insert(slug, AcpBackendCatalog { models: models.clone(), wire_model_map: move wm, fetched_at_ms: now_ms })
         }
-        if move evicted_opt is .Some(ev) { AcpChild.abort(move ev) }
-    } else {
-        AcpChild.abort(move acp)
     }
 }
 
-priv fn acp_wait_or_acquire_model_discovery(
-    slug: str,
-    meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> (Option<Vec<bloodgate_core.PublishedModelEntry>>, bool) needs { std.sys.Clock } {
+priv fn acp_wait_or_acquire_model_discovery(slug: str, meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>)
+    -> (Option<Vec<bloodgate_core.PublishedModelEntry>>, bool) needs { std.sys.Clock } {
     let wait_start = acp_monotonic_ms()
     loop {
         let now_ms = wall_epoch_ms()
-        let (hit_opt, got_lock): (Option<Vec<bloodgate_core.PublishedModelEntry>>, bool) = std.sync.Shared.with_mutex(meta_shared) { mut st =>
-            let fresh_hit: Option<Vec<bloodgate_core.PublishedModelEntry>> = if st.catalogs.get_view_str(slug) is .Some(cat) {
-                if cat.is_fresh(now_ms) { .Some(cat.models.clone()) } else { .None }
-            } else {
-                .None
-            }
-            if fresh_hit.is_some() {
-                (fresh_hit, false)
-            } else if st.discovering_backends.contains_str(slug) {
-                (.None, false)
-            } else {
-                st.discovering_backends.insert(slug.clone(), true)
-                (.None, true)
-            }
+        let (hit, lock): (Option<Vec<bloodgate_core.PublishedModelEntry>>, bool) = std.sync.Shared.with_mutex(meta_shared) { mut st =>
+            if st.catalogs.get_view_str(slug) is .Some(cat) && cat.is_fresh(now_ms) { (.Some(cat.models.clone()), false) }
+            else if st.discovering_backends.contains_str(slug) { (.None, false) }
+            else { st.discovering_backends.insert(slug.clone(), true); (.None, true) }
         }
-        if hit_opt is .Some(ms) { return (.Some(ms), false) }
-        if got_lock { return (.None, true) }
-        let now_mono = acp_monotonic_ms()
-        if now_mono >= wait_start && (now_mono - wait_start) >= 25_000u64 {
-            return (.None, false)
-        }
+        if hit.is_some() || lock { return (hit, lock) }
+        if std.u64.saturating_sub(acp_monotonic_ms(), wait_start) >= 25_000u64 { return (.None, false) }
         std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
     }
 }
 
-priv fn acp_store_discovered_catalog(
-    slug: str,
-    parsed: Vec<bloodgate_core.PublishedModelEntry>,
-    move wire_map: std.SecureMap<str, str>,
-    meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) needs { std.sys.Clock } {
-    if parsed.is_empty() { return }
-    let wire_opt: Option<std.SecureMap<str, str>> = .Some(move wire_map)
-    std.sync.Shared.with_mutex(meta_shared) { mut st =>
-        if std.mem.take(mut wire_opt) is .Some(wm) {
-            st.catalogs.insert(slug.clone(), AcpBackendCatalog {
-                models: parsed.clone(),
-                wire_model_map: move wm,
-                fetched_at_ms: wall_epoch_ms(),
-            })
-        }
-    }
+priv fn parse_discovery_session_response(backend: bloodgate_core.BackendKind, res_json: str, sip_key: std.crypto.SipKey)
+    -> (Vec<bloodgate_core.PublishedModelEntry>, std.SecureMap<str, str>, str) {
+    let (parsed, wire_map) = bloodgate_core.parse_acp_models(backend, res_json, sip_key)
+    (parsed, wire_map, bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", ""))
 }
 
 priv fn acp_discover_models_via_child(
-    backend: bloodgate_core.BackendKind,
-    bin: str,
-    cfg: bloodgate_core.ProxyConfig,
-    cached_agy_dir: Option<str>,
-    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
-    meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    backend: bloodgate_core.BackendKind, bin: str, cfg: bloodgate_core.ProxyConfig, cached_agy_dir: Option<str>,
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>, meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
     idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
 ) -> Result<(Vec<bloodgate_core.PublishedModelEntry>, std.SecureMap<str, str>), openai_responses.HttpErrorResponse>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
-    let mono_now = acp_monotonic_ms()
-    let (checked_out, expired_evicted) = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
-        pool.checkout_with_evicted(backend, .None, "/tmp", mono_now, cfg.acp_idle_ttl_ms, cfg.acp_max_idle_per_backend)
+    let (checked_out, evicted) = std.sync.Shared.with_mutex(idle_shared) { mut pool =>
+        pool.checkout_with_evicted(backend, .None, "/tmp", acp_monotonic_ms(), cfg.acp_idle_ttl_ms, cfg.acp_max_idle_per_backend)
     }
-    abort_acp_children(move expired_evicted)
-
-    let cursor_tok = best_effort_cursor_token(backend, auth_shared)
+    abort_acp_children(move evicted)
     let acp = match move checked_out {
         .Some(c) => move c,
-        .None => try { AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok, cached_agy_dir)? } catch {
+        .None => try { AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", best_effort_cursor_token(backend, auth_shared), cached_agy_dir)? } catch {
             err => return .Err(bloodgate_core.classify_acp_error_typed(backend, err)),
         },
     }
-
-    if acp.session_id.is_some() && acp.supports_session_close {
-        let _ = acp.try_close_session()
-    }
-    let req_id = acp.next_id
-    acp.next_id += 1u64
-    let new_req = bloodgate_core.jsonrpc_encode_request_raw(req_id, "session/new", r#"{"cwd":"/tmp","mcpServers":[]}"#)
-    if !acp.send_line(new_req) {
+    if acp.session_id.is_some() && acp.supports_session_close { let _ = acp.try_close_session() }
+    let req_id = acp_alloc_id(mut acp)
+    if !acp.send_line(bloodgate_core.jsonrpc_encode_request_raw(req_id, "session/new", r#"{"cwd":"/tmp","mcpServers":[]}"#)) {
         let msg = acp.with_stderr_context("Failed to send ACP session/new")
         AcpChild.abort(move acp)
         return .Err(bloodgate_core.classify_acp_error(backend, msg))
     }
     let res_json = try { acp_wait_for_response(mut acp, req_id, 20_000u64)? } catch {
-        err => {
-            AcpChild.abort(move acp)
-            return .Err(bloodgate_core.classify_acp_error_typed(backend, err))
-        },
+        err => { AcpChild.abort(move acp); return .Err(bloodgate_core.classify_acp_error_typed(backend, err)) },
     }
-    let sip_key = std.sync.Shared.with_mutex(meta_shared) { mut st => st.sip_key }
-    let (parsed, wire_map) = bloodgate_core.parse_acp_models(backend, res_json, sip_key)
-    let disc_sid = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
-    if !disc_sid.is_empty() && acp.supports_session_close {
-        acp.session_id = .Some(disc_sid)
-        let _ = acp.try_close_session()
-    }
+    let (parsed, wire_map, disc_sid) = parse_discovery_session_response(backend, res_json, std.sync.Shared.with_mutex(meta_shared) { mut st => st.sip_key })
+    if !disc_sid.is_empty() && acp.supports_session_close { acp.session_id = .Some(disc_sid); let _ = acp.try_close_session() }
     checkin_or_abort_acp_child(move acp, idle_shared, cfg.acp_max_idle_per_backend)
     .Ok((parsed, wire_map))
 }
 
 pub fn resolve_acp_backend_models(
-    backend: bloodgate_core.BackendKind,
-    cfg: bloodgate_core.ProxyConfig,
-    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
-    meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
-    mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig,
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>, meta_shared: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>, mux_tx: view std.sync.Sink<AcpMuxCmd>,
     mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) -> Result<Vec<bloodgate_core.PublishedModelEntry>, openai_responses.HttpErrorResponse>
     needs { AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let slug = backend.slug()
     if !backend_is_enabled(backend, cfg) {
-        return .Err(openai_responses.HttpErrorResponse {
-            status: 503u16,
-            should_retry: false,
-            error_type: "server_error",
-            error_code: "${slug}_unavailable",
-            message: "${backend.display_name()} backend is disabled or its CLI is not installed",
-        })
+        return .Err(acp_backend_503("${slug}_unavailable", "${backend.display_name()} backend is disabled or its CLI is not installed"))
     }
     let .Some(bin) = resolve_acp_bin_cached(backend, cfg, meta_shared) else {
-        return .Err(openai_responses.HttpErrorResponse {
-            status: 503u16,
-            should_retry: false,
-            error_type: "server_error",
-            error_code: "${slug}_not_installed",
-            message: "${backend.display_name()} CLI not found on PATH or ~/.local/bin",
-        })
+        return .Err(acp_backend_503("${slug}_not_installed", "${backend.display_name()} CLI not found on PATH or ~/.local/bin"))
     }
-
-    let (hit_opt, acquired_discover) = acp_wait_or_acquire_model_discovery(slug, meta_shared)
+    let (hit_opt, acquired) = acp_wait_or_acquire_model_discovery(slug, meta_shared)
     if hit_opt is .Some(ms) { return .Ok(ms) }
-    defer {
-        if acquired_discover {
-            std.sync.Shared.with_mutex(meta_shared) { mut st =>
-                let _ = st.discovering_backends.remove(slug)
-            }
-        }
-    }
-
-    let cached_agy_dir: Option<str> = if backend is .Antigravity && cfg.agy_profile_override.is_none() {
-        resolve_cached_isolated_agy_dir(meta_shared)
+    defer { if acquired { std.sync.Shared.with_mutex(meta_shared) { mut st => let _ = st.discovering_backends.remove(slug) } } }
+    let cached_agy_dir: Option<str> = if backend is .Antigravity && cfg.agy_profile_override.is_none() { resolve_cached_isolated_agy_dir(meta_shared) } else { .None }
+    let (parsed, wire_map) = if (backend is .Antigravity) && cfg.acp_multiplex {
+        try { acp_mux_discover_models(bin, cfg, cached_agy_dir, mux_tx, mux_state)? } catch { err => return .Err(bloodgate_core.classify_acp_error_typed(backend, err)) }
     } else {
-        .None
+        match acp_discover_models_via_child(backend, bin, cfg, cached_agy_dir, auth_shared, meta_shared, idle_shared) { .Ok(pair) => pair, .Err(err) => return .Err(err) }
     }
-    if (backend is .Antigravity) && cfg.acp_multiplex {
-        let (parsed, wire_map) = try { acp_mux_discover_models(bin, cfg, cached_agy_dir, mux_tx, mux_state)? } catch {
-            err => return .Err(bloodgate_core.classify_acp_error_typed(backend, err)),
-        }
-        acp_store_discovered_catalog(slug, parsed, move wire_map, meta_shared)
-        return .Ok(parsed)
-    }
-
-    let (parsed, wire_map) = match acp_discover_models_via_child(backend, bin, cfg, cached_agy_dir, auth_shared, meta_shared, idle_shared) {
-        .Ok(pair) => pair,
-        .Err(err) => return .Err(err),
-    }
-    acp_store_discovered_catalog(slug, parsed, move wire_map, meta_shared)
+    store_acp_catalog(meta_shared, backend, parsed, move wire_map, true)
     .Ok(parsed)
 }

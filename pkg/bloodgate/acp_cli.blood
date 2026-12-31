@@ -1,105 +1,63 @@
 namespace bloodgate
 
-pub fn acp_monotonic_ms() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() / 1_000_000u64
-}
+pub fn acp_monotonic_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000u64 }
+pub fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError => false } }
 
-pub fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError => false }
-}
-
-pub fn fs_is_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+priv fn fs_has_kind_quiet(path: str, want_dir: bool) -> bool needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.stat(path)?
-        if st.kind is .File { return true }
+        if want_dir { if st.kind is .Dir { return true } } else if st.kind is .File { return true }
         if st.kind is .Symlink {
             let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
-            let is_f: bool = try {
-                let fst = std.sys.Fs.stat_fd(fd)?
-                fst.kind is .File
-            } catch { std.sys.IoError => false }
+            let matched: bool = try { let fst = std.sys.Fs.stat_fd(fd)?; if want_dir { fst.kind is .Dir } else { fst.kind is .File } } catch { std.sys.IoError => false }
             std.sys.Fs.close_quiet(move fd)
-            return is_f
+            return matched
         }
         false
     } catch { std.sys.IoError => false }
 }
 
-pub fn fs_is_dir_quiet(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        let st = std.sys.Fs.stat(path)?
-        if st.kind is .Dir { return true }
-        if st.kind is .Symlink {
-            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
-            let is_d: bool = try {
-                let fst = std.sys.Fs.stat_fd(fd)?
-                fst.kind is .Dir
-            } catch { std.sys.IoError => false }
-            std.sys.Fs.close_quiet(move fd)
-            return is_d
-        }
-        false
-    } catch { std.sys.IoError => false }
-}
+pub fn fs_is_file_quiet(path: str) -> bool needs { std.sys.Fs } { fs_has_kind_quiet(path, false) }
+pub fn fs_is_dir_quiet(path: str) -> bool needs { std.sys.Fs } { fs_has_kind_quiet(path, true) }
 
-// ── Binary Discovery & Lazy Backend Availability ──
-
-priv fn resolve_bin_on_host(override_opt: Option<str>, env_var: str, bin_name: str) -> Option<str>
-    needs { std.sys.Env, std.sys.Fs } {
+priv fn resolve_bin_on_host(override_opt: Option<str>, env_var: str, bin_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if override_opt is .Some(p) {
-        let trimmed = p.trim()
-        if !trimmed.is_empty() && fs_is_file_quiet(trimmed) {
-            return .Some(trimmed.clone())
-        }
-        return .None
+        let t = p.trim()
+        return if !t.is_empty() && fs_is_file_quiet(t) { .Some(t.clone()) } else { .None }
     }
-    if std.sys.Env.var(env_var) is .Some(env_p) {
-        let trimmed = env_p.trim()
-        if !trimmed.is_empty() && fs_is_file_quiet(trimmed) {
-            return .Some(trimmed.clone())
-        }
+    if std.sys.Env.var(env_var) is .Some(ep) {
+        let t = ep.trim()
+        if !t.is_empty() && fs_is_file_quiet(t) { return .Some(t.clone()) }
     }
     if std.sys.Env.var("PATH") is .Some(path_env) {
         let dirs = path_env.split(":")
         for i in 0..dirs.len() {
             let dir = dirs[i].trim()
-            if dir.is_empty() { continue }
-            let cand = "${dir}/${bin_name}"
-            if fs_is_file_quiet(cand) { return .Some(cand) }
+            if !dir.is_empty() && fs_is_file_quiet("${dir}/${bin_name}") { return .Some("${dir}/${bin_name}") }
         }
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        let local_bin = "${home}/.local/bin/${bin_name}"
-        if fs_is_file_quiet(local_bin) { return .Some(local_bin) }
+    if std.sys.Env.var("HOME") is .Some(home) && fs_is_file_quiet("${home}/.local/bin/${bin_name}") { return .Some("${home}/.local/bin/${bin_name}") }
+    for prefix in ["/usr/local/bin", "/usr/bin"] {
+        if fs_is_file_quiet("${prefix}/${bin_name}") { return .Some("${prefix}/${bin_name}") }
     }
-    let usr_local = "/usr/local/bin/${bin_name}"
-    if fs_is_file_quiet(usr_local) { return .Some(usr_local) }
-    let usr_bin = "/usr/bin/${bin_name}"
-    if fs_is_file_quiet(usr_bin) { return .Some(usr_bin) }
     .None
 }
 
-pub fn resolve_acp_bin(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> Option<str>
-    needs { std.sys.Env, std.sys.Fs } {
+pub fn resolve_acp_bin(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     match backend {
         .Antigravity => resolve_bin_on_host(cfg.agy_bin_override, "BLOODGATE_AGY_BIN", "agy"),
         .CursorAcp => resolve_bin_on_host(cfg.cursor_acp_bin_override, "BLOODGATE_CURSOR_ACP_BIN", "cursor-agent"),
         .Grok => resolve_bin_on_host(cfg.grok_bin_override, "BLOODGATE_GROK_BIN", "grok"),
         .Custom(_) => match bloodgate_core.custom_acp_spec(backend, cfg) {
-            .Some(spec) => if spec.binary.starts_with("/") {
-                if fs_is_file_quiet(spec.binary) { .Some(spec.binary) } else { .None }
-            } else {
-                resolve_bin_on_host(.None, "", spec.binary)
-            },
+            .Some(spec) => if spec.binary.starts_with("/") { if fs_is_file_quiet(spec.binary) { .Some(spec.binary) } else { .None } }
+                else { resolve_bin_on_host(.None, "", spec.binary) },
             .None => .None,
         },
         .Cursor => .None,
     }
 }
 
-/// Cheap, zero-spawn availability check used by `/health` and `bloodgate setup opencode`.
-pub fn backend_is_enabled(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> bool
-    needs { AcpRuntime } {
+pub fn backend_is_enabled(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> bool needs { AcpRuntime } {
     match backend {
         .Cursor => cfg.cursor_enabled,
         .Antigravity => cfg.antigravity_enabled && AcpRuntime.resolve_bin(.Antigravity, cfg).is_some(),
@@ -112,13 +70,9 @@ pub fn backend_is_enabled(backend: bloodgate_core.BackendKind, cfg: bloodgate_co
     }
 }
 
-pub fn available_backends(cfg: bloodgate_core.ProxyConfig) -> Vec<bloodgate_core.BackendKind>
-    needs { AcpRuntime } {
+pub fn available_backends(cfg: bloodgate_core.ProxyConfig) -> Vec<bloodgate_core.BackendKind> needs { AcpRuntime } {
     let out: Vec<bloodgate_core.BackendKind> = []
-    if backend_is_enabled(.Cursor, cfg) { out.push(.Cursor) }
-    if backend_is_enabled(.Antigravity, cfg) { out.push(.Antigravity) }
-    if backend_is_enabled(.CursorAcp, cfg) { out.push(.CursorAcp) }
-    if backend_is_enabled(.Grok, cfg) { out.push(.Grok) }
+    for b in [bloodgate_core.BackendKind.Cursor, .Antigravity, .CursorAcp, .Grok] { if backend_is_enabled(b, cfg) { out.push(b) } }
     for ci in 0u64..cfg.custom_acp_backends.len() {
         let cb = bloodgate_core.BackendKind.Custom(ci.to_u16())
         if backend_is_enabled(cb, cfg) { out.push(cb) }
@@ -128,52 +82,31 @@ pub fn available_backends(cfg: bloodgate_core.ProxyConfig) -> Vec<bloodgate_core
 
 @derive(std.Json)
 priv struct HealthCustomBackendJson {
-    slug: str,
-    display_name: str,
-    enabled: bool,
-    ready: bool,
-    status: str,
-    binary: str,
-    resolved_binary: Option<str> = .None,
-    auth_method: Option<str> = .None,
-    endpoint: str,
+    slug: str, display_name: str, enabled: bool, ready: bool, status: str, binary: str,
+    resolved_binary: Option<str> = .None, auth_method: Option<str> = .None, endpoint: str,
 }
-
 @derive(std.Json)
 priv struct HealthResponseJson {
-    status: str = "ok",
-    service: str = "bloodgate",
-    version: str,
-    backends: Vec<str>,
-    endpoints: Map<str, str>,
+    status: str = "ok", service: str = "bloodgate", version: str, backends: Vec<str>, endpoints: Map<str, str>,
     @std.Json(omit_empty: true) custom_backends: Option<Vec<HealthCustomBackendJson>> = .None,
     @std.Json(omit_empty: true) runtime: Option<HealthRuntimeStats> = .None,
 }
-
 @derive(std.Json)
 priv struct CustomBackendUsageJson {
-    backend: str,
-    display_name: str,
-    kind: str = "custom_acp",
-    enabled: bool,
-    ready: bool,
-    status: str,
-    binary: str,
-    resolved_binary: Option<str> = .None,
-    version: Option<str> = .None,
-    auth_method: Option<str> = .None,
+    backend: str, display_name: str, kind: str = "custom_acp", enabled: bool, ready: bool, status: str, binary: str,
+    resolved_binary: Option<str> = .None, version: Option<str> = .None, auth_method: Option<str> = .None,
     usage_mode: str = "per_turn_response",
     note: str = "Custom ACP backends report token usage on each response rather than exposing an upstream quota API.",
 }
 
+priv fn custom_backend_status(enabled: bool, has_bin: bool, ready_label: str, missing_label: str) -> (bool, str) {
+    let ready = enabled && has_bin
+    (ready, if !enabled { "disabled" } else if ready { ready_label.clone() } else { missing_label.clone() })
+}
+
 pub fn build_health_json(
-    cfg: bloodgate_core.ProxyConfig,
-    version: str,
-    bind_host: str,
-    bound_port: u16,
-    stats: Option<HealthRuntimeStats> = .None,
-) -> str
-    needs { AcpRuntime } {
+    cfg: bloodgate_core.ProxyConfig, version: str, bind_host: str, bound_port: u16, stats: Option<HealthRuntimeStats> = .None,
+) -> str needs { AcpRuntime } {
     let available = available_backends(cfg)
     let host = if bind_host == "0.0.0.0" || bind_host.is_empty() { "127.0.0.1" } else { bind_host }
     let backends: Vec<str> = Vec.with_capacity(available.len())
@@ -183,129 +116,63 @@ pub fn build_health_json(
         endpoints.insert(slug.clone(), "http://${host}:${bound_port}/${slug}/v1")
         backends.push(slug)
     }
-    let custom_backends: Option<Vec<HealthCustomBackendJson>> = if cfg.custom_acp_backends.is_empty() {
-        .None
-    } else {
+    let custom_backends: Option<Vec<HealthCustomBackendJson>> = if cfg.custom_acp_backends.is_empty() { .None } else {
         let items: Vec<HealthCustomBackendJson> = Vec.with_capacity(cfg.custom_acp_backends.len())
         for ci in 0u64..cfg.custom_acp_backends.len() {
             let spec = cfg.custom_acp_backends[ci]
-            let cb = bloodgate_core.BackendKind.Custom(ci.to_u16())
-            let resolved_opt: Option<str> = if spec.enabled { AcpRuntime.resolve_bin(cb, cfg) } else { .None }
-            let ready = spec.enabled && resolved_opt.is_some()
-            let status_str = if !spec.enabled { "disabled" } else if ready { "ok" } else { "missing_binary" }
+            let resolved: Option<str> = if spec.enabled { AcpRuntime.resolve_bin(.Custom(ci.to_u16()), cfg) } else { .None }
+            let (ready, status) = custom_backend_status(spec.enabled, resolved.is_some(), "ok", "missing_binary")
             items.push(HealthCustomBackendJson {
-                slug: spec.slug.clone(),
-                display_name: spec.display_name.clone(),
-                enabled: spec.enabled,
-                ready,
-                status: status_str,
-                binary: spec.binary.clone(),
-                resolved_binary: resolved_opt,
-                auth_method: spec.auth_method.clone(),
+                slug: spec.slug.clone(), display_name: spec.display_name.clone(), enabled: spec.enabled, ready, status,
+                binary: spec.binary.clone(), resolved_binary: resolved, auth_method: spec.auth_method.clone(),
                 endpoint: "http://${host}:${bound_port}/${spec.slug}/v1",
             })
         }
         .Some(move items)
     }
-    std.json.encode<HealthResponseJson>(HealthResponseJson {
-        version: version.clone(),
-        backends: move backends,
-        endpoints: move endpoints,
-        custom_backends,
-        runtime: stats.clone(),
-    })
+    std.json.encode<HealthResponseJson>(HealthResponseJson { version: version.clone(), backends: move backends, endpoints: move endpoints, custom_backends, runtime: stats.clone() })
 }
 
-/// Build JSON health & usage diagnostic metadata for a configured custom ACP backend.
-pub fn build_custom_backend_usage_json(
-    spec: bloodgate_core.AcpBackendSpec,
-    resolved_bin: Option<str>,
-    version: Option<str>,
-) -> str {
-    let ready = spec.enabled && resolved_bin.is_some()
-    let status_str = if !spec.enabled { "disabled" } else if ready { "ok" } else { "missing_binary" }
+pub fn build_custom_backend_usage_json(spec: bloodgate_core.AcpBackendSpec, resolved_bin: Option<str>, version: Option<str>) -> str {
+    let (ready, status) = custom_backend_status(spec.enabled, resolved_bin.is_some(), "ok", "missing_binary")
     std.json.encode<CustomBackendUsageJson>(CustomBackendUsageJson {
-        backend: spec.slug.clone(),
-        display_name: spec.display_name.clone(),
-        enabled: spec.enabled,
-        ready,
-        status: status_str,
-        binary: spec.binary.clone(),
-        resolved_binary: resolved_bin.clone(),
-        version: version.clone(),
-        auth_method: spec.auth_method.clone(),
+        backend: spec.slug.clone(), display_name: spec.display_name.clone(), enabled: spec.enabled, ready, status,
+        binary: spec.binary.clone(), resolved_binary: resolved_bin.clone(), version: version.clone(), auth_method: spec.auth_method.clone(),
     })
 }
 
-/// Format human-readable usage & diagnostic summary for a configured custom ACP backend.
-pub fn format_custom_backend_usage_text(
-    spec: bloodgate_core.AcpBackendSpec,
-    resolved_bin: Option<str>,
-    version: Option<str>,
-) -> str {
-    let status = if !spec.enabled { "disabled" } else if resolved_bin.is_some() { "ready" } else { "missing binary" }
+pub fn format_custom_backend_usage_text(spec: bloodgate_core.AcpBackendSpec, resolved_bin: Option<str>, version: Option<str>) -> str {
+    let (_, status) = custom_backend_status(spec.enabled, resolved_bin.is_some(), "ready", "missing binary")
     let bin_line = match resolved_bin {
-        .Some(b) => match version {
-            .Some(v) => "${b} (${v})",
-            .None => b,
-        },
+        .Some(b) => match version { .Some(v) => "${b} (${v})", .None => b },
         .None => "${spec.binary} (not found)",
     }
-    let auth_line = match spec.auth_method {
-        .Some(m) => "\nAuth:    ${m}",
-        .None => "",
-    }
+    let auth_line = match spec.auth_method { .Some(m) => "\nAuth:    ${m}", .None => "" }
     "${spec.display_name} (${spec.slug}, custom ACP)\nStatus:  ${status}\nBinary:  ${bin_line}${auth_line}\nUsage:   per-turn token usage reported on responses (no provider quota API)\n"
 }
 
+priv fn run_cli_usage_json(bin: str, args: Vec<str>, label: str, require_json_obj: bool, empty_hint: str) -> str
+    needs { std.sys.Process } fails { bloodgate_core.AcpError } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone(); cmd.stdout = std.sys.Stream.Capture; cmd.stderr = std.sys.Stream.Capture; cmd.timeout_ns = 15_000_000_000u64
+    let out = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError | std.sys.Nonzero => fail .Usage { detail: "Failed to run '${label}'" } }
+    let trimmed = out.stdout.trim()
+    if !trimmed.is_empty() && (!require_json_obj || trimmed.starts_with("{")) { return trimmed.clone() }
+    let err_s = out.stderr.trim()
+    if !err_s.is_empty() { fail .Usage { detail: if require_json_obj { err_s.clone() } else { "${label} failed: ${err_s}" } } }
+    fail .Usage { detail: "${label} returned empty output${empty_hint}" }
+}
 
 pub fn fetch_antigravity_usage(bin: str, profile_opt: Option<str>) -> bloodgate_core.AntigravityUsageSnapshot
     needs { std.sys.Process } fails { bloodgate_core.AcpError } {
     let args: Vec<str> = ["usage", "--json"]
-    if profile_opt is .Some(prof) {
-        let trimmed = prof.trim()
-        if !trimmed.is_empty() && trimmed != "user" && trimmed != "default" {
-            args.push("--app-data-dir")
-            args.push(trimmed.clone())
-        }
-    }
-    let cmd = std.sys.command(bin)
-    cmd.args = args
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.Capture
-    cmd.timeout_ns = 15_000_000_000u64
-    let out = try { std.sys.Process.run(cmd)? } catch {
-        std.sys.IoError => fail .Usage { detail: "Failed to run 'agy usage --json'" },
-        std.sys.Nonzero => fail .Usage { detail: "Failed to run 'agy usage --json'" },
-    }
-    let trimmed = out.stdout.trim()
-    if trimmed.is_empty() {
-        let err_s = out.stderr.trim()
-        if !err_s.is_empty() { fail .Usage { detail: "agy usage --json failed: ${err_s}" } }
-        fail .Usage { detail: "agy usage --json returned empty output" }
-    }
-    bloodgate_core.parse_agy_usage_json(trimmed)
+    push_agy_profile_args(mut args, profile_opt)
+    bloodgate_core.parse_agy_usage_json(run_cli_usage_json(bin, args, "agy usage --json", false, "")?)
 }
 
 pub fn fetch_grok_usage_raw(bin: str) -> str needs { std.sys.Process } fails { bloodgate_core.AcpError } {
-    let cmd = std.sys.command(bin)
-    cmd.args = ["usage", "--json"]
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.Capture
-    cmd.timeout_ns = 15_000_000_000u64
-    let out = try { std.sys.Process.run(cmd)? } catch {
-        std.sys.IoError => fail .Usage { detail: "Failed to run 'grok usage --json'" },
-        std.sys.Nonzero => fail .Usage { detail: "Failed to run 'grok usage --json'" },
-    }
-    let trimmed = out.stdout.trim()
-    if !trimmed.is_empty() && trimmed.starts_with("{") {
-        return trimmed.clone()
-    }
-    let err_s = out.stderr.trim()
-    if !err_s.is_empty() { fail .Usage { detail: err_s.clone() } }
-    fail .Usage { detail: "grok usage --json returned empty output (is Grok authenticated / leader running?)" }
+    run_cli_usage_json(bin, ["usage", "--json"], "grok usage --json", true, " (is Grok authenticated / leader running?)")?
 }
-
 
 pub fn run_acp_cli_login(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -360,177 +227,70 @@ pub fn run_acp_cli_login(backend: bloodgate_core.BackendKind, cfg: bloodgate_cor
     }
 }
 
-/// Live smoke test for any ACP backend (`initialize` -> `authenticate` -> `session/new` -> `session/prompt` -> `PONG`).
-priv fn spike_set_acp_config(mut acp: AcpChild, backend: bloodgate_core.BackendKind, sid: str, key: str, val: str)
-    needs { std.sys.Clock, std.sys.Stdio } {
-    let req_id = acp.next_id
-    acp.next_id += 1u64
-    let _ = acp.send_line(bloodgate_core.encode_acp_set_config_json(req_id, sid, key, val))
-    try { let _ = acp_wait_for_response(mut acp, req_id, 10_000u64)? } catch {
-        err => std.sys.Stdio.eprintln("spike(${backend.slug()}): $key config warning: ${err.detail()}"),
-    }
-}
-
-priv fn spike_resolve_cursor_token(
-    backend: bloodgate_core.BackendKind,
-    cfg: bloodgate_core.ProxyConfig,
-    slug: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+priv fn spike_resolve_cursor_token(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig, slug: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
     if !(backend is .CursorAcp) { return .None }
     let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
     if (try { Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?) } catch {
-        e => {
-            std.sys.Stdio.eprintln("spike($slug): stored credentials unavailable: ${std.text.show(e)}")
-            .None
-        },
-    }) is .Some(loaded) {
-        auth.apply_loaded(move loaded)
-    }
+        e => { std.sys.Stdio.eprintln("spike($slug): stored credentials unavailable: ${std.text.show(e)}"); .None }
+    }) is .Some(loaded) { auth.apply_loaded(move loaded) }
     try { Option.Some(auth.resolve_token(false)?) } catch {
-        e => {
-            std.sys.Stdio.eprintln("spike($slug): cursor token unavailable: ${std.text.show(e)}")
-            .None
-        },
+        e => { std.sys.Stdio.eprintln("spike($slug): cursor token unavailable: ${std.text.show(e)}"); .None }
     }
 }
 
-priv fn spike_append_message_content(cc: std.json.Cursor, mut text_out: std.bytes.Bytes) {
-    if bloodgate_core.json_kind(cc) is .Array {
-        let cit = cc
-        while bloodgate_core.json_next_elem(mut cit) is .Some(el) {
-            text_out.push_str(bloodgate_core.json_str(el, "text", ""))
-        }
-    } else {
-        text_out.push_str(bloodgate_core.json_str(cc, "text", ""))
-    }
-}
-
-priv fn spike_apply_session_update(
-    cur: std.json.Cursor,
-    mut text_out: std.bytes.Bytes,
-    mut tracker: bloodgate_core.AcpUsageTracker,
-) {
-    let .Some(pc) = bloodgate_core.json_opt_field(cur, "params") else { return }
-    let .Some(uc) = bloodgate_core.json_opt_field(pc, "update") else { return }
-    let kind = bloodgate_core.json_str(uc, "sessionUpdate", "")
-    if kind == "agent_message_chunk" {
-        if bloodgate_core.json_opt_field(uc, "content") is .Some(cc) {
-            spike_append_message_content(cc, mut text_out)
-        }
-    } else if kind == "usage_update" {
-        acp_observe_usage_update(uc, mut tracker)
-    }
-}
-
-priv fn spike_handle_prompt_line(
-    mut acp: AcpChild,
-    slug: str,
-    pid: u64,
-    line: str,
-    mut text_out: std.bytes.Bytes,
-    mut tracker: bloodgate_core.AcpUsageTracker,
-) -> Option<bool> needs { std.sys.Stdio } {
-    if line.is_empty() || !line.starts_with("{") { return .None }
-    let cur = std.json.Cursor.new(line)
-    let method = bloodgate_core.json_str(cur, "method", "")
-    if method.is_empty() {
-        let .Some(rid) = bloodgate_core.json_opt_u64(cur, "id") else { return .None }
-        if rid != pid { return .None }
-        if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
-            std.sys.Stdio.eprintln("spike($slug): prompt error: $emsg")
-            return .Some(false)
-        }
-        if bloodgate_core.json_opt_field(cur, "result") is .Some(rc) {
-            if bloodgate_core.json_opt_field(rc, "usage") is .Some(uc) {
-                tracker.observe_cursor(.None, uc)
-            }
-        }
-        return .Some(true)
-    }
-    if method == "session/update" {
-        spike_apply_session_update(cur, mut text_out, mut tracker)
-        return .None
-    }
-    acp_reply_unsolicited_request(mut acp, cur, method)
-    .None
-}
-
-priv fn spike_run_prompt_loop(
-    mut acp: AcpChild,
-    slug: str,
-    pid: u64,
-    mut text_out: std.bytes.Bytes,
-    mut tracker: bloodgate_core.AcpUsageTracker,
-) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    let start_ms = acp_monotonic_ms()
-    loop {
-        if acp_remaining_poll_ms(start_ms, 45_000u64, 250u64).is_none() { return false }
-        match acp.read_line(250u64) {
-            .Timeout => continue,
-            .Eof => return false,
-            .Error(_) => return false,
-            .Line(line) => {
-                if spike_handle_prompt_line(mut acp, slug, pid, line, mut text_out, mut tracker) is .Some(done) {
-                    return done
-                }
-            },
-        }
-    }
-}
-
+/// Live smoke test for any ACP backend (`initialize` -> `authenticate` -> `session/new` -> `session/prompt` -> `PONG`).
 pub fn run_acp_spike(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, http.Client } {
     let slug = backend.slug()
-    let .Some(bin) = resolve_acp_bin(backend, cfg) else {
-        std.sys.Stdio.eprintln("spike($slug): CLI not found on PATH or ~/.local/bin")
-        return 1u8
-    }
+    let .Some(bin) = resolve_acp_bin(backend, cfg) else { std.sys.Stdio.eprintln("spike($slug): CLI not found on PATH or ~/.local/bin"); return 1u8 }
     std.sys.Stdio.eprintln("spike($slug): using $bin")
-
-    let cursor_tok = spike_resolve_cursor_token(backend, cfg, slug)
-    let acp = try { AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok)? } catch {
-        err => {
-            std.sys.Stdio.eprintln("spike($slug): initialize/auth failed: ${err.detail()}")
-            return 1u8
-        },
+    let acp = try { AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", spike_resolve_cursor_token(backend, cfg, slug))? } catch {
+        err => { std.sys.Stdio.eprintln("spike($slug): initialize/auth failed: ${err.detail()}"); return 1u8 },
     }
     defer AcpChild.abort(move acp)
     std.sys.Stdio.eprintln("spike($slug): ACP initialize ok!")
-
-    let new_id = acp.next_id
-    acp.next_id += 1u64
-    let new_json = bloodgate_core.encode_acp_session_new_json(backend, new_id, "/tmp", .None, "Be concise.", false)
-    if !acp.send_line(new_json) {
-        std.sys.Stdio.eprintln("spike($slug): failed to send session/new")
-        return 1u8
+    let new_id = acp_alloc_id(mut acp)
+    if !acp.send_line(bloodgate_core.encode_acp_session_new_json(backend, new_id, "/tmp", .None, "Be concise.", false)) {
+        std.sys.Stdio.eprintln("spike($slug): failed to send session/new"); return 1u8
     }
     let res_json = try { acp_wait_for_response(mut acp, new_id, 25_000u64)? } catch {
-        err => {
-            std.sys.Stdio.eprintln("spike($slug): session/new failed: ${err.detail()}")
-            return 1u8
-        },
+        err => { std.sys.Stdio.eprintln("spike($slug): session/new failed: ${err.detail()}"); return 1u8 },
     }
-    let (models, _wire_map) = bloodgate_core.parse_acp_models(backend, res_json)
+    let (models, _) = bloodgate_core.parse_acp_models(backend, res_json)
     let sid = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
     std.sys.Stdio.eprintln("spike($slug): session/new ok (sessionId=$sid, models=${models.len()})")
-
     if backend is .Antigravity {
-        if !models.is_empty() {
-            spike_set_acp_config(mut acp, backend, sid, "model", models[0].id)
-        }
-        spike_set_acp_config(mut acp, backend, sid, "thought_level", "low")
+        let cfg_ids: Vec<u64> = []
+        if !models.is_empty() { let id = acp_alloc_id(mut acp); if acp.send_line(bloodgate_core.encode_acp_set_config_json(id, sid, "model", models[0].id)) { cfg_ids.push(id) } }
+        let tid = acp_alloc_id(mut acp); if acp.send_line(bloodgate_core.encode_acp_set_config_json(tid, sid, "thought_level", "low")) { cfg_ids.push(tid) }
+        try { let _ = acp_wait_for_responses(mut acp, cfg_ids, 10_000u64)? } catch { err => std.sys.Stdio.eprintln("spike($slug): config warning: ${err.detail()}") }
     }
-
-    let pid = acp.next_id
-    acp.next_id += 1u64
+    let pid = acp_alloc_id(mut acp)
     let _ = acp.send_line(bloodgate_core.encode_acp_prompt_json(pid, sid, "Reply with the single word: PONG", []))
-    let text_out = std.bytes.Bytes.new()
-    let tracker = bloodgate_core.AcpUsageTracker {}
-    let got_done = spike_run_prompt_loop(mut acp, slug, pid, mut text_out, mut tracker)
-    let usage = tracker.take_step_usage()
-    let reply = bloodgate_core.bytes_into_str_or(move text_out, "")
+    let ev_ch = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
+    let ev_tx = ev_ch.sink()
+    defer { close_sink(move ev_tx); std.sync.Channel.close(ev_ch); std.sync.Channel.release(move ev_ch) }
+    let counters = AcpPromptCounters {}
+    let start_ms = acp_monotonic_ms()
+    let got_done: bool = provide { std.Log.Null } {
+        loop {
+            if acp_remaining_poll_ms(start_ms, 45_000u64, 250u64).is_none() { break false }
+            match acp.read_line(250u64) {
+                .Timeout => continue,
+                .Eof | .Error(_) => break false,
+                .Line(line) => match process_acp_stdout_line(mut acp, pid, line, [], ev_tx, mut counters) {
+                    .Continue => (),
+                    .TurnDone | .TurnIncomplete => break true,
+                    .Failed => { std.sys.Stdio.eprintln("spike($slug): prompt error: ${counters.failed_msg}"); break false },
+                },
+            }
+        }
+    }
+    let reply = std.bytes.Bytes.new()
+    while ev_ch.try_recv() is .Ok(ev) { if ev is .TextDelta { text } { reply.push_str(text) } }
+    let usage = match counters.finish { .Some(.TurnDone { usage, .. }) | .Some(.TurnIncomplete { usage, .. }) => usage, _ => counters.usage.take_step_usage() }
     std.sys.Stdio.eprintln("spike($slug): usage in=${usage.input_tokens} out=${usage.output_tokens} cache_read=${usage.cache_read} reasoning=${usage.reasoning_tokens}")
-    std.sys.Stdio.eprintln("spike($slug): assistant text = [${reply.trim()}]")
+    std.sys.Stdio.eprintln("spike($slug): assistant text = [${bloodgate_core.bytes_into_str_or(move reply, "").trim()}]")
     if got_done { 0u8 } else { 1u8 }
 }
-
