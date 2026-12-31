@@ -2,200 +2,100 @@ namespace bloodgate
 
 @derive(Eq, Show)
 pub enum TransportError {
-    BadUrl { detail: str },
-    Tls { detail: str },
-    Connect { detail: str },
-    Rpc {
-        code: str,
-        status: u16,
-        detail: str,
-        cursor_error: Option<u64> = .None,
-        retry_after_ms: Option<u64> = .None,
-    },
-    H2 { detail: str },
-    Framing { detail: str },
-    Closed,
+    BadUrl { detail: str }, Tls { detail: str }, Connect { detail: str },
+    Rpc { code: str, status: u16, detail: str, cursor_error: Option<u64> = .None, retry_after_ms: Option<u64> = .None },
+    H2 { detail: str }, Framing { detail: str }, Closed,
+}
+
+priv fn http_err(status: u16, should_retry: bool, error_type: str, error_code: str, message: str) -> openai_responses.HttpErrorResponse {
+    openai_responses.HttpErrorResponse { status, should_retry, error_type: error_type.clone(), error_code: error_code.clone(), message: message.clone() }
 }
 
 /// Parse `retry-after-ms` (ms) or `retry-after` (delta seconds, integer or decimal) into milliseconds.
 pub fn parse_retry_after_ms(retry_after_ms_hdr: Option<str>, retry_after_hdr: Option<str>) -> Option<u64> {
     if retry_after_ms_hdr is .Some(raw_ms) {
-        let trimmed = raw_ms.trim()
-        if !trimmed.is_empty() {
-            if bloodgate_core.parse_u64_opt(trimmed) is .Some(ms) {
-                return .Some(ms)
-            }
-        }
+        let t = raw_ms.trim()
+        if !t.is_empty() { if bloodgate_core.parse_u64_opt(t) is .Some(ms) { return .Some(ms) } }
     }
-    if retry_after_hdr is .Some(raw_s) {
-        let trimmed = raw_s.trim()
-        if !trimmed.is_empty() {
-            if bloodgate_core.parse_u64_opt(trimmed) is .Some(secs) {
-                let cap_secs = std.u64.MAX / 1_000u64
-                let safe_secs = std.num.min<u64>(secs, cap_secs)
-                return .Some(safe_secs * 1_000u64)
-            }
-            let f_opt: Option<f64> = try { Option.Some(std.num.parse_f64(trimmed)?) } catch { std.Malformed => .None }
-            if f_opt is .Some(secs_f) {
-                if std.f64.is_finite(secs_f) && secs_f >= 0.0 {
-                    let capped = std.f64.min(secs_f, 86_400.0)
-                    return .Some(std.f64.round(capped * 1_000.0).to_u64())
-                }
-            }
-        }
+    let .Some(raw_s) = retry_after_hdr else { return .None }
+    let t = raw_s.trim()
+    if t.is_empty() { return .None }
+    if bloodgate_core.parse_u64_opt(t) is .Some(secs) { return .Some(std.num.min<u64>(secs, std.u64.MAX / 1_000u64) * 1_000u64) }
+    let f_opt: Option<f64> = try { Option.Some(std.num.parse_f64(t)?) } catch { std.Malformed => .None }
+    if f_opt is .Some(secs_f) {
+        if std.f64.is_finite(secs_f) && secs_f >= 0.0 { return .Some(std.f64.round(std.f64.min(secs_f, 86_400.0) * 1_000.0).to_u64()) }
     }
     .None
 }
 
-/// Classify a `TransportError` into an `HttpErrorResponse`, forwarding `cursor_error` and
-/// `retry_after_ms` on Connect `.Rpc` failures.
 @cold
 pub fn classify_transport_rpc_error(err: TransportError) -> openai_responses.HttpErrorResponse {
     match err {
-        .Rpc { code, detail, cursor_error, retry_after_ms, .. } => {
-            let out = bloodgate_core.classify_connect_error(code, detail, cursor_error)
-            if retry_after_ms is .Some(ms) {
-                out.retry_after_ms = .Some(ms)
-            }
-            out
-        },
+        .Rpc { code, detail, cursor_error, retry_after_ms, .. } => with_retry_after(bloodgate_core.classify_connect_error(code, detail, cursor_error), retry_after_ms),
         other => classify_transport_error(other),
     }
 }
 
-/// Validate a Cursor agent Run origin: must be `https://*.cursor.sh` (or explicit local override).
 pub fn is_allowed_agent_host(host: str) -> bool {
     let lower = std.text.ascii_lower_str(host)
-    if !lower.ends_with(".cursor.sh") { return false }
-    if lower.len() <= 10u64 { return false }
-    true
+    lower.ends_with(".cursor.sh") && lower.len() > 10u64
 }
 
 pub fn normalize_agent_origin(raw: str) -> Option<str> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return .None }
-    let with_scheme = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed
-    } else {
-        "https://$trimmed"
-    }
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let with_scheme = if t.starts_with("https://") || t.starts_with("http://") { t } else { "https://$t" }
     let u = try { http.parse_url(with_scheme)? } catch { http.BadUrl => return .None }
-    if !(u.scheme is .Https) { return .None }
-    if !is_allowed_agent_host(u.host) { return .None }
-    if u.port == 443u16 {
-        .Some("https://${u.host}")
-    } else {
-        .Some("https://${u.host}:${u.port}")
-    }
+    if !(u.scheme is .Https) || !is_allowed_agent_host(u.host) { return .None }
+    .Some(if u.port == 443u16 { "https://${u.host}" } else { "https://${u.host}:${u.port}" })
 }
 
 pub struct UnaryRpcCall {
-    pub api_base: str,
-    pub procedure: str,
-    pub body_json: str,
-    pub token: str,
+    pub api_base: str, pub procedure: str, pub body_json: str, pub token: str,
     pub trace: Option<bloodgate_core.TraceContext> = .None,
 }
 
 /// Run a Connect unary JSON RPC on `api_base` over `http.Client`.
-pub fn unary_connect_json(
-    call: UnaryRpcCall,
-    ids: bloodgate_core.DeviceIds,
-    timeout_ms: u64,
-) -> str
-    needs { http.Client, std.sys.Clock, std.sys.Random }
-    fails { TransportError } {
-    let api_base = call.api_base
-    let procedure = call.procedure
-    let body_json = call.body_json
-    let token = call.token
-    let base = if api_base.ends_with("/") { api_base[0u64..(api_base.len() - 1u64)].clone() } else { api_base.clone() }
-    let proc_path = if procedure.starts_with("/") { procedure.clone() } else { "/${procedure}" }
-    let url = "${base}${proc_path}"
-    let headers = try { build_unary_headers(token, ids, call.trace)? } catch {
-        e => fail .Connect { detail: "invalid unary headers: ${std.text.show(e)}" },
-    }
+pub fn unary_connect_json(call: UnaryRpcCall, ids: bloodgate_core.DeviceIds, timeout_ms: u64) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let base = if call.api_base.ends_with("/") { call.api_base[0u64..(call.api_base.len() - 1u64)].clone() } else { call.api_base.clone() }
+    let proc_path = if call.procedure.starts_with("/") { call.procedure.clone() } else { "/${call.procedure}" }
+    let headers = try { build_unary_headers(call.token, ids, call.trace)? } catch { e => fail .Connect { detail: "invalid unary headers: ${std.text.show(e)}" } }
     let req = try {
-        let r = http.ClientRequest.post(url)
-        r.headers = move headers
-        r.with_header("content-type", "application/json")?
-            .with_text_body(body_json)
-            .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
-    } catch {
-        e => fail .Connect { detail: "invalid unary request: ${std.text.show(e)}" },
-    }
-    let resp = try { http.Client.execute(req)? } catch {
-        e => fail .Connect { detail: "unary RPC network error: ${std.text.show(e)}" },
-    }
+        let r = http.ClientRequest.post("${base}${proc_path}"); r.headers = move headers
+        r.with_header("content-type", "application/json")?.with_text_body(call.body_json).with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+    } catch { e => fail .Connect { detail: "invalid unary request: ${std.text.show(e)}" } }
+    let resp = try { http.Client.execute(req)? } catch { e => fail .Connect { detail: "unary RPC network error: ${std.text.show(e)}" } }
     let retry_after_ms = parse_retry_after_ms(resp.header("retry-after-ms"), resp.header("retry-after"))
-    let text = try { std.text.from_utf8(resp.body)? } catch {
-        std.Malformed => fail .Connect { detail: "unary response is not valid UTF-8" },
-    }
+    let text = try { std.text.from_utf8(resp.body)? } catch { std.Malformed => fail .Connect { detail: "unary response is not valid UTF-8" } }
     if resp.status < 200u16 || resp.status >= 300u16 {
-        let cur = std.json.Cursor.new(text)
-        let parsed = connect_rpc.parse_connect_error_json(cur)
-        let msg = if parsed.message.is_empty() { text.clone() } else { parsed.message }
-        fail .Rpc {
-            code: parsed.code,
-            status: resp.status,
-            detail: msg,
-            cursor_error: parsed.cursor_error,
-            retry_after_ms,
-        }
+        let p = connect_rpc.parse_connect_error_json(std.json.Cursor.new(text))
+        fail .Rpc { code: p.code, status: resp.status, detail: if p.message.is_empty() { text.clone() } else { p.message }, cursor_error: p.cursor_error, retry_after_ms }
     }
     text
 }
 
-/// Resolve the region-specific Run stream origin via `GetServerConfig`.
 pub fn fetch_agent_url(api_base: str, token: str, ids: bloodgate_core.DeviceIds) -> str
-    needs { http.Client, std.sys.Clock, std.sys.Random }
-    fails { TransportError } {
-    let raw = unary_connect_json(
-        UnaryRpcCall {
-            api_base: api_base.clone(),
-            procedure: bloodgate_core.SERVER_CONFIG_PROC,
-            body_json: r#"{"telem_enabled":false}"#,
-            token: token.clone(),
-        },
-        ids,
-        10_000u64,
-    )?
-    let cur = std.json.Cursor.new(raw)
-    let cfg = bloodgate_core.json_opt_field(cur, "agentUrlConfig")
-    let .Some(c) = cfg else {
-        fail .Connect { detail: "GetServerConfig missing agentUrlConfig" }
-    }
-    let a = bloodgate_core.json_opt_str(c, "agentnUrl")
-    let b = bloodgate_core.json_opt_str(c, "agentUrl")
-    let raw_url: str = match a {
-        .Some(s) => s,
-        .None => b ?? "",
-    }
-    normalize_agent_origin(raw_url)
-        ?? fail .Connect { detail: "GetServerConfig returned invalid agent URL: $raw_url" }
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let raw = unary_connect_json(UnaryRpcCall { api_base: api_base.clone(), procedure: bloodgate_core.SERVER_CONFIG_PROC, body_json: r#"{"telem_enabled":false}"#, token: token.clone() }, ids, 10_000u64)?
+    let .Some(c) = bloodgate_core.json_opt_field(std.json.Cursor.new(raw), "agentUrlConfig") else { fail .Connect { detail: "GetServerConfig missing agentUrlConfig" } }
+    let raw_url = bloodgate_core.json_opt_str(c, "agentnUrl") ?? bloodgate_core.json_opt_str(c, "agentUrl") ?? ""
+    normalize_agent_origin(raw_url) ?? fail .Connect { detail: "GetServerConfig returned invalid agent URL: $raw_url" }
 }
 
 pub const H2_POOL_MAX_IDLE: u64 = 8u64
 pub const H2_POOL_IDLE_TTL_MS: u64 = 55_000u64
 
-/// Bounded linear pool of idle HTTP/2 sockets keyed by origin, backed by official `pkg/pool.KeyedPool`.
-pub linear struct H2ConnPool {
-    priv inner: pool.KeyedPool<str, http.H2Socket>,
-}
+pub linear struct H2ConnPool { priv inner: pool.KeyedPool<str, http.H2Socket> }
 
-priv fn close_h2_sockets(move sockets: Vec<http.H2Socket>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+priv fn close_h2_sockets(move sockets: Vec<http.H2Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     Vec.drain_with(move sockets) { move s => http.H2Socket.close(move s) }
 }
 
 pub fn H2ConnPool.new() -> H2ConnPool {
-    let cfg = pool.Config {
-        max_size: 256u64,
-        idle_ttl_ns: H2_POOL_IDLE_TTL_MS * 1_000_000u64,
-    }
+    let cfg = pool.Config { max_size: 256u64, idle_ttl_ns: H2_POOL_IDLE_TTL_MS * 1_000_000u64 }
     let inner = match (try pool.KeyedPool.new<str, http.H2Socket>(cfg, H2_POOL_MAX_IDLE)) {
-        .Ok(p) => move p,
-        .Err(_) => { assert false; return H2ConnPool.new() },
+        .Ok(p) => move p, .Err(_) => { assert false; return H2ConnPool.new() },
     }
     H2ConnPool { inner: move inner }
 }
@@ -206,200 +106,97 @@ pub fn H2ConnPool.checkout(mut p: H2ConnPool, origin: str, now_ms: u64) -> Optio
     close_h2_sockets(p.inner.evict_expired(now_ns))
     loop {
         let outcome = match (try p.inner.acquire(origin, now_ns)) {
-            .Ok(o) => move o,
-            .Err(_) => {
-                close_h2_sockets(p.inner.drain_retired())
-                return .None
-            },
+            .Ok(o) => move o, .Err(_) => { close_h2_sockets(p.inner.drain_retired()); return .None },
         }
         close_h2_sockets(p.inner.drain_retired())
         match move outcome {
             .Reused { value, ticket } => {
                 p.inner.discard(move ticket)
-                if !value.draining() && value.active() == 0u64 {
-                    return .Some(move value)
-                }
+                if !value.draining() && value.active() == 0u64 { return .Some(move value) }
                 http.H2Socket.close(move value)
             },
-            .Create { ticket } => {
-                p.inner.discard(move ticket)
-                return .None
-            },
+            .Create { ticket } => { p.inner.discard(move ticket); return .None },
         }
     }
 }
 
-priv fn acquire_fresh_or_evicted_ticket(
-    mut inner: pool.KeyedPool<str, http.H2Socket>,
-    origin: str,
-    now_ns: u64,
-) -> Option<pool.KeyedTicket>
+priv fn acquire_fresh_or_evicted_ticket(mut inner: pool.KeyedPool<str, http.H2Socket>, origin: str, now_ns: u64) -> Option<pool.KeyedTicket>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Ok(out) = (try inner.acquire(origin, now_ns)) else { return .None }
-    match move out {
-        .Reused { value, ticket } => {
-            http.H2Socket.close(move value)
-            .Some(move ticket)
-        },
-        .Create { ticket } => .Some(move ticket),
-    }
+    match move out { .Reused { value, ticket } => { http.H2Socket.close(move value); .Some(move ticket) }, .Create { ticket } => .Some(move ticket) }
 }
 
 priv fn restore_h2_idle_entries(
-    mut inner: pool.KeyedPool<str, http.H2Socket>,
-    move sockets: Vec<http.H2Socket>,
-    move tickets: Vec<pool.KeyedTicket>,
-    now_ns: u64,
+    mut inner: pool.KeyedPool<str, http.H2Socket>, move sockets: Vec<http.H2Socket>, move tickets: Vec<pool.KeyedTicket>, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     while !sockets.is_empty() && !tickets.is_empty() {
         let s = try { Vec.pop_linear(mut sockets)? } catch { std.NotFound => break }
-        let t = try { Vec.pop_linear(mut tickets)? } catch {
-            std.NotFound => {
-                http.H2Socket.close(move s)
-                break
-            },
-        }
-        if inner.release(move t, move s, now_ns) is .Some(rejected) {
-            http.H2Socket.close(move rejected)
-        }
+        let t = try { Vec.pop_linear(mut tickets)? } catch { std.NotFound => { http.H2Socket.close(move s); break } }
+        if inner.release(move t, move s, now_ns) is .Some(rejected) { http.H2Socket.close(move rejected) }
     }
-    close_h2_sockets(move sockets)
-    Vec.drain_with(move tickets) { move t => inner.discard(move t) }
+    close_h2_sockets(move sockets); Vec.drain_with(move tickets) { move t => inner.discard(move t) }
 }
 
 pub fn H2ConnPool.checkin(mut p: H2ConnPool, origin: str, move socket: http.H2Socket, now_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    if socket.draining() || socket.active() > 0u64 || H2_POOL_MAX_IDLE == 0u64 {
-        http.H2Socket.close(move socket)
-        return
-    }
+    if socket.draining() || socket.active() > 0u64 || H2_POOL_MAX_IDLE == 0u64 { http.H2Socket.close(move socket); return }
     let now_ns = now_ms * 1_000_000u64
     close_h2_sockets(p.inner.evict_expired(now_ns))
-    let kept_sockets: Vec<http.H2Socket> = Vec.new_linear()
-    let kept_tickets: Vec<pool.KeyedTicket> = Vec.new_linear()
+    let kept_sockets: Vec<http.H2Socket> = Vec.new_linear(); let kept_tickets: Vec<pool.KeyedTicket> = Vec.new_linear()
     let insert_ticket: Option<pool.KeyedTicket> = .None
     let idle_cnt = p.inner.key_idle(origin)
-    if idle_cnt >= H2_POOL_MAX_IDLE {
-        let next = acquire_fresh_or_evicted_ticket(mut p.inner, origin, now_ns)
-        if std.mem.replace(mut insert_ticket, move next) is .Some(prev) { p.inner.discard(move prev) }
-    } else {
+    if idle_cnt < H2_POOL_MAX_IDLE {
         for _ in 0u64..idle_cnt {
             let .Ok(out) = (try p.inner.acquire(origin, now_ns)) else { break }
             match move out {
-                .Reused { value, ticket } => {
-                    Vec.push_linear(mut kept_sockets, move value)
-                    Vec.push_linear(mut kept_tickets, move ticket)
-                },
-                .Create { ticket } => {
-                    if std.mem.replace(mut insert_ticket, .Some(move ticket)) is .Some(prev) { p.inner.discard(move prev) }
-                    break
-                },
+                .Reused { value, ticket } => { Vec.push_linear(mut kept_sockets, move value); Vec.push_linear(mut kept_tickets, move ticket) },
+                .Create { ticket } => { if std.mem.replace(mut insert_ticket, .Some(move ticket)) is .Some(prev) { p.inner.discard(move prev) }; break },
             }
         }
-        if insert_ticket is .None {
-            let next = acquire_fresh_or_evicted_ticket(mut p.inner, origin, now_ns)
-            if std.mem.replace(mut insert_ticket, move next) is .Some(prev) { p.inner.discard(move prev) }
-        }
+    }
+    if insert_ticket is .None {
+        let next = acquire_fresh_or_evicted_ticket(mut p.inner, origin, now_ns)
+        if std.mem.replace(mut insert_ticket, move next) is .Some(prev) { p.inner.discard(move prev) }
     }
     restore_h2_idle_entries(mut p.inner, move kept_sockets, move kept_tickets, now_ns)
     match move insert_ticket {
-        .Some(t) => {
-            if p.inner.release_if_healthy(move t, move socket, true, now_ns) is .Some(rejected) {
-                http.H2Socket.close(move rejected)
-            }
-        },
+        .Some(t) => if p.inner.release_if_healthy(move t, move socket, true, now_ns) is .Some(rej) { http.H2Socket.close(move rej) },
         .None => http.H2Socket.close(move socket),
     }
     close_h2_sockets(p.inner.drain_retired())
 }
 
-pub fn H2ConnPool.release_all(move p: H2ConnPool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let H2ConnPool { inner } = move p
-    close_h2_sockets(inner.into_idle())
+pub fn H2ConnPool.release_all(move p: H2ConnPool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let H2ConnPool { inner } = move p; close_h2_sockets(inner.into_idle())
 }
-
 
 @cold
 pub fn classify_transport_error(err: TransportError) -> openai_responses.HttpErrorResponse {
     match err {
         .Rpc { code, detail, .. } => bloodgate_core.classify_connect_error(code, detail, .None),
-        .BadUrl { detail } => openai_responses.HttpErrorResponse {
-            status: 400u16,
-            should_retry: false,
-            error_type: "invalid_request_error",
-            error_code: "invalid_url",
-            message: detail.clone(),
-        },
-        .Tls { detail } => openai_responses.HttpErrorResponse {
-            status: 502u16,
-            should_retry: true,
-            error_type: "server_error",
-            error_code: "tls_error",
-            message: detail.clone(),
-        },
-        .Connect { detail } => openai_responses.HttpErrorResponse {
-            status: 503u16,
-            should_retry: true,
-            error_type: "server_error",
-            error_code: "upstream_connect_error",
-            message: detail.clone(),
-        },
-        .H2 { detail } => openai_responses.HttpErrorResponse {
-            status: 502u16,
-            should_retry: true,
-            error_type: "server_error",
-            error_code: "http2_error",
-            message: detail.clone(),
-        },
-        .Framing { detail } => openai_responses.HttpErrorResponse {
-            status: 502u16,
-            should_retry: true,
-            error_type: "server_error",
-            error_code: "framing_error",
-            message: detail.clone(),
-        },
-        .Closed => openai_responses.HttpErrorResponse {
-            status: 502u16,
-            should_retry: true,
-            error_type: "server_error",
-            error_code: "stream_closed",
-            message: "Cursor upstream stream closed unexpectedly",
-        },
+        .BadUrl { detail } => http_err(400u16, false, "invalid_request_error", "invalid_url", detail),
+        .Tls { detail } => http_err(502u16, true, "server_error", "tls_error", detail),
+        .Connect { detail } => http_err(503u16, true, "server_error", "upstream_connect_error", detail),
+        .H2 { detail } => http_err(502u16, true, "server_error", "http2_error", detail),
+        .Framing { detail } => http_err(502u16, true, "server_error", "framing_error", detail),
+        .Closed => http_err(502u16, true, "server_error", "stream_closed", "Cursor upstream stream closed unexpectedly"),
     }
 }
 
-/// Fetch live Cursor `AvailableModels` and parse into catalog entries.
 pub fn fetch_cursor_models(api_base: str, token: str, ids: bloodgate_core.DeviceIds) -> Vec<bloodgate_core.ModelCatalogEntry>
-    needs { http.Client, std.sys.Clock, std.sys.Random }
-    fails { TransportError } {
-    let raw = unary_connect_json(
-        UnaryRpcCall {
-            api_base: api_base.clone(),
-            procedure: bloodgate_core.AVAILABLE_MODELS_PROC,
-            body_json: r#"{"includeLongContextModels":true,"useModelParameters":true,"useCloudAgentEffortModes":true}"#,
-            token: token.clone(),
-        },
-        ids,
-        15_000u64,
-    )?
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let raw = unary_connect_json(UnaryRpcCall {
+        api_base: api_base.clone(), procedure: bloodgate_core.AVAILABLE_MODELS_PROC,
+        body_json: r#"{"includeLongContextModels":true,"useModelParameters":true,"useCloudAgentEffortModes":true}"#, token: token.clone(),
+    }, ids, 15_000u64)?
     bloodgate_core.parse_available_models_json(raw)
 }
 
 test "H2ConnPool wraps official pkg/pool KeyedPool cleanly" {
     provide { tls.Unaudited, http.Client.Host } {
-        let p = H2ConnPool.new()
-        let st0 = p.inner.stats()
-        assert st0.idle == 0u64
-        assert st0.in_use == 0u64
-        let miss = p.checkout("https://agentn.us.api5.cursor.sh", 1_000u64)
-        match move miss {
-            .None => (),
-            .Some(s) => {
-                http.H2Socket.close(move s)
-                assert false
-            },
-        }
+        let p = H2ConnPool.new(); let st0 = p.inner.stats()
+        assert st0.idle == 0u64 && st0.in_use == 0u64
+        if p.checkout("https://agentn.us.api5.cursor.sh", 1_000u64) is .Some(s) { http.H2Socket.close(move s); assert false }
         H2ConnPool.release_all(move p)
     }
 }

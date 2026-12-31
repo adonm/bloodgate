@@ -1,174 +1,91 @@
 namespace bloodgate
 
+priv fn emit_turn_done(ws: CursorWorkerState, usage: openai_responses.TurnUsage, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>) {
+    let cp = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
+    let _ = ev_tx.try_send(.TurnDone { usage: bloodgate_core.normalize_turn_usage(usage, cp, ws.prior_used_tokens, false), checkpoint: ws.latest_checkpoint.clone() })
+}
+
+priv fn emit_or_defer(mut ws: CursorWorkerState, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, move ev: bloodgate_core.RunStepEvent) {
+    if ws.is_holding { ws.late_events.push(move ev) } else { let _ = ev_tx.try_send(move ev) }
+}
+
 @cold
 priv fn maybe_reopen_or_fail_worker(
-    move client: BidiRunClient,
-    can_reopen: bool,
-    fallback_err: openai_responses.HttpErrorResponse,
-    origin: str,
-    token: str,
-    device_ids: bloodgate_core.DeviceIds,
-    compress: bool,
-    allow_insecure_local: bool,
-    open_bytes: [u8],
-    cached_roots: Option<tls.TrustStore>,
-    h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
+    move client: BidiRunClient, can_reopen: bool, fallback_err: openai_responses.HttpErrorResponse, open_p: RunOpenParams,
+    open_bytes: [u8], h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
 ) -> Option<BidiRunClient>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    if can_reopen {
-        return match reopen_stale_cursor_stream(
-            move client,
-            origin,
-            token,
-            device_ids,
-            compress,
-            allow_insecure_local,
-            open_bytes,
-            cached_roots,
-            h2_pool,
-            trace,
-        ) {
-            .Ok(fresh) => .Some(move fresh),
-            .Err(err) => {
-                let _ = ev_tx.try_send(.Failed(err))
-                .None
-            },
-        }
-    }
     BidiRunClient.close(move client)
-    let _ = ev_tx.try_send(.Failed(fallback_err.clone()))
-    .None
+    if !can_reopen { let _ = ev_tx.try_send(.Failed(fallback_err.clone())); return .None }
+    match open_run_stream(open_p, open_bytes, h2_pool, false) {
+        .Ok(fresh) => .Some(move fresh),
+        .Err(e2) => { let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e2))); .None },
+    }
 }
 
 priv fn drain_turn_ended_tail(
-    usage: openai_responses.TurnUsage,
-    mut ws: CursorWorkerState,
-    mut client: BidiRunClient,
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    usage: openai_responses.TurnUsage, mut ws: CursorWorkerState, mut client: BidiRunClient,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     ws.last_usage = usage
-    // Briefly drain up to 3 short polls to catch trailing Checkpoint and EndStream frames
-    // so checkpoints aren't lost and clean H2 sockets return to H2ConnPool reliably.
     for _ in 0u64..3u64 {
         if client.remote_closed { break }
-        let tail = (try client.poll_event(25u64)).unwrap_or_else { move _ => .Timeout }
-        match tail {
-            .Timeout => break,
-            .EndOfStream => break,
-            .Reset => break,
-            .Headers => (),
+        match ((try client.poll_event(25u64)).ok() ?? .Timeout) {
+            .Timeout | .EndOfStream | .Reset => break, .Headers => (),
             .Frame(tf) => {
-                if tf.is_end_stream() {
-                    break
-                }
+                if tf.is_end_stream() { break }
                 let .Ok(t_payload) = try connect_rpc.decode_connect_payload_owned(move tf) else { continue }
                 let t_msg = try { bloodgate_core.decode_server_message(t_payload.view_of())? } catch { proto.Error => continue }
-                if t_msg is .Checkpoint { bytes } {
-                    ws.latest_checkpoint = bytes.clone()
-                    save_conversation_checkpoint(state_shared, ws.conv_id, ws.read_only, move bytes)
-                }
+                if t_msg is .Checkpoint { bytes } { ws.latest_checkpoint = bytes.clone(); save_conversation_checkpoint(state_shared, ws.conv_id, ws.read_only, move bytes) }
             },
         }
     }
-    let cp_details = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
-    let norm = bloodgate_core.normalize_turn_usage(usage, cp_details, ws.prior_used_tokens, false)
-    let _ = ev_tx.try_send(.TurnDone { usage: norm, checkpoint: ws.latest_checkpoint.clone() })
-    ws.clean_eos = client.remote_closed
+    emit_turn_done(ws, usage, ev_tx); ws.clean_eos = client.remote_closed
 }
 
 priv fn send_exec_reply_and_close(
-    exec_id: u32,
-    reply: [u8],
-    mut client: BidiRunClient,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    exec_id: u32, reply: [u8], mut client: BidiRunClient, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    if !send_control_frame(mut client, reply, 5_000u64, ev_tx) { return false }
-    let sc = bloodgate_core.encode_exec_stream_close(exec_id)
-    send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx)
+    send_control_frame(mut client, reply, 5_000u64, ev_tx)
+        && send_control_frame(mut client, bloodgate_core.encode_exec_stream_close(exec_id).view_of(), 5_000u64, ev_tx)
 }
 
 priv fn handle_worker_exec_request(
-    move exec_req: bloodgate_core.ExecRequest,
-    mut ws: CursorWorkerState,
-    mut client: BidiRunClient,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    move exec_req: bloodgate_core.ExecRequest, mut ws: CursorWorkerState,
+    mut client: BidiRunClient, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    match exec_req.kind {
-        .RequestContext => {
-            let reply = bloodgate_core.encode_request_context_result(exec_req.id, ws.req_ctx.view_of())
-            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
+    let local_reply: Option<Vec<u8>> = match exec_req.kind {
+        .RequestContext => .Some(bloodgate_core.encode_request_context_result(exec_req.id, ws.req_ctx.view_of())),
+        .McpState { server_identifiers } => .Some(bloodgate_core.encode_mcp_state_result(exec_req.id, server_identifiers, ws.tools)),
+        .ListMcpResources => .Some(bloodgate_core.encode_list_mcp_resources_fallback(exec_req.id)),
+        .ReadMcpResource { server, uri } => .Some(bloodgate_core.encode_read_mcp_resource_fallback(exec_req.id, server, uri)),
+        _ => .None,
+    }
+    if local_reply is .Some(reply) { return send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx) }
+    match exec_to_pending_tool_call(move exec_req, ws.tools) {
+        .Ok(pc) => {
+            if ws.is_holding { ws.late_calls.push(pc) } else {
+                if ws.first_tool_seen_ms == 0u64 { ws.first_tool_seen_ms = wall_epoch_ms() }
+                ws.pending_calls.push(pc.clone()); let _ = ev_tx.try_send(.ToolCall(pc))
+            }
+            true
         },
-        .McpState { server_identifiers } => {
-            let reply = bloodgate_core.encode_mcp_state_result(exec_req.id, server_identifiers, ws.tools)
-            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
-        },
-        .ListMcpResources => {
-            let reply = bloodgate_core.encode_list_mcp_resources_fallback(exec_req.id)
-            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
-        },
-        .ReadMcpResource { server, uri } => {
-            let reply = bloodgate_core.encode_read_mcp_resource_fallback(exec_req.id, server, uri)
-            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
-        },
-        _ => match exec_to_pending_tool_call(move exec_req, ws.tools) {
-            .Ok(pc) => {
-                if ws.is_holding {
-                    ws.late_calls.push(pc)
-                } else {
-                    if ws.first_tool_seen_ms == 0u64 { ws.first_tool_seen_ms = wall_epoch_ms() }
-                    ws.pending_calls.push(pc.clone())
-                    let _ = ev_tx.try_send(.ToolCall(pc))
-                }
-                true
-            },
-            .Err(frames) => {
-                for i in 0..frames.len() {
-                    if !send_control_frame(mut client, frames[i].view_of(), 5_000u64, ev_tx) {
-                        return false
-                    }
-                }
-                true
-            },
+        .Err(frames) => {
+            for i in 0..frames.len() { if !send_control_frame(mut client, frames[i].view_of(), 5_000u64, ev_tx) { return false } }
+            true
         },
     }
 }
 
 priv fn handle_worker_server_message(
-    move msg: bloodgate_core.ServerMessage,
-    mut ws: CursorWorkerState,
-    mut client: BidiRunClient,
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    move msg: bloodgate_core.ServerMessage, mut ws: CursorWorkerState, mut client: BidiRunClient,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move msg {
-        .TextDelta { text } => {
-            if ws.is_holding {
-                ws.late_events.push(.TextDelta { text })
-            } else {
-                let _ = ev_tx.try_send(.TextDelta { text })
-            }
-            true
-        },
-        .ThinkingDelta { text } => {
-            if ws.is_holding {
-                ws.late_events.push(.ThinkingDelta { text })
-            } else {
-                let _ = ev_tx.try_send(.ThinkingDelta { text })
-            }
-            true
-        },
-        .TurnEnded { usage } => {
-            drain_turn_ended_tail(usage, mut ws, mut client, state_shared, ev_tx)
-            false
-        },
-        .Checkpoint { bytes } => {
-            ws.latest_checkpoint = bytes.clone()
-            save_conversation_checkpoint(state_shared, ws.conv_id, ws.read_only, move bytes)
-            true
-        },
+        .TextDelta { text } => { emit_or_defer(mut ws, ev_tx, .TextDelta { text }); true },
+        .ThinkingDelta { text } => { emit_or_defer(mut ws, ev_tx, .ThinkingDelta { text }); true },
+        .TurnEnded { usage } => { drain_turn_ended_tail(usage, mut ws, mut client, state_shared, ev_tx); false },
+        .Checkpoint { bytes } => { ws.latest_checkpoint = bytes.clone(); save_conversation_checkpoint(state_shared, ws.conv_id, ws.read_only, move bytes); true },
         .Kv(kv_req) => {
             let kv_ts = wall_epoch_ms()
             let reply = std.sync.Shared.with_mutex(state_shared) { mut st =>
@@ -176,257 +93,101 @@ priv fn handle_worker_server_message(
             }
             send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx)
         },
-        .ToolRequestsListed { call_count } => {
-            ws.expected_tool_count = call_count
-            true
-        },
+        .ToolRequestsListed { call_count } => { ws.expected_tool_count = call_count; true },
         .ExecAbort { id } => {
-            let _ = remove_pending_exec(mut ws.pending_calls, id)
-            let _ = remove_pending_exec(mut ws.late_calls, id)
+            let _ = remove_pending_exec(mut ws.pending_calls, id); let _ = remove_pending_exec(mut ws.late_calls, id)
             if ws.is_holding && ws.pending_calls.is_empty() && ws.late_calls.is_empty() {
-                let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
-                    status: 499u16,
-                    should_retry: true,
-                    error_type: "server_error",
-                    error_code: "exec_aborted",
-                    message: "Cursor aborted the pending tool execution",
-                }))
-                ws.aborted = true
-                return false
+                let _ = ev_tx.try_send(.Failed(http_err(499u16, true, "server_error", "exec_aborted", "Cursor aborted the pending tool execution")))
+                ws.aborted = true; return false
             }
             true
         },
         .Exec(exec_req) => handle_worker_exec_request(move exec_req, mut ws, mut client, ev_tx),
-        .InteractionQuery { id, variant_field } => {
-            let reply = bloodgate_core.encode_interaction_query_reject(id, variant_field, "Unsupported interaction query")
-            send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx)
-        },
+        .InteractionQuery { id, variant_field } =>
+            send_control_frame(mut client, bloodgate_core.encode_interaction_query_reject(id, variant_field, "Unsupported interaction query").view_of(), 5_000u64, ev_tx),
         _ => true,
     }
 }
 
 priv fn handle_worker_frame(
-    move frame: connect_rpc.ConnectFrame,
-    mut ws: CursorWorkerState,
-    mut client: BidiRunClient,
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    move frame: connect_rpc.ConnectFrame, mut ws: CursorWorkerState, mut client: BidiRunClient,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    ws.saw_headers = true
-    ws.last_inbound_ms = wall_epoch_ms()
+    ws.saw_headers = true; ws.last_inbound_ms = wall_epoch_ms()
     if frame.is_end_stream() {
         if connect_rpc.parse_end_stream_error(frame) is .Some(err) {
-            let http_err = bloodgate_core.classify_connect_error(err.code, err.message, err.cursor_error)
-            if client.retry_after_ms is .Some(ms) { http_err.retry_after_ms = .Some(ms) }
-            let _ = ev_tx.try_send(.Failed(http_err))
-        } else {
-            ws.clean_eos = true
-            let cp_details = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
-            let norm = bloodgate_core.normalize_turn_usage(ws.last_usage, cp_details, ws.prior_used_tokens, false)
-            let _ = ev_tx.try_send(.TurnDone { usage: norm, checkpoint: ws.latest_checkpoint.clone() })
-        }
+            let _ = ev_tx.try_send(.Failed(with_retry_after(bloodgate_core.classify_connect_error(err.code, err.message, err.cursor_error), client.retry_after_ms)))
+        } else { ws.clean_eos = true; emit_turn_done(ws, ws.last_usage, ev_tx) }
         return false
     }
     let payload = try { connect_rpc.decode_connect_payload_owned(move frame)? } catch {
-        e => {
-            let _ = ev_tx.try_send(.Failed(classify_transport_error(.Framing { detail: std.text.show(e) })))
-            return false
-        },
+        e => { let _ = ev_tx.try_send(.Failed(classify_transport_error(.Framing { detail: std.text.show(e) }))); return false },
     }
     let msg = try { bloodgate_core.decode_server_message(payload.view_of())? } catch { proto.Error => return true }
     handle_worker_server_message(move msg, mut ws, mut client, state_shared, ev_tx)
 }
 
-/// Execute a single live Cursor Run from open through zero or more held tool-execution pauses
-/// until TurnEnded, error, abort, or hold timeout.
+/// Execute a single live Cursor Run from open through zero or more held tool pauses until completion.
 pub fn run_live_cursor_worker(
     move req: SpawnRunRequest,
     state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
     h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    let SpawnRunRequest {
-        origin,
-        token,
-        device_ids,
-        compress,
-        allow_insecure_local,
-        held_run_ttl_ms,
-        read_only,
-        req_spec,
-        trace,
-        cmd_rx,
-        ev_tx,
-    } = move req
-
-    // Build RequestContext ONCE and reuse for both AgentRunRequest and ExecKind.RequestContext!
+    let SpawnRunRequest { origin, token, device_ids, compress, allow_insecure_local, held_run_ttl_ms, read_only, req_spec, trace, cmd_rx, ev_tx } = move req
     let req_ctx = bloodgate_core.encode_request_context(req_spec.instructions, req_spec.tools, req_spec.workspace_dir)
     let open_bytes = bloodgate_core.encode_run_request_with_context(req_spec, req_ctx.view_of())
     let cached_roots = std.sync.Shared.with_mutex(state_shared) { mut st => st.tls_roots.clone() }
-
-    let client: BidiRunClient = match open_run_stream(
-        origin,
-        token,
-        device_ids,
-        compress,
-        allow_insecure_local,
-        open_bytes.view_of(),
-        cached_roots,
-        h2_pool,
-        true,
-        trace,
-    ) {
+    let open_p = RunOpenParams { origin, token, device_ids, compress, allow_insecure_local, cached_roots, trace }
+    let client: BidiRunClient = match open_run_stream(open_p, open_bytes.view_of(), h2_pool, true) {
         .Ok(c) => move c,
-        .Err(e) => {
-            let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
-            close_worker_channels(move cmd_rx, move ev_tx)
-            return
-        },
+        .Err(e) => { let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e))); close_worker_channels(move cmd_rx, move ev_tx); return },
     }
-
-    let latest_checkpoint: Vec<u8> = req_spec.conversation_state.clone()
-    let prior_used_tokens: u64 = match bloodgate_core.decode_checkpoint_token_details(latest_checkpoint.view_of()) {
-        .Some(td) => td.used_tokens,
-        .None => 0u64,
-    }
+    let latest_checkpoint = req_spec.conversation_state.clone()
+    let prior_used_tokens = match bloodgate_core.decode_checkpoint_token_details(latest_checkpoint.view_of()) { .Some(td) => td.used_tokens, .None => 0u64 }
     let start_ms = wall_epoch_ms()
     let ws = CursorWorkerState {
-        conv_id: req_spec.conversation_id.clone(),
-        read_only,
-        held_run_ttl_ms,
-        tools: req_spec.tools.clone(),
-        req_ctx,
-        run_blobs: std.SecureMap.with_key(random_sip_key()),
-        latest_checkpoint,
-        prior_used_tokens,
-        last_usage: openai_responses.TurnUsage {},
-        pending_calls: [],
-        late_calls: [],
-        late_events: [],
-        expected_tool_count: 0u32,
-        first_tool_seen_ms: 0u64,
-        is_holding: false,
-        hold_start_ms: 0u64,
-        last_heartbeat_ms: start_ms,
-        last_inbound_ms: start_ms,
-        saw_headers: false,
-        clean_eos: false,
-        aborted: false,
+        conv_id: req_spec.conversation_id.clone(), read_only, held_run_ttl_ms, tools: req_spec.tools.clone(), req_ctx,
+        run_blobs: std.SecureMap.with_key(random_sip_key()), latest_checkpoint, prior_used_tokens,
+        last_heartbeat_ms: start_ms, last_inbound_ms: start_ms,
     }
-
     loop {
         let now_ms = wall_epoch_ms()
-
-        // Check control channel (Abort or Continue while holding)
-        match poll_worker_control_channel(cmd_rx, mut ws, mut client, ev_tx) {
-            .Proceed => (),
-            .ContinueLoop => continue,
-            .BreakLoop => break,
-        }
-
-        // Enforce hold TTL / exec heartbeats / step pause / idle read timeout
-        match tick_worker_hold_or_idle(now_ms, mut ws, mut client, ev_tx) {
-            .Proceed => (),
-            .ContinueLoop => continue,
-            .BreakLoop => break,
-        }
-
-        let poll_ms = compute_worker_poll_ms(ws, now_ms)
+        match poll_worker_control_channel(cmd_rx, mut ws, mut client, ev_tx) { .Proceed => (), .ContinueLoop => continue, .BreakLoop => break }
+        match tick_worker_hold_or_idle(now_ms, mut ws, mut client, ev_tx) { .Proceed => (), .ContinueLoop => continue, .BreakLoop => break }
         let reopen_err: Option<openai_responses.HttpErrorResponse> = .None
-        let ev_res: Result<BidiEvent, TransportError> = try { .Ok(client.poll_event(poll_ms)?) } catch { e => .Err(e) }
+        let ev_res: Result<BidiEvent, TransportError> = try { .Ok(client.poll_event(compute_worker_poll_ms(ws, now_ms))?) } catch { e => .Err(e) }
         match ev_res {
-            .Err(e) => {
-                reopen_err = .Some(classify_transport_rpc_error(e))
-            },
+            .Err(e) => reopen_err = .Some(classify_transport_rpc_error(e)),
             .Ok(.Timeout) => continue,
             .Ok(.Headers { status }) => {
-                ws.saw_headers = true
-                ws.last_inbound_ms = wall_epoch_ms()
+                ws.saw_headers = true; ws.last_inbound_ms = wall_epoch_ms()
                 if status != 0u16 && status != 200u16 {
                     let raw_body = read_non200_error_body(mut client, 3_000u64)
-                    let http_err = classify_non200_run_error(
-                        status,
-                        raw_body,
-                        client.trailer_error,
-                        client.retry_after_ms,
-                    )
-                    let _ = ev_tx.try_send(.Failed(http_err))
-                    break
+                    let _ = ev_tx.try_send(.Failed(classify_non200_run_error(status, raw_body, client.trailer_error, client.retry_after_ms))); break
                 }
             },
-            .Ok(.Reset { code }) => {
-                reopen_err = .Some(openai_responses.HttpErrorResponse {
-                    status: 502u16,
-                    should_retry: true,
-                    error_type: "server_error",
-                    error_code: "h2_reset_${code}",
-                    message: "Cursor HTTP/2 stream reset (code=${code})",
-                })
-            },
-            .Ok(.EndOfStream) => {
-                reopen_err = .Some(openai_responses.HttpErrorResponse {
-                    status: 502u16,
-                    should_retry: true,
-                    error_type: "server_error",
-                    error_code: "unexpected_eof",
-                    message: "Cursor Run stream ended before TurnEnded",
-                })
-            },
-            .Ok(.Frame(frame)) => {
-                if !handle_worker_frame(move frame, mut ws, mut client, state_shared, ev_tx) {
-                    break
-                }
-            },
+            .Ok(.Reset { code }) => reopen_err = .Some(http_err(502u16, true, "server_error", "h2_reset_${code}", "Cursor HTTP/2 stream reset (code=${code})")),
+            .Ok(.EndOfStream) => reopen_err = .Some(http_err(502u16, true, "server_error", "unexpected_eof", "Cursor Run stream ended before TurnEnded")),
+            .Ok(.Frame(frame)) => if !handle_worker_frame(move frame, mut ws, mut client, state_shared, ev_tx) { break },
         }
         if reopen_err is .Some(fallback_err) {
-            // If a reused pooled H2 connection died before response headers, transparently reopen once!
             let can_reopen = client.reused_conn && !ws.saw_headers && !ws.is_holding
-            match maybe_reopen_or_fail_worker(
-                move client,
-                can_reopen,
-                fallback_err,
-                origin,
-                token,
-                device_ids,
-                compress,
-                allow_insecure_local,
-                open_bytes.view_of(),
-                cached_roots,
-                h2_pool,
-                ev_tx,
-                trace,
-            ) {
-                .Some(fresh) => {
-                    client = move fresh
-                    ws.last_inbound_ms = wall_epoch_ms()
-                    continue
-                },
-                .None => {
-                    close_worker_channels(move cmd_rx, move ev_tx)
-                    return
-                },
+            match maybe_reopen_or_fail_worker(move client, can_reopen, fallback_err, open_p, open_bytes.view_of(), h2_pool, ev_tx) {
+                .Some(fresh) => { client = move fresh; ws.last_inbound_ms = wall_epoch_ms(); continue },
+                .None => { close_worker_channels(move cmd_rx, move ev_tx); return },
             }
         }
     }
-
-    if ws.aborted {
-        BidiRunClient.cancel_and_close(move client)
-    } else if ws.clean_eos {
-        match BidiRunClient.into_reusable_socket(move client) {
-            .Some((orig, sock)) => {
-                let idle_ms = wall_epoch_ms()
-                std.sync.Shared.with_mutex(h2_pool) { mut pool =>
-                    pool.checkin(orig, move sock, idle_ms)
-                }
-            },
-            .None => (),
+    if ws.aborted { BidiRunClient.cancel_and_close(move client) }
+    else if ws.clean_eos {
+        if BidiRunClient.into_reusable_socket(move client) is .Some((orig, sock)) {
+            let idle_ms = wall_epoch_ms()
+            std.sync.Shared.with_mutex(h2_pool) { mut pool => pool.checkin(orig, move sock, idle_ms) }
         }
-    } else {
-        BidiRunClient.close(move client)
-    }
+    } else { BidiRunClient.close(move client) }
     close_worker_channels(move cmd_rx, move ev_tx)
 }
 
-/// Worker loop executed inside the server's top-level `scope`.
 pub fn run_worker_loop(
     spawn_rx: view std.sync.Channel<SpawnRunRequest>,
     state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
