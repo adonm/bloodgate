@@ -1,0 +1,1470 @@
+namespace bloodgate_core
+
+pub const ACP_MAX_IDLE_PER_BACKEND: u64 = 6u64
+pub const ACP_DEFAULT_IDLE_TTL_MS: u64 = 3_600_000u64 // 60 minutes (shared Antigravity host stays warm across long jobs)
+pub const ACP_INIT_TIMEOUT_MS: u64 = 30_000u64
+pub const ACP_TTFT_TIMEOUT_MS: u64 = 60_000u64
+pub const ACP_PROMPT_IDLE_TIMEOUT_MS: u64 = 600_000u64 // 10 minutes
+pub const ACP_MCP_SERVER_NAME: str = "bloodgate"
+pub const ACP_MCP_TOOL_PREFIX: str = "mcp_bloodgate_"
+pub const ACP_MAX_HISTORY_BYTES: u64 = 160_000u64
+pub const ACP_MAX_HISTORY_ENTRY_BYTES: u64 = 20_000u64
+
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Cursor,
+    CursorAcp,
+    Grok,
+    Antigravity,
+    Custom(u16),
+}
+
+pub fn BackendKind.slug(b: BackendKind) -> str {
+    match b {
+        .Cursor => "cursor",
+        .CursorAcp => "cursor-acp",
+        .Grok => "grok",
+        .Antigravity => "antigravity",
+        .Custom(idx) => "custom-${idx}",
+    }
+}
+
+pub fn BackendKind.display_name(b: BackendKind) -> str {
+    match b {
+        .Cursor => "Cursor",
+        .CursorAcp => "Cursor ACP",
+        .Grok => "Grok Build",
+        .Antigravity => "Antigravity",
+        .Custom(idx) => "Custom ACP #${idx}",
+    }
+}
+
+pub fn BackendKind.is_acp(b: BackendKind) -> bool {
+    !(b is .Cursor)
+}
+
+pub fn parse_backend_name(raw: str) -> Option<BackendKind> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "cursor" || lower == "cursor-h2" || lower == "native" {
+        return .Some(.Cursor)
+    }
+    if lower == "cursor-acp" || lower == "cursor_acp" || lower == "cursoracp" || lower == "cursor-agent" {
+        return .Some(.CursorAcp)
+    }
+    if lower == "grok" || lower == "grok-build" || lower == "grok_build" || lower == "grok-acp" {
+        return .Some(.Grok)
+    }
+    if lower == "antigravity" || lower == "agy" {
+        return .Some(.Antigravity)
+    }
+    .None
+}
+
+/// Parse a per-backend route of the form `/<backend>/v1/<endpoint>` or `/<backend>/<endpoint>`.
+priv fn split_backend_route(raw_path: str) -> Option<(str, str)> {
+    let path: str = match str_find_opt(raw_path, "?") {
+        .Some(q) => raw_path[0u64..q].clone(),
+        .None => raw_path.clone(),
+    }
+    if !path.starts_with("/") || path.len() < 3u64 { return .None }
+    let rest = path[1u64..path.len()]
+    let .Some(slash) = str_find_opt(rest, "/") else {
+        return .None
+    }
+    let prefix = rest[0u64..slash].clone()
+    let tail = rest[slash..rest.len()]
+    let sub: str = if tail == "/v1/models" || tail == "/models" {
+        "/models"
+    } else if tail.starts_with("/v1/models/") && tail.len() > 11u64 {
+        "/models/${tail[11u64..tail.len()]}"
+    } else if tail.starts_with("/models/") && tail.len() > 8u64 {
+        tail.clone()
+    } else if tail == "/v1/model/info" || tail == "/model/info" {
+        "/model/info"
+    } else if tail == "/v1/responses" || tail == "/responses" {
+        "/responses"
+    } else if tail.starts_with("/v1/responses/") && tail.len() > 14u64 {
+        "/responses/${tail[14u64..tail.len()]}"
+    } else if tail.starts_with("/responses/") && tail.len() > 11u64 {
+        tail.clone()
+    } else if tail == "/v1/usage" || tail == "/usage" {
+        "/usage"
+    } else {
+        return .None
+    }
+    .Some((prefix, sub))
+}
+
+
+
+// ── Model Normalization, Effort Parsing, and Usage Accounting ──
+
+pub fn split_trailing_effort_suffix(raw_model: str) -> (str, Option<str>) {
+    let trimmed = raw_model.trim()
+    let sl = std.text.ascii_lower_str(trimmed)
+    if sl.ends_with("-xhigh") && trimmed.len() > 6u64 {
+        return (trimmed[0u64..(trimmed.len() - 6u64)].clone(), .Some("xhigh"))
+    }
+    if sl.ends_with("-medium") && trimmed.len() > 7u64 {
+        return (trimmed[0u64..(trimmed.len() - 7u64)].clone(), .Some("medium"))
+    }
+    if sl.ends_with("-high") && trimmed.len() > 5u64 {
+        return (trimmed[0u64..(trimmed.len() - 5u64)].clone(), .Some("high"))
+    }
+    if sl.ends_with("-low") && trimmed.len() > 4u64 {
+        return (trimmed[0u64..(trimmed.len() - 4u64)].clone(), .Some("low"))
+    }
+    (trimmed.clone(), .None)
+}
+
+pub fn normalize_acp_thought_level(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.is_empty() || lower == "none" || lower == "off" || lower == "disabled" { return "" }
+    if lower == "minimal" || lower == "low" { return "low" }
+    if lower == "medium" || lower == "med" { return "medium" }
+    if lower == "xhigh" || lower == "max" || lower == "extra" || lower == "extra-high" || lower == "extra_high" { return "xhigh" }
+    "high"
+}
+
+/// Tracks per-step ACP token usage across multi-step tool-call turns within a single `session/prompt`.
+///
+/// Antigravity ACP emits `usage_update.used` as per-step context occupancy (`Δin + Δcached + Δout`),
+/// while `_meta.antigravity.turnUsage` and `result.usage` carry cumulative sums across all LLM steps
+/// in the prompt. Diffing cumulative counters per update keeps `cached_tokens` strictly below
+/// `input_tokens` (preventing false `input: 0` in OpenCode), avoids double-counting output/reasoning
+/// tokens across `StepPaused` boundaries, and suppresses duplicate emission on un-coalesced parallel
+/// tool pauses.
+@derive(Eq, Show)
+pub struct AcpUsageTracker {
+    pub last_used: u64 = 0u64,
+    pub cum_in: u64 = 0u64,
+    pub cum_out: u64 = 0u64,
+    pub cum_cached: u64 = 0u64,
+    pub cum_thought: u64 = 0u64,
+    pub step_in: u64 = 0u64,
+    pub step_out: u64 = 0u64,
+    pub step_cached: u64 = 0u64,
+    pub step_thought: u64 = 0u64,
+    pub emitted_out: u64 = 0u64,
+    pub emitted_thought: u64 = 0u64,
+    pub dirty: bool = false,
+}
+
+pub fn AcpUsageTracker.observe_raw(
+    mut t: AcpUsageTracker,
+    used_opt: Option<u64>,
+    in_opt: Option<u64>,
+    out_opt: Option<u64>,
+    cached_opt: Option<u64>,
+    thought_opt: Option<u64>,
+) {
+    if used_opt is .Some(u) {
+        if u > 0u64 {
+            if u != t.last_used { t.dirty = true }
+            t.last_used = u
+        }
+    }
+    let has_any = in_opt.is_some() || out_opt.is_some() || cached_opt.is_some() || thought_opt.is_some()
+    if !has_any { return }
+
+    let ni = in_opt ?? t.cum_in
+    let no = out_opt ?? t.cum_out
+    let nc = cached_opt ?? t.cum_cached
+    let nt = thought_opt ?? t.cum_thought
+    // Ignore identical repeats (e.g. `result.usage` echoing the final `usage_update.turnUsage`).
+    if ni == t.cum_in && no == t.cum_out && nc == t.cum_cached && nt == t.cum_thought {
+        return
+    }
+
+    let d_in = if ni >= t.cum_in { ni - t.cum_in } else { ni }
+    let d_out = if no >= t.cum_out { no - t.cum_out } else {
+        t.emitted_out = 0u64
+        no
+    }
+    let d_cached = if nc >= t.cum_cached { nc - t.cum_cached } else { nc }
+    let d_thought = if nt >= t.cum_thought { nt - t.cum_thought } else {
+        t.emitted_thought = 0u64
+        nt
+    }
+
+    if used_opt.is_none() && d_in == 0u64 && d_cached == 0u64 && (t.step_in > 0u64 || t.step_cached > 0u64) {
+        t.step_out += d_out
+        t.step_thought += d_thought
+    } else {
+        t.step_in = d_in
+        t.step_out = d_out
+        t.step_cached = d_cached
+        t.step_thought = d_thought
+    }
+    t.cum_in = ni
+    t.cum_out = no
+    t.cum_cached = nc
+    t.cum_thought = nt
+    t.dirty = true
+}
+
+priv fn first_some_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a.is_some() { a } else { b }
+}
+
+pub fn AcpUsageTracker.observe_cursor(mut t: AcpUsageTracker, used_opt: Option<u64>, uc: std.json.Cursor) {
+    let in_opt = first_some_u64(json_opt_u64(uc, "inputTokens"), json_opt_u64(uc, "input_tokens"))
+    let out_opt = first_some_u64(json_opt_u64(uc, "outputTokens"), json_opt_u64(uc, "output_tokens"))
+    let cached_opt = first_some_u64(
+        first_some_u64(json_opt_u64(uc, "cachedReadTokens"), json_opt_u64(uc, "cacheReadTokens")),
+        first_some_u64(json_opt_u64(uc, "cached_read_tokens"), json_opt_u64(uc, "cache_read_tokens")),
+    )
+    let thought_opt = first_some_u64(
+        first_some_u64(json_opt_u64(uc, "thoughtTokens"), json_opt_u64(uc, "thought_tokens")),
+        first_some_u64(json_opt_u64(uc, "reasoning_tokens"), json_opt_u64(uc, "reasoningTokens")),
+    )
+    t.observe_raw(used_opt, in_opt, out_opt, cached_opt, thought_opt)
+}
+
+pub fn AcpUsageTracker.take_step_usage(mut t: AcpUsageTracker) -> TurnUsage {
+    if !t.dirty { return TurnUsage {} }
+    let out_delta = if t.cum_out >= t.emitted_out { t.cum_out - t.emitted_out } else { t.step_out }
+    let thought_delta = if t.cum_thought >= t.emitted_thought { t.cum_thought - t.emitted_thought } else { t.step_thought }
+    t.emitted_out = t.cum_out
+    t.emitted_thought = t.cum_thought
+    t.dirty = false
+
+    let inp: u64 = if t.last_used > 0u64 {
+        if t.last_used > t.step_out { t.last_used - t.step_out } else { 0u64 }
+    } else {
+        t.step_in + t.step_cached
+    }
+    let cr = std.num.min<u64>(t.step_cached, inp)
+    let reas = std.num.min<u64>(thought_delta, out_delta)
+    TurnUsage {
+        input_tokens: inp,
+        output_tokens: out_delta,
+        cache_read: cr,
+        reasoning_tokens: reas,
+    }
+}
+
+priv fn agy_model_context_length(base_id: str) -> u64 {
+    let lower = std.text.ascii_lower_str(base_id)
+    if lower.starts_with("gemini") { return 1_000_000u64 }
+    200_000u64
+}
+
+priv fn push_unique_str(mut list: Vec<str>, val: str) {
+    for i in 0..list.len() {
+        if list[i] == val { return }
+    }
+    list.push(val.clone())
+}
+
+priv fn strip_zero_width(raw: str) -> str {
+    if std.bytes.find_byte_opt(raw, 0xE2u8).is_none() {
+        return raw.trim().clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Strip UTF-8 U+200B (0xE2 0x80 0x8B) zero-width space emitted by cursor-agent model names.
+        if i + 2u64 < n && raw.byte(i) == 0xE2u8 && raw.byte(i + 1u64) == 0x80u8 && raw.byte(i + 2u64) == 0x8Bu8 {
+            i += 3u64
+            continue
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    let cleaned = bytes_into_str_or(move out, raw)
+    cleaned.trim().clone()
+}
+
+/// Extract base model id + bracket params from Cursor ACP `modelId` like `gemini-4-neon[context=300k,reasoning_effort=high]`.
+priv fn split_bracket_model_id(raw: str) -> (str, str) {
+    match str_find_opt(raw, "[") {
+        .Some(idx) => {
+            let base = raw[0u64..idx].trim().clone()
+            let rest = raw[idx..raw.len()].trim().clone()
+            (base, rest)
+        },
+        .None => (raw.trim().clone(), ""),
+    }
+}
+
+priv fn parse_scaled_token_count(raw: str) -> Option<u64> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return .None }
+    let last = s.byte(s.len() - 1u64)
+    let (num_s, mult): (str, u64) = if last == 'k' {
+        (s[0u64..(s.len() - 1u64)].clone(), 1_000u64)
+    } else if last == 'm' {
+        (s[0u64..(s.len() - 1u64)].clone(), 1_000_000u64)
+    } else {
+        (s.clone(), 1u64)
+    }
+    if num_s.is_empty() { return .None }
+    let int_part: u64 = 0u64
+    let frac_part: u64 = 0u64
+    let frac_scale: u64 = 1u64
+    let seen_dot: bool = false
+    let seen_digit: bool = false
+    for i in 0u64..num_s.len() {
+        let ch = num_s.byte(i)
+        if ch == '.' && !seen_dot {
+            seen_dot = true
+            continue
+        }
+        if ch < '0' || ch > '9' { return .None }
+        seen_digit = true
+        let d = (ch - '0').to_u64()
+        if !seen_dot {
+            int_part = int_part * 10u64 + d
+        } else if frac_scale < 1_000_000u64 {
+            frac_part = frac_part * 10u64 + d
+            frac_scale *= 10u64
+        }
+    }
+    if !seen_digit { return .None }
+    let total = int_part * mult + (frac_part * mult) / frac_scale
+    if total > 0u64 { .Some(total) } else { .None }
+}
+
+priv fn bracket_params_context_label(params: str) -> str {
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return ""
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
+            if k == "context" || k == "ctx" || k == "context_window" {
+                return std.text.ascii_lower_str(kv[(eq + 1u64)..kv.len()].trim())
+            }
+        }
+    }
+    ""
+}
+
+priv fn bracket_params_is_fast(params: str) -> bool {
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return false
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
+            if k == "fast" {
+                let v = std.text.ascii_lower_str(kv[(eq + 1u64)..kv.len()].trim())
+                return v == "true" || v == "1" || v == "yes"
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_context_from_bracket_params(params: str) -> u64 {
+    let label = bracket_params_context_label(params)
+    if !label.is_empty() {
+        if parse_scaled_token_count(label) is .Some(n) {
+            return n
+        }
+    }
+    200_000u64
+}
+
+priv fn bracket_params_support_effort(params: str) -> bool {
+    let lower = std.text.ascii_lower_str(params)
+    lower.contains("reasoning_effort=") || lower.contains("effort=") || lower.contains("reasoning=")
+}
+
+priv fn bracket_params_default_effort(params: str) -> Option<str> {
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return .None
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = std.text.ascii_lower_str(kv[0u64..eq].trim())
+            let v = kv[(eq + 1u64)..kv.len()].trim()
+            if k == "reasoning_effort" || k == "effort" || k == "reasoning" {
+                let norm = normalize_acp_thought_level(v)
+                return if norm.is_empty() { .None } else { .Some(norm) }
+            }
+        }
+    }
+    .None
+}
+
+/// Rewrite the effort parameter inside a Cursor ACP bracketed model ID (e.g. `...[effort=medium]` -> `...[effort=high]`).
+pub fn rewrite_cursor_acp_effort(wire_id: str, target_effort: str) -> str {
+    let (base, params) = split_bracket_model_id(wire_id)
+    if !params.starts_with("[") || !params.ends_with("]") || params.len() < 3u64 {
+        return wire_id.clone()
+    }
+    let inner = params[1u64..(params.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    let out = std.bytes.Bytes.with_capacity(wire_id.len() + target_effort.len() + 8u64)
+    out.push_str(base)
+    out.push_byte('[')
+    let replaced: bool = false
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let kv = parts[i].trim()
+        if str_find_opt(kv, "=") is .Some(eq) {
+            let k = kv[0u64..eq].trim()
+            let kl = std.text.ascii_lower_str(k)
+            if kl == "reasoning_effort" || kl == "effort" || kl == "reasoning" {
+                out.push_str(k)
+                out.push_byte('=')
+                out.push_str(target_effort)
+                replaced = true
+                continue
+            }
+        }
+        out.push_str(kv)
+    }
+    out.push_byte(']')
+    if !replaced { return wire_id.clone() }
+    bytes_into_str_or(move out, wire_id)
+}
+
+/// Parse Antigravity ACP `session/new` result into clean unprefixed `PublishedModelEntry` items (`owned_by: "antigravity"`).
+pub fn parse_antigravity_acp_models(
+    result_json: str,
+    key: std.crypto.SipKey = default_sip_key(),
+) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+    let cur = std.json.Cursor.new(result_json)
+    let efforts_by_base: std.SecureMap<str, Vec<str>> = std.SecureMap.with_key(key)
+    let avail_names: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    let avail_order: Vec<str> = []
+
+    if json_opt_field(cur, "models") is .Some(mcur) {
+        if json_opt_field(mcur, "availableModels") is .Some(acur) {
+            let iter = acur
+            while json_next_elem(mut iter) is .Some(item) {
+                let mid = json_str(item, "modelId", "")
+                if mid.is_empty() { continue }
+                let dname = json_opt_str(item, "name") ?? mid.clone()
+                let (base_id, eff_opt) = split_trailing_effort_suffix(mid)
+                if !avail_names.contains_str(base_id) {
+                    avail_names.insert(base_id.clone(), dname)
+                    avail_order.push(base_id.clone())
+                }
+                if eff_opt is .Some(eff) {
+                    let existing = efforts_by_base.get_cloned_str(base_id) ?? []
+                    push_unique_str(mut existing, eff)
+                    efforts_by_base.insert(base_id, existing)
+                }
+            }
+        }
+    }
+
+    let base_ids: Vec<str> = []
+    let base_names: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    let default_thought: Option<str> = .None
+    let config_thought_efforts: Vec<str> = []
+
+    if json_opt_field(cur, "configOptions") is .Some(ccur) {
+        let iter = ccur
+        while json_next_elem(mut iter) is .Some(opt) {
+            let cat = json_opt_str(opt, "category") ?? json_str(opt, "id", "")
+            if cat == "thought_level" {
+                if json_opt_str(opt, "currentValue") is .Some(cv) {
+                    let norm = normalize_acp_thought_level(cv)
+                    if !norm.is_empty() { default_thought = .Some(norm) }
+                }
+                if json_opt_field(opt, "options") is .Some(ocur) {
+                    let oiter = ocur
+                    while json_next_elem(mut oiter) is .Some(oitem) {
+                        let val = json_str(oitem, "value", "")
+                        if val.is_empty() { continue }
+                        let norm = normalize_acp_thought_level(val)
+                        if !norm.is_empty() {
+                            push_unique_str(mut config_thought_efforts, norm)
+                        }
+                    }
+                }
+            } else if cat == "model" {
+                if json_opt_field(opt, "options") is .Some(ocur) {
+                    let oiter = ocur
+                    while json_next_elem(mut oiter) is .Some(oitem) {
+                        let val = json_str(oitem, "value", "")
+                        if val.is_empty() { continue }
+                        let name = json_opt_str(oitem, "name") ?? val.clone()
+                        base_ids.push(val.clone())
+                        base_names.insert(val, name)
+                    }
+                }
+            }
+        }
+    }
+
+    if base_ids.is_empty() {
+        for i in 0..avail_order.len() {
+            let bid = avail_order[i].clone()
+            base_ids.push(bid.clone())
+            if avail_names.get_cloned_str(bid) is .Some(nm) {
+                base_names.insert(bid, nm)
+            }
+        }
+    }
+
+    let ordered_efforts_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
+    let out: Vec<PublishedModelEntry> = []
+    let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    for i in 0..base_ids.len() {
+        let bid = base_ids[i].clone()
+        let raw_name = base_names.get_cloned_str(bid) ?? bid.clone()
+        let raw_effs = match efforts_by_base.get_cloned_str(bid) {
+            .Some(es) => if !es.is_empty() { es } else { config_thought_efforts.clone() },
+            .None => config_thought_efforts.clone(),
+        }
+        let sorted_effs: Vec<str> = []
+        for oi in 0..ordered_efforts_ref.len() {
+            let cand = ordered_efforts_ref[oi]
+            for ri in 0..raw_effs.len() {
+                if raw_effs[ri] == cand {
+                    sorted_effs.push(cand.clone())
+                    break
+                }
+            }
+        }
+        let ctx = agy_model_context_length(bid)
+        let def_eff: Option<str> = if sorted_effs.is_empty() {
+            .None
+        } else {
+            match default_thought {
+                .Some(dt) => {
+                    let found = for si in 0..sorted_effs.len() {
+                        if sorted_effs[si] == dt { break true }
+                    } else {
+                        false
+                    }
+                    if found { .Some(dt.clone()) } else { .Some(sorted_effs[sorted_effs.len() - 1u64].clone()) }
+                },
+                .None => .Some(sorted_effs[sorted_effs.len() - 1u64].clone()),
+            }
+        }
+        wire_map.insert(bid.clone(), bid.clone())
+        out.push(PublishedModelEntry {
+            id: bid.clone(),
+            base_id: bid,
+            name: raw_name,
+            owned_by: "antigravity",
+            context_length: ctx,
+            max_output_tokens: 64_000u64,
+            supports_reasoning: !sorted_effs.is_empty(),
+            efforts: sorted_effs,
+            default_effort: def_eff,
+        })
+    }
+    (out, wire_map)
+}
+
+priv struct CursorAcpTierAccum {
+    pub base_id: str,
+    pub ctx: u64,
+    pub ctx_label: str,
+    pub is_fast: bool,
+    pub wire_id: str,
+    pub name: str,
+    pub has_eff_param: bool,
+    pub efforts: Vec<str>,
+    pub default_effort: Option<str>,
+}
+
+/// Parse Cursor ACP (`cursor-agent acp`) `session/new` models into clean unprefixed entries + bracket wire map.
+/// Preserves distinct `(context, fast)` tiers and records only the reasoning efforts actually observed in brackets.
+pub fn parse_cursor_acp_models(
+    result_json: str,
+    key: std.crypto.SipKey = default_sip_key(),
+) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+    let cur = std.json.Cursor.new(result_json)
+    let tiers: Vec<CursorAcpTierAccum> = []
+    let tier_index_by_key: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let base_tier_counts: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+
+    if json_opt_field(cur, "models") is .Some(mcur) {
+        if json_opt_field(mcur, "availableModels") is .Some(acur) {
+            let iter = acur
+            while json_next_elem(mut iter) is .Some(item) {
+                let wire_id = json_str(item, "modelId", "")
+                if wire_id.is_empty() { continue }
+                let raw_name = strip_zero_width(json_opt_str(item, "name") ?? wire_id)
+                let (base_id, params) = split_bracket_model_id(wire_id)
+                if base_id.is_empty() { continue }
+
+                let ctx = parse_context_from_bracket_params(params)
+                let ctx_label = bracket_params_context_label(params)
+                let is_fast = bracket_params_is_fast(params)
+                let has_eff = bracket_params_support_effort(params)
+                let eff_opt = bracket_params_default_effort(params)
+                let fast_tag = if is_fast { "1" } else { "0" }
+                let tier_key = "${base_id}|${ctx}|${fast_tag}"
+
+                match tier_index_by_key.get_cloned_str(tier_key) {
+                    .Some(tidx) => {
+                        if has_eff { tiers[tidx].has_eff_param = true }
+                        if eff_opt is .Some(eff) {
+                            let cur_effs = tiers[tidx].efforts.clone()
+                            push_unique_str(mut cur_effs, eff)
+                            tiers[tidx].efforts = cur_effs
+                            if tiers[tidx].default_effort.is_none() {
+                                tiers[tidx].default_effort = .Some(eff.clone())
+                            }
+                        }
+                    },
+                    .None => {
+                        let effs: Vec<str> = []
+                        if eff_opt is .Some(eff) {
+                            effs.push(eff.clone())
+                        }
+                        let tidx = tiers.len()
+                        tier_index_by_key.insert(tier_key, tidx)
+                        let prev_cnt = base_tier_counts.get_cloned_str(base_id) ?? 0u64
+                        base_tier_counts.insert(base_id.clone(), prev_cnt + 1u64)
+                        tiers.push(CursorAcpTierAccum {
+                            base_id,
+                            ctx,
+                            ctx_label,
+                            is_fast,
+                            wire_id: wire_id.clone(),
+                            name: raw_name,
+                            has_eff_param: has_eff,
+                            efforts: effs,
+                            default_effort: eff_opt,
+                        })
+                    },
+                }
+            }
+        }
+    }
+
+    let ordered_efforts_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
+    let out: Vec<PublishedModelEntry> = []
+    let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    let used_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
+
+    for i in 0u64..tiers.len() {
+        let t = tiers[i]
+        let tier_count = base_tier_counts.get_cloned_str(t.base_id) ?? 1u64
+        let pub_id: str = if tier_count == 1u64 {
+            t.base_id.clone()
+        } else if !t.is_fast && !used_ids.contains_str(t.base_id) {
+            t.base_id.clone()
+        } else if t.is_fast && !used_ids.contains_str("${t.base_id}-fast") {
+            "${t.base_id}-fast"
+        } else if !t.ctx_label.is_empty() && !t.is_fast && !used_ids.contains_str("${t.base_id}-${t.ctx_label}") {
+            "${t.base_id}-${t.ctx_label}"
+        } else if !t.ctx_label.is_empty() && t.is_fast && !used_ids.contains_str("${t.base_id}-${t.ctx_label}-fast") {
+            "${t.base_id}-${t.ctx_label}-fast"
+        } else if !used_ids.contains_str(t.base_id) {
+            t.base_id.clone()
+        } else {
+            "${t.base_id}-${i}"
+        }
+        used_ids.insert(pub_id.clone(), true)
+        wire_map.insert(pub_id.clone(), t.wire_id.clone())
+
+        let sorted_effs: Vec<str> = []
+        for oi in 0..ordered_efforts_ref.len() {
+            let cand = ordered_efforts_ref[oi]
+            for ri in 0..t.efforts.len() {
+                if t.efforts[ri] == cand {
+                    sorted_effs.push(cand.clone())
+                    break
+                }
+            }
+        }
+        let max_out: u64 = if t.ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+        let supports_r = !sorted_effs.is_empty() || t.has_eff_param
+        out.push(PublishedModelEntry {
+            id: pub_id,
+            base_id: t.base_id.clone(),
+            name: t.name.clone(),
+            owned_by: "cursor-acp",
+            context_length: t.ctx,
+            max_output_tokens: max_out,
+            supports_reasoning: supports_r,
+            efforts: sorted_effs,
+            default_effort: t.default_effort.clone(),
+        })
+    }
+    (out, wire_map)
+}
+
+/// Parse Grok Build ACP (`grok agent stdio`) `session/new` models with `_meta.contextWindows`, `reasoningEfforts`, and `fast`.
+pub fn parse_grok_acp_models(
+    result_json: str,
+    key: std.crypto.SipKey = default_sip_key(),
+) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+    let cur = std.json.Cursor.new(result_json)
+    let out: Vec<PublishedModelEntry> = []
+    let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+
+    if json_opt_field(cur, "models") is .Some(mcur) {
+        if json_opt_field(mcur, "availableModels") is .Some(acur) {
+            let iter = acur
+            while json_next_elem(mut iter) is .Some(item) {
+                let mid = json_str(item, "modelId", "")
+                if mid.is_empty() { continue }
+                let name = strip_zero_width(json_opt_str(item, "name") ?? mid)
+
+                let ctx: u64 = 256_000u64
+                let supports_reasoning: bool = false
+                let efforts: Vec<str> = []
+                let def_eff: Option<str> = .None
+                let has_fast: bool = false
+
+                if json_opt_field(item, "_meta") is .Some(meta) {
+                    if json_opt_u64(meta, "totalContextTokens") is .Some(t) {
+                        if t > 0u64 { ctx = t }
+                    }
+                    if json_opt_field(meta, "contextWindows") is .Some(cw) {
+                        let cw_it = cw
+                        while json_next_elem(mut cw_it) is .Some(el) {
+                            let v = json_as_u64(el) ?? 0u64
+                            if v > ctx { ctx = v }
+                        }
+                    }
+                    supports_reasoning = json_opt_bool(meta, "supportsReasoningEffort") ?? false
+                    if json_opt_str(meta, "reasoningEffort") is .Some(re) {
+                        let norm = normalize_acp_thought_level(re)
+                        if !norm.is_empty() { def_eff = .Some(norm) }
+                    }
+                    if json_opt_field(meta, "reasoningEfforts") is .Some(re_arr) {
+                        let re_it = re_arr
+                        while json_next_elem(mut re_it) is .Some(el) {
+                            let ev = json_opt_str(el, "value") ?? json_str(el, "id", "")
+                            if !ev.is_empty() {
+                                let norm = normalize_acp_thought_level(ev)
+                                if !norm.is_empty() {
+                                    push_unique_str(mut efforts, norm)
+                                    if json_opt_bool(el, "default") ?? false {
+                                        def_eff = .Some(norm)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if json_opt_field(meta, "modelOptions") is .Some(mopts) {
+                        let mo_it = mopts
+                        while json_next_elem(mut mo_it) is .Some(el) {
+                            if json_str(el, "id", "") == "fast" { has_fast = true }
+                        }
+                    }
+                }
+
+                let max_out: u64 = if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+                wire_map.insert(mid.clone(), mid.clone())
+                out.push(PublishedModelEntry {
+                    id: mid.clone(),
+                    base_id: mid.clone(),
+                    name: name.clone(),
+                    owned_by: "grok",
+                    context_length: ctx,
+                    max_output_tokens: max_out,
+                    supports_reasoning: supports_reasoning || !efforts.is_empty(),
+                    efforts: efforts.clone(),
+                    default_effort: def_eff.clone(),
+                })
+                if has_fast {
+                    let fast_id = "${mid}-fast"
+                    wire_map.insert(fast_id.clone(), mid.clone())
+                    out.push(PublishedModelEntry {
+                        id: fast_id,
+                        base_id: mid,
+                        name: "${name} Fast",
+                        owned_by: "grok",
+                        context_length: ctx,
+                        max_output_tokens: max_out,
+                        supports_reasoning: supports_reasoning || !efforts.is_empty(),
+                        efforts,
+                        default_effort: def_eff,
+                    })
+                }
+            }
+        }
+    }
+    (out, wire_map)
+}
+
+pub fn parse_acp_models(
+    backend: BackendKind,
+    result_json: str,
+    key: std.crypto.SipKey = default_sip_key(),
+) -> (Vec<PublishedModelEntry>, std.SecureMap<str, str>) {
+    match backend {
+        .Antigravity => parse_antigravity_acp_models(result_json, key),
+        .CursorAcp => parse_cursor_acp_models(result_json, key),
+        .Grok => parse_grok_acp_models(result_json, key),
+        .Custom(_) => parse_antigravity_acp_models(result_json, key),
+        .Cursor => ([], std.SecureMap.with_key(key)),
+    }
+}
+
+// ── Budgeted ACP Prompt Builder & JSON-RPC Encoders ──
+
+/// Identity of the normalized Responses transcript already present in an ACP session.
+/// Older saved session IDs have no verified transcript and can only accept legacy deltas.
+pub struct AcpHistoryPrefix {
+    pub known: bool = false,
+    pub full: bool = false,
+    pub len: u64 = 0u64,
+    pub digest: str = "",
+    pub response_id: str = "",
+}
+
+pub fn AcpHistoryPrefix.append(mut prefix: AcpHistoryPrefix, role: str, content: str) {
+    if !prefix.known || content.is_empty() { return }
+    let h = std.crypto.Sha256.new()
+    // Length-frame fields because role/content can include any delimiter bytes.
+    h.update(prefix.digest)
+    h.update("${role.len()}:${role}${content.len()}:")
+    h.update(content)
+    prefix.digest = std.enc.hex_32(h.finish())
+    prefix.len += 1u64
+}
+
+priv fn acp_active_turn(req: ResponsesRequest) -> (str, u64) {
+    if !req.latest_user_text.is_empty() {
+        (req.latest_user_text.clone(), req.history.len())
+    } else if req.has_latest_user_turn || !req.images.is_empty() {
+        ("", req.history.len())
+    } else if !req.history.is_empty() && req.history[req.history.len() - 1u64].role == "user" {
+        (req.history[req.history.len() - 1u64].content.clone(), req.history.len() - 1u64)
+    } else {
+        ("", req.history.len())
+    }
+}
+
+/// Return the number of replay entries to skip, or None if ACP must rebase.
+pub fn AcpHistoryPrefix.reuse(prefix: AcpHistoryPrefix, req: ResponsesRequest) -> Option<u64> {
+    let has_previous = !(req.previous_response_id ?? "").is_empty()
+    // With an explicit response link, ordinary input items are a delta from that exact response.
+    // Tool replay after a lost hold still needs the full transcript checked below.
+    if has_previous && req.tool_outputs.is_empty() {
+        return if req.previous_response_id == .Some(prefix.response_id.clone()) { .Some(0u64) } else { .None }
+    }
+    if req.history.is_empty() {
+        // A session that has used full transcript requests can rewind to a single user message.
+        // A client that has only sent single-message requests is indistinguishable from a delta client.
+        return if prefix.full { .None } else { .Some(0u64) }
+    }
+    let (_, prior_count) = acp_active_turn(req)
+    if !prefix.known || prior_count < prefix.len { return .None }
+    let supplied = AcpHistoryPrefix { known: true }
+    for i in 0u64..prefix.len {
+        supplied.append(req.history[i].role, req.history[i].content)
+    }
+    if supplied.digest == prefix.digest { .Some(prefix.len) } else { .None }
+}
+
+pub fn AcpHistoryPrefix.advance(mut prefix: AcpHistoryPrefix, req: ResponsesRequest, history_start: u64, response_id: str) {
+    let (active_turn, prior_count) = acp_active_turn(req)
+    for i in history_start..prior_count {
+        prefix.append(req.history[i].role, req.history[i].content)
+    }
+    prefix.append("user", active_turn)
+    prefix.full = prefix.full || (req.previous_response_id.is_none() && !req.history.is_empty())
+    prefix.response_id = response_id.clone()
+    // The parser preserves current images, but cannot prove they are unchanged in later textual history.
+    if !req.images.is_empty() { prefix.known = false }
+}
+
+pub fn utf8_floor_boundary(bytes: [u8], pos: u64) -> u64 {
+    let i = if pos > bytes.len { bytes.len } else { pos }
+    while i > 0u64 && i < bytes.len && (bytes[i] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+pub fn utf8_ceil_boundary(bytes: [u8], pos: u64) -> u64 {
+    let i = if pos > bytes.len { bytes.len } else { pos }
+    while i < bytes.len && (bytes[i] & 0xC0u8) == 0x80u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn escape_acp_history_text(s: str) -> str {
+    if str_find_opt(s, "</").is_none() {
+        return s.clone()
+    }
+    s.replace("</conversation_history>", "<\\/conversation_history>")
+        .replace("</system_instructions>", "<\\/system_instructions>")
+}
+
+priv fn truncate_history_entry(s: str, max_bytes: u64) -> str
+    ensures { out => max_bytes == 0u64 || out.len() <= max_bytes } {
+    if max_bytes == 0u64 || s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 64u64 {
+        let cut = utf8_floor_boundary(s, max_bytes)
+        return s[0u64..cut].clone()
+    }
+    let marker_reserve: u64 = 64u64
+    let keep = max_bytes - marker_reserve
+    let head_end = utf8_floor_boundary(s, (keep * 3u64) / 5u64)
+    let tail_want = keep - head_end
+    let tail_start = if s.len() > tail_want { utf8_ceil_boundary(s, s.len() - tail_want) } else { s.len() }
+    if tail_start <= head_end {
+        let cut = utf8_floor_boundary(s, max_bytes)
+        return s[0u64..cut].clone()
+    }
+    let omitted = tail_start - head_end
+    let marker = "\n[... truncated ${omitted} bytes ...]\n"
+    let tail_len = s.len() - tail_start
+    if head_end + marker.len() + tail_len > max_bytes {
+        let cut = utf8_floor_boundary(s, max_bytes)
+        return s[0u64..cut].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(head_end + marker.len() + tail_len)
+    out.push_str(s[0u64..head_end])
+    out.push_str(marker)
+    out.push_str(s[tail_start..s.len()])
+    bytes_into_str_or(move out, s)
+}
+
+/// Build an ACP prompt while bounding replayed history newest-first so `latest_user_text` is never truncated.
+pub fn build_acp_prompt_text_with_budget(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    is_fresh_session: bool,
+    max_history_bytes: u64,
+    max_entry_bytes: u64,
+    replay_from: Option<u64> = .None,
+) -> str
+    requires max_history_bytes <= ACP_MAX_HISTORY_BYTES && max_entry_bytes <= ACP_MAX_HISTORY_ENTRY_BYTES {
+    let out = std.bytes.Bytes.new()
+    // For ACP backends without native `_meta.antigravity.systemPrompt.append`, inject instructions on fresh sessions.
+    if is_fresh_session && !(backend is .Antigravity) {
+        let inst_trimmed = req.instructions.trim()
+        let has_inst = !inst_trimmed.is_empty()
+        let has_tools = !req.tools.is_empty()
+        if has_inst || has_tools {
+            out.push_str("<system_instructions>\n")
+            if has_inst {
+                out.push_str(escape_acp_history_text(inst_trimmed))
+                out.push_byte('\n')
+            }
+            if has_tools {
+                out.push_str("IMPORTANT: When tools are needed, call the provided bloodgate MCP tools rather than built-in filesystem or shell tools.\n")
+            }
+            out.push_str("</system_instructions>\n\n")
+        }
+    }
+
+    // Separate prior conversation history from the active final turn without popping assistant turns
+    // or misclassifying image-only user turns.
+    let (active_turn, prior_count) = acp_active_turn(req)
+    let history_start = replay_from ?? (if is_fresh_session { 0u64 } else { prior_count })
+
+    if prior_count > history_start && max_history_bytes > 0u64 {
+        let rev_selected: Vec<str> = []
+        let used_bytes: u64 = 0u64
+        let omitted_count: u64 = 0u64
+        let idx = prior_count
+        while idx > history_start {
+            idx -= 1u64
+            let h = req.history[idx]
+            if h.content.is_empty() { continue }
+            let safe_raw = escape_acp_history_text(truncate_history_entry(h.content, max_entry_bytes))
+            let safe = if max_entry_bytes > 0u64 && safe_raw.len() > max_entry_bytes {
+                truncate_history_entry(safe_raw, max_entry_bytes)
+            } else {
+                safe_raw
+            }
+            let formatted = "[${h.role}]: ${safe}\n\n"
+            if used_bytes + formatted.len() > max_history_bytes {
+                // If nothing has been kept yet, fit a trimmed version of the most recent prior entry.
+                let overhead = h.role.len() + 6u64
+                if rev_selected.is_empty() && max_history_bytes > overhead + 16u64 {
+                    let tight_budget = max_history_bytes - overhead
+                    let tight_raw = escape_acp_history_text(truncate_history_entry(h.content, tight_budget))
+                    let tight = if tight_raw.len() > tight_budget {
+                        truncate_history_entry(tight_raw, tight_budget)
+                    } else {
+                        tight_raw
+                    }
+                    let tight_fmt = "[${h.role}]: ${tight}\n\n"
+                    if tight_fmt.len() <= max_history_bytes {
+                        rev_selected.push(tight_fmt)
+                    } else {
+                        omitted_count += 1u64
+                    }
+                } else {
+                    omitted_count += 1u64
+                }
+                omitted_count += idx - history_start
+                break
+            }
+            used_bytes += formatted.len()
+            rev_selected.push(formatted)
+        }
+        if !rev_selected.is_empty() || omitted_count > 0u64 {
+            out.push_str("<conversation_history>\n")
+            if omitted_count > 0u64 {
+                out.push_str("[... ${omitted_count} earlier conversation entries omitted to stay within context budget ...]\n\n")
+            }
+            let r = rev_selected.len()
+            while r > 0u64 {
+                r -= 1u64
+                out.push_str(rev_selected[r])
+            }
+            out.push_str("</conversation_history>\n\n")
+        }
+    }
+
+    if !active_turn.is_empty() {
+        out.push_str(active_turn)
+    }
+    bytes_into_str_or(move out, active_turn)
+}
+
+pub fn build_acp_prompt_text(
+    backend: BackendKind,
+    req: ResponsesRequest,
+    is_fresh_session: bool,
+    replay_from: Option<u64> = .None,
+) -> str {
+    build_acp_prompt_text_with_budget(
+        backend,
+        req,
+        is_fresh_session,
+        ACP_MAX_HISTORY_BYTES,
+        ACP_MAX_HISTORY_ENTRY_BYTES,
+        replay_from,
+    )
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AcpSessionIdParams {
+    pub session_id: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AcpSetConfigParams {
+    session_id: str,
+    config_id: str,
+    value: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AcpAuthenticateParams {
+    pub method_id: str,
+}
+
+pub fn jsonrpc_encode_request_raw(req_id: u64, method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + params_json.len())
+    try {
+        jsonrpc.encode_request_raw_into(jsonrpc.Id.int(req_id.to_i64()), method, .Some(params_json.clone()), mut out)?
+    } catch { jsonrpc.Error => return "{}" }
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn jsonrpc_encode_request_typed<P: std.Json>(req_id: u64, method: str, params: P) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + method.len())
+    try {
+        jsonrpc.encode_request_typed_into<P>(jsonrpc.Id.int(req_id.to_i64()), method, params, mut out)?
+    } catch { jsonrpc.Error => return "{}" }
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn jsonrpc_encode_notification_typed<P: std.Json>(method: str, params: P) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + method.len())
+    try {
+        jsonrpc.encode_notification_typed_into<P>(method, params, mut out)?
+    } catch { jsonrpc.Error => return "{}" }
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn jsonrpc_encode_result_raw(id: jsonrpc.Id, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64 + result_json.len())
+    try {
+        jsonrpc.encode_result_raw_into(id, result_json, mut out)?
+    } catch { jsonrpc.Error => return r#"{"jsonrpc":"2.0","result":{},"id":null}"# }
+    bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","result":{},"id":null}"#)
+}
+
+pub fn jsonrpc_encode_error(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + err.message.len())
+    jsonrpc.encode_error_into(id, err, mut out)
+    bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#)
+}
+
+priv fn encode_acp_session_open_json(
+    backend: BackendKind,
+    method: str,
+    req_id: u64,
+    session_id_opt: Option<str>,
+    cwd: str,
+    mcp_url_opt: Option<str>,
+    instructions: str,
+    has_tools: bool,
+) -> str {
+    let params = std.bytes.Bytes.new()
+    params.push_byte('{')
+    if session_id_opt is .Some(sid) {
+        params.push_str(r#""sessionId":"#)
+        std.json.push_str(mut params, sid)
+        params.push_byte(',')
+    }
+    params.push_str(r#""cwd":"#)
+    std.json.push_str(mut params, cwd)
+    params.push_str(r#","mcpServers":["#)
+    if mcp_url_opt is .Some(murl) {
+        params.push_str(r#"{"type":"http","name":"#)
+        std.json.push_str(mut params, ACP_MCP_SERVER_NAME)
+        params.push_str(r#","url":"#)
+        std.json.push_str(mut params, murl)
+        params.push_str(r#","headers":[]}"#)
+    }
+    params.push_byte(']')
+    if backend is .Antigravity {
+        params.push_str(r#","_meta":{"antigravity":{"#)
+        let wrote_meta: bool = false
+        if mcp_url_opt.is_some() {
+            params.push_str(r#""eagerMcpServers":["#)
+            std.json.push_str(mut params, ACP_MCP_SERVER_NAME)
+            params.push_str(r#"]"#)
+            wrote_meta = true
+        }
+        let sys_buf = std.bytes.Bytes.new()
+        if session_id_opt.is_none() && !instructions.trim().is_empty() {
+            sys_buf.push_str(instructions.trim())
+        }
+        if has_tools {
+            if !sys_buf.is_empty() { sys_buf.push_str("\n\n") }
+            sys_buf.push_str("IMPORTANT: When tools are needed, always call the provided mcp_bloodgate_* tools rather than built-in filesystem or shell tools.")
+        }
+        let sys_str = bytes_into_str_or(move sys_buf, "")
+        if !sys_str.is_empty() {
+            if wrote_meta { params.push_byte(',') }
+            params.push_str(r#""systemPrompt":{"append":"#)
+            std.json.push_str(mut params, sys_str)
+            params.push_byte('}')
+        }
+        params.push_str(r#"}}"#)
+    }
+    params.push_byte('}')
+    jsonrpc_encode_request_raw(req_id, method, bytes_into_str_or(move params, "{}"))
+}
+
+pub fn encode_acp_session_new_json(
+    backend: BackendKind,
+    req_id: u64,
+    cwd: str,
+    mcp_url_opt: Option<str>,
+    instructions: str,
+    has_tools: bool,
+) -> str {
+    encode_acp_session_open_json(backend, "session/new", req_id, .None, cwd, mcp_url_opt, instructions, has_tools)
+}
+
+pub fn encode_acp_session_resume_json(
+    backend: BackendKind,
+    req_id: u64,
+    session_id: str,
+    cwd: str,
+    mcp_url_opt: Option<str>,
+    instructions: str,
+    has_tools: bool,
+) -> str {
+    encode_acp_session_open_json(backend, "session/resume", req_id, .Some(session_id.clone()), cwd, mcp_url_opt, instructions, has_tools)
+}
+
+pub fn encode_acp_session_close_json(req_id: u64, session_id: str) -> str {
+    jsonrpc_encode_request_typed(req_id, "session/close", AcpSessionIdParams { session_id: session_id.clone() })
+}
+
+/// Detect whether an ACP `initialize` result advertises `session/close` capability.
+pub fn parse_acp_init_supports_session_close(init_result_json: str) -> bool {
+    let cur = std.json.Cursor.new(init_result_json)
+    let caps_opt: Option<std.json.Cursor> = match json_opt_field(cur, "agentCapabilities") {
+        .Some(c) => .Some(c),
+        .None => json_opt_field(cur, "capabilities"),
+    }
+    let .Some(caps) = caps_opt else { return false }
+    let .Some(scaps) = json_opt_field(caps, "sessionCapabilities") else { return false }
+    match json_opt_field(scaps, "close") {
+        .Some(c) => {
+            let raw = json_raw_str(c, "null").trim()
+            !raw.is_empty() && raw != "null" && raw != "false"
+        },
+        .None => false,
+    }
+}
+
+pub fn encode_acp_set_config_json(req_id: u64, session_id: str, config_id: str, value: str) -> str {
+    jsonrpc_encode_request_typed(
+        req_id,
+        "session/set_config_option",
+        AcpSetConfigParams {
+            session_id: session_id.clone(),
+            config_id: config_id.clone(),
+            value: value.clone(),
+        },
+    )
+}
+
+pub fn encode_acp_prompt_json(
+    req_id: u64,
+    session_id: str,
+    text: str,
+    images: Vec<ImageAttachment>,
+) -> str {
+    let est: u64 = 128u64 + session_id.len() + text.len()
+    for i in 0u64..images.len() {
+        est += 64u64 + ((images[i].data.len() * 4u64) / 3u64) + images[i].mime_type.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(est)
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_u64(req_id)
+    out.push_str(r#","method":"session/prompt","params":{"sessionId":"#)
+    std.json.push_str(mut out, session_id)
+    out.push_str(r#","prompt":["#)
+    let first: bool = true
+    for i in 0..images.len() {
+        if !first { out.push_byte(',') }
+        first = false
+        let img = images[i]
+        let b64 = std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard)
+        out.push_str(r#"{"type":"image","data":""#)
+        out.push_str(b64)
+        out.push_str(r#"","mimeType":"#)
+        std.json.push_str(mut out, img.mime_type)
+        out.push_byte('}')
+    }
+    if !text.is_empty() || first {
+        if !first { out.push_byte(',') }
+        out.push_str(r#"{"type":"text","text":"#)
+        std.json.push_str(mut out, text)
+        out.push_byte('}')
+    }
+    out.push_str(r#"]}}"#)
+    bytes_into_str_or(move out, "{}")
+}
+
+priv fn acp_msg_has_http_status(lower: str, code: str) -> bool {
+    lower.contains("http ${code}")
+        || lower.contains("http/1.1 ${code}")
+        || lower.contains("http/2 ${code}")
+        || lower.contains("status ${code}")
+        || lower.contains("status=${code}")
+        || lower.contains("status: ${code}")
+        || lower.contains("code ${code}")
+        || lower.contains("code=${code}")
+        || lower.contains("code: ${code}")
+        || lower.contains("error ${code}")
+        || lower.contains("(${code})")
+}
+
+@derive(Eq, Show)
+pub enum AcpError {
+    Spawn { detail: str },
+    Io { detail: str },
+    Auth { detail: str },
+    Timeout { detail: str },
+    Rpc { detail: str },
+    Closed { detail: str },
+    Usage { detail: str },
+}
+
+pub fn AcpError.detail(err: AcpError) -> str {
+    match err {
+        .Spawn { detail } => detail.clone(),
+        .Io { detail } => detail.clone(),
+        .Auth { detail } => detail.clone(),
+        .Timeout { detail } => detail.clone(),
+        .Rpc { detail } => detail.clone(),
+        .Closed { detail } => detail.clone(),
+        .Usage { detail } => detail.clone(),
+    }
+}
+
+pub fn classify_acp_error_typed(backend: BackendKind, err: AcpError) -> HttpErrorResponse {
+    classify_acp_error(backend, err.detail())
+}
+
+pub fn classify_acp_error(backend: BackendKind, msg: str) -> HttpErrorResponse {
+    let slug = backend.slug()
+    let lower = std.text.ascii_lower_str(msg)
+    if is_context_overflow(lower) {
+        return bad_request_error("context_length_exceeded", msg)
+    }
+    if acp_msg_has_http_status(lower, "429")
+        || lower.contains("quota")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("resource exhausted")
+        || lower.contains("exhausted") {
+        return HttpErrorResponse {
+            status: 429u16,
+            should_retry: false,
+            error_type: "rate_limit_error",
+            error_code: "${slug}_quota_exceeded",
+            message: msg.clone(),
+        }
+    }
+    if lower.contains("permission denied")
+        || lower.contains("isn't available for this account")
+        || acp_msg_has_http_status(lower, "403") {
+        return HttpErrorResponse {
+            status: 403u16,
+            should_retry: false,
+            error_type: "permission_error",
+            error_code: "${slug}_permission_denied",
+            message: msg.clone(),
+        }
+    }
+    if lower.contains("unauthenticated")
+        || lower.contains("unauthorized")
+        || lower.contains("not signed in")
+        || lower.contains("authentication required")
+        || acp_msg_has_http_status(lower, "401") {
+        return HttpErrorResponse {
+            status: 401u16,
+            should_retry: false,
+            error_type: "authentication_error",
+            error_code: "${slug}_auth_required",
+            message: "$msg (run 'bloodgate login --backend $slug')",
+        }
+    }
+    HttpErrorResponse {
+        status: 502u16,
+        should_retry: true,
+        error_type: "server_error",
+        error_code: "${slug}_acp_error",
+        message: msg.clone(),
+    }
+}
+
+// ── Antigravity & Grok Usage + CLI Login / Spike Helpers ──
+
+@derive(Eq, Show)
+pub struct AntigravityQuotaBucket {
+    pub id: str,
+    pub name: str,
+    pub window: str,
+    pub remaining_pct: u64,
+    pub reset_time: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct AntigravityQuotaGroup {
+    pub name: str,
+    pub description: str = "",
+    pub buckets: Vec<AntigravityQuotaBucket> = [],
+}
+
+@derive(Eq, Show)
+pub struct AntigravityUsageSnapshot {
+    pub status: str = "UNKNOWN",
+    pub groups: Vec<AntigravityQuotaGroup> = [],
+}
+
+pub fn parse_agy_usage_json(raw: str) -> AntigravityUsageSnapshot {
+    let cur = std.json.Cursor.new(raw)
+    let status = json_str(cur, "status", "UNKNOWN")
+    let groups: Vec<AntigravityQuotaGroup> = []
+    if json_opt_field(cur, "command") is .Some(cc) {
+        if json_opt_field(cc, "data") is .Some(dc) {
+            if json_opt_field(dc, "groups") is .Some(gc) {
+                let giter = gc
+                while json_next_elem(mut giter) is .Some(gitem) {
+                    let gname = json_str(gitem, "name", "")
+                    let gdesc = json_str(gitem, "description", "")
+                    let buckets: Vec<AntigravityQuotaBucket> = []
+                    if json_opt_field(gitem, "buckets") is .Some(bc) {
+                        let biter = bc
+                        while json_next_elem(mut biter) is .Some(bitem) {
+                            let bid = json_str(bitem, "id", "")
+                            let bname = json_str(bitem, "name", "")
+                            let bwin = json_str(bitem, "window", "")
+                            let frac = json_opt_f64(bitem, "remaining_fraction") ?? 0.0
+                            let pct_f = (frac * 100.0) + 0.5
+                            let pct: u64 = if pct_f <= 0.0 { 0u64 } else if pct_f >= 100.0 { 100u64 } else { pct_f.to_u64() }
+                            let reset = json_opt_str(bitem, "reset_time")
+                            buckets.push(AntigravityQuotaBucket {
+                                id: bid,
+                                name: bname,
+                                window: bwin,
+                                remaining_pct: pct,
+                                reset_time: reset,
+                            })
+                        }
+                    }
+                    groups.push(AntigravityQuotaGroup { name: gname, description: gdesc, buckets })
+                }
+            }
+        }
+    }
+    AntigravityUsageSnapshot { status, groups }
+}
+
+pub fn encode_antigravity_usage_json(snap: AntigravityUsageSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"backend":"antigravity","status":"#)
+    std.json.push_str(mut out, snap.status)
+    out.push_str(r#","groups":["#)
+    for gi in 0..snap.groups.len() {
+        if gi > 0u64 { out.push_byte(',') }
+        let g = snap.groups[gi]
+        out.push_str(r#"{"name":"#)
+        std.json.push_str(mut out, g.name)
+        out.push_str(r#","description":"#)
+        std.json.push_str(mut out, g.description)
+        out.push_str(r#","buckets":["#)
+        for bi in 0..g.buckets.len() {
+            if bi > 0u64 { out.push_byte(',') }
+            let b = g.buckets[bi]
+            out.push_str(r#"{"id":"#)
+            std.json.push_str(mut out, b.id)
+            out.push_str(r#","name":"#)
+            std.json.push_str(mut out, b.name)
+            out.push_str(r#","window":"#)
+            std.json.push_str(mut out, b.window)
+            out.push_str(r#","remainingPct":"#)
+            out.push_u64(b.remaining_pct)
+            if b.reset_time is .Some(rt) {
+                out.push_str(r#","resetTime":"#)
+                std.json.push_str(mut out, rt)
+            }
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    bytes_into_str_or(move out, "{}")
+}
+
+pub fn format_antigravity_usage_text(snap: AntigravityUsageSnapshot, bin: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Antigravity Usage (CLI: $bin, status: ${snap.status})\n")
+    for gi in 0..snap.groups.len() {
+        let g = snap.groups[gi]
+        out.push_str("\n${g.name}\n")
+        if !g.description.is_empty() {
+            out.push_str("  ${g.description}\n")
+        }
+        for bi in 0..g.buckets.len() {
+            let b = g.buckets[bi]
+            out.push_str("  ${b.name}: ${b.remaining_pct}% remaining")
+            if b.reset_time is .Some(rt) {
+                if !rt.is_empty() { out.push_str("  (resets $rt)") }
+            }
+            out.push_byte('\n')
+        }
+    }
+    bytes_into_str_or(move out, "")
+}
+

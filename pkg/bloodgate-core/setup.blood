@@ -1,0 +1,487 @@
+namespace bloodgate_core
+
+pub fn opencode_provider_key(backend: BackendKind) -> str {
+    "bloodgate-${backend.slug()}"
+}
+
+pub fn opencode_provider_label(backend: BackendKind) -> str {
+    "Bloodgate (${backend.display_name()})"
+}
+
+@derive(Eq, Show)
+pub enum SetupError {
+    InvalidDiscoveryFormat { value: str },
+    InvalidJsonc { detail: str },
+    UnknownBackend { name: str },
+    NoBackendsSelected,
+}
+
+pub fn SetupError.message(err: SetupError) -> str {
+    match err {
+        .InvalidDiscoveryFormat { value } => "Unknown discovery format '$value' (expected: openrouter or litellm)",
+        .InvalidJsonc { detail } => detail.clone(),
+        .UnknownBackend { name } => "Unknown backend '$name' (expected: cursor, antigravity, cursor-acp, grok, auto, or all)",
+        .NoBackendsSelected => "No backends selected",
+    }
+}
+
+/// Validate OpenCode provider discovery format (`openrouter` or `litellm`; empty defaults to `openrouter`).
+pub fn parse_discovery_format(raw: str) -> str fails { SetupError } {
+    let trimmed = std.text.ascii_lower_str(raw.trim())
+    if trimmed.is_empty() || trimmed == "openrouter" {
+        return "openrouter"
+    }
+    if trimmed == "litellm" {
+        return "litellm"
+    }
+    fail .InvalidDiscoveryFormat { value: raw.clone() }
+}
+
+priv fn format_url_host(host: str) -> str {
+    let trimmed = host.trim()
+    if trimmed.is_empty() || trimmed == "0.0.0.0" {
+        return "127.0.0.1"
+    }
+    if trimmed.contains(":") && !(trimmed.starts_with("[") && trimmed.ends_with("]")) {
+        return "[${trimmed}]"
+    }
+    trimmed
+}
+
+/// Format one OpenCode V2 provider block indented at `indent` spaces (without leading/trailing comma).
+pub fn format_opencode_provider_entry(
+    backend: BackendKind,
+    host: str,
+    port: u16,
+    discovery_format: str,
+    indent: str,
+) -> str {
+    let slug = backend.slug()
+    let key = opencode_provider_key(backend)
+    let label = opencode_provider_label(backend)
+    let h = format_url_host(host)
+    let fmt = parse_discovery_format(discovery_format) ?? "openrouter"
+    let i1 = indent
+    let i2 = "${indent}  "
+    let i3 = "${indent}    "
+    let out = std.bytes.Bytes.new()
+    out.push_str(i1)
+    std.json.push_str(mut out, key)
+    out.push_str(": {\n")
+    out.push_str("${i2}\"name\": ")
+    std.json.push_str(mut out, label)
+    out.push_str(",\n${i2}\"package\": \"@opencode/ai/providers/openai-compatible/responses\",\n")
+    out.push_str("${i2}\"settings\": {\n")
+    out.push_str("${i3}\"baseURL\": ")
+    std.json.push_str(mut out, "http://${h}:${port}/${slug}/v1")
+    out.push_str(",\n${i3}\"apiKey\": \"bloodgate-local\"\n")
+    out.push_str("${i2}},\n")
+    out.push_str("${i2}\"discovery\": {\n")
+    out.push_str("${i3}\"format\": ")
+    std.json.push_str(mut out, fmt)
+    out.push_str("\n${i2}}\n")
+    out.push_str("${i1}}")
+    bytes_into_str_or(move out, "")
+}
+
+pub fn format_opencode_standalone_config(
+    backends: Vec<BackendKind>,
+    host: str,
+    port: u16,
+    discovery_format: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"$$schema\": \"https://opencode.ai/config.json\",\n  \"providers\": {\n")
+    for i in 0..backends.len() {
+        if i > 0u64 { out.push_str(",\n") }
+        out.push_str(format_opencode_provider_entry(backends[i], host, port, discovery_format, "    "))
+    }
+    out.push_str("\n  }\n}\n")
+    bytes_into_str_or(move out, "{}\n")
+}
+
+/// Strip JSONC `//` line comments, `/* ... */` block comments, and trailing commas before `}`/`]` for JSON validation.
+pub fn strip_jsonc_to_json(src: str) -> str {
+    let bv = std.bytes.of_str(src)
+    let b = bv.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    let in_str: bool = false
+    while i < b.len {
+        let c = b[i]
+        if in_str {
+            out.push_byte(c)
+            if c == '\\' && (i + 1u64) < b.len {
+                i += 1u64
+                out.push_byte(b[i])
+            } else if c == '"' {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == '/' && (i + 1u64) < b.len && b[i + 1u64] == '/' {
+            i += 2u64
+            while i < b.len && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if c == '/' && (i + 1u64) < b.len && b[i + 1u64] == '*' {
+            i += 2u64
+            while (i + 1u64) < b.len && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+            if (i + 1u64) < b.len { i += 2u64 } else { i = b.len }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    // Second pass: drop trailing commas before `}` or `]` outside strings.
+    let s1 = out.view_of()
+    let out2 = std.bytes.Bytes.with_capacity(s1.len)
+    let j: u64 = 0u64
+    let in_s2: bool = false
+    while j < s1.len {
+        let c = s1[j]
+        if in_s2 {
+            out2.push_byte(c)
+            if c == '\\' && (j + 1u64) < s1.len {
+                j += 1u64
+                out2.push_byte(s1[j])
+            } else if c == '"' {
+                in_s2 = false
+            }
+            j += 1u64
+            continue
+        }
+        if c == '"' {
+            in_s2 = true
+            out2.push_byte(c)
+            j += 1u64
+            continue
+        }
+        if c == ',' {
+            let k = j + 1u64
+            while k < s1.len && (s1[k] == ' ' || s1[k] == '\t' || s1[k] == '\r' || s1[k] == '\n') {
+                k += 1u64
+            }
+            if k < s1.len && (s1[k] == '}' || s1[k] == ']') {
+                j += 1u64
+                continue
+            }
+        }
+        out2.push_byte(c)
+        j += 1u64
+    }
+    bytes_into_str_or(move out2, "")
+}
+
+priv fn validate_jsonc(raw: str) -> bool {
+    let clean = strip_jsonc_to_json(raw)
+    json_is_valid(clean)
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn skip_ws_and_comments(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len {
+        if is_ws(b[i]) {
+            i += 1u64
+            continue
+        }
+        if b[i] == '/' && (i + 1u64) < b.len && b[i + 1u64] == '/' {
+            i += 2u64
+            while i < b.len && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if b[i] == '/' && (i + 1u64) < b.len && b[i + 1u64] == '*' {
+            i += 2u64
+            while (i + 1u64) < b.len && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+            if (i + 1u64) < b.len { i += 2u64 } else { i = b.len }
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// Skip a JSON string starting at opening `"`; returns index just past closing `"`.
+priv fn skip_json_string(b: [u8], start: u64) -> Option<u64> {
+    if start >= b.len || b[start] != '"' { return .None }
+    let i = start + 1u64
+    while i < b.len {
+        if b[i] == '\\' {
+            i += 2u64
+            continue
+        }
+        if b[i] == '"' { return .Some(i + 1u64) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Skip a JSON value (`{...}`, `[...]`, `"..."`, or scalar) starting at `start`; returns index just past value.
+priv fn skip_json_value(b: [u8], start: u64) -> Option<u64> {
+    let i = skip_ws_and_comments(b, start)
+    if i >= b.len { return .None }
+    let c = b[i]
+    if c == '"' { return skip_json_string(b, i) }
+    if c == '{' || c == '[' {
+        let open = c
+        let close: u8 = if c == '{' { '}' } else { ']' }
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < b.len && depth > 0u64 {
+            let cur = b[i]
+            if cur == '"' {
+                let .Some(next) = skip_json_string(b, i) else { return .None }
+                i = next
+                continue
+            }
+            if cur == '/' && (i + 1u64) < b.len && b[i + 1u64] == '/' {
+                i += 2u64
+                while i < b.len && b[i] != '\n' { i += 1u64 }
+                continue
+            }
+            if cur == '/' && (i + 1u64) < b.len && b[i + 1u64] == '*' {
+                i += 2u64
+                while (i + 1u64) < b.len && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+                if (i + 1u64) < b.len { i += 2u64 } else { return .None }
+                continue
+            }
+            if cur == open { depth += 1u64 }
+            else if cur == close { depth -= 1u64 }
+            i += 1u64
+        }
+        return if depth == 0u64 { .Some(i) } else { .None }
+    }
+    while i < b.len && !is_ws(b[i]) && b[i] != ',' && b[i] != '}' && b[i] != ']' && b[i] != '/' {
+        i += 1u64
+    }
+    .Some(i)
+}
+
+priv fn is_bloodgate_provider_key(key: str) -> bool {
+    key == "bloodgate" || key.starts_with("bloodgate-")
+}
+
+/// Merge per-backend bloodgate provider entries into an existing OpenCode `opencode.jsonc` string,
+/// preserving non-bloodgate providers, plugins, MCP configs, and comments.
+pub fn merge_bloodgate_into_opencode_jsonc(
+    existing: str,
+    backends: Vec<BackendKind>,
+    host: str,
+    port: u16,
+    discovery_format: str,
+) -> str fails { SetupError } {
+    let fmt = parse_discovery_format(discovery_format)?
+    if existing.trim().is_empty() {
+        return format_opencode_standalone_config(backends, host, port, fmt)
+    }
+
+    let bv = std.bytes.of_str(existing)
+    let b = bv.view_of()
+    let root_start = skip_ws_and_comments(b, 0u64)
+    if root_start >= b.len || b[root_start] != '{' {
+        fail .InvalidJsonc { detail: "Existing opencode.jsonc does not start with a JSON object" }
+    }
+    let .Some(root_end) = skip_json_value(b, root_start) else {
+        fail .InvalidJsonc { detail: "Existing opencode.jsonc has unbalanced braces" }
+    }
+
+    // Walk top-level properties of root object to find `"providers"` (object or non-object)
+    // and track the last property end + trailing comma status while skipping JSONC comments.
+    let providers_open: Option<u64> = .None
+    let providers_close: Option<u64> = .None
+    let providers_non_obj: Option<(u64, u64)> = .None
+    let last_prop_end: Option<u64> = .None
+    let has_trailing_comma: bool = false
+    let i = skip_ws_and_comments(b, root_start + 1u64)
+    while i < root_end - 1u64 {
+        if b[i] == '}' { break }
+        if b[i] == ',' {
+            has_trailing_comma = true
+            i = skip_ws_and_comments(b, i + 1u64)
+            continue
+        }
+        let .Some(key_end) = skip_json_string(b, i) else { break }
+        let key = utf8_slice_or(b[(i + 1u64)..(key_end - 1u64)], "")
+        let colon = skip_ws_and_comments(b, key_end)
+        if colon >= b.len || b[colon] != ':' { break }
+        let val_start = skip_ws_and_comments(b, colon + 1u64)
+        let .Some(val_end) = skip_json_value(b, val_start) else { break }
+        if val_end <= val_start { break }
+        last_prop_end = .Some(val_end)
+        has_trailing_comma = false
+        if key == "providers" {
+            if val_start < b.len && b[val_start] == '{' {
+                providers_open = .Some(val_start)
+                providers_close = .Some(val_end - 1u64)
+            } else {
+                providers_non_obj = .Some((val_start, val_end))
+            }
+            break
+        }
+        i = skip_ws_and_comments(b, val_end)
+    }
+
+    let merged: str = match (providers_open, providers_close) {
+        (.Some(p_open), .Some(p_close)) => {
+            // Collect non-bloodgate entries inside `"providers": { ... }` verbatim!
+            let kept_entries: Vec<str> = []
+            let j = skip_ws_and_comments(b, p_open + 1u64)
+            while j < p_close {
+                if b[j] == ',' {
+                    j = skip_ws_and_comments(b, j + 1u64)
+                    continue
+                }
+                let entry_start = j
+                let .Some(k_end) = skip_json_string(b, j) else { break }
+                let pkey = utf8_slice_or(b[(j + 1u64)..(k_end - 1u64)], "")
+                let col = skip_ws_and_comments(b, k_end)
+                if col >= p_close || b[col] != ':' { break }
+                let v_start = skip_ws_and_comments(b, col + 1u64)
+                let .Some(v_end) = skip_json_value(b, v_start) else { break }
+                if !is_bloodgate_provider_key(pkey) {
+                    let raw_entry = utf8_slice_or(b[entry_start..v_end], "")
+                    if !raw_entry.is_empty() {
+                        kept_entries.push("    ${raw_entry}")
+                    }
+                }
+                j = skip_ws_and_comments(b, v_end)
+            }
+
+            let rebuilt = std.bytes.Bytes.new()
+            rebuilt.push_bytes(b[0u64..(p_open + 1u64)])
+            rebuilt.push_byte('\n')
+            let count: u64 = 0u64
+            for bi in 0..backends.len() {
+                if count > 0u64 { rebuilt.push_str(",\n") }
+                rebuilt.push_str(format_opencode_provider_entry(backends[bi], host, port, fmt, "    "))
+                count += 1u64
+            }
+            for ki in 0..kept_entries.len() {
+                if count > 0u64 { rebuilt.push_str(",\n") }
+                rebuilt.push_str(kept_entries[ki])
+                count += 1u64
+            }
+            rebuilt.push_str("\n  ")
+            rebuilt.push_bytes(b[p_close..b.len])
+            try { std.bytes.Bytes.into_str(move rebuilt)? } catch { std.Malformed => fail .InvalidJsonc { detail: "Failed to encode merged opencode.jsonc" } }
+        },
+        _ => match providers_non_obj {
+            .Some((v_start, v_end)) => {
+                // Existing `"providers"` property has a non-object value (e.g. `null`) — replace value span in place.
+                let rebuilt = std.bytes.Bytes.new()
+                rebuilt.push_bytes(b[0u64..v_start])
+                rebuilt.push_str("{\n")
+                for bi in 0..backends.len() {
+                    if bi > 0u64 { rebuilt.push_str(",\n") }
+                    rebuilt.push_str(format_opencode_provider_entry(backends[bi], host, port, fmt, "    "))
+                }
+                rebuilt.push_str("\n  }")
+                rebuilt.push_bytes(b[v_end..b.len])
+                try { std.bytes.Bytes.into_str(move rebuilt)? } catch { std.Malformed => fail .InvalidJsonc { detail: "Failed to replace providers in opencode.jsonc" } }
+            },
+            .None => {
+                // No `"providers"` key yet — insert before final `}` of root object,
+                // placing any required comma directly after the last property value (before comments).
+                let insert_at = root_end - 1u64
+                let rebuilt = std.bytes.Bytes.new()
+                match last_prop_end {
+                    .Some(lp_end) => {
+                        if has_trailing_comma {
+                            rebuilt.push_bytes(b[0u64..insert_at])
+                            let needs_nl = insert_at == 0u64 || b[insert_at - 1u64] != '\n'
+                            if needs_nl { rebuilt.push_byte('\n') }
+                        } else {
+                            rebuilt.push_bytes(b[0u64..lp_end])
+                            rebuilt.push_byte(',')
+                            rebuilt.push_bytes(b[lp_end..insert_at])
+                            let needs_nl = insert_at <= lp_end || b[insert_at - 1u64] != '\n'
+                            if needs_nl { rebuilt.push_byte('\n') }
+                        }
+                    },
+                    .None => {
+                        rebuilt.push_bytes(b[0u64..insert_at])
+                        let needs_nl = insert_at == 0u64 || b[insert_at - 1u64] != '\n'
+                        if needs_nl { rebuilt.push_byte('\n') }
+                    },
+                }
+                rebuilt.push_str("  \"providers\": {\n")
+                for bi in 0..backends.len() {
+                    if bi > 0u64 { rebuilt.push_str(",\n") }
+                    rebuilt.push_str(format_opencode_provider_entry(backends[bi], host, port, fmt, "    "))
+                }
+                rebuilt.push_str("\n  }\n")
+                rebuilt.push_bytes(b[insert_at..b.len])
+                try { std.bytes.Bytes.into_str(move rebuilt)? } catch { std.Malformed => fail .InvalidJsonc { detail: "Failed to insert providers into opencode.jsonc" } }
+            },
+        },
+    }
+
+    if !validate_jsonc(merged) {
+        fail .InvalidJsonc { detail: "Refusing to write opencode.jsonc: merged output failed JSON validation" }
+    }
+    merged
+}
+
+test "setup opencode IPv6 bracketing, format validation, and comment-safe JSONC merge" {
+    let ipv6_entry = format_opencode_provider_entry(.Cursor, "::1", 8787u16, "openrouter", "    ")
+    assert ipv6_entry.contains("http://[::1]:8787/cursor/v1")
+    let ipv6_bracketed = format_opencode_provider_entry(.Cursor, "[::1]", 8787u16, "litellm", "    ")
+    assert ipv6_bracketed.contains("http://[::1]:8787/cursor/v1")
+    assert ipv6_bracketed.contains("\"format\": \"litellm\"")
+
+    assert parse_discovery_format("")? == "openrouter"
+    assert parse_discovery_format("openrouter")? == "openrouter"
+    assert parse_discovery_format("LiteLLM")? == "litellm"
+    assert (try parse_discovery_format("bogus")) == .Err(.InvalidDiscoveryFormat { value: "bogus" })
+
+    let bad_fmt = try merge_bloodgate_into_opencode_jsonc("{}", [.Cursor], "127.0.0.1", 8787u16, "invalid")
+    assert bad_fmt == .Err(.InvalidDiscoveryFormat { value: "invalid" })
+
+    // Insert providers when last property has an inline // comment (comma must precede comment)
+    let with_line_comment = "{\n  \"plugin\": [\"foo\"] // keep this comment\n}\n"
+    let m1 = merge_bloodgate_into_opencode_jsonc(with_line_comment, [.Cursor], "127.0.0.1", 8787u16, "openrouter")?
+    assert m1.contains("\"plugin\": [\"foo\"], // keep this comment")
+    assert m1.contains("\"bloodgate-cursor\":")
+    assert validate_jsonc(m1)
+
+    // Insert providers after trailing comma + comments (must not emit duplicate comma)
+    let with_trailing_comma = "{\n  \"plugin\": [\"foo\"], // trailing\n  /* block */\n}\n"
+    let m2 = merge_bloodgate_into_opencode_jsonc(with_trailing_comma, [.Cursor], "127.0.0.1", 8787u16, "openrouter")?
+    assert !m2.contains(",,")
+    assert m2.contains("// trailing")
+    assert m2.contains("/* block */")
+    assert m2.contains("\"bloodgate-cursor\":")
+    assert validate_jsonc(m2)
+
+    // Replace non-object `"providers": null` without duplicating the key
+    let with_null_providers = "{\n  // header\n  \"providers\": null,\n  \"plugin\": [\"bar\"]\n}\n"
+    let m3 = merge_bloodgate_into_opencode_jsonc(with_null_providers, [.Cursor], "::1", 8787u16, "litellm")?
+    assert m3.contains("// header")
+    assert m3.contains("\"plugin\": [\"bar\"]")
+    assert !m3.contains("\"providers\": null")
+    assert m3.contains("http://[::1]:8787/cursor/v1")
+    assert m3.split("\"providers\"").len() == 2u64
+    assert validate_jsonc(m3)
+}
+
+test "typed SetupError variants for backends CSV and malformed JSONC" {
+    assert SetupError.InvalidDiscoveryFormat { value: "yaml" }.message().contains("yaml")
+    assert SetupError.InvalidJsonc { detail: "bad root" }.message() == "bad root"
+    assert SetupError.UnknownBackend { name: "foo" }.message().contains("foo")
+    assert SetupError.NoBackendsSelected.message().contains("No backends")
+
+    assert (try merge_bloodgate_into_opencode_jsonc("[]", [.Cursor], "127.0.0.1", 8787u16, "openrouter")) is .Err(.InvalidJsonc { .. })
+    assert (try merge_bloodgate_into_opencode_jsonc("{", [.Cursor], "127.0.0.1", 8787u16, "openrouter")) is .Err(.InvalidJsonc { .. })
+
+}

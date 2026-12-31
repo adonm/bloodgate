@@ -4,7 +4,7 @@ description: Build bloodgate with Blood 0.0.28, run fast and E2E test suites, ch
 icon: code
 ---
 
-`bloodgate` pins **Blood `0.0.28`** in `package.blood` and builds natively with zero external C dependencies.
+`bloodgate` pins **Blood `0.0.28`** in `workspace.blood` (`pkg/bloodgate-core` [`caps: []`] + `pkg/bloodgate`) and builds natively with zero external C dependencies.
 
 ## Build & Verification Loop
 
@@ -12,22 +12,25 @@ icon: code
 # Fetch locked official .Blood dependencies
 blood pkg fetch
 
-# Fast compile + type + capability check
-blood check
+# Fast compile + type + capability check across the 2-package workspace
+blood check --all-errors
 
 # Zero-suppression lint & dead-code check
 blood lint --dead
 
-# Run all 101 tests (78 fast + 23 @tag("slow") loopback E2E suites)
-blood test
+# Run all 43 pure core tests on the Blood VM (zero OS caps)
+BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
+
+# Run all 64 native runtime & loopback E2E tests
+blood test pkg/bloodgate
 
 # Fast dev build smoke test
-blood build --dev bloodgate.main -o /tmp/opencode/bloodgate-dev
+blood build --dev pkg/bloodgate -o /tmp/opencode/bloodgate-dev
 /tmp/opencode/bloodgate-dev --version
 /tmp/opencode/bloodgate-dev --help
 
 # Optimized release binary
-blood build bloodgate.main -o bloodgate
+blood build pkg/bloodgate -o bloodgate
 ```
 
 ### Targeted Test Runs
@@ -39,7 +42,8 @@ Use Blood's cohort filters while iterating:
 blood test --skip-tag slow
 
 # Run only formal pkg/verify property & state-machine suites
-blood test protocol_pbt_tests.blood state_machine_verify_tests.blood
+BLOOD_TEST_VM=1 blood test pkg/bloodgate-core/protocol_pbt_tests.blood pkg/bloodgate-core/state_machine_verify_tests.blood
+blood test pkg/bloodgate/runtime_pbt_tests.blood pkg/bloodgate/state_machine_verify_tests.blood
 
 # Re-run only previously failing tests
 blood test --failed
@@ -78,7 +82,7 @@ Reference baseline (`bloodgate bench --requests 100`, Linux x86\_64):
 To verify OpenCode `2.6.7` + Linux `bubblewrap` Code Mode continuations end-to-end against a local build:
 
 ```sh
-blood build bloodgate.main -o ./bloodgate
+blood build pkg/bloodgate -o ./bloodgate
 python3 scripts/test_opencode_code_mode.py --bloodgate ./bloodgate
 ```
 

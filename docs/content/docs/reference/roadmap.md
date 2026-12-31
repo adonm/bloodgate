@@ -25,7 +25,7 @@ icon: check
 
 ## Wave 2 — Pure-Core Workspace Split & Complexity Burn-Down (`v0.5.0`)
 
-- **Untangle 5 purity edges & split into 2 packages:** Create `workspace.blood` with `pkg/bloodgate-core` (`caps: []`, ~10k+ LOC pure protocol/codec/catalog/JSONC/state-machine core runnable on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (capability-gated transport, process, and CLI shell) enforced by `bandage.toml` `[[boundary]]` rules.
+- [x] **Untangle 5 purity edges & split into 2 packages (Track B2 — Complete):** Created `workspace.blood` with `pkg/bloodgate-core` (`name: "bloodgate_core"`, `caps: []`, `11.3k` LOC, `43` pure unit/PBT/`@budget`/`pkg/verify` tests passing on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (explicit OS `caps`, `23.1k` LOC, `64` native tests) enforced by `bandage.toml` `[[boundary]]` rules.
 - **Burn down `bandage-baseline.json` (`55` → `0`) and gate CI:** Decompose the highest cyclomatic-complexity hotspots (`acp.blood`, `acp_mux.blood`, `run_manager.blood`, `ws_channel.blood`, `main.blood`, `server.blood`, `responses.blood`), remove `bandage-baseline.json`, tighten `duplication.threshold` (`5.0` → `2.0`), and add `bandage audit` to CI.
 - **App-level `service`/`layer` seams:** Introduce `Upstream`, `AcpRuntime`, and `AuthStore` services for deterministic in-process testing without loopback sockets or Python mocks.
 

@@ -36,14 +36,16 @@ mise x github:adonm/bloodgate -- bloodgate --port 8787
 
 ### From source (Blood `0.0.28`)
 
-`package.blood` pins `toolchain: "0.0.28"`, so `blood` selects or downloads the matching compiler automatically:
+`workspace.blood` pins `toolchain: "0.0.28"`, so `blood` selects or downloads the matching compiler automatically:
 
 ```sh
 git clone https://github.com/adonm/bloodgate.git
 cd bloodgate
 blood pkg fetch
-blood check && blood test
-blood build bloodgate.main -o bloodgate
+blood check --all-errors
+BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
+blood test pkg/bloodgate
+blood build pkg/bloodgate -o bloodgate
 install -m 0755 bloodgate ~/.local/bin/bloodgate
 ```
 

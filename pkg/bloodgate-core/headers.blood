@@ -1,0 +1,137 @@
+namespace bloodgate_core
+
+pub const CURSOR_API_BASE: str = "https://api2.cursor.sh"
+pub const CURSOR_WEBSITE_BASE: str = "https://cursor.com"
+pub const CURSOR_OAUTH_CLIENT_ID: str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
+pub const CURSOR_CLIENT_VERSION: str = "cli-2026.07.09-a3815c0"
+pub const CONNECT_PROTOCOL_VERSION: str = "1"
+pub const RUN_PATH: str = "/agent.v1.AgentService/Run"
+pub const AVAILABLE_MODELS_PROC: str = "aiserver.v1.AiService/AvailableModels"
+pub const SERVER_CONFIG_PROC: str = "aiserver.v1.ServerConfigService/GetServerConfig"
+
+@derive(Eq, Show)
+pub struct DeviceIds {
+    pub machine_id: str,
+    pub mac_machine_id: Option<str> = .None,
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(text)
+    std.enc.hex_32(digest)
+}
+
+pub fn is_virtual_net_iface(name: str) -> bool {
+    name == "lo"
+        || name.starts_with("veth")
+        || name.starts_with("docker")
+        || name.starts_with("br-")
+        || name.starts_with("virbr")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("tailscale")
+        || name.starts_with("wg")
+        || name.starts_with("cni")
+        || name.starts_with("flannel")
+        || name.starts_with("podman")
+}
+
+/// Obfuscate a 6-byte timestamp slice using Cursor's rolling XOR+index transform.
+@overflow(wrap)
+pub fn obfuscate_checksum_bytes(input: [u8; 6]) -> [u8; 6] {
+    let out: [u8; 6] = input
+    let acc: u8 = 165u8
+    for i in 0u64..6u64 {
+        let v: u8 = (out[i] ^ acc) + i.to_u8()
+        out[i] = v
+        acc = v
+    }
+    out
+}
+
+/// Build the `x-cursor-checksum` header value from epoch milliseconds and device IDs.
+pub fn create_cursor_checksum_header(epoch_ms: u64, ids: DeviceIds) -> str {
+    let n: u64 = epoch_ms / 1_000_000u64
+    let ts: [u8; 6] = [
+        ((n >> 40) & 0xff).to_u8(),
+        ((n >> 32) & 0xff).to_u8(),
+        ((n >> 24) & 0xff).to_u8(),
+        ((n >> 16) & 0xff).to_u8(),
+        ((n >> 8) & 0xff).to_u8(),
+        (n & 0xff).to_u8(),
+    ]
+    let obf = obfuscate_checksum_bytes(ts)
+    let prefix = std.enc.base64_str(obf, std.enc.Base64.StandardNoPad)
+    match ids.mac_machine_id {
+        .Some(mac_id) => "${prefix}${ids.machine_id}/${mac_id}",
+        .None => "${prefix}${ids.machine_id}",
+    }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(std.enc.hex_digit_lower(((b >> 4) & 0x0fu8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+}
+
+pub fn uuid_v4_from_seed(seed: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(seed)
+    let b: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5],
+        (digest[6] & 0x0fu8) | 0x40u8,
+        digest[7],
+        (digest[8] & 0x3fu8) | 0x80u8,
+        digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        push_hex_byte(mut out, b[i])
+    }
+    bytes_to_str_or(out, "f47ac10b-58cc-4372-a567-0e02b2c3d479")
+}
+
+pub fn fallback_uuid_from_clock(mono_ns: u64, wall_ns: i64, salt: u64, tag: str) -> str {
+    let seed = std.bytes.Bytes.with_capacity(48u64 + tag.len())
+    seed.push_str("bloodgate-uuid-v4:")
+    seed.push_u64_be(mono_ns)
+    seed.push_u64_be(wall_ns.to_u64())
+    seed.push_u64_be(salt)
+    seed.push_str(tag)
+    uuid_v4_from_seed(seed.view_of())
+}
+
+test "checksum header format and obfuscation" {
+    let obf = obfuscate_checksum_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    assert obf[0] == 165u8
+    let ids = DeviceIds { machine_id: "abc", mac_machine_id: .Some("def") }
+    let hdr = create_cursor_checksum_header(1_700_000_000_000u64, ids)
+    assert hdr.ends_with("abc/def")
+    assert !hdr.contains("=")
+}
+
+test "virtual interface filter and fallback uuid v4" {
+    assert is_virtual_net_iface("lo")
+    assert is_virtual_net_iface("veth1234")
+    assert is_virtual_net_iface("docker0")
+    assert is_virtual_net_iface("br-abc123")
+    assert is_virtual_net_iface("virbr0")
+    assert is_virtual_net_iface("tun0")
+    assert is_virtual_net_iface("tap0")
+    assert is_virtual_net_iface("tailscale0")
+    assert is_virtual_net_iface("wg0")
+    assert is_virtual_net_iface("cni0")
+    assert is_virtual_net_iface("flannel.1")
+    assert is_virtual_net_iface("podman0")
+    assert !is_virtual_net_iface("eth0")
+    assert !is_virtual_net_iface("enp3s0")
+
+    let u1 = fallback_uuid_from_clock(100u64, 1_700_000_000_000_000_000i64, 1u64, "err")
+    let u2 = fallback_uuid_from_clock(101u64, 1_700_000_000_000_000_000i64, 1u64, "err")
+    assert u1.len() == 36u64
+    assert u1 != "00000000-0000-4000-8000-000000000000"
+    assert u1 != u2
+    assert u1.byte(14u64) == '4'
+}

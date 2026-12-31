@@ -1,0 +1,115 @@
+namespace bloodgate
+
+/// Read a declarative config file as UTF-8 text, raising typed `ConfigError.ReadFailed` on I/O or UTF-8 failure.
+pub fn read_config_file_text(path: str) -> str needs { std.sys.Fs } fails { bloodgate_core.ConfigError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError => fail .ReadFailed { path: path.clone(), detail: "unreadable" },
+        std.Malformed => fail .ReadFailed { path: path.clone(), detail: "invalid UTF-8" },
+    }
+}
+
+
+/// Default path for bloodgate's optional declarative config file (`~/.config/bloodgate/config.json`).
+pub fn bloodgate_config_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODGATE_CONFIG_FILE") is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return std.path.join(std.path.join(t, "bloodgate"), "config.json")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(std.path.join(home, ".config"), "bloodgate"), "config.json")
+}
+
+
+/// Load `~/.config/bloodgate/config.json` (or `path_override`) if present and apply it onto `cfg`.
+pub fn load_config_file_into(mut cfg: bloodgate_core.ProxyConfig, path_override: Option<str>) -> bool
+    needs { std.sys.Env, std.sys.Fs } fails { bloodgate_core.ConfigError } {
+    let path = match path_override {
+        .Some(p) => if p.trim().is_empty() { bloodgate_config_file_path() } else { p.trim().clone() },
+        .None => bloodgate_config_file_path(),
+    }
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let raw = read_config_file_text(path)?
+    bloodgate_core.apply_config_json(mut cfg, raw)?
+    true
+}
+
+
+pub fn default_opencode_config_path() -> str needs { std.sys.Env } {
+    let base: str = if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { xdg } else { "" }
+    } else { "" }
+    let cfg_dir: str = if !base.is_empty() {
+        base
+    } else if std.sys.config_dir() is .Some(c) {
+        c
+    } else {
+        std.path.join(std.sys.Env.var("HOME") ?? ".", ".config")
+    }
+    std.path.join(std.path.join(cfg_dir, "opencode"), "opencode.jsonc")
+}
+
+
+pub fn parse_backends_csv(raw: str, cfg: bloodgate_core.ProxyConfig) -> Vec<bloodgate_core.BackendKind>
+    needs { std.sys.Env, std.sys.Fs } fails { bloodgate_core.SetupError } {
+    let trimmed = std.text.ascii_lower_str(raw.trim())
+    if trimmed.is_empty() || trimmed == "auto" {
+        return available_backends(cfg)
+    }
+    if trimmed == "all" {
+        return [.Cursor, .Antigravity, .CursorAcp, .Grok]
+    }
+    let out: Vec<bloodgate_core.BackendKind> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        match bloodgate_core.parse_backend_name(p) {
+            .Some(bk) => {
+                let exists: bool = false
+                for j in 0..out.len() { if out[j] == bk { exists = true } }
+                if !exists { out.push(bk) }
+            },
+            .None => fail .UnknownBackend { name: p.clone() },
+        }
+    }
+    if out.is_empty() {
+        fail .NoBackendsSelected
+    }
+    out
+}
+
+
+test "load_config_file_into reads config.json and reports typed errors" {
+    let cfg = bloodgate_core.ProxyConfig {}
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bg-cfg-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let missing = std.path.join(td.path(), "missing.json")
+        assert !load_config_file_into(mut cfg, .Some(missing))?
+        let good = std.path.join(td.path(), "good.json")
+        std.sys.write_text(good, r#"{"port": 9191}"#)?
+        assert load_config_file_into(mut cfg, .Some(good))?
+        assert cfg.port == 9191u16
+        let bad = std.path.join(td.path(), "bad.json")
+        std.sys.write_text(bad, "[1, 2]")?
+        assert (try load_config_file_into(mut cfg, .Some(bad))) == .Err(.NotObject)
+    }
+}
+
+
+test "parse_backends_csv validates unknown and empty backend selections" {
+    provide { std.sys.Host } {
+        let cfg = bloodgate_core.ProxyConfig {}
+        assert (try parse_backends_csv("cursor,bogus", cfg)) == .Err(.UnknownBackend { name: "bogus" })
+        assert (try parse_backends_csv(", ,", cfg)) == .Err(.NoBackendsSelected)
+        let all = parse_backends_csv("all", cfg)?
+        assert all.len() == 4u64
+    }
+}
+

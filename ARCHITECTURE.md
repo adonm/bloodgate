@@ -1,6 +1,6 @@
 # bloodgate Architecture
 
-`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** (`34.0k` LOC across `35` `.blood` files, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**) built on **Blood `0.0.28`**. (See also the in-repo [Bloody documentation site](docs/).) It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only (HTTP/1.1 + SSE, RFC 6455 WebSockets, HTTP/2 Connect-RPC, ACP stdio JSON-RPC, and Streamable HTTP MCP).
+`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** structured as a **2-package Blood `0.0.28` workspace** (`workspace.blood`: `pkg/bloodgate-core` [`caps: []`, `11.3k` LOC] + `pkg/bloodgate` [`23.1k` LOC]; `34.4k` LOC total across `44` `.blood` files, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**). (See also the in-repo [Bloody documentation site](docs/).) It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only (HTTP/1.1 + SSE, RFC 6455 WebSockets, HTTP/2 Connect-RPC, ACP stdio JSON-RPC, and Streamable HTTP MCP).
 
 ---
 
@@ -79,39 +79,30 @@ flowchart TB
 
 ---
 
-## 5. Module Map & Workspace Split Assessment
+## 5. 2-Package Workspace & Module Map
 
-All `35` `.blood` files currently reside in one flat root package (`package.blood`, `34,040` LOC):
+Root `workspace.blood` (`toolchain: "0.0.28"`) splits the codebase into two capability-isolated packages enforced by Blood's capability checker and `bandage.toml` `[[boundary]]` rules (`44` `.blood` files, `34,427` LOC):
 
-| Layer | Files | LOC | Purity Today |
-| --- | --- | ---: | --- |
-| **Pure Protocols & Codecs** | `responses.blood` (1,670), `cursor_proto.blood` (1,751), `framing.blood` (421), `blobs.blood` (365), `errors.blood` (357) | 4,564 | Strictly pure (`0` `needs`) |
-| **Mostly-Pure Transforms & Config** | `acp_proto.blood` (1,891), `models.blood` (1,388), `usage.blood` (824), `setup.blood` (515), `config.blood` (274), `json_helpers.blood` (143) | 5,035 | Pure core + thin `Fs`/`Env`/`Process`/`http.Client` tail |
-| **Cursor H2 & Auth** | `run_manager.blood` (2,155), `auth.blood` (1,107), `transport.blood` (925), `held_runs.blood` (846), `cursor_exec.blood` (737), `auth_pool.blood` (599), `cache_store.blood` (549) | 6,918 | Capability-bearing (`Net`, `Fs`, `Clock`, `Random`, `Scheduler`) |
-| **ACP Runtime, Mux & MCP** | `acp.blood` (1,642), `acp_mux.blood` (1,522), `acp_pool.blood` (1,233), `acp_mcp.blood` (615) | 5,012 | Capability-bearing (`Process`, `Net`, `Clock`, `Scheduler`) |
-| **HTTP/SSE/WS Server & CLI** | `main.blood` (1,356), `server.blood` (1,169), `observability.blood` (864), `ws_channel.blood` (612), `http_codec.blood` (491), `bench.blood` (439), `skill.blood` (219) | 5,150 | Capability-bearing (`Net`, `Fs`, `Env`, `Stdio`, `Clock`, `Scheduler`) |
-| **Dedicated Test Suites** | `mock_acp_tests.blood` (2,781), `mock_cursor_tests.blood` (2,313), `state_machine_verify_tests.blood` (1,945), `protocol_pbt_tests.blood` (705) | 7,744 | `protocol_pbt` & `state_machine_verify` are pure (`0` `needs`) |
+| Package | Caps & Dependencies | Files | LOC | Test Cohort |
+| --- | --- | --- | ---: | --- |
+| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` (strictly pure; deps: `proto`, `pdf`, `cache`, `jsonrpc`; test dep: `verify`) | `types.blood`, `json_helpers.blood`, `errors.blood`, `headers.blood`, `framing.blood`, `blobs.blood`, `cursor_proto.blood`, `responses.blood`, `models.blood`, `acp_proto.blood`, `auth_pool.blood`, `config.blood`, `setup.blood`, `usage_codec.blood`, `protocol_pbt_tests.blood`, `state_machine_verify_tests.blood` (+ `package.blood`) | 11,327 | **43 pure tests** on `BLOOD_TEST_VM=1` (unit + 11 PBT + 1 `@budget` + 5 `pkg/verify` stateful checks) |
+| **`pkg/bloodgate`** (`bloodgate`, `entry: "bloodgate.main"`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (deps: `bloodgate_core`, `proto`, `tls`, `http`, `bsqlite`, `cache`, `metrics`, `jsonrpc`; test dep: `verify`) | `main.blood`, `server.blood`, `ws_channel.blood`, `http_codec.blood`, `run_manager.blood`, `held_runs.blood`, `cursor_exec.blood`, `transport.blood`, `auth.blood`, `cache_store.blood`, `usage.blood`, `host_helpers.blood`, `config_io.blood`, `acp_cli.blood`, `acp.blood`, `acp_mux.blood`, `acp_pool.blood`, `acp_mcp.blood`, `observability.blood`, `skill.blood`, `bench.blood`, `runtime_pbt_tests.blood`, `state_machine_verify_tests.blood`, `mock_cursor_tests.blood`, `mock_acp_tests.blood` (+ `package.blood`) | 23,092 | **64 native tests** (unit + 3 runtime PBT + 3 `HeldRunPool` `pkg/verify` + 33 loopback E2E tests) |
 
-### Single-Package vs 2-Package Workspace Assessment
-Roughly `~10k` lines of protocol codecs, model catalog normalization, JSONC merging, and state machines are pure or nearly pure, making a future 2-package workspace (`bloodgate-core` with `caps: []` + `bloodgate` binary shell with explicit `caps`) attractive for compiler-enforced I/O isolation and fast `BLOOD_TEST_VM=1` test cohorts. Five specific coupling edges must be untangled first:
-
-1. `held_runs.blood` mixes pure DTOs (`ProxyConfig`, `PendingToolCall`, `ExecReplyKind`, `RunCommand`, `RunStepEvent`, `ConversationRecord`, `ResponseRecord`) with linear runtime state (`HeldRunPool`, `ProxyHandles`).
-2. `cursor_proto.blood` imports `held_runs.blood` solely for `ExecReplyKind`.
-3. `errors.blood` depends on `auth.blood` (`AuthError`) and `transport.blood` (`TransportError`).
-4. `acp_proto.blood` imports `acp_pool.blood` and `acp_mcp.blood` because `run_acp_spike` lives in `acp_proto.blood`.
-5. `config.blood` and `held_runs.blood` cross-reference `AcpBackendSpec` and `ProxyConfig` (plus `json_helpers.blood` carries two `Fs` helpers at lines 104–110).
+### Architecture Boundary Enforcement
+- **Zero OS capabilities in core:** `pkg/bloodgate-core/package.blood` declares `caps: []`, and `pkg/bloodgate/package.blood` imports it via `Dep { name: "bloodgate_core", caps: [] }`.
+- **Bandage boundary rules (`bandage.toml`):** `[[boundary]]` rules deny `bloodgate_core` from importing `bloodgate`, `http`, `tls`, `bsqlite`, or `metrics`, and restrict `http`, `tls`, and `bsqlite` exclusively to `bloodgate` (`package-cycle = "error"`, `boundary-violation = "error"`, `unused-dependency = "error"`, `unlisted-dependency = "error"`).
 
 ---
 
 ## 6. Verification, Testing & Static Analysis
 
-- **Test Suite (`104` tests across `26` files):** `81` fast tests + `23` `@tag("slow")` tests (`14` in `mock_cursor_tests.blood`, `9` in `mock_acp_tests.blood`).
-  - `protocol_pbt_tests.blood`: `14` `verify.property` suites + `2` `@budget` guards (`ResponseStreamBuilder` delta: `max_heap_allocs: 16, max_buffer_copies: 4`; `FrameBuffer` decode: `max_heap_allocs: 8, max_buffer_copies: 4`).
-  - `state_machine_verify_tests.blood`: `3` stateful `pkg/verify` specs (`HeldRunPool`, `AccountPoolState`, `ResponseStreamBuilder`) with `8` `.explore()`, `4` `.conform()`, `1` `.linearizable()`, `2` `.liveness()`, and `14` `verify.breaks()` mutation gates.
+- **Test Suite (`107` tests across `29` files):** `43` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/bloodgate-core`) + `64` native tests (`blood test pkg/bloodgate`, including `23` `@tag("slow")` loopback E2E tests: `14` in `mock_cursor_tests.blood`, `9` in `mock_acp_tests.blood`).
+  - `pkg/bloodgate-core/protocol_pbt_tests.blood` + `pkg/bloodgate/runtime_pbt_tests.blood`: `14` `verify.property` suites (`11` pure VM + `3` runtime) + `2` `@budget` guards (`ResponseStreamBuilder` delta: `max_heap_allocs: 16, max_buffer_copies: 4`; `FrameBuffer` decode: `max_heap_allocs: 8, max_buffer_copies: 4`).
+  - `pkg/bloodgate-core/state_machine_verify_tests.blood` + `pkg/bloodgate/state_machine_verify_tests.blood`: `3` stateful `pkg/verify` specs (`AccountPoolState` & `ResponseStreamBuilder` in pure VM core; `HeldRunPool` in runtime shell) with `8` `.explore()`, `4` `.conform()`, `1` `.linearizable()`, `2` `.liveness()`, and `14` `verify.breaks()` mutation gates.
   - Fake test layers (`MemFs`, `Clock.Test`, `Env.Test`, `Random.Fixed`, `http.Client.Stub`, linear `TempDir`) cover auth, cache store, skill installer, and account pool tests.
 - **Static Analysis & Lint:**
   - [`blood-lint.json`](blood-lint.json): `{}` — zero lint suppressions, gated in CI (`blood lint --dead`).
-  - [`bandage.toml`](bandage.toml): `new-access = "error"`, `[complexity] max = 35`, `duplication.threshold = 5.0`, with `55` baselined `high-complexity` functions in [`bandage-baseline.json`](bandage-baseline.json).
+  - [`bandage.toml`](bandage.toml): `new-access = "error"`, `package-cycle = "error"`, `boundary-violation = "error"`, `unused-dependency = "error"`, `unlisted-dependency = "error"`, `[[boundary]]` core/shell rules, `[complexity] max = 35`, `duplication.threshold = 5.0`, with `55` baselined `high-complexity` functions in [`bandage-baseline.json`](bandage-baseline.json).
 - **Loopback E2E & Benchmarks:** `bloodgate bench` (`bench.blood`) measures in-process zero-latency mock throughput/p50/p99/RSS; `scripts/test_opencode_code_mode.py` verifies OpenCode `2.6.7` + Linux `bubblewrap` Code Mode continuations end-to-end.
 
 ---

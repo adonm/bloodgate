@@ -1,0 +1,434 @@
+namespace bloodgate_core
+
+pub const FLAG_NONE: u8 = 0x00u8
+pub const FLAG_GZIP: u8 = 0x01u8
+pub const FLAG_END_STREAM: u8 = 0x02u8
+pub const FLAG_RESERVED_MASK: u8 = 0xfcu8
+pub const RUN_COMPRESS_MIN_BYTES: u64 = 1024u64
+pub const MAX_CONNECT_FRAME_BYTES: u64 = 64 * 1024 * 1024u64
+
+@derive(Eq, Show)
+pub enum FramingError {
+    FrameTooLarge { len: u64 },
+    DecompressFailed { detail: str },
+    InvalidFlags { flags: u8 },
+}
+
+@derive(Eq, Show)
+pub struct ConnectFrame {
+    pub flags: u8,
+    pub payload: Vec<u8>,
+}
+
+pub fn ConnectFrame.is_gzip(f: ConnectFrame) -> bool { (f.flags & FLAG_GZIP) != 0u8 }
+pub fn ConnectFrame.is_end_stream(f: ConnectFrame) -> bool { (f.flags & FLAG_END_STREAM) != 0u8 }
+
+priv fn validate_frame_len(len: u64) fails { FramingError } {
+    if len > MAX_CONNECT_FRAME_BYTES || len > std.u32.MAX_U64 {
+        fail .FrameTooLarge { len }
+    }
+}
+
+priv fn pack_connect_frame_raw(flags: u8, data: [u8]) -> Vec<u8>
+    requires (flags & FLAG_RESERVED_MASK) == 0u8 && data.len <= MAX_CONNECT_FRAME_BYTES && data.len <= std.u32.MAX_U64
+    ensures { out => out.len() == 5u64 + data.len && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
+    provide { std.mem.Arena } {
+        let hdr: [u8] = std.slice.new(5u64, 0u8)
+        let n = data.len.to_u32()
+        hdr[0] = flags
+        hdr[1] = ((n >> 24u32) & 0xffu32).to_u8()
+        hdr[2] = ((n >> 16u32) & 0xffu32).to_u8()
+        hdr[3] = ((n >> 8u32) & 0xffu32).to_u8()
+        hdr[4] = (n & 0xffu32).to_u8()
+        let b = std.bytes.Bytes.with_capacity(5u64 + data.len)
+        b.push_bytes(hdr)
+        b.push_bytes(data)
+        std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+priv fn pack_connect_frame(flags: u8, data: [u8]) -> Vec<u8>
+    fails { FramingError }
+    requires (flags & FLAG_RESERVED_MASK) == 0u8
+    ensures { out => out.len() == 5u64 + data.len && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
+    validate_frame_len(data.len)?
+    pack_connect_frame_raw(flags, data)
+}
+
+/// Detect already-compressed image payloads (PNG, JPEG, WebP) so `encode_run_frame` skips
+/// futile gzip compression work on binary attachments.
+priv fn has_incompressible_magic(payload: [u8]) -> bool {
+    let n = payload.len
+    if n < 12u64 { return false }
+    let scan_end = std.num.min<u64>(n, 65_536u64)
+    // PNG magic: 89 50 4E 47 0D 0A 1A 0A
+    if std.bytes.find(payload, 0u64, scan_end, b"\x89PNG\r\n\x1a\n") < scan_end {
+        return true
+    }
+    // JPEG magic: FF D8 FF followed by standard JPEG marker byte
+    let pos: u64 = 0u64
+    while pos + 4u64 <= scan_end {
+        let hit = std.bytes.find(payload, pos, scan_end, b"\xff\xd8\xff")
+        if hit + 3u64 >= scan_end { break }
+        let m = payload[hit + 3u64]
+        if (m >= 0xe0u8 && m <= 0xefu8) || m == 0xdbu8 || m == 0xc0u8 || m == 0xc2u8 || m == 0xfeu8 {
+            return true
+        }
+        pos = hit + 3u64
+    }
+    // WebP magic: "RIFF" + 4-byte size + "WEBP"
+    let wpos: u64 = 0u64
+    while wpos + 12u64 <= scan_end {
+        let hit = std.bytes.find(payload, wpos, scan_end, b"RIFF")
+        if hit + 12u64 > scan_end { break }
+        if payload[hit + 8u64] == 'W' && payload[hit + 9u64] == 'E'
+            && payload[hit + 10u64] == 'B' && payload[hit + 11u64] == 'P' {
+            return true
+        }
+        wpos = hit + 4u64
+    }
+    false
+}
+
+/// Encode a 5-byte Connect-RPC envelope `[flags: u8][len: u32 BE][data]`.
+pub fn encode_connect_frame(flags: u8, payload: [u8]) -> Vec<u8>
+    requires (flags & FLAG_RESERVED_MASK) == 0u8 && payload.len <= MAX_CONNECT_FRAME_BYTES && payload.len <= std.u32.MAX_U64
+    ensures { out => out.len() >= 5u64 && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
+    if (flags & FLAG_GZIP) != 0u8 {
+        let data = std.compress.gzip.compress(payload)
+        assert data.len() <= MAX_CONNECT_FRAME_BYTES && data.len() <= std.u32.MAX_U64
+        return pack_connect_frame_raw(flags, data.view_of())
+    }
+    pack_connect_frame_raw(flags, payload)
+}
+
+/// Checked Run request frame encoder: skips gzip on incompressible image payloads and only sets
+/// `FLAG_GZIP` when gzipped output is strictly smaller than the raw payload.
+pub fn try_encode_run_frame(payload: [u8], compress: bool) -> Vec<u8>
+    fails { FramingError }
+    ensures { out => out.len() >= 5u64 && out.len() <= 5u64 + payload.len && (out[0] & FLAG_RESERVED_MASK) == 0u8 } {
+    validate_frame_len(payload.len)?
+    if compress && payload.len >= RUN_COMPRESS_MIN_BYTES && !has_incompressible_magic(payload) {
+        let gz = std.compress.gzip.compress(payload)
+        if gz.len() < payload.len {
+            return pack_connect_frame(FLAG_GZIP, gz.view_of())?
+        }
+    }
+    pack_connect_frame(FLAG_NONE, payload)?
+}
+
+/// Inflate a Connect frame payload if FLAG_GZIP is set, moving uncompressed payloads without copying.
+pub fn decode_connect_payload_owned(move frame: ConnectFrame) -> Vec<u8> fails { FramingError } {
+    let ConnectFrame { flags, payload } = move frame
+    if (flags & FLAG_GZIP) == 0u8 { return payload }
+    try {
+        std.compress.gzip.decompress(payload.view_of(), MAX_CONNECT_FRAME_BYTES)?
+    } catch {
+        e => fail .DecompressFailed { detail: std.text.show(e) },
+    }
+}
+
+/// Inflate a Connect frame payload if FLAG_GZIP is set.
+pub fn decode_connect_payload(frame: ConnectFrame) -> Vec<u8> fails { FramingError } {
+    if !frame.is_gzip() { return frame.payload.clone() }
+    try {
+        std.compress.gzip.decompress(frame.payload.view_of(), MAX_CONNECT_FRAME_BYTES)?
+    } catch {
+        e => fail .DecompressFailed { detail: std.text.show(e) },
+    }
+}
+
+/// Incremental Connect-RPC stream frame parser over raw HTTP/2 DATA chunks.
+pub struct FrameBuffer {
+    priv buf: std.bytes.Bytes,
+    priv pos: u64 = 0u64,
+}
+
+pub fn FrameBuffer.new() -> FrameBuffer {
+    FrameBuffer { buf: std.bytes.Bytes.new(), pos: 0u64 }
+}
+
+pub fn FrameBuffer.push(mut fb: FrameBuffer, chunk: [u8]) {
+    if chunk.len == 0 { return }
+    fb.buf.push_bytes(chunk)
+}
+
+/// Pop the next complete 5-byte-framed Connect message, if available.
+pub fn FrameBuffer.next_frame(mut fb: FrameBuffer) -> Option<ConnectFrame>
+    fails { FramingError }
+    ensures { opt => match opt { .Some(f) => (f.flags & FLAG_RESERVED_MASK) == 0u8 && f.payload.len() <= MAX_CONNECT_FRAME_BYTES, .None => true } } {
+    let avail: u64 = fb.buf.len() - fb.pos
+    if avail < 5u64 { return .None }
+    let flags: u8 = fb.buf.byte(fb.pos)
+    if (flags & FLAG_RESERVED_MASK) != 0u8 {
+        fail .InvalidFlags { flags }
+    }
+    let len: u64 = (fb.buf.byte(fb.pos + 1u64).to_u64() << 24)
+        | (fb.buf.byte(fb.pos + 2u64).to_u64() << 16)
+        | (fb.buf.byte(fb.pos + 3u64).to_u64() << 8)
+        | fb.buf.byte(fb.pos + 4u64).to_u64()
+    if len > MAX_CONNECT_FRAME_BYTES {
+        fail .FrameTooLarge { len }
+    }
+    if avail < 5u64 + len { return .None }
+    let start: u64 = fb.pos + 5u64
+    let end: u64 = start + len
+    let slice = fb.buf.view_range(start, end)
+    let pb = std.bytes.Bytes.with_capacity(len)
+    pb.push_bytes(slice)
+    let payload = std.bytes.Bytes.into_vec(move pb)
+    fb.pos = end
+    // Compact buffer once completely consumed or once consumed prefix exceeds 64 KiB.
+    if fb.pos == fb.buf.len() {
+        fb.buf.clear()
+        fb.pos = 0u64
+    } else if fb.pos >= 65_536u64 {
+        fb.buf.consume(fb.pos)
+        fb.pos = 0u64
+    }
+    .Some(ConnectFrame { flags, payload })
+}
+
+@derive(Eq, Show)
+pub struct EndStreamError {
+    pub code: str = "",
+    pub message: str = "",
+    pub cursor_error: Option<u64> = .None,
+    pub title: str = "",
+    pub detail: str = "",
+    pub is_expected: Option<bool> = .None,
+    pub additional_info: Vec<(str, str)> = [],
+}
+
+priv fn decode_cursor_error_details_pb(pb: [u8]) -> (Option<u64>, str, str, Option<bool>, Vec<(str, str)>) {
+    let cursor_err: Option<u64> = .None
+    let title: str = ""
+    let detail: str = ""
+    let is_expected: Option<bool> = .None
+    let extra: Vec<(str, str)> = []
+    let .Some(r) = proto_reader_opt(pb, cursor_proto_opts()) else { return (cursor_err, title, detail, is_expected, extra) }
+    while proto_next_opt(mut r, pb) is .Some(f) {
+        match f.number() {
+            1u32 => {
+                if proto_u64_opt(r, pb, f) is .Some(n) { cursor_err = .Some(n) }
+            },
+            2u32 => {
+                if proto_child_opt(r, pb, f) is .Some(cr_v) {
+                    let cr = cr_v
+                    while proto_next_opt(mut cr, pb) is .Some(cf) {
+                        match cf.number() {
+                            1u32 => {
+                                if proto_str_opt(cr, pb, cf) is .Some(s) { title = s }
+                            },
+                            2u32 => {
+                                if proto_str_opt(cr, pb, cf) is .Some(s) { detail = s }
+                            },
+                            7u32 => {
+                                if proto_child_opt(cr, pb, cf) is .Some(mr_v) {
+                                    let mr = mr_v
+                                    let mk: str = ""
+                                    let mv: str = ""
+                                    let has_k: bool = false
+                                    while proto_next_opt(mut mr, pb) is .Some(mf) {
+                                        match mf.number() {
+                                            1u32 => {
+                                                if proto_str_opt(mr, pb, mf) is .Some(s) { mk = s; has_k = true }
+                                            },
+                                            2u32 => {
+                                                if proto_str_opt(mr, pb, mf) is .Some(s) { mv = s }
+                                            },
+                                            _ => (),
+                                        }
+                                    }
+                                    if has_k { extra.push((move mk, move mv)) }
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            },
+            3u32 => {
+                if proto_bool_opt(r, pb, f) is .Some(b) { is_expected = .Some(b) }
+            },
+            _ => (),
+        }
+    }
+    (cursor_err, title, detail, is_expected, extra)
+}
+
+/// Parse a Connect error JSON object (`{"code":..., "message":..., "details":[...]}`),
+/// decoding any `ErrorDetails` protobuf entries into `EndStreamError`.
+pub fn parse_connect_error_json(ec: std.json.Cursor) -> EndStreamError {
+    let code = json_str(ec, "code", "unknown")
+    let message = json_str(ec, "message", "")
+    let cursor_error: Option<u64> = .None
+    let title: str = ""
+    let detail: str = ""
+    let is_expected: Option<bool> = .None
+    let additional_info: Vec<(str, str)> = []
+
+    if json_opt_field(ec, "details") is .Some(arr) {
+        let it = arr
+        while json_next_elem(mut it) is .Some(item) {
+            let dtype = json_str(item, "type", "")
+            if !dtype.ends_with("ErrorDetails") { continue }
+            let val_b64 = json_str(item, "value", "")
+            if !val_b64.is_empty() {
+                let pb_opt: Option<Vec<u8>> = try {
+                    Option.Some(std.enc.base64_decode_vec_with(val_b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
+                } catch {
+                    std.Malformed => try {
+                        Option.Some(std.enc.base64_decode_vec_with(val_b64, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Lenient)?)
+                    } catch { std.Malformed => .None },
+                }
+                if pb_opt is .Some(pb) {
+                    let (ce, dt, dd, exp, info) = decode_cursor_error_details_pb(pb.view_of())
+                    if ce is .Some(n) { cursor_error = .Some(n) }
+                    if !dt.is_empty() { title = dt }
+                    if !dd.is_empty() { detail = dd }
+                    if exp is .Some(b) { is_expected = .Some(b) }
+                    for i in 0..info.len() {
+                        additional_info.push((info[i].0.clone(), info[i].1.clone()))
+                    }
+                }
+            }
+            // Fallback to Connect `debug` JSON representation if protobuf `value` omitted fields.
+            if json_opt_field(item, "debug") is .Some(dbg) {
+                if cursor_error is .None {
+                    if json_opt_u64(dbg, "error") is .Some(n) { cursor_error = .Some(n) }
+                }
+                if is_expected is .None {
+                    let exp_opt: Option<bool> = match json_opt_bool(dbg, "isExpected") {
+                        .Some(b) => .Some(b),
+                        .None => json_opt_bool(dbg, "is_expected"),
+                    }
+                    if exp_opt is .Some(b) { is_expected = .Some(b) }
+                }
+                if json_opt_field(dbg, "details") is .Some(dd) {
+                    if title.is_empty() {
+                        if json_opt_str(dd, "title") is .Some(t) { title = t }
+                    }
+                    if detail.is_empty() {
+                        if json_opt_str(dd, "detail") is .Some(d) { detail = d }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_msg: str = if message.is_empty() {
+        if !title.is_empty() && !detail.is_empty() {
+            "${title}: ${detail}"
+        } else if !detail.is_empty() {
+            detail.clone()
+        } else if !title.is_empty() {
+            title.clone()
+        } else {
+            ""
+        }
+    } else if !detail.is_empty() && !message.contains(detail) {
+        "${message}: ${detail}"
+    } else {
+        message
+    }
+
+    EndStreamError {
+        code,
+        message: final_msg,
+        cursor_error,
+        title,
+        detail,
+        is_expected,
+        additional_info,
+    }
+}
+
+/// Parse a Connect EndStream JSON frame (FLAG_END_STREAM) if it carries an `error` object.
+pub fn parse_end_stream_error(frame: ConnectFrame) -> Option<EndStreamError> {
+    if !frame.is_end_stream() { return .None }
+    let text: str = if !frame.is_gzip() {
+        try { std.text.from_utf8_slice(frame.payload.view_of())? } catch { std.Malformed => return .None }
+    } else {
+        let raw = try { decode_connect_payload(frame)? } catch {
+            FramingError.FrameTooLarge { .. } | FramingError.DecompressFailed { .. } | FramingError.InvalidFlags { .. } => return .None,
+        }
+        try { std.text.from_utf8(raw)? } catch { std.Malformed => return .None }
+    }
+    let cur = std.json.Cursor.new(text)
+    let .Some(ec) = json_opt_field(cur, "error") else { return .None }
+    .Some(parse_connect_error_json(ec))
+}
+
+test "connect frame roundtrip raw and gzip" {
+    let raw = encode_connect_frame(FLAG_NONE, b"hello cursor")
+    let fb = FrameBuffer.new()
+    fb.push(raw.view_of()[0..3])
+    assert fb.next_frame()? is .None
+    fb.push(raw.view_of()[3..raw.len()])
+    let .Some(f) = fb.next_frame()? else { assert false; return }
+    assert !f.is_gzip()
+    assert std.text.from_utf8(decode_connect_payload(f)?)? == "hello cursor"
+
+    let gz = encode_connect_frame(FLAG_GZIP, b"compressed payload 1234567890")
+    fb.push(gz.view_of())
+    let .Some(f2) = fb.next_frame()? else { assert false; return }
+    assert f2.is_gzip()
+    assert std.text.from_utf8(decode_connect_payload_owned(move f2)?)? == "compressed payload 1234567890"
+}
+
+test "frame buffer rejects reserved flag bits" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(0x04u8)
+    bad.push_u32_be(2u32)
+    bad.push_bytes(b"hi")
+    let fb = FrameBuffer.new()
+    fb.push(bad.view_of())
+    let res = try fb.next_frame()
+    assert res is .Err(.InvalidFlags { flags: 0x04u8 })
+}
+
+test "try_encode_run_frame skips gzip on incompressible PNG payload" {
+    let png = std.bytes.Bytes.with_capacity(2048u64)
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    for _ in 0u64..2040u64 {
+        png.push_byte(0x41u8)
+    }
+    let framed = try_encode_run_frame(png.view_of(), true)?
+    assert framed[0] == FLAG_NONE
+}
+
+test "parse end stream connect error and ErrorDetails protobuf" {
+    let json = r#"{"error":{"code":"resource_exhausted","message":"rate limit reached"}}"#
+    let f = ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(json) }
+    let .Some(err) = parse_end_stream_error(f) else { assert false; return }
+    assert err.code == "resource_exhausted"
+    assert err.message == "rate limit reached"
+    assert err.cursor_error is .None
+
+    // Build aiserver.v1.ErrorDetails protobuf: error=9, details={title, detail, additional_info}, is_expected=true
+    let map_w = proto.Writer.new()
+    map_w.string(1u32, "plan")
+    map_w.string(2u32, "pro")
+    let cd_w = proto.Writer.new()
+    cd_w.string(1u32, "Limit reached")
+    cd_w.string(2u32, "Usage limit exceeded")
+    cd_w.message(7u32, map_w.finish().view_of())
+    let ed_w = proto.Writer.new()
+    ed_w.uint64(1u32, 9u64)
+    ed_w.message(2u32, cd_w.finish().view_of())
+    ed_w.bool(3u32, true)
+    let ed_b64 = std.enc.base64_str(ed_w.finish().view_of(), std.enc.Base64.StandardNoPad)
+    let rich_json = r#"{"error":{"code":"resource_exhausted","message":"slow down","details":[{"type":"aiserver.v1.ErrorDetails","value":""#
+    let full_json = "${rich_json}${ed_b64}\"}]}}"
+    let f2 = ConnectFrame { flags: FLAG_END_STREAM, payload: std.bytes.of_str(full_json) }
+    let .Some(err2) = parse_end_stream_error(f2) else { assert false; return }
+    assert err2.code == "resource_exhausted"
+    assert err2.cursor_error == .Some(9u64)
+    assert err2.title == "Limit reached"
+    assert err2.detail == "Usage limit exceeded"
+    assert err2.is_expected == .Some(true)
+    assert err2.additional_info.len() == 1u64
+    assert err2.additional_info[0].0 == "plan"
+    assert err2.additional_info[0].1 == "pro"
+}

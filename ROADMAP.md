@@ -33,13 +33,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
 
 ## Wave 2 — Pure-Core Workspace Split & Complexity Burn-Down (`v0.5.0`)
 
-### Track B2 — 2-Package Blood Workspace (`bloodgate-core` + `bloodgate`)
-- [ ] **Untangle the 5 purity/layering edges:**
-  1. Split pure DTOs (`ProxyConfig`, `PendingToolCall`, `ExecReplyKind`, `RunCommand`, `RunStepEvent`, `ConversationRecord`, `ResponseRecord`) out of `held_runs.blood` from linear runtime state (`HeldRunPool`, `ProxyHandles`).
-  2. Break `cursor_proto.blood` → `held_runs.blood` and `config.blood` ↔ `held_runs.blood` cycles.
-  3. Decouple `errors.blood` from `auth.blood` and `transport.blood`.
-  4. Extract `run_acp_spike`, CLI lookup, and `fetch_grok_usage_raw` out of `acp_proto.blood`, and move the 2 `Fs` helpers out of `json_helpers.blood`.
-- [ ] **Split into a 2-package workspace:** Create `workspace.blood` with `pkg/bloodgate-core` (`caps: []`, ~10k+ LOC pure protocol/codec/catalog/JSONC/state-machine core runnable on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (capability-gated transport, process, and CLI shell) enforced by `bandage.toml` `[[boundary]]` rules.
+### Track B2 — 2-Package Blood Workspace (`bloodgate-core` + `bloodgate` — Complete)
+- [x] **Untangle the 5 purity/layering edges:**
+  1. Split pure DTOs (`ProxyConfig`, `PendingToolCall`, `ExecReplyKind`, `RunCommand`, `RunStepEvent`, `ConversationRecord`, `ResponseRecord`, `ModelCatalogCache`) into `pkg/bloodgate-core/types.blood`, separating them from linear runtime state (`HeldRunPool`, `ProxyHandles`, `ProxyState`) in `pkg/bloodgate/held_runs.blood`.
+  2. Broke `cursor_proto.blood` → `held_runs.blood` and `config.blood` ↔ `held_runs.blood` cycles; moved file I/O config/setup loaders into `pkg/bloodgate/config_io.blood`.
+  3. Decoupled `errors.blood` from `auth.blood` and `transport.blood` (moved `classify_auth_error` to `pkg/bloodgate/auth.blood` and `classify_transport_error` to `pkg/bloodgate/transport.blood`).
+  4. Extracted `run_acp_spike`, CLI lookup, `build_health_json`, `fetch_antigravity_usage`, and `fetch_grok_usage_raw` into `pkg/bloodgate/acp_cli.blood`, and moved `random_sip_key` + the 2 `Fs` helpers + host header/UUID helpers into `pkg/bloodgate/host_helpers.blood`.
+- [x] **Split into a 2-package workspace:** Created root `workspace.blood` (`toolchain: "0.0.28"`) with `pkg/bloodgate-core` (`name: "bloodgate_core"`, `caps: []`, `11,327` LOC across `17` files, `43` pure unit/PBT/`@budget`/`pkg/verify` tests passing on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (`name: "bloodgate"`, explicit OS `caps`, `23,092` LOC across `26` files, `64` native tests) enforced by `bandage.toml` `[[boundary]]` rules (`bandage arch` clean).
 
 ### Track B3 — Zero-Finding Bandage Ratchet & App-Level Service Seams
 - [ ] **Burn down `bandage-baseline.json` (`55` → `0`) and gate CI:** Decompose the highest cyclomatic-complexity hotspots (`acp.blood:run_live_acp_attempt` [442], `acp_mux.blood:run_live_acp_mux_attempt` [386], `run_manager.blood:run_live_cursor_worker` [348], `ws_channel.blood:handle_ws_responses` [329], `run_manager.blood:drive_responses_stream` [313], `main.blood:parse_cli` [302], `server.blood:dispatch_http_request` [299], `responses.blood:parse_responses_request` [286], `server.blood:run_proxy_server_on_listener` [218]), remove `bandage-baseline.json`, tighten `duplication.threshold` (`5.0` → `2.0`), and add `bandage audit` to `.github/workflows/ci.yml`.
