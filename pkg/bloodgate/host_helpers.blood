@@ -1,10 +1,8 @@
 namespace bloodgate
 
-/// Cryptographically random SipHash key sourced from `std.sys.Random` for HashDoS-hardened runtime maps.
 pub fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
     std.crypto.SipKey.random() catch { std.os.Errno { .. } => bloodgate_core.default_sip_key() }
 }
-
 
 pub fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError => .None, std.Malformed => .None }
@@ -14,88 +12,69 @@ pub fn fs_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError => false }
 }
 
-
 priv fn read_first_line_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(content) = fs_read_text_opt(path) else { return .None }
-    let trimmed = content.trim()
-    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    let .Some(s) = fs_read_text_opt(path) else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
 }
-
 
 priv fn first_non_zero_mac() -> Option<str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list("/sys/class/net")? } catch { std.sys.IoError => return .None }
     let names: Vec<str> = []
     for entry in entries {
-        if bloodgate_core.is_virtual_net_iface(entry.name) { continue }
-        names.push(entry.name.clone())
+        if !bloodgate_core.is_virtual_net_iface(entry.name) { names.push(entry.name.clone()) }
     }
     names.sort_by { a, b => std.bytes.cmp(a, b) }
     for i in 0..names.len() {
-        let addr_path = "/sys/class/net/${names[i]}/address"
-        if read_first_line_trimmed(addr_path) is .Some(mac) {
-            if mac != "00:00:00:00:00:00" && mac.len() >= 17u64 {
-                return .Some(mac)
-            }
+        if read_first_line_trimmed("/sys/class/net/${names[i]}/address") is .Some(mac) {
+            if mac != "00:00:00:00:00:00" && mac.len() >= 17u64 { return .Some(mac) }
         }
     }
     .None
 }
 
-/// Derive stable device fingerprints matching Cursor CLI so restarts present one device.
 pub fn derive_device_ids() -> bloodgate_core.DeviceIds needs { std.sys.Fs, std.sys.Env } {
     let mac = first_non_zero_mac()
-    let linux_id: Option<str> = match read_first_line_trimmed("/etc/machine-id") {
-        .Some(v) => .Some(v),
-        .None => read_first_line_trimmed("/var/lib/dbus/machine-id"),
-    }
-    let machine_id: str = match linux_id {
-        .Some(id) => bloodgate_core.sha256_hex(id),
-        .None => match mac {
-            .Some(m) => bloodgate_core.sha256_hex(m),
-            .None => bloodgate_core.sha256_hex(std.sys.Env.var("HOSTNAME") ?? "bloodgate"),
+    let raw_id = match read_first_line_trimmed("/etc/machine-id") {
+        .Some(v) => v,
+        .None => match read_first_line_trimmed("/var/lib/dbus/machine-id") {
+            .Some(v) => v,
+            .None => mac ?? (std.sys.Env.var("HOSTNAME") ?? "bloodgate"),
         },
     }
-    let mac_machine_id: Option<str> = match mac {
-        .Some(m) => .Some(bloodgate_core.sha256_hex(m)),
-        .None => .None,
+    bloodgate_core.DeviceIds {
+        machine_id: bloodgate_core.sha256_hex(raw_id),
+        mac_machine_id: if mac is .Some(m) { .Some(bloodgate_core.sha256_hex(m)) } else { .None },
     }
-    bloodgate_core.DeviceIds { machine_id, mac_machine_id }
 }
 
-
 pub fn wall_epoch_ms() -> u64 needs { std.sys.Clock } {
-    let ns: i64 = std.time.wall_ns()
+    let ns = std.time.wall_ns()
     if ns <= 0 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
 }
 
-
 pub fn new_uuid_v4() -> str needs { std.sys.Random } {
     try { std.Uuid.v4()?.text() } catch {
-        e => {
-            let extra: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(16u64)?) } catch { std.os.Errno => .None }
-            match extra {
-                .Some(raw) => bloodgate_core.uuid_v4_from_seed(raw.view_of()),
-                .None => bloodgate_core.uuid_v4_from_seed("bloodgate-uuid-fallback:${std.text.show(e)}"),
-            }
+        e => match (try std.sys.Random.bytes(16u64)).ok() {
+            .Some(raw) => bloodgate_core.uuid_v4_from_seed(raw.view_of()),
+            .None => bloodgate_core.uuid_v4_from_seed("bloodgate-uuid-fallback:${std.text.show(e)}"),
         },
     }
 }
 
-/// Generate a UUID v4, falling back to a unique SHA-256 derivation mixing monotonic clock,
-/// wall clock, and salt if OS RNG fails.
 pub fn new_uuid_v4_with_clock(salt: u64) -> str needs { std.sys.Clock, std.sys.Random } {
     try { std.Uuid.v4()?.text() } catch {
         e => bloodgate_core.fallback_uuid_from_clock(std.sys.Clock.now(), std.time.wall_ns(), salt, std.text.show(e)),
     }
 }
 
-pub fn build_unary_headers(
-    token: str,
-    ids: bloodgate_core.DeviceIds,
-    trace_opt: Option<bloodgate_core.TraceContext> = .None,
-) -> http.ClientHeaders
-    needs { std.sys.Clock, std.sys.Random }
-    fails { http.InvalidHeader } {
+priv fn trace_req_id(trace_opt: Option<bloodgate_core.TraceContext>, salt: u64) -> str needs { std.sys.Clock, std.sys.Random } {
+    if trace_opt is .Some(tc) { if !tc.request_id.is_empty() { return tc.request_id.clone() } }
+    new_uuid_v4_with_clock(salt)
+}
+
+pub fn build_unary_headers(token: str, ids: bloodgate_core.DeviceIds, trace_opt: Option<bloodgate_core.TraceContext> = .None) -> http.ClientHeaders
+    needs { std.sys.Clock, std.sys.Random } fails { http.InvalidHeader } {
     let h = http.ClientHeaders.new()
     h.set("authorization", "Bearer $token")?
     h.set("connect-protocol-version", bloodgate_core.CONNECT_PROTOCOL_VERSION)?
@@ -103,36 +82,16 @@ pub fn build_unary_headers(
     h.set("x-cursor-client-version", bloodgate_core.CURSOR_CLIENT_VERSION)?
     h.set("x-cursor-checksum", bloodgate_core.create_cursor_checksum_header(wall_epoch_ms(), ids))?
     h.set("x-ghost-mode", "true")?
-    let req_id: str = match trace_opt {
-        .Some(tc) => if !tc.request_id.is_empty() { tc.request_id.clone() } else { new_uuid_v4_with_clock(1u64) },
-        .None => new_uuid_v4_with_clock(1u64),
-    }
-    h.set("x-request-id", req_id)?
-    if trace_opt is .Some(tc) {
-        if tc.traceparent() is .Some(tp) {
-            h.set("traceparent", tp)?
-        }
-    }
+    h.set("x-request-id", trace_req_id(trace_opt, 1u64))?
+    if trace_opt is .Some(tc) { if tc.traceparent() is .Some(tp) { h.set("traceparent", tp)? } }
     h
 }
 
-pub fn build_run_h2_headers(
-    scheme: str,
-    authority: str,
-    token: str,
-    ids: bloodgate_core.DeviceIds,
-    compress: bool,
-    trace_opt: Option<bloodgate_core.TraceContext> = .None,
-) -> Vec<http.H2Field> needs { std.sys.Clock, std.sys.Random } {
-    let req_id: str = match trace_opt {
-        .Some(tc) => if !tc.request_id.is_empty() { tc.request_id.clone() } else { new_uuid_v4_with_clock(2u64) },
-        .None => new_uuid_v4_with_clock(2u64),
-    }
+pub fn build_run_h2_headers(scheme: str, authority: str, token: str, ids: bloodgate_core.DeviceIds, compress: bool, trace_opt: Option<bloodgate_core.TraceContext> = .None) -> Vec<http.H2Field>
+    needs { std.sys.Clock, std.sys.Random } {
     let out: Vec<http.H2Field> = [
-        http.H2Field.new(":method", "POST"),
-        http.H2Field.new(":scheme", scheme),
-        http.H2Field.new(":authority", authority),
-        http.H2Field.new(":path", bloodgate_core.RUN_PATH),
+        http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", scheme),
+        http.H2Field.new(":authority", authority), http.H2Field.new(":path", bloodgate_core.RUN_PATH),
         http.H2Field.new("content-type", "application/connect+proto"),
         http.H2Field.new("connect-protocol-version", bloodgate_core.CONNECT_PROTOCOL_VERSION),
         http.H2Field.new("connect-accept-encoding", "gzip"),
@@ -140,26 +99,16 @@ pub fn build_run_h2_headers(
         http.H2Field.new("x-cursor-client-type", "cli"),
         http.H2Field.new("x-cursor-client-version", bloodgate_core.CURSOR_CLIENT_VERSION),
         http.H2Field.new("x-cursor-checksum", bloodgate_core.create_cursor_checksum_header(wall_epoch_ms(), ids)),
-        http.H2Field.new("x-ghost-mode", "true"),
-        http.H2Field.new("x-cursor-streaming", "true"),
-        http.H2Field.new("x-request-id", req_id),
+        http.H2Field.new("x-ghost-mode", "true"), http.H2Field.new("x-cursor-streaming", "true"),
+        http.H2Field.new("x-request-id", trace_req_id(trace_opt, 2u64)),
         http.H2Field.new("user-agent", "connect-es/1.6.1"),
     ]
-    if trace_opt is .Some(tc) {
-        if tc.traceparent() is .Some(tp) {
-            out.push(http.H2Field.new("traceparent", tp))
-        }
-    }
-    if compress {
-        out.push(http.H2Field.new("connect-content-encoding", "gzip"))
-    }
+    if trace_opt is .Some(tc) { if tc.traceparent() is .Some(tp) { out.push(http.H2Field.new("traceparent", tp)) } }
+    if compress { out.push(http.H2Field.new("connect-content-encoding", "gzip")) }
     out
 }
 
 pub fn u64_vec_contains(xs: Vec<u64>, target: u64) -> bool {
-    for i in 0u64..xs.len() {
-        if xs[i] == target { return true }
-    }
+    for i in 0u64..xs.len() { if xs[i] == target { return true } }
     false
 }
-

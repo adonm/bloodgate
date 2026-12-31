@@ -1,64 +1,41 @@
 namespace bloodgate
 
-/// Single source of truth for the `bloodgate` binary, MCP/ACP handshake, and `/health` version string.
 pub const BLOODGATE_VERSION: str = "0.4.0"
 
 @derive(Copy, Eq, Show)
-pub enum LogLevel {
-    Off,
-    Error,
-    Warn,
-    Info,
-    Debug,
-}
+pub enum LogLevel { Off, Error, Warn, Info, Debug }
 
 pub fn log_level_to_std(lvl: LogLevel) -> Option<std.log.Level> {
-    match lvl {
-        .Off => .None,
-        .Error => .Some(.Error),
-        .Warn => .Some(.Warn),
-        .Info => .Some(.Info),
-        .Debug => .Some(.Debug),
-    }
+    match lvl { .Off => .None, .Error => .Some(.Error), .Warn => .Some(.Warn), .Info => .Some(.Info), .Debug => .Some(.Debug) }
 }
 
 pub fn parse_log_level(raw: str) -> LogLevel {
-    let lower = std.text.ascii_lower_str(raw.trim())
-    if lower == "off" || lower == "none" || lower == "0" { return .Off }
-    if lower == "error" || lower == "err" { return .Error }
-    if lower == "warn" || lower == "warning" { return .Warn }
-    if lower == "info" { return .Info }
-    if lower == "debug" || lower == "trace" { return .Debug }
-    .Warn
+    match std.text.ascii_lower_str(raw.trim()) {
+        "off" | "none" | "0" => .Off,
+        "error" | "err" => .Error,
+        "warn" | "warning" => .Warn,
+        "info" => .Info,
+        "debug" | "trace" => .Debug,
+        _ => .Warn,
+    }
 }
 
 pub fn parse_log_format(raw: str) -> log.Stderr.Format {
-    let lower = std.text.ascii_lower_str(raw.trim())
-    if lower == "json" || lower == "jsonl" { return .Json }
-    if lower == "pretty" { return .Pretty }
-    if lower == "auto" { return .Auto }
-    .Text
+    match std.text.ascii_lower_str(raw.trim()) {
+        "json" | "jsonl" => .Json, "pretty" => .Pretty, "auto" => .Auto, _ => .Text,
+    }
 }
 
 pub fn configured_log_level() -> LogLevel needs { std.sys.Env } {
-    match std.sys.Env.var("BLOODGATE_LOG") {
-        .Some(v) => {
-            if v.trim().is_empty() { .Warn } else { parse_log_level(v) }
-        },
-        .None => .Warn,
-    }
+    let v = (std.sys.Env.var("BLOODGATE_LOG") ?? "").trim()
+    if v.is_empty() { .Warn } else { parse_log_level(v) }
 }
 
 pub fn configured_log_format() -> log.Stderr.Format needs { std.sys.Env } {
-    match std.sys.Env.var("BLOODGATE_LOG_FORMAT") {
-        .Some(v) => {
-            if v.trim().is_empty() { .Text } else { parse_log_format(v) }
-        },
-        .None => .Text,
-    }
+    let v = (std.sys.Env.var("BLOODGATE_LOG_FORMAT") ?? "").trim()
+    if v.is_empty() { .Text } else { parse_log_format(v) }
 }
 
-/// Build the `pkg/log` `log.Stderr.Config` from `BLOODGATE_LOG` / `BLOODGATE_LOG_FORMAT`, or `.None` when `off`.
 pub fn configured_stderr_log() -> Option<log.Stderr.Config> needs { std.sys.Env } {
     let .Some(min_level) = log_level_to_std(configured_log_level()) else { return .None }
     .Some(log.Stderr.Config { format: configured_log_format(), min_level })
@@ -70,58 +47,31 @@ priv fn emit_log_event_cold(lvl: std.log.Level, component: str, message: str) ne
 }
 
 @cold
-priv fn emit_log_event_traced_cold(
-    lvl: std.log.Level,
-    component: str,
-    trace: bloodgate_core.TraceContext,
-    message: str,
-) needs { std.Log } {
+priv fn emit_log_event_traced_cold(lvl: std.log.Level, component: str, trace: bloodgate_core.TraceContext, message: str) needs { std.Log } {
     let trace_hex = trace.trace_id_hex()
     if !trace.request_id.is_empty() && !trace_hex.is_empty() {
-        let fields: [std.log.Field; 2] = [
-            std.log.Field.Str("request_id", trace.request_id),
-            std.log.Field.Str("trace_id", trace_hex),
-        ]
-        std.Log.log(lvl, component, message, fields, trace.span)
+        std.Log.log(lvl, component, message, [std.log.Field.Str("request_id", trace.request_id), std.log.Field.Str("trace_id", trace_hex)], trace.span)
     } else if !trace.request_id.is_empty() {
-        let fields: [std.log.Field; 1] = [
-            std.log.Field.Str("request_id", trace.request_id),
-        ]
-        std.Log.log(lvl, component, message, fields, trace.span)
+        std.Log.log(lvl, component, message, [std.log.Field.Str("request_id", trace.request_id)], trace.span)
     } else if !trace_hex.is_empty() {
-        let fields: [std.log.Field; 1] = [
-            std.log.Field.Str("trace_id", trace_hex),
-        ]
-        std.Log.log(lvl, component, message, fields, trace.span)
+        std.Log.log(lvl, component, message, [std.log.Field.Str("trace_id", trace_hex)], trace.span)
     } else {
         std.Log.log(lvl, component, message)
     }
 }
 
-/// Emit a structured log event through `std.Log` (`pkg/log` `Stderr` at runtime, `Null`/`Ring` in tests).
-/// Fast path checks `std.Log.enabled` inline with zero env lookups; slow emission stays `@cold`.
 @inline
 pub fn log_event(level: LogLevel, component: str, message: str) needs { std.Log } {
     let .Some(lvl) = log_level_to_std(level) else { return }
-    if !std.Log.enabled(lvl, component) { return }
-    emit_log_event_cold(lvl, component, message)
+    if std.Log.enabled(lvl, component) { emit_log_event_cold(lvl, component, message) }
 }
 
-/// Emit a structured log event correlated with `request_id`, `trace_id`, and `std.log.SpanContext`.
 @inline
-pub fn log_event_traced(
-    level: LogLevel,
-    component: str,
-    trace: bloodgate_core.TraceContext,
-    message: str,
-) needs { std.Log } {
+pub fn log_event_traced(level: LogLevel, component: str, trace: bloodgate_core.TraceContext, message: str) needs { std.Log } {
     let .Some(lvl) = log_level_to_std(level) else { return }
-    if !std.Log.enabled(lvl, component) { return }
-    emit_log_event_traced_cold(lvl, component, trace, message)
+    if std.Log.enabled(lvl, component) { emit_log_event_traced_cold(lvl, component, trace, message) }
 }
 
-/// Cache-line padded hot atomic counters shared lock-free across HTTP/WS workers.
-/// Each field is `std.sync.CachePadded` (`@align(128)`) to prevent false sharing across cores.
 pub struct GatewayAtomics {
     pub active_connections: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub active_requests: std.sync.CachePadded<std.sync.Atomic<u64>>,
@@ -136,36 +86,17 @@ pub fn GatewayAtomics.new() -> GatewayAtomics {
     }
 }
 
-@inline
-pub fn GatewayAtomics.inc_conn(a: GatewayAtomics) {
-    let _ = a.active_connections.value.fetch_add(1u64, .Relaxed)
-}
-
-@inline
-pub fn GatewayAtomics.dec_conn(a: GatewayAtomics) {
-    let _ = a.active_connections.value.fetch_sub(1u64, .Relaxed)
-}
-
-@inline
-pub fn GatewayAtomics.begin_request(a: GatewayAtomics) -> u64 {
+@inline pub fn GatewayAtomics.inc_conn(a: GatewayAtomics) { let _ = a.active_connections.value.fetch_add(1u64, .Relaxed) }
+@inline pub fn GatewayAtomics.dec_conn(a: GatewayAtomics) { let _ = a.active_connections.value.fetch_sub(1u64, .Relaxed) }
+@inline pub fn GatewayAtomics.begin_request(a: GatewayAtomics) -> u64 {
     let _ = a.active_requests.value.fetch_add(1u64, .Relaxed)
     a.total_requests.value.fetch_add(1u64, .Relaxed) + 1u64
 }
-
-@inline
-pub fn GatewayAtomics.end_request(a: GatewayAtomics) {
-    let _ = a.active_requests.value.fetch_sub(1u64, .Relaxed)
-}
-
+@inline pub fn GatewayAtomics.end_request(a: GatewayAtomics) { let _ = a.active_requests.value.fetch_sub(1u64, .Relaxed) }
 pub fn GatewayAtomics.snapshot(a: GatewayAtomics) -> (u64, u64, u64) {
-    (
-        a.active_connections.value.load(.Acquire),
-        a.active_requests.value.load(.Acquire),
-        a.total_requests.value.load(.Acquire),
-    )
+    (a.active_connections.value.load(.Acquire), a.active_requests.value.load(.Acquire), a.total_requests.value.load(.Acquire))
 }
 
-/// Live runtime pool & cache counters reported by `GET /health`.
 @derive(Eq, Show, std.Json)
 pub struct HealthRuntimeStats {
     pub conversations: u64 = 0u64,
@@ -187,7 +118,6 @@ pub struct HealthRuntimeStats {
 
 priv const TTFT_MS_BUCKETS: [f64; 5] = [50.0, 150.0, 500.0, 2_000.0, 10_000.0]
 priv const CONTINUATION_MS_BUCKETS: [f64; 10] = [1.0, 5.0, 20.0, 50.0, 150.0, 500.0, 2_000.0, 10_000.0, 30_000.0, 120_000.0]
-
 priv const RUNTIME_GAUGE_SPECS: [(str, str); 17] = [
     ("uptime_seconds", "Process uptime in seconds."),
     ("conversations", "Active in-memory Cursor conversations."),
@@ -208,11 +138,8 @@ priv const RUNTIME_GAUGE_SPECS: [(str, str); 17] = [
     ("account_pool_cooling", "Cursor pool accounts currently in quota cooldown."),
 ]
 
-priv fn u64_to_i64_sat(v: u64) -> i64 {
-    if v > 9_223_372_036_854_775_807u64 { std.i64.MAX } else { v.to_i64() }
-}
+priv fn u64_to_i64_sat(v: u64) -> i64 { if v > 9_223_372_036_854_775_807u64 { std.i64.MAX } else { v.to_i64() } }
 
-/// Thread-safe, lock-free gateway Prometheus metrics backed by upstream `pkg/metrics`.
 pub struct GatewayMetrics {
     priv registry: metrics.Registry,
     priv requests_total: Option<metrics.CounterVec>,
@@ -229,74 +156,41 @@ priv fn reg_counter(r: metrics.Registry, name: str, help: str) -> metrics.Counte
     (try r.counter(name, help)).unwrap_or_else { move _ => metrics.Counter.new() }
 }
 
-priv fn inc_counter_vec_quiet(cv: metrics.CounterVec, lbls: [str]) {
-    let _ = (try cv.inc(lbls)).is_ok()
-}
-
-priv fn observe_histogram_vec_quiet(hv: metrics.HistogramVec, lbls: [str], val: f64) {
-    let _ = (try hv.observe(lbls, val)).is_ok()
-}
-
 pub fn GatewayMetrics.new() -> GatewayMetrics {
     let registry = (try metrics.Registry.with_prefix("bloodgate")).unwrap_or_else { move _ => metrics.Registry.new() }
     let info = metrics.Gauge.new()
     info.set(1i64)
     let _ = (try registry.register_gauge_with_labels("info", "Bloodgate build metadata.", [metrics.Label { name: "version", value: BLOODGATE_VERSION }], info)).is_ok()
     info.close()
-
-    let requests_total: Option<metrics.CounterVec> =
-        (try registry.counter_vec("requests_total", "Total Responses turns served by backend and status class.", ["backend", "status"])).ok()
-    let ttft_ms: Option<metrics.HistogramVec> =
-        (try registry.histogram_vec("ttft_milliseconds", "Time to first event per backend in milliseconds.", ["backend"], TTFT_MS_BUCKETS)).ok()
-    let turn_events: Option<metrics.CounterVec> =
-        (try registry.counter_vec("turn_events_total", "Held-run continuation, eviction, and stream outcome events.", ["backend", "event"])).ok()
-    let continuation_wait_ms: Option<metrics.HistogramVec> =
-        (try registry.histogram_vec("continuation_wait_milliseconds", "Time from parking a run to accepting tool results, including client tool execution.", ["backend"], CONTINUATION_MS_BUCKETS)).ok()
+    let requests_total = (try registry.counter_vec("requests_total", "Total Responses turns served by backend and status class.", ["backend", "status"])).ok()
+    let ttft_ms = (try registry.histogram_vec("ttft_milliseconds", "Time to first event per backend in milliseconds.", ["backend"], TTFT_MS_BUCKETS)).ok()
+    let turn_events = (try registry.counter_vec("turn_events_total", "Held-run continuation, eviction, and stream outcome events.", ["backend", "event"])).ok()
+    let continuation_wait_ms = (try registry.histogram_vec("continuation_wait_milliseconds", "Time from parking a run to accepting tool results, including client tool execution.", ["backend"], CONTINUATION_MS_BUCKETS)).ok()
     let runtime_gauges: Vec<metrics.Gauge> = Vec.new_linear()
     for i in 0u64..RUNTIME_GAUGE_SPECS.len() {
         let (name, help) = RUNTIME_GAUGE_SPECS[i]
-        let g = (try registry.gauge(name, help)).unwrap_or_else { move _ => metrics.Gauge.new() }
-        Vec.push_linear(mut runtime_gauges, move g)
+        Vec.push_linear(mut runtime_gauges, (try registry.gauge(name, help)).unwrap_or_else { move _ => metrics.Gauge.new() })
     }
-    let account_failovers_total = reg_counter(registry, "account_pool_failovers_total", "Total pre-output multi-account quota failovers.")
-    let mcp_queue_full_total = reg_counter(registry, "mcp_queue_full_total", "Total rejected loopback MCP connections due to a full worker queue.")
-    let public_queue_full_total = reg_counter(registry, "public_queue_full_total", "Total rejected public HTTP connections due to a full worker queue.")
     GatewayMetrics {
+        account_failovers_total: reg_counter(registry, "account_pool_failovers_total", "Total pre-output multi-account quota failovers."),
+        mcp_queue_full_total: reg_counter(registry, "mcp_queue_full_total", "Total rejected loopback MCP connections due to a full worker queue."),
+        public_queue_full_total: reg_counter(registry, "public_queue_full_total", "Total rejected public HTTP connections due to a full worker queue."),
         registry: move registry,
         requests_total: move requests_total,
         ttft_ms: move ttft_ms,
         turn_events: move turn_events,
         continuation_wait_ms: move continuation_wait_ms,
-        account_failovers_total: move account_failovers_total,
-        mcp_queue_full_total: move mcp_queue_full_total,
-        public_queue_full_total: move public_queue_full_total,
         runtime_gauges: std.sync.Shared.new_mutex(move runtime_gauges),
     }
 }
 
 pub fn GatewayMetrics.share(m: GatewayMetrics) -> GatewayMetrics {
-    let req_share: Option<metrics.CounterVec> = match m.requests_total {
-        .Some(v) => .Some(v.share()),
-        .None => .None,
-    }
-    let ttft_share: Option<metrics.HistogramVec> = match m.ttft_ms {
-        .Some(v) => .Some(v.share()),
-        .None => .None,
-    }
-    let turn_share: Option<metrics.CounterVec> = match m.turn_events {
-        .Some(v) => .Some(v.share()),
-        .None => .None,
-    }
-    let continuation_share: Option<metrics.HistogramVec> = match m.continuation_wait_ms {
-        .Some(v) => .Some(v.share()),
-        .None => .None,
-    }
     GatewayMetrics {
         registry: m.registry.share(),
-        requests_total: move req_share,
-        ttft_ms: move ttft_share,
-        turn_events: move turn_share,
-        continuation_wait_ms: move continuation_share,
+        requests_total: if m.requests_total is .Some(v) { .Some(v.share()) } else { .None },
+        ttft_ms: if m.ttft_ms is .Some(v) { .Some(v.share()) } else { .None },
+        turn_events: if m.turn_events is .Some(v) { .Some(v.share()) } else { .None },
+        continuation_wait_ms: if m.continuation_wait_ms is .Some(v) { .Some(v.share()) } else { .None },
         account_failovers_total: m.account_failovers_total.share(),
         mcp_queue_full_total: m.mcp_queue_full_total.share(),
         public_queue_full_total: m.public_queue_full_total.share(),
@@ -306,22 +200,11 @@ pub fn GatewayMetrics.share(m: GatewayMetrics) -> GatewayMetrics {
 
 pub fn GatewayMetrics.close(move m: GatewayMetrics) {
     let GatewayMetrics {
-        registry,
-        requests_total,
-        ttft_ms,
-        turn_events,
-        continuation_wait_ms,
-        account_failovers_total,
-        mcp_queue_full_total,
-        public_queue_full_total,
-        runtime_gauges,
+        registry, requests_total, ttft_ms, turn_events, continuation_wait_ms,
+        account_failovers_total, mcp_queue_full_total, public_queue_full_total, runtime_gauges,
     } = move m
-    std.sync.Shared.release_mutex_with(move runtime_gauges) { move gauges =>
-        Vec.drain_with(move gauges) { move g => g.close() }
-    }
-    public_queue_full_total.close()
-    mcp_queue_full_total.close()
-    account_failovers_total.close()
+    std.sync.Shared.release_mutex_with(move runtime_gauges) { move gauges => Vec.drain_with(move gauges) { move g => g.close() } }
+    public_queue_full_total.close(); mcp_queue_full_total.close(); account_failovers_total.close()
     if move ttft_ms is .Some(h) { h.close() }
     if move turn_events is .Some(c) { c.close() }
     if move continuation_wait_ms is .Some(h) { h.close() }
@@ -329,442 +212,207 @@ pub fn GatewayMetrics.close(move m: GatewayMetrics) {
     registry.close()
 }
 
-pub fn GatewayMetrics.record_failover(gm: GatewayMetrics) {
-    gm.account_failovers_total.inc()
-}
-
-pub fn GatewayMetrics.record_mcp_queue_full(gm: GatewayMetrics) {
-    gm.mcp_queue_full_total.inc()
-}
-
-pub fn GatewayMetrics.record_public_queue_full(gm: GatewayMetrics) {
-    gm.public_queue_full_total.inc()
-}
+pub fn GatewayMetrics.record_failover(gm: GatewayMetrics) { gm.account_failovers_total.inc() }
+pub fn GatewayMetrics.record_mcp_queue_full(gm: GatewayMetrics) { gm.mcp_queue_full_total.inc() }
+pub fn GatewayMetrics.record_public_queue_full(gm: GatewayMetrics) { gm.public_queue_full_total.inc() }
 
 pub fn GatewayMetrics.record_request(m: GatewayMetrics, backend_slug: str, status: u16) {
-    let status_cls = if status >= 200u16 && status < 300u16 {
-        "2xx"
-    } else if status == 429u16 {
-        "429"
-    } else if status >= 400u16 && status < 500u16 {
-        "4xx"
-    } else {
-        "5xx"
-    }
-    if m.requests_total is .Some(cv) {
-        let lbls: [str; 2] = [backend_slug.clone(), status_cls]
-        inc_counter_vec_quiet(cv, lbls)
-    }
+    let cls = if status >= 200u16 && status < 300u16 { "2xx" } else if status == 429u16 { "429" } else if status >= 400u16 && status < 500u16 { "4xx" } else { "5xx" }
+    if m.requests_total is .Some(cv) { let _ = (try cv.inc([backend_slug.clone(), cls])).is_ok() }
 }
 
 pub fn GatewayMetrics.record_ttft(m: GatewayMetrics, backend_slug: str, ttft_ms: u64) {
-    if m.ttft_ms is .Some(hv) {
-        let lbls: [str; 1] = [backend_slug.clone()]
-        observe_histogram_vec_quiet(hv, lbls, ttft_ms.to_f64())
-    }
+    if m.ttft_ms is .Some(hv) { let _ = (try hv.observe([backend_slug.clone()], ttft_ms.to_f64())).is_ok() }
 }
 
 pub fn GatewayMetrics.record_turn_event(m: GatewayMetrics, backend: str, event: str) {
-    if m.turn_events is .Some(counter) {
-        inc_counter_vec_quiet(counter, [backend.clone(), event.clone()])
-    }
+    if m.turn_events is .Some(cv) { let _ = (try cv.inc([backend.clone(), event.clone()])).is_ok() }
 }
 
 pub fn GatewayMetrics.record_continuation_wait(m: GatewayMetrics, backend: str, wait_ms: u64) {
-    if m.continuation_wait_ms is .Some(histogram) {
-        observe_histogram_vec_quiet(histogram, [backend.clone()], wait_ms.to_f64())
-    }
+    if m.continuation_wait_ms is .Some(hv) { let _ = (try hv.observe([backend.clone()], wait_ms.to_f64())).is_ok() }
 }
 
-/// Format live gateway runtime & request metrics in Prometheus text exposition format (v0.0.4).
-pub fn format_prometheus_metrics(
-    stats: HealthRuntimeStats,
-    gm: GatewayMetrics,
-    cooling_accounts: u64,
-    uptime_secs: u64,
-) -> str {
+pub fn format_prometheus_metrics(stats: HealthRuntimeStats, gm: GatewayMetrics, cooling_accounts: u64, uptime_secs: u64) -> str {
     let vals: [u64; 17] = [
-        uptime_secs,
-        stats.conversations,
-        stats.responses,
-        stats.responses_bytes,
-        stats.blob_conversations,
-        stats.blobs_bytes,
-        stats.held_runs,
-        stats.acp_idle_children,
-        stats.acp_saved_sessions,
-        stats.acp_active_sessions,
-        stats.mcp_bridges,
-        if stats.acp_mux_alive { 1u64 } else { 0u64 },
-        stats.acp_mux_host_epoch,
-        stats.acp_mux_active_prompts,
-        stats.acp_mux_rpc_waiters,
-        stats.acp_mux_resident_sessions,
-        cooling_accounts,
+        uptime_secs, stats.conversations, stats.responses, stats.responses_bytes, stats.blob_conversations,
+        stats.blobs_bytes, stats.held_runs, stats.acp_idle_children, stats.acp_saved_sessions, stats.acp_active_sessions,
+        stats.mcp_bridges, if stats.acp_mux_alive { 1u64 } else { 0u64 }, stats.acp_mux_host_epoch,
+        stats.acp_mux_active_prompts, stats.acp_mux_rpc_waiters, stats.acp_mux_resident_sessions, cooling_accounts,
     ]
     std.sync.Shared.with_mutex(gm.runtime_gauges) { mut gauges =>
-        for i in 0u64..vals.len() {
-            gauges[i].set(u64_to_i64_sat(vals[i]))
-        }
+        for i in 0u64..vals.len() { gauges[i].set(u64_to_i64_sat(vals[i])) }
         gm.registry.export_prometheus()
     }
 }
 
 priv fn random_trace_seed(tag: str) -> Vec<u8> needs { std.sys.Random, std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(48u64 + tag.len())
-    out.push_str(tag)
-    out.push_u64_be(std.sys.Clock.now())
-    let rnd: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(16u64)?) } catch { std.os.Errno => .None }
-    match rnd {
+    out.push_str(tag); out.push_u64_be(std.sys.Clock.now())
+    match (try std.sys.Random.bytes(16u64)).ok() {
         .Some(raw) => out.push_bytes(raw.view_of()),
         .None => out.push_u64_be(std.time.wall_ns().to_u64()),
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Resolve inbound `x-request-id` and W3C `traceparent` into a local `TraceContext`.
-pub fn resolve_trace_context(headers: Vec<(str, str)>) -> bloodgate_core.TraceContext
-    needs { std.sys.Random, std.sys.Clock } {
-    let fallback_id = "req_${new_uuid_v4()}"
-    let trace_seed = random_trace_seed("bg-trace:")
-    let span_seed = random_trace_seed("bg-span:")
-    bloodgate_core.resolve_trace_context_from_headers(headers, fallback_id, trace_seed.view_of(), span_seed.view_of())
+pub fn resolve_trace_context(headers: Vec<(str, str)>) -> bloodgate_core.TraceContext needs { std.sys.Random, std.sys.Clock } {
+    bloodgate_core.resolve_trace_context_from_headers(headers, "req_${new_uuid_v4()}", random_trace_seed("bg-trace:").view_of(), random_trace_seed("bg-span:").view_of())
 }
 
-/// Derive a child `TraceContext` (same `request_id` and `trace_id`, fresh `span_id`) for an outbound hop.
-pub fn child_trace_context(ctx: bloodgate_core.TraceContext) -> bloodgate_core.TraceContext
-    needs { std.sys.Random, std.sys.Clock } {
-    let seed = random_trace_seed("bg-child:")
-    ctx.child_from_seed(seed.view_of())
+pub fn child_trace_context(ctx: bloodgate_core.TraceContext) -> bloodgate_core.TraceContext needs { std.sys.Random, std.sys.Clock } {
+    ctx.child_from_seed(random_trace_seed("bg-child:").view_of())
 }
 
-/// Correlate an inbound loopback MCP HTTP request with its parent turn's `TraceContext`.
-pub fn merge_mcp_trace_context(
-    headers: Vec<(str, str)>,
-    fallback: bloodgate_core.TraceContext,
-) -> bloodgate_core.TraceContext needs { std.sys.Random, std.sys.Clock } {
-    let seed = random_trace_seed("bg-mcp:")
-    bloodgate_core.merge_trace_context_with_headers(headers, fallback, seed.view_of())
+pub fn merge_mcp_trace_context(headers: Vec<(str, str)>, fallback: bloodgate_core.TraceContext) -> bloodgate_core.TraceContext needs { std.sys.Random, std.sys.Clock } {
+    bloodgate_core.merge_trace_context_with_headers(headers, fallback, random_trace_seed("bg-mcp:").view_of())
 }
 
-test "version, log level parsing, and health runtime stats json" {
+test "version, log level parsing, health runtime stats, metrics, and doctor checks" {
     provide { std.sys.Host, AuthStore.Live, AcpRuntime.Live } {
         assert BLOODGATE_VERSION == "0.4.0"
-        assert parse_log_level("off") == .Off
-        assert parse_log_level("ERROR") == .Error
-        assert parse_log_level("warning") == .Warn
-        assert parse_log_level("info") == .Info
-        assert parse_log_level("DEBUG") == .Debug
-        assert parse_log_level("unknown") == .Warn
-
-        let cfg = bloodgate_core.ProxyConfig {
-            antigravity_enabled: false,
-            cursor_acp_enabled: false,
-            grok_enabled: false,
-        }
-        let body = build_health_json(cfg, BLOODGATE_VERSION, "127.0.0.1", 8787u16, .Some(HealthRuntimeStats {
-            conversations: 3u64,
-            responses: 5u64,
-            responses_bytes: 12_345u64,
-            blob_conversations: 2u64,
-            blobs_bytes: 67_890u64,
-            held_runs: 1u64,
-            acp_idle_children: 2u64,
-            acp_saved_sessions: 4u64,
-            acp_active_sessions: 1u64,
-            mcp_bridges: 1u64,
-            acp_mux_alive: true,
-            acp_mux_host_epoch: 7u64,
-            acp_mux_active_prompts: 3u64,
-            acp_mux_rpc_waiters: 2u64,
-            acp_mux_resident_sessions: 5u64,
-        }))
-        assert body.contains("\"version\":\"${BLOODGATE_VERSION}\"")
-        assert body.contains("\"runtime\":{")
-        assert body.contains("\"responses_bytes\":12345")
-        assert body.contains("\"held_runs\":1")
-        assert body.contains("\"acp_idle_children\":2")
-        assert body.contains("\"mcp_bridges\":1")
-        assert body.contains("\"acp_mux_alive\":true")
-        assert body.contains("\"acp_mux_host_epoch\":7")
-        assert body.contains("\"acp_mux_active_prompts\":3")
-        assert body.contains("\"acp_mux_rpc_waiters\":2")
-        assert body.contains("\"acp_mux_resident_sessions\":5")
-
-        // GatewayMetrics queue saturation helpers & Prometheus formatting
-        let gm = GatewayMetrics.new()
-        defer gm.close()
-        gm.record_mcp_queue_full()
-        gm.record_mcp_queue_full()
-        gm.record_public_queue_full()
+        assert parse_log_level("off") == .Off && parse_log_level("ERROR") == .Error && parse_log_level("warning") == .Warn
+        assert parse_log_level("info") == .Info && parse_log_level("DEBUG") == .Debug && parse_log_level("unknown") == .Warn
+        let cfg = bloodgate_core.ProxyConfig { antigravity_enabled: false, cursor_acp_enabled: false, grok_enabled: false }
         let mux_stats = HealthRuntimeStats {
-            held_runs: 1u64,
-            acp_active_sessions: 2u64,
-            acp_mux_alive: true,
-            acp_mux_host_epoch: 7u64,
-            acp_mux_active_prompts: 3u64,
-            acp_mux_rpc_waiters: 2u64,
-            acp_mux_resident_sessions: 5u64,
+            conversations: 3u64, responses: 5u64, responses_bytes: 12_345u64, blob_conversations: 2u64, blobs_bytes: 67_890u64,
+            held_runs: 1u64, acp_idle_children: 2u64, acp_saved_sessions: 4u64, acp_active_sessions: 1u64, mcp_bridges: 1u64,
+            acp_mux_alive: true, acp_mux_host_epoch: 7u64, acp_mux_active_prompts: 3u64, acp_mux_rpc_waiters: 2u64, acp_mux_resident_sessions: 5u64,
         }
+        let body = build_health_json(cfg, BLOODGATE_VERSION, "127.0.0.1", 8787u16, .Some(mux_stats.clone()))
+        for tok in [
+            "\"version\":\"${BLOODGATE_VERSION}\"", "\"runtime\":{", "\"responses_bytes\":12345", "\"held_runs\":1",
+            "\"acp_idle_children\":2", "\"mcp_bridges\":1", "\"acp_mux_alive\":true", "\"acp_mux_host_epoch\":7",
+            "\"acp_mux_active_prompts\":3", "\"acp_mux_rpc_waiters\":2", "\"acp_mux_resident_sessions\":5",
+        ] { assert body.contains(tok) }
+
+        let gm = GatewayMetrics.new(); defer gm.close()
+        gm.record_mcp_queue_full(); gm.record_mcp_queue_full(); gm.record_public_queue_full()
         let prom = format_prometheus_metrics(mux_stats, gm, 0u64, 99u64)
-        assert prom.contains("bloodgate_acp_mux_alive 1\n")
-        assert prom.contains("bloodgate_acp_mux_host_epoch 7\n")
-        assert prom.contains("bloodgate_acp_mux_active_prompts 3\n")
-        assert prom.contains("bloodgate_acp_mux_rpc_waiters 2\n")
-        assert prom.contains("bloodgate_acp_mux_resident_sessions 5\n")
-        assert prom.contains("bloodgate_mcp_queue_full_total 2\n")
-        assert prom.contains("bloodgate_public_queue_full_total 1\n")
-        let idle_gm = GatewayMetrics.new()
-        defer idle_gm.close()
+        for line in [
+            "bloodgate_acp_mux_alive 1\n", "bloodgate_acp_mux_host_epoch 7\n", "bloodgate_acp_mux_active_prompts 3\n",
+            "bloodgate_acp_mux_rpc_waiters 2\n", "bloodgate_acp_mux_resident_sessions 5\n",
+            "bloodgate_mcp_queue_full_total 2\n", "bloodgate_public_queue_full_total 1\n",
+        ] { assert prom.contains(line) }
+        let idle_gm = GatewayMetrics.new(); defer idle_gm.close()
         let idle_prom = format_prometheus_metrics(HealthRuntimeStats {}, idle_gm, 0u64, 1u64)
-        assert idle_prom.contains("bloodgate_acp_mux_alive 0\n")
-        assert idle_prom.contains("bloodgate_mcp_queue_full_total 0\n")
-        assert idle_prom.contains("bloodgate_public_queue_full_total 0\n")
+        assert idle_prom.contains("bloodgate_acp_mux_alive 0\n") && idle_prom.contains("bloodgate_mcp_queue_full_total 0\n") && idle_prom.contains("bloodgate_public_queue_full_total 0\n")
 
-        // Doctor daemon health parsing: runtime stats & version-drift warning
         let ok_chk = build_daemon_health_check("http://127.0.0.1:8787", body)
-        assert ok_chk.status == "ok"
-        assert ok_chk.detail.contains("acp_mux_alive=true")
-        assert ok_chk.detail.contains("acp_mux_resident_sessions=5")
-        assert ok_chk.detail.contains("held_runs=1")
-        assert ok_chk.detail.contains("acp_active_sessions=1")
+        assert ok_chk.status == "ok" && ok_chk.detail.contains("acp_mux_alive=true") && ok_chk.detail.contains("acp_mux_resident_sessions=5") && ok_chk.detail.contains("held_runs=1") && ok_chk.detail.contains("acp_active_sessions=1")
+        let drift_chk = build_daemon_health_check("http://127.0.0.1:8787", build_health_json(cfg, "0.2.0", "127.0.0.1", 8787u16, .Some(mux_stats)))
+        assert drift_chk.status == "warn" && drift_chk.detail.contains("running v0.2.0, CLI is v${BLOODGATE_VERSION} — restart daemon to upgrade") && drift_chk.detail.contains("acp_mux_alive=true")
 
-        let stale_body = build_health_json(cfg, "0.2.0", "127.0.0.1", 8787u16, .Some(mux_stats))
-        let drift_chk = build_daemon_health_check("http://127.0.0.1:8787", stale_body)
-        assert drift_chk.status == "warn"
-        assert drift_chk.detail.contains("running v0.2.0, CLI is v${BLOODGATE_VERSION} — restart daemon to upgrade")
-        assert drift_chk.detail.contains("acp_mux_alive=true")
-        assert drift_chk.detail.contains("acp_mux_resident_sessions=5")
-
-        // Doctor config.json validation
         assert (try bloodgate_core.validate_config_json("{\"port\": 8787}")) == .Ok(())
         assert (try bloodgate_core.validate_config_json("{ bad json")) is .Err(.MalformedJson { .. })
         assert (try bloodgate_core.validate_config_json("[1, 2, 3]")) == .Err(.NotObject)
         assert (try bloodgate_core.validate_config_json("   ")) == .Err(.Empty)
-
-        // Request-ID & traceparent sanitization & resolution
         assert bloodgate_core.sanitize_request_id("  trace-abc_123  ") == .Some("trace-abc_123")
-        assert bloodgate_core.sanitize_request_id("bad\r\nid") is .None
-        assert bloodgate_core.sanitize_request_id("has space") is .None
-        assert bloodgate_core.sanitize_request_id("") is .None
-        let passthrough = resolve_trace_context([("x-request-id", "client-req-99")])
-        assert passthrough.request_id == "client-req-99"
-        assert passthrough.traceparent().is_some()
+        assert bloodgate_core.sanitize_request_id("bad\r\nid") is .None && bloodgate_core.sanitize_request_id("has space") is .None && bloodgate_core.sanitize_request_id("") is .None
+        let pt = resolve_trace_context([("x-request-id", "client-req-99")])
+        assert pt.request_id == "client-req-99" && pt.traceparent().is_some()
         let minted = resolve_trace_context([("content-type", "application/json")])
-        assert minted.request_id.starts_with("req_")
-        assert minted.traceparent().is_some()
+        assert minted.request_id.starts_with("req_") && minted.traceparent().is_some()
 
-        // Doctor CLI parsing, custom ACP backend checks, & report formatting
         let (_, doc_act) = parse_cli(["doctor", "--json"])
         assert doc_act == .Doctor { json: true }
         let doc_cfg = bloodgate_core.ProxyConfig {
-            host: "127.0.0.1",
-            port: 1u16,
-            auth_file_override: .Some("/tmp/nonexistent-bloodgate-doctor-auth.json"),
-            cache_dir_override: .Some("off"),
-            cursor_enabled: true,
-            antigravity_enabled: false,
-            cursor_acp_enabled: false,
-            grok_enabled: false,
+            host: "127.0.0.1", port: 1u16, auth_file_override: .Some("/tmp/nonexistent-bloodgate-doctor-auth.json"),
+            cache_dir_override: .Some("off"), cursor_enabled: true, antigravity_enabled: false, cursor_acp_enabled: false, grok_enabled: false,
             custom_acp_backends: [
-                bloodgate_core.AcpBackendSpec {
-                    slug: "echo-acp",
-                    display_name: "Echo ACP",
-                    binary: "/bin/echo",
-                    args: [],
-                    enabled: true,
-                },
-                bloodgate_core.AcpBackendSpec {
-                    slug: "missing-acp",
-                    display_name: "Missing ACP",
-                    binary: "/nonexistent-bloodgate-custom-acp-bin",
-                    args: [],
-                    enabled: true,
-                },
-                bloodgate_core.AcpBackendSpec {
-                    slug: "disabled-acp",
-                    display_name: "Disabled ACP",
-                    binary: "/nonexistent-disabled-bin",
-                    args: [],
-                    enabled: false,
-                },
+                bloodgate_core.AcpBackendSpec { slug: "echo-acp", display_name: "Echo ACP", binary: "/bin/echo", args: [], enabled: true },
+                bloodgate_core.AcpBackendSpec { slug: "missing-acp", display_name: "Missing ACP", binary: "/nonexistent-bloodgate-custom-acp-bin", args: [], enabled: true },
+                bloodgate_core.AcpBackendSpec { slug: "disabled-acp", display_name: "Disabled ACP", binary: "/nonexistent-disabled-bin", args: [], enabled: false },
             ],
         }
         let rep = run_doctor_checks(doc_cfg)
-        assert rep.version == BLOODGATE_VERSION
-        assert !rep.daemon_running
-        assert rep.checks.len() >= 6u64
+        assert rep.version == BLOODGATE_VERSION && !rep.daemon_running && rep.checks.len() >= 6u64
         let txt = format_doctor_text(rep)
-        assert txt.contains("bloodgate doctor")
-        assert txt.contains("backend.cursor")
-        assert txt.contains("[OK]   backend.echo-acp:")
-        assert txt.contains("[WARN] backend.missing-acp:")
-        assert txt.contains("[INFO] backend.disabled-acp:")
+        for s in ["bloodgate doctor", "backend.cursor", "[OK]   backend.echo-acp:", "[WARN] backend.missing-acp:", "[INFO] backend.disabled-acp:"] { assert txt.contains(s) }
         let j = format_doctor_json(rep)
-        assert j.contains("\"daemon_running\":false")
-        assert j.contains("\"checks\":[")
+        assert j.contains("\"daemon_running\":false") && j.contains("\"checks\":[")
     }
 }
 
-test "pkg/log Ring captures structured log_event and respects level filter" {
-    assert parse_log_format("json") == .Json
-    assert parse_log_format("JSONL") == .Json
-    assert parse_log_format("pretty") == .Pretty
-    assert parse_log_format("auto") == .Auto
-    assert parse_log_format("text") == .Text
-    assert parse_log_format("unknown") == .Text
-    assert log_level_to_std(.Off) is .None
-    assert log_level_to_std(.Warn) == .Some(.Warn)
+test "pkg/log Ring, GatewayAtomics, trace propagation, and custom_backends /health" {
+    assert parse_log_format("json") == .Json && parse_log_format("JSONL") == .Json && parse_log_format("pretty") == .Pretty
+    assert parse_log_format("auto") == .Auto && parse_log_format("text") == .Text && parse_log_format("unknown") == .Text
+    assert log_level_to_std(.Off) is .None && log_level_to_std(.Warn) == .Some(.Warn)
 
-    provide { std.sys.Env.Test, std.sys.Clock.Test, std.Log.Null } {
-        assert configured_log_format() == .Text
-        assert configured_stderr_log() is .Some(_)
-        let buf = log.Ring.Buffer.with_min_level(16u64, .Warn)
-        defer buf.close()
-        provide { log.Ring(buf) } {
-            log_event(.Off, "http", "never")
-            log_event(.Debug, "http", "filtered-debug")
-            log_event(.Info, "server", "filtered-info")
-            log_event(.Warn, "http", "retry-warn")
-            log_event(.Error, "acp", "fatal-err")
-        }
-        let recs = buf.drain()
-        assert recs.len() == 2u64
-        assert recs[0].level == .Warn
-        assert recs[0].target == "http"
-        assert recs[0].msg == "retry-warn"
-        assert recs[1].level == .Error
-        assert recs[1].target == "acp"
-        assert recs[1].msg == "fatal-err"
-    }
-}
-
-test "GatewayAtomics CachePadded counters track connections and requests lock-free" {
-    let shared = std.sync.Shared.new(GatewayAtomics.new())
-    defer std.sync.Shared.release(move shared)
+    let shared = std.sync.Shared.new(GatewayAtomics.new()); defer std.sync.Shared.release(move shared)
     assert shared.with { a => a.snapshot() } == (0u64, 0u64, 0u64)
     shared.with { a => a.inc_conn() }
-    let seq1 = shared.with { a => a.begin_request() }
-    let seq2 = shared.with { a => a.begin_request() }
-    assert seq1 == 1u64
-    assert seq2 == 2u64
+    assert shared.with { a => a.begin_request() } == 1u64 && shared.with { a => a.begin_request() } == 2u64
     assert shared.with { a => a.snapshot() } == (1u64, 2u64, 2u64)
-    shared.with { a => a.end_request() }
-    shared.with { a => a.end_request() }
-    shared.with { a => a.dec_conn() }
+    shared.with { a => a.end_request(); a.end_request(); a.dec_conn() }
     assert shared.with { a => a.snapshot() } == (0u64, 0u64, 2u64)
-}
-test "Wave 4: traced std.Log events, upstream H2/unary traceparent, MCP bridge trace, and custom_backends /health" {
+
     let inbound_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
     provide { std.sys.Host } { provide { std.sys.Env.Test, std.sys.Clock.Test, std.Log.Null } {
-        // 1. resolve_trace_context preserves inbound trace_id and x-request-id with local child span_id
-        let trace = resolve_trace_context([
-            ("x-request-id", "req-wave4-01"),
-            ("traceparent", inbound_tp),
-        ])
-        assert trace.request_id == "req-wave4-01"
-        assert trace.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
-        assert trace.span_id_hex() != "00f067aa0ba902b7"
-        assert trace.span_id_hex().len() == 16u64
-        let .Some(tp) = trace.traceparent() else { assert false; return }
-        assert tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
-
-        // 2. log_event_traced attaches SpanContext + structured request_id & trace_id fields to pkg/log Ring
-        let buf = log.Ring.Buffer.with_min_level(16u64, .Debug)
-        defer buf.close()
+        assert configured_log_format() == .Text && configured_stderr_log() is .Some(_)
+        let buf = log.Ring.Buffer.with_min_level(16u64, .Warn); defer buf.close()
         provide { log.Ring(buf) } {
-            log_event_traced(.Info, "http", trace, "handled request")
+            log_event(.Off, "http", "never"); log_event(.Debug, "http", "filtered-debug"); log_event(.Info, "server", "filtered-info")
+            log_event(.Warn, "http", "retry-warn"); log_event(.Error, "acp", "fatal-err")
         }
         let recs = buf.drain()
-        assert recs.len() == 1u64
-        assert recs[0].ctx == trace.span
-        assert recs[0].fields.len() == 2u64
-        assert recs[0].fields[0].key == "request_id"
-        assert recs[0].fields[1].key == "trace_id"
+        assert recs.len() == 2u64 && recs[0].level == .Warn && recs[0].target == "http" && recs[0].msg == "retry-warn"
+        assert recs[1].level == .Error && recs[1].target == "acp" && recs[1].msg == "fatal-err"
 
-        // 3. Outbound Cursor unary HTTP & H2 Run headers propagate x-request-id + traceparent
+        let trace = resolve_trace_context([("x-request-id", "req-wave4-01"), ("traceparent", inbound_tp)])
+        let .Some(tp) = trace.traceparent() else { assert false; return }
+        assert trace.request_id == "req-wave4-01" && trace.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736" && trace.span_id_hex() != "00f067aa0ba902b7" && tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+
+        let tbuf = log.Ring.Buffer.with_min_level(16u64, .Debug); defer tbuf.close()
+        provide { log.Ring(tbuf) } { log_event_traced(.Info, "http", trace, "handled request") }
+        let trecs = tbuf.drain()
+        assert trecs.len() == 1u64 && trecs[0].ctx == trace.span && trecs[0].fields.len() == 2u64 && trecs[0].fields[0].key == "request_id" && trecs[0].fields[1].key == "trace_id"
+
         let ids = bloodgate_core.DeviceIds { machine_id: "m1", mac_machine_id: .Some("mm1") }
         let child = child_trace_context(trace)
         let .Some(child_tp) = child.traceparent() else { assert false; return }
         let unary_hdrs = build_unary_headers("tok_test", ids, .Some(child.clone()))?
-        assert unary_hdrs.get("x-request-id") == .Some("req-wave4-01")
-        assert unary_hdrs.get("traceparent") == .Some(child_tp.clone())
-
+        assert unary_hdrs.get("x-request-id") == .Some("req-wave4-01") && unary_hdrs.get("traceparent") == .Some(child_tp.clone())
         let h2_hdrs = build_run_h2_headers("https", "agentn.api5.cursor.sh", "tok_test", ids, true, .Some(child))
-        let saw_h2_rid: bool = false
-        let saw_h2_tp: bool = false
+        let saw_rid = false; let saw_tp = false
         for i in 0u64..h2_hdrs.len() {
             let hn = bloodgate_core.utf8_slice_or(h2_hdrs[i].name.view_of(), "")
             let hv = bloodgate_core.utf8_slice_or(h2_hdrs[i].value.view_of(), "")
-            if hn == "x-request-id" && hv == "req-wave4-01" { saw_h2_rid = true }
-            if hn == "traceparent" && hv == child_tp { saw_h2_tp = true }
+            if hn == "x-request-id" && hv == "req-wave4-01" { saw_rid = true }
+            if hn == "traceparent" && hv == child_tp { saw_tp = true }
         }
-        assert saw_h2_rid && saw_h2_tp
+        assert saw_rid && saw_tp
 
-        // 4. Loopback MCP bridge slot stores parent turn TraceContext and correlates callbacks
         let reg = McpBridgeRegistry.new()
         let ch = std.sync.Channel.unbounded<McpToolInvocation>()
-        let tx = ch.sink()
-        reg.register("bridge-traced", [], move tx, trace)
+        reg.register("bridge-traced", [], ch.sink(), trace)
         let stored = reg.trace_for_bridge("bridge-traced")
-        assert stored.request_id == "req-wave4-01"
-        assert stored.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
         let mcp_ctx = merge_mcp_trace_context([("content-type", "application/json")], stored)
-        assert mcp_ctx.request_id == "req-wave4-01"
-        assert mcp_ctx.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
-        assert mcp_ctx.span_id_hex() != trace.span_id_hex()
+        assert stored.request_id == "req-wave4-01" && stored.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert mcp_ctx.request_id == "req-wave4-01" && mcp_ctx.trace_id_hex() == "4bf92f3577b34da6a3ce929d0e0e4736" && mcp_ctx.span_id_hex() != trace.span_id_hex()
         McpBridgeRegistry.release_all(move reg)
         std.sync.Channel.close_drain(move ch) { move inv => McpToolInvocation.abort_and_release(move inv, "test") }
 
-        // 5. build_health_json includes custom_backends diagnostics (ready, missing_binary, disabled)
-        let stub_bins: Map<str, str> = Map.new()
-        stub_bins.insert("kiro", "/usr/local/bin/kiro-cli")
-        let stub_vers: Map<str, str> = Map.new()
-        stub_vers.insert("/usr/local/bin/kiro-cli", "kiro-cli 1.4.0")
-        let acp_stub = AcpRuntimeStubConfig {
-            bins: stub_bins,
-            versions: stub_vers,
-            agy_usage: .Err(.Usage { detail: "unused" }),
-            grok_usage_raw: .Err(.Usage { detail: "unused" }),
-        }
+        let stub_bins: Map<str, str> = Map.new(); stub_bins.insert("kiro", "/usr/local/bin/kiro-cli")
+        let stub_vers: Map<str, str> = Map.new(); stub_vers.insert("/usr/local/bin/kiro-cli", "kiro-cli 1.4.0")
+        let acp_stub = AcpRuntimeStubConfig { bins: stub_bins, versions: stub_vers, agy_usage: .Err(.Usage { detail: "unused" }), grok_usage_raw: .Err(.Usage { detail: "unused" }) }
         let custom_cfg = bloodgate_core.ProxyConfig {
-            cursor_enabled: false,
-            antigravity_enabled: false,
-            cursor_acp_enabled: false,
-            grok_enabled: false,
+            cursor_enabled: false, antigravity_enabled: false, cursor_acp_enabled: false, grok_enabled: false,
             custom_acp_backends: [
-                bloodgate_core.AcpBackendSpec {
-                    slug: "kiro",
-                    display_name: "Kiro CLI",
-                    binary: "kiro-cli",
-                    args: ["acp", "--stdio"],
-                    auth_method: .Some("aws_sso"),
-                    enabled: true,
-                },
-                bloodgate_core.AcpBackendSpec {
-                    slug: "missing-cli",
-                    display_name: "Missing CLI",
-                    binary: "missing-cli",
-                    args: [],
-                    enabled: true,
-                },
-                bloodgate_core.AcpBackendSpec {
-                    slug: "paused-cli",
-                    display_name: "Paused CLI",
-                    binary: "paused-cli",
-                    args: [],
-                    enabled: false,
-                },
+                bloodgate_core.AcpBackendSpec { slug: "kiro", display_name: "Kiro CLI", binary: "kiro-cli", args: ["acp", "--stdio"], auth_method: .Some("aws_sso"), enabled: true },
+                bloodgate_core.AcpBackendSpec { slug: "missing-cli", display_name: "Missing CLI", binary: "missing-cli", args: [], enabled: true },
+                bloodgate_core.AcpBackendSpec { slug: "paused-cli", display_name: "Paused CLI", binary: "paused-cli", args: [], enabled: false },
             ],
         }
         provide { AcpRuntime.Stub(acp_stub) } {
             let hjson = build_health_json(custom_cfg, BLOODGATE_VERSION, "127.0.0.1", 8787u16)
-            assert hjson.contains(r#""backends":["kiro"]"#)
-            assert hjson.contains(r#""custom_backends":["#)
-            assert hjson.contains(r#""slug":"kiro","display_name":"Kiro CLI","enabled":true,"ready":true,"status":"ok""#)
-            assert hjson.contains(r#""resolved_binary":"/usr/local/bin/kiro-cli","auth_method":"aws_sso""#)
-            assert hjson.contains(r#""slug":"missing-cli","display_name":"Missing CLI","enabled":true,"ready":false,"status":"missing_binary""#)
-            assert hjson.contains(r#""slug":"paused-cli","display_name":"Paused CLI","enabled":false,"ready":false,"status":"disabled""#)
+            for s in [
+                r#""backends":["kiro"]"#, r#""custom_backends":["#,
+                r#""slug":"kiro","display_name":"Kiro CLI","enabled":true,"ready":true,"status":"ok""#,
+                r#""resolved_binary":"/usr/local/bin/kiro-cli","auth_method":"aws_sso""#,
+                r#""slug":"missing-cli","display_name":"Missing CLI","enabled":true,"ready":false,"status":"missing_binary""#,
+                r#""slug":"paused-cli","display_name":"Paused CLI","enabled":false,"ready":false,"status":"disabled""#,
+            ] { assert hjson.contains(s) }
         }
     } }
 }

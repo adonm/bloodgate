@@ -1,138 +1,67 @@
 namespace bloodgate
 
-/// Day-1 live spike: verify credential loading, unary Connect-RPC (`AvailableModels`,
-/// `GetServerConfig`), and full-duplex bidirectional HTTP/2 (`H2Socket` + TLS 1.3 ALPN `h2`)
-/// against live `api2.cursor.sh` and `agentn.*.cursor.sh`.
 pub fn run_live_spike(config: bloodgate_core.ProxyConfig) -> u8
     needs { AuthStore, Upstream, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls } {
     let ids = derive_device_ids()
     let auth = AuthState.new(config.api_base, config.auth_file_override, config.account_override)
-    let preload: Option<LoadedCredential> = (try AuthStore.load_credential(config.auth_file_override, config.account_override)).ok()
-    if preload is .Some(loaded) { auth.apply_loaded(move loaded) }
-    let token = try { auth.resolve_token(false)? } catch {
-        e => {
-            std.sys.Stdio.eprintln("spike: auth failed: ${std.text.show(e)}")
-            return 1u8
-        },
-    }
+    if (try AuthStore.load_credential(config.auth_file_override, config.account_override)).ok() is .Some(loaded) { auth.apply_loaded(move loaded) }
+    let token = try { auth.resolve_token(false)? } catch { e => { std.sys.Stdio.eprintln("spike: auth failed: ${std.text.show(e)}"); return 1u8 } }
     std.sys.Stdio.eprintln("spike: auth ok (jwt len=${token.len()})")
-
-    let models = try { Upstream.fetch_models(config.api_base, token, ids)? } catch {
-        e => {
-            std.sys.Stdio.eprintln("spike: AvailableModels failed: ${std.text.show(e)}")
-            return 1u8
-        },
-    }
+    let models = try { Upstream.fetch_models(config.api_base, token, ids)? } catch { e => { std.sys.Stdio.eprintln("spike: AvailableModels failed: ${std.text.show(e)}"); return 1u8 } }
     std.sys.Stdio.eprintln("spike: AvailableModels ok (models=${models.len()})")
-
     let agent_origin = match config.agent_origin_override {
         .Some(o) => o,
-        .None => try { Upstream.fetch_agent_url(config.api_base, token, ids)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("spike: GetServerConfig failed: ${std.text.show(e)}")
-                return 1u8
-            },
-        },
+        .None => try { Upstream.fetch_agent_url(config.api_base, token, ids)? } catch { e => { std.sys.Stdio.eprintln("spike: GetServerConfig failed: ${std.text.show(e)}"); return 1u8 } },
     }
     std.sys.Stdio.eprintln("spike: GetServerConfig ok -> $agent_origin")
-
     let client = try {
-        BidiRunClient.open(
-            agent_origin,
-            token,
-            ids,
-            RunClientOptions { compress: config.compress_runs, allow_insecure_local: config.allow_insecure_local, connect_timeout_ms: 15_000u64 },
-        )?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("spike: BidiRunClient.open failed: ${std.text.show(e)}")
-            return 1u8
-        },
-    }
+        BidiRunClient.open(agent_origin, token, ids, RunClientOptions { compress: config.compress_runs, allow_insecure_local: config.allow_insecure_local, connect_timeout_ms: 15_000u64 })?
+    } catch { e => { std.sys.Stdio.eprintln("spike: BidiRunClient.open failed: ${std.text.show(e)}"); return 1u8 } }
+    defer BidiRunClient.close(move client)
     std.sys.Stdio.eprintln("spike: H2 TLS 1.3 ALPN h2 stream opened!")
 
     let conv_id = new_uuid_v4()
-    let run_id = new_uuid_v4()
     let req_spec = bloodgate_core.RunRequestSpec {
-        conversation_id: conv_id.clone(),
-        run_id,
-        model_id: "claude-4.5-haiku",
-        text: "Reply with the single word: PONG",
-        instructions: "Be concise.",
-        workspace_dir: "/tmp",
+        conversation_id: conv_id.clone(), run_id: new_uuid_v4(), model_id: "default",
+        text: "Reply with exactly the word OK and nothing else.", instructions: "Be terse.",
     }
-    let req_bytes = bloodgate_core.encode_run_request(req_spec)
-    let send_ok = try { client.send_message(req_bytes.view_of(), 10_000u64)?; true } catch {
-        e => {
-            std.sys.Stdio.eprintln("spike: send run_request failed: ${std.text.show(e)}")
-            false
-        },
+    if (try client.send_message(bloodgate_core.encode_run_request(req_spec).view_of(), 10_000u64)) is .Err(e) {
+        std.sys.Stdio.eprintln("spike: send run_request failed: ${std.text.show(e)}"); return 1u8
     }
-    if !send_ok {
-        BidiRunClient.close(move client)
-        return 1u8
-    }
-
     let req_ctx = bloodgate_core.encode_request_context(req_spec.instructions, [], req_spec.workspace_dir)
     let sip_key = random_sip_key()
     let run_blobs: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(sip_key)
     let shared_blobs = bloodgate_core.BlobStore.new(sip_key)
-    let text_out = std.bytes.Bytes.new()
-    let got_turn_end: bool = false
-    let ticks: u64 = 0u64
-
+    let text_out = std.bytes.Bytes.new(); let got_turn_end = false; let ticks = 0u64
     while ticks < 60u64 && !got_turn_end {
         ticks += 1u64
-        let ev = try { client.poll_event(1000u64)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("spike: poll_event error: ${std.text.show(e)}")
-                break
-            },
-        }
+        let ev = try { client.poll_event(1000u64)? } catch { e => { std.sys.Stdio.eprintln("spike: poll_event error: ${std.text.show(e)}"); break } }
         match ev {
             .Timeout => continue,
             .Headers { status } => std.sys.Stdio.eprintln("spike: H2 response headers status=$status"),
             .EndOfStream => break,
-            .Reset { code } => {
-                std.sys.Stdio.eprintln("spike: stream RST code=$code")
-                break
-            },
+            .Reset { code } => { std.sys.Stdio.eprintln("spike: stream RST code=$code"); break },
             .Frame(frame) => {
                 if frame.is_end_stream() {
-                    if connect_rpc.parse_end_stream_error(frame) is .Some(err) {
-                        std.sys.Stdio.eprintln("spike: end_stream error: ${err.code}: ${err.message}")
-                    }
+                    if connect_rpc.parse_end_stream_error(frame) is .Some(err) { std.sys.Stdio.eprintln("spike: end_stream error: ${err.code}: ${err.message}") }
                     break
                 }
-                let .Ok(payload) = try connect_rpc.decode_connect_payload_owned(move frame) else { break }
-                let msg = try { bloodgate_core.decode_server_message(payload.view_of())? } catch { proto.Error => continue }
+                let .Ok(payload) = (try connect_rpc.decode_connect_payload_owned(move frame)) else { break }
+                let .Ok(msg) = (try bloodgate_core.decode_server_message(payload.view_of())) else { continue }
                 match msg {
                     .TextDelta { text } => text_out.push_str(text),
-                    .TurnEnded { usage } => {
-                        std.sys.Stdio.eprintln("spike: TurnEnded usage in=${usage.input_tokens} out=${usage.output_tokens} cache_read=${usage.cache_read} reasoning=${usage.reasoning_tokens}")
-                        got_turn_end = true
-                    },
-                    .Kv(kv_req) => {
-                        let reply = bloodgate_core.handle_kv_request(kv_req, conv_id, false, mut run_blobs, mut shared_blobs)
-                        let _ = (try client.send_message(reply.view_of(), 5000u64)).is_ok()
-                    },
-                    .Exec(exec_req) => {
-                        if exec_req.kind is .RequestContext {
-                            let reply = bloodgate_core.encode_request_context_result(exec_req.id, req_ctx.view_of())
-                            let _ = (try client.send_message(reply.view_of(), 5000u64)).is_ok()
-                            let sc = bloodgate_core.encode_exec_stream_close(exec_req.id)
-                            let _ = (try client.send_message(sc.view_of(), 5000u64)).is_ok()
-                        }
+                    .TurnEnded { usage } => { std.sys.Stdio.eprintln("spike: TurnEnded usage in=${usage.input_tokens} out=${usage.output_tokens} cache_read=${usage.cache_read} reasoning=${usage.reasoning_tokens}"); got_turn_end = true },
+                    .Kv(kv_req) => { let _ = (try client.send_message(bloodgate_core.handle_kv_request(kv_req, conv_id, false, mut run_blobs, mut shared_blobs).view_of(), 5000u64)).is_ok() },
+                    .Exec(ex) => if ex.kind is .RequestContext {
+                        let _ = (try client.send_message(bloodgate_core.encode_request_context_result(ex.id, req_ctx.view_of()).view_of(), 5000u64)).is_ok()
+                        let _ = (try client.send_message(bloodgate_core.encode_exec_stream_close(ex.id).view_of(), 5000u64)).is_ok()
                     },
                     _ => (),
                 }
             },
         }
     }
-
-    BidiRunClient.close(move client)
-    let reply_str = bloodgate_core.bytes_into_str_or(move text_out, "")
-    std.sys.Stdio.eprintln("spike: assistant text = [${reply_str.trim()}]")
+    std.sys.Stdio.eprintln("spike: assistant text = [${bloodgate_core.bytes_into_str_or(move text_out, "").trim()}]")
     if got_turn_end { 0u8 } else { 1u8 }
 }
 
@@ -144,24 +73,12 @@ priv fn log_serve_banner(cfg: bloodgate_core.ProxyConfig, actual_port: u16) need
         ep_buf.push_str("/${backends[bi].slug()}/v1")
     }
     let eps = bloodgate_core.bytes_into_str_or(move ep_buf, "/cursor/v1")
-    let display_host = if cfg.host.contains(":") && !(cfg.host.starts_with("[") && cfg.host.ends_with("]")) {
-        "[${cfg.host}]"
-    } else {
-        cfg.host.clone()
-    }
-    std.sys.Stdio.eprintln("bloodgate ${BLOODGATE_VERSION} listening on http://${display_host}:${actual_port} (lazy backends: ${eps})")
+    std.sys.Stdio.eprintln("bloodgate ${BLOODGATE_VERSION} listening on http://${format_display_host(cfg.host)}:${actual_port} (lazy backends: ${eps})")
 }
 
-priv fn wait_for_shutdown_signal(
-    watcher: view std.sys.SignalWatcher,
-    server_done: view std.sync.Shared<std.sync.Atomic<bool>>,
-    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Signals, std.sys.Stdio } {
+priv fn wait_for_shutdown_signal(watcher: view std.sys.SignalWatcher, server_done: view std.sync.Shared<std.sync.Atomic<bool>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Signals, std.sys.Stdio } {
     while !(server_done.with { a => a.load(.Acquire) }) {
-        let sig_opt: Option<std.sys.Signal> = try {
-            std.sys.Signals.wait(watcher, .Some(200_000_000u64))?
-        } catch { std.sys.IoError => .None }
-        if sig_opt is .Some(_) {
+        if ((try std.sys.Signals.wait(watcher, .Some(200_000_000u64))).ok() ?? .None) is .Some(_) {
             std.sys.Stdio.eprintln("bloodgate: received shutdown signal, draining...")
             stop.with { a => a.store(true, .Release) }
             break
@@ -172,100 +89,49 @@ priv fn wait_for_shutdown_signal(
 priv fn run_cli_serve(cfg: bloodgate_core.ProxyConfig) -> u8
     needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
     let listener = try { bind_proxy_listener(cfg.host, cfg.port)? } catch {
-        e => {
-            std.sys.Stdio.eprintln("bloodgate: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
-            return 1u8
-        },
+        e => { std.sys.Stdio.eprintln("bloodgate: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}"); return 1u8 },
     }
-    let actual_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError => cfg.port }
-    log_serve_banner(cfg, actual_port)
-
-    // Open SIGINT/SIGTERM watcher on main thread BEFORE spawning server workers so all
-    // worker threads inherit the blocked signal mask on Linux, and close on the same thread.
-    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
-        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-    } catch { std.sys.IoError => .None }
-    let stop = std.sync.Shared.new_atomic<bool>(false)
-    let server_done = std.sync.Shared.new_atomic<bool>(false)
+    log_serve_banner(cfg, (try std.sys.Net.local_port(listener)).ok() ?? cfg.port)
+    let sig_watcher_opt = (try std.sys.Signals.open([.Int, .Term])).ok()
+    let stop = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move stop)
+    let server_done = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move server_done)
     let listener_ch = std.sync.Channel.new<std.os.Fd>(1u64)
-    let send_l = listener_ch.try_send(move listener)
-    match move send_l {
-        .Ok(()) => (),
-        .Err(se) => {
-            match move se {
-                .Full { item } => std.sys.Net.close_quiet(move item),
-                .Closed { item } => std.sys.Net.close_quiet(move item),
-            }
-            match move sig_watcher_opt {
-                .Some(w) => {
-                    let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError => false }
-                },
-                .None => (),
-            }
-            std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
-            std.sync.Shared.release_atomic(move server_done)
-            std.sync.Shared.release_atomic(move stop)
-            return 1u8
-        },
+    defer std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    if listener_ch.try_send(move listener) is .Err(se) {
+        match move se { .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item) }
+        if move sig_watcher_opt is .Some(w) { let _ = (try std.sys.Signals.close(move w)).is_ok() }
+        return 1u8
     }
-
     provide { std.sys.Env.Snapshot } {
         scope {
             let srv_task = fork {
-                let st_srv = std.sync.Shared.share(stop)
-                let done_srv = std.sync.Shared.share(server_done)
-                let lfd_opt: Option<std.os.Fd> = try { .Some(listener_ch.recv()?) } catch { std.sync.ChannelClosed => .None }
-                match move lfd_opt {
-                    .Some(lfd) => run_proxy_server_on_listener(move lfd, cfg, st_srv),
-                    .None => (),
-                }
+                let st_srv = std.sync.Shared.share(stop); let done_srv = std.sync.Shared.share(server_done)
+                if (try listener_ch.recv()) is .Ok(lfd) { run_proxy_server_on_listener(move lfd, cfg, st_srv) }
                 done_srv.with { a => a.store(true, .Release) }
-                std.sync.Shared.release_atomic(move done_srv)
-                std.sync.Shared.release_atomic(move st_srv)
+                std.sync.Shared.release_atomic(move done_srv); std.sync.Shared.release_atomic(move st_srv)
             }
             match move sig_watcher_opt {
                 .Some(watcher) => {
                     wait_for_shutdown_signal(watcher, server_done, stop)
                     std.tasks.Task.join_ok(move srv_task)
-                    let _ = try { std.sys.Signals.close(move watcher)?; true } catch { std.sys.IoError => false }
+                    let _ = (try std.sys.Signals.close(move watcher)).is_ok()
                 },
-                .None => {
-                    std.tasks.Task.join_ok(move srv_task)
-                },
+                .None => std.tasks.Task.join_ok(move srv_task),
             }
         }
     }
-    std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
-    std.sync.Shared.release_atomic(move server_done)
-    std.sync.Shared.release_atomic(move stop)
     0u8
 }
 
 priv fn run_main_cli() -> u8
     needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls, AuthStore, Upstream, AcpRuntime } {
-    let args = std.os.args()
-    let (cfg, action) = parse_cli(args)
+    let (cfg, action) = parse_cli(std.os.args())
     match action {
-        .Version => {
-            write_stdout_line("bloodgate ${BLOODGATE_VERSION}")
-            0u8
-        },
-        .Help => {
-            print_usage()
-            0u8
-        },
-        .CliError { message } => {
-            std.sys.Stdio.eprintln("bloodgate: $message")
-            2u8
-        },
+        .Version => { write_stdout_line("bloodgate ${BLOODGATE_VERSION}"); 0u8 },
+        .Help => { print_usage(); 0u8 },
+        .CliError { message } => { std.sys.Stdio.eprintln("bloodgate: $message"); 2u8 },
         .Spike { backend } => if backend is .Cursor { run_live_spike(cfg) } else { run_acp_spike(backend, cfg) },
-        .Login { backend, account, api_key, open_browser, import_cursor, vscdb_path } => {
-            if backend is .Cursor {
-                run_cli_login(cfg, account, api_key, open_browser, import_cursor, vscdb_path)
-            } else {
-                run_acp_cli_login(backend, cfg)
-            }
-        },
+        .Login { backend, account, api_key, open_browser, import_cursor, vscdb_path } => if backend is .Cursor { run_cli_login(cfg, account, api_key, open_browser, import_cursor, vscdb_path) } else { run_acp_cli_login(backend, cfg) },
         .Logout { account } => run_cli_logout(cfg, account),
         .AuthStatus { json } => run_cli_auth_status(cfg, json),
         .AuthUse { account } => run_cli_auth_use(cfg, account),
@@ -273,16 +139,10 @@ priv fn run_main_cli() -> u8
         .Doctor { json } => run_cli_doctor(cfg, json),
         .Bench { requests, json } => {
             let sum = provide { std.sys.Env.Snapshot } { run_gateway_benchmark(requests) }
-            if json {
-                write_stdout_line(format_bench_json(sum))
-            } else {
-                write_stdout_raw(format_bench_text(sum))
-            }
+            if json { write_stdout_line(format_bench_json(sum)) } else { write_stdout_raw(format_bench_text(sum)) }
             0u8
         },
-        .SetupOpencode { backends_spec, config_path, discovery_format, dry_run } => {
-            run_cli_setup_opencode(cfg, backends_spec, config_path, discovery_format, dry_run)
-        },
+        .SetupOpencode { backends_spec, config_path, discovery_format, dry_run } => run_cli_setup_opencode(cfg, backends_spec, config_path, discovery_format, dry_run),
         .SkillInstall { dir } => run_cli_skill_install(dir),
         .Serve => run_cli_serve(cfg),
     }
@@ -301,60 +161,22 @@ pub fn main() -> u8 {
 
 test "parse cli subcommands for auth, usage, skill, setup, and serve" {
     provide { std.sys.Host } {
-    let (_, a1) = parse_cli([])
-    assert a1 == .Serve
-
-    let (c2, a2) = parse_cli(["login", "--account", "florian", "--no-open"])
-    assert a2 == .Login { backend: .Cursor, account: "florian", api_key: .None, open_browser: false, import_cursor: false, vscdb_path: .None }
-    assert c2.account_override == .Some("florian")
-
-    let (_, a_imp) = parse_cli(["login", "--import-cursor", "--vscdb", "/tmp/state.vscdb", "--account", "desk"])
-    assert a_imp == .Login { backend: .Cursor, account: "desk", api_key: .None, open_browser: true, import_cursor: true, vscdb_path: .Some("/tmp/state.vscdb") }
-    let (c_rr, a_rr) = parse_cli(["--account-routing", "round-robin"])
-    assert a_rr == .Serve
-    assert c_rr.account_routing == .RoundRobin
-
-    let (_, a3) = parse_cli(["auth", "use", "work"])
-    assert a3 == .AuthUse { account: "work" }
-
-    let (_, a4) = parse_cli(["auth", "status", "--json"])
-    assert a4 == .AuthStatus { json: true }
-
-    let (c5, a5) = parse_cli(["usage", "--json", "--account", "florian"])
-    assert a5 == .Usage { backend: .Cursor, json: true }
-    assert c5.account_override == .Some("florian")
-
-    let (_, a6) = parse_cli(["skill", "install", "--dir", "/tmp/skills"])
-    assert a6 == .SkillInstall { dir: .Some("/tmp/skills") }
-
-    let (_, a7) = parse_cli(["logout", "work"])
-    assert a7 == .Logout { account: .Some("work") }
-
-    let (_, a8) = parse_cli(["setup", "opencode", "--backends", "cursor,antigravity", "--format", "litellm", "--print"])
-    assert a8 == .SetupOpencode {
-        backends_spec: "cursor,antigravity",
-        config_path: .None,
-        discovery_format: "litellm",
-        dry_run: true,
-    }
-
-    // --flag=value syntax, strict numeric validation, missing value, invalid format, and cursor-only subcommands
-    let (c9, a9) = parse_cli(["--host=::1", "--port=0", "--acp-workers=8"])
-    assert a9 == .Serve
-    assert c9.host == "::1"
-    assert c9.port == 0u16
-    assert c9.acp_workers == 8u64
-
-    let (_, e1) = parse_cli(["--port"])
-    assert e1 is .CliError
-
-    let (_, e2) = parse_cli(["--port", "notanumber"])
-    assert e2 is .CliError
-
-    let (_, e3) = parse_cli(["setup", "opencode", "--format=bogus"])
-    assert e3 is .CliError
-
-    let (_, e4) = parse_cli(["logout", "--backend", "grok"])
-    assert e4 is .CliError
+        assert parse_cli([]).1 == .Serve
+        let (c2, a2) = parse_cli(["login", "--account", "florian", "--no-open"])
+        assert a2 == .Login { backend: .Cursor, account: "florian", api_key: .None, open_browser: false, import_cursor: false, vscdb_path: .None } && c2.account_override == .Some("florian")
+        assert parse_cli(["login", "--import-cursor", "--vscdb", "/tmp/state.vscdb", "--account", "desk"]).1 == .Login { backend: .Cursor, account: "desk", api_key: .None, open_browser: true, import_cursor: true, vscdb_path: .Some("/tmp/state.vscdb") }
+        let (c_rr, a_rr) = parse_cli(["--account-routing", "round-robin"])
+        assert a_rr == .Serve && c_rr.account_routing == .RoundRobin
+        assert parse_cli(["auth", "use", "work"]).1 == .AuthUse { account: "work" }
+        assert parse_cli(["auth", "status", "--json"]).1 == .AuthStatus { json: true }
+        let (c5, a5) = parse_cli(["usage", "--json", "--account", "florian"])
+        assert a5 == .Usage { backend: .Cursor, json: true } && c5.account_override == .Some("florian")
+        assert parse_cli(["skill", "install", "--dir", "/tmp/skills"]).1 == .SkillInstall { dir: .Some("/tmp/skills") }
+        assert parse_cli(["logout", "work"]).1 == .Logout { account: .Some("work") }
+        assert parse_cli(["setup", "opencode", "--backends", "cursor,antigravity", "--format", "litellm", "--print"]).1 == .SetupOpencode { backends_spec: "cursor,antigravity", config_path: .None, discovery_format: "litellm", dry_run: true }
+        let (c9, a9) = parse_cli(["--host=::1", "--port=0", "--acp-workers=8"])
+        assert a9 == .Serve && c9.host == "::1" && c9.port == 0u16 && c9.acp_workers == 8u64
+        assert parse_cli(["--port"]).1 is .CliError && parse_cli(["--port", "notanumber"]).1 is .CliError
+        assert parse_cli(["setup", "opencode", "--format=bogus"]).1 is .CliError && parse_cli(["logout", "--backend", "grok"]).1 is .CliError
     }
 }
