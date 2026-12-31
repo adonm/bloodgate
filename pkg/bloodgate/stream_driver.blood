@@ -6,147 +6,80 @@ priv const SSE_KEEPALIVE_INTERVAL_NS: u64 = 15_000_000_000u64
 pub struct StreamDriverOptions {
     pub trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
     pub backend: bloodgate_core.BackendKind = .Cursor,
-    pub read_only: bool = false,
-    pub is_fresh_cursor_run: bool = false,
-    pub persist_cursor_conv: bool = false,
-    pub ttl_ms: u64 = bloodgate_core.HELD_RUN_TTL_MS,
-    pub max_held: u64 = 0u64,
-}
-
-priv fn store_terminal_response_record(
-    mut st: ProxyState,
-    opts: StreamDriverOptions,
-    req: openai_responses.ResponsesRequest,
-    response_id: str,
-    conv_id: str,
-    checkpoint: Vec<u8>,
-    final_json: str,
-    finish_ms: u64,
-) {
-    if req.store {
-        let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-        st.insert_response(response_id, bloodgate_core.ResponseRecord {
-            backend: opts.backend,
-            response_id: response_id.clone(),
-            conversation_id: conv_id.clone(),
-            prompt_cache_key: req.prompt_cache_key.clone(),
-            checkpoint: checkpoint.clone(),
-            pending_call_ids: [],
-            response_json: stored_json,
-            read_only: false,
-            created_ms: finish_ms,
-        })
-    }
-    st.prune(finish_ms, conv_id)
-}
-
-priv fn persist_acp_terminal_response(
-    cache_dir: Option<str>,
-    opts: StreamDriverOptions,
-    req: openai_responses.ResponsesRequest,
-    builder: openai_responses.ResponseStreamBuilder,
-    response_id: str,
-    final_json: str,
-    finish_ms: u64,
-) needs { std.sys.Env, std.sys.Fs } {
-    let transcript: Vec<openai_responses.HistoryEntry> = req.history.clone()
-    if !req.latest_user_text.is_empty() {
-        transcript.push(openai_responses.HistoryEntry { role: "user", content: req.latest_user_text.clone() })
-    }
-    let asst = builder.assistant_text()
-    if !asst.is_empty() {
-        transcript.push(openai_responses.HistoryEntry { role: "assistant", content: asst })
-    }
-    let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-    save_acp_response_disk(cache_dir, PersistedAcpResponse {
-        backend_slug: opts.backend.slug(),
-        response_id: response_id.clone(),
-        prompt_cache_key: req.prompt_cache_key.clone(),
-        created_ms: finish_ms,
-        response_json: stored_json,
-        transcript,
-    })
+    pub read_only: bool = false, pub is_fresh_cursor_run: bool = false, pub persist_cursor_conv: bool = false,
+    pub ttl_ms: u64 = bloodgate_core.HELD_RUN_TTL_MS, pub max_held: u64 = 0u64,
 }
 
 @derive(Copy)
-priv enum PreOutputRetryKind {
-    None,
-    QuotaFailover { now_ms: u64 },
-    AuthRefresh,
-    TransportReset,
+priv enum PreOutputRetryKind { None, QuotaFailover { now_ms: u64 }, AuthRefresh, TransportReset }
+
+priv fn store_response_record(
+    mut st: ProxyState, opts: StreamDriverOptions, req: openai_responses.ResponsesRequest,
+    response_id: str, conv_id: str, checkpoint: Vec<u8>, pending_call_ids: Vec<str>, final_json: str, ts_ms: u64,
+) {
+    if req.store {
+        let json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+        st.insert_response(response_id, bloodgate_core.ResponseRecord {
+            backend: opts.backend, response_id: response_id.clone(), conversation_id: conv_id.clone(),
+            prompt_cache_key: req.prompt_cache_key.clone(), checkpoint: checkpoint.clone(),
+            pending_call_ids: pending_call_ids.clone(), response_json: json, read_only: false, created_ms: ts_ms,
+        })
+    }
+    st.prune(ts_ms, conv_id)
 }
 
-priv fn emit_responses_events(
-    evs: Vec<openai_responses.ResponsesEvent>,
-    on_event: openai_responses.ResponsesEvent -> bool,
-) -> bool {
-    for i in 0..evs.len() {
-        if !on_event(evs[i]) { return false }
-    }
+priv fn persist_acp_terminal_response(
+    cache_dir: Option<str>, opts: StreamDriverOptions, req: openai_responses.ResponsesRequest,
+    builder: openai_responses.ResponseStreamBuilder, response_id: str, final_json: str, finish_ms: u64,
+) needs { std.sys.Env, std.sys.Fs } {
+    let transcript = req.history.clone()
+    if !req.latest_user_text.is_empty() { transcript.push(openai_responses.HistoryEntry { role: "user", content: req.latest_user_text.clone() }) }
+    let asst = builder.assistant_text()
+    if !asst.is_empty() { transcript.push(openai_responses.HistoryEntry { role: "assistant", content: asst }) }
+    save_acp_response_disk(cache_dir, PersistedAcpResponse {
+        backend_slug: opts.backend.slug(), response_id: response_id.clone(),
+        prompt_cache_key: req.prompt_cache_key.clone(), created_ms: finish_ms,
+        response_json: if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }, transcript,
+    })
+}
+
+priv fn emit_responses_events(evs: Vec<openai_responses.ResponsesEvent>, on_event: openai_responses.ResponsesEvent -> bool) -> bool {
+    for i in 0..evs.len() { if !on_event(evs[i]) { return false } }
     true
 }
-
-priv fn ensure_stream_started(
-    mut builder: openai_responses.ResponseStreamBuilder,
-    mut emitted_start: bool,
-    on_event: openai_responses.ResponsesEvent -> bool,
-) -> bool {
-    if !emitted_start {
-        emitted_start = true
-        return emit_responses_events(builder.start_events(), on_event)
-    }
-    true
+priv fn ensure_stream_started(mut b: openai_responses.ResponseStreamBuilder, mut started: bool, on_event: openai_responses.ResponsesEvent -> bool) -> bool {
+    if started { return true }
+    started = true
+    emit_responses_events(b.start_events(), on_event)
 }
-
 @cold
 priv fn finish_stream_failed(
-    mut builder: openai_responses.ResponseStreamBuilder,
-    emitted_start: bool,
-    backend_slug: str,
-    err: openai_responses.HttpErrorResponse,
-    handles: view ProxyHandles,
-    on_event: openai_responses.ResponsesEvent -> bool,
+    mut builder: openai_responses.ResponseStreamBuilder, emitted_start: bool, backend_slug: str,
+    err: openai_responses.HttpErrorResponse, handles: view ProxyHandles, on_event: openai_responses.ResponsesEvent -> bool,
 ) -> Result<str, openai_responses.HttpErrorResponse> {
-    if !emitted_start {
-        return .Err(err.clone())
-    }
+    if !emitted_start { return .Err(err.clone()) }
     handles.metrics.record_turn_event(backend_slug, "stream_failed")
-    let fevs = builder.finish_failed(err)
-    for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
+    let _ = emit_responses_events(builder.finish_failed(err), on_event)
     .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
 }
 
 @cold
 priv fn plan_pre_output_cursor_retry(
-    err: openai_responses.HttpErrorResponse,
-    failed_acct_opt: Option<str>,
-    emitted_start: bool,
-    opts: StreamDriverOptions,
-    req: openai_responses.ResponsesRequest,
-    handles: view ProxyHandles,
-    mut tried_accounts: Vec<str>,
-    mut quota_failovers: u64,
-    mut retried_auth: bool,
-    mut retried_transport: bool,
+    err: openai_responses.HttpErrorResponse, failed_acct_opt: Option<str>, emitted_start: bool,
+    opts: StreamDriverOptions, req: openai_responses.ResponsesRequest, handles: view ProxyHandles,
+    mut tried_accounts: Vec<str>, mut quota_failovers: u64, mut retried_auth: bool, mut retried_transport: bool,
 ) -> PreOutputRetryKind needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if bloodgate_core.is_quota_or_rate_limit_error(err) {
-        if failed_acct_opt is .Some(failed_acct) {
-            let fail_now = wall_epoch_ms()
-            let cd = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                st.account_pool.record_quota_failure(failed_acct, fail_now, err.retry_after_ms, err.error_code)
-            }
-            let wait_s = if cd.next_recover_ms > fail_now { (cd.next_recover_ms - fail_now) / 1_000u64 } else { 0u64 }
-            log_event(.Warn, "account_pool", "account '${failed_acct}' hit quota/429 (cooldown ${wait_s}s, level=${cd.backoff_level})")
-            if !tried_accounts.contains(failed_acct) {
-                tried_accounts.push(failed_acct.clone())
-            }
-            if !emitted_start && opts.is_fresh_cursor_run && quota_failovers < 4u64 {
-                if select_cursor_pool_account(handles, req.prompt_cache_key, tried_accounts, fail_now) is .Some(next_acct) {
-                    quota_failovers += 1u64
-                    handles.metrics.record_failover()
-                    log_event(.Info, "account_pool", "failing over pre-output from '${failed_acct}' to '${next_acct}'")
-                    return .QuotaFailover { now_ms: fail_now }
-                }
+    if bloodgate_core.is_quota_or_rate_limit_error(err) && failed_acct_opt is .Some(acct) {
+        let fail_now = wall_epoch_ms()
+        let cd = std.sync.Shared.with_mutex(handles.state) { mut st => st.account_pool.record_quota_failure(acct, fail_now, err.retry_after_ms, err.error_code) }
+        let wait_s = if cd.next_recover_ms > fail_now { (cd.next_recover_ms - fail_now) / 1_000u64 } else { 0u64 }
+        log_event(.Warn, "account_pool", "account '${acct}' hit quota/429 (cooldown ${wait_s}s, level=${cd.backoff_level})")
+        if !tried_accounts.contains(acct) { tried_accounts.push(acct.clone()) }
+        if !emitted_start && opts.is_fresh_cursor_run && quota_failovers < 4u64 {
+            if select_cursor_pool_account(handles, req.prompt_cache_key, tried_accounts, fail_now) is .Some(next) {
+                quota_failovers += 1u64; handles.metrics.record_failover()
+                log_event(.Info, "account_pool", "failing over pre-output from '${acct}' to '${next}'")
+                return .QuotaFailover { now_ms: fail_now }
             }
         }
     }
@@ -159,13 +92,8 @@ priv fn plan_pre_output_cursor_retry(
         if !retried_transport && is_pre_output_retryable_transport(err) {
             retried_transport = true
             log_event(.Warn, "cursor", "pre-output transport failure (${err.error_code}); invalidating agent_origin and retrying")
-            // Invalidate cached agent_origin before retrying in case the regional backend rotated.
-            let no_origin_override = handles.config.with { c => c.agent_origin_override is .None }
-            if no_origin_override {
-                std.sync.Shared.with_mutex(handles.state) { mut st =>
-                    st.agent_origin = .None
-                    st.agent_origin_fetched_ms = 0u64
-                }
+            if (handles.config.with { c => c.agent_origin_override is .None }) {
+                std.sync.Shared.with_mutex(handles.state) { mut st => st.agent_origin = .None; st.agent_origin_fetched_ms = 0u64 }
             }
             return .TransportReset
         }
@@ -174,437 +102,202 @@ priv fn plan_pre_output_cursor_retry(
 }
 
 priv fn handle_stream_step_paused(
-    move active_entry: HeldRunEntry,
-    pending: Vec<bloodgate_core.PendingToolCall>,
-    usage: openai_responses.TurnUsage,
-    checkpoint: Vec<u8>,
-    mut builder: openai_responses.ResponseStreamBuilder,
-    mut emitted_start: bool,
-    req: openai_responses.ResponsesRequest,
-    handles: view ProxyHandles,
-    response_id: str,
-    opts: StreamDriverOptions,
-    on_event: openai_responses.ResponsesEvent -> bool,
+    move active_entry: HeldRunEntry, pending: Vec<bloodgate_core.PendingToolCall>,
+    usage: openai_responses.TurnUsage, checkpoint: Vec<u8>,
+    mut builder: openai_responses.ResponseStreamBuilder, mut emitted_start: bool,
+    req: openai_responses.ResponsesRequest, handles: view ProxyHandles, response_id: str,
+    opts: StreamDriverOptions, on_event: openai_responses.ResponsesEvent -> bool,
 ) -> str needs { std.sys.Clock } {
     let client_alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
-    let call_ids: Vec<str> = []
-    for i in 0..pending.len() { call_ids.push(pending[i].call_id.clone()) }
+    let call_ids = pending.map { p => p.call_id.clone() }
     let (done_evs, final_json) = builder.finish_completed_with_json(usage)
-    if !client_alive {
-        HeldRunEntry.abort_and_release(move active_entry, "client disconnected during step pause")
-        return final_json
-    }
-
+    if !client_alive { HeldRunEntry.abort_and_release(move active_entry, "client disconnected during step pause"); return final_json }
     if !opts.read_only {
-        let pause_ms = wall_epoch_ms()
-        let conv_id = active_entry.conversation_id.clone()
-        active_entry.backend = opts.backend
-        active_entry.response_id = response_id.clone()
-        active_entry.pending_call_ids = call_ids.clone()
-        active_entry.last_active_ms = pause_ms
-        active_entry.parked_ns = std.sys.Clock.now()
+        let pause_ms = wall_epoch_ms(); let conv_id = active_entry.conversation_id.clone()
+        active_entry.backend = opts.backend; active_entry.response_id = response_id.clone()
+        active_entry.pending_call_ids = call_ids.clone(); active_entry.last_active_ms = pause_ms; active_entry.parked_ns = std.sys.Clock.now()
         if req.store {
-            let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-            std.sync.Shared.with_mutex(handles.state) { mut st =>
-                st.insert_response(response_id, bloodgate_core.ResponseRecord {
-                    backend: opts.backend,
-                    response_id: response_id.clone(),
-                    conversation_id: conv_id.clone(),
-                    prompt_cache_key: req.prompt_cache_key.clone(),
-                    checkpoint: checkpoint.clone(),
-                    pending_call_ids: call_ids,
-                    response_json: stored_json,
-                    read_only: false,
-                    created_ms: pause_ms,
-                })
-                st.prune(pause_ms, conv_id)
-            }
+            std.sync.Shared.with_mutex(handles.state) { mut st => store_response_record(mut st, opts, req, response_id, conv_id, checkpoint, call_ids, final_json, pause_ms) }
         }
-        // A client can submit results as soon as it sees response.completed.
         std.sync.Shared.with_mutex(handles.held) { mut pool => pool.insert(move active_entry) }
-    } else {
-        HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run")
-    }
+    } else { HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run") }
     handles.metrics.record_turn_event(opts.backend.slug(), "stream_paused")
-    if !emit_responses_events(done_evs, on_event) && !opts.read_only {
-        discard_undelivered_pause(opts.backend, response_id, handles)
-    }
+    if !emit_responses_events(done_evs, on_event) && !opts.read_only { discard_undelivered_pause(opts.backend, response_id, handles) }
     final_json
 }
 
 priv fn persist_terminal_turn_state(
-    conv_id: str,
-    ok_acct: Option<str>,
-    checkpoint: Vec<u8>,
-    final_json: str,
-    is_completed: bool,
-    req: openai_responses.ResponsesRequest,
-    handles: view ProxyHandles,
-    response_id: str,
-    opts: StreamDriverOptions,
-    cache_dir: Option<str>,
-    builder: openai_responses.ResponseStreamBuilder,
+    conv_id: str, ok_acct: Option<str>, checkpoint: Vec<u8>, final_json: str, is_completed: bool,
+    req: openai_responses.ResponsesRequest, handles: view ProxyHandles, response_id: str,
+    opts: StreamDriverOptions, cache_dir: Option<str>, builder: openai_responses.ResponseStreamBuilder,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if ok_acct is .Some(acct) {
-        std.sync.Shared.with_mutex(handles.state) { mut st =>
-            st.account_pool.record_success(acct)
-        }
-    }
+    if ok_acct is .Some(acct) { std.sync.Shared.with_mutex(handles.state) { mut st => st.account_pool.record_success(acct) } }
     if opts.read_only { return }
-
-    let finish_ms = wall_epoch_ms()
-    let hist_fp = compute_history_fingerprint(req.history, req.history.len())
-    let should_update_conv = opts.persist_cursor_conv && (is_completed || !checkpoint.is_empty())
+    let finish_ms = wall_epoch_ms(); let hist_fp = compute_history_fingerprint(req.history, req.history.len())
+    let update_conv = opts.persist_cursor_conv && (is_completed || !checkpoint.is_empty())
     std.sync.Shared.with_mutex(handles.state) { mut st =>
-        if should_update_conv {
+        if update_conv {
             let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id, st.sip_key)
             if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
-            rec.last_response_id = response_id.clone()
-            rec.last_history_len = req.history.len()
-            rec.history_fingerprint = hist_fp
+            rec.last_response_id = response_id.clone(); rec.last_history_len = req.history.len()
+            rec.history_fingerprint = hist_fp; rec.updated_ms = finish_ms
             if req.store { rec.explicitly_stored = true }
-            if is_completed {
-                for i in 0..req.tool_outputs.len() {
-                    rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone(), true)
-                }
-            }
-            rec.updated_ms = finish_ms
-            st.conversations.insert(conv_id.clone(), move rec)
-            st.blobs.touch(conv_id, finish_ms)
+            if is_completed { for i in 0..req.tool_outputs.len() { rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone(), true) } }
+            st.conversations.insert(conv_id.clone(), move rec); st.blobs.touch(conv_id, finish_ms)
         }
-        store_terminal_response_record(mut st, opts, req, response_id, conv_id, checkpoint, final_json, finish_ms)
+        store_response_record(mut st, opts, req, response_id, conv_id, checkpoint, [], final_json, finish_ms)
     }
-    if should_update_conv {
-        if req.prompt_cache_key is .Some(pck) {
-            persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
-        }
+    if update_conv {
+        if req.prompt_cache_key is .Some(pck) { persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms) }
     } else if !opts.persist_cursor_conv && req.store {
         persist_acp_terminal_response(cache_dir, opts, req, builder, response_id, final_json, finish_ms)
     }
 }
 
 @cold
-priv fn handle_stream_poll_timeout(
-    emitted_start: bool,
-    mut last_keepalive_ns: u64,
-    on_event: openai_responses.ResponsesEvent -> bool,
-) -> Option<str> needs { std.sys.Clock } {
-    if !on_event(openai_responses.ResponsesEvent { event_type: "poll", json: "" }) {
-        return .Some("client disconnected or shutdown")
-    }
-    let now_ka = std.sys.Clock.now()
-    if now_ka >= last_keepalive_ns && (now_ka - last_keepalive_ns) >= SSE_KEEPALIVE_INTERVAL_NS {
-        last_keepalive_ns = now_ka
-        if emitted_start && !on_event(openai_responses.ResponsesEvent { event_type: "keepalive", json: "" }) {
-            return .Some("client disconnected")
-        }
+priv fn handle_stream_poll_timeout(emitted_start: bool, mut last_ka_ns: u64, on_event: openai_responses.ResponsesEvent -> bool) -> Option<str> needs { std.sys.Clock } {
+    if !on_event(openai_responses.ResponsesEvent { event_type: "poll", json: "" }) { return .Some("client disconnected or shutdown") }
+    let now = std.sys.Clock.now()
+    if now >= last_ka_ns && (now - last_ka_ns) >= SSE_KEEPALIVE_INTERVAL_NS {
+        last_ka_ns = now
+        if emitted_start && !on_event(openai_responses.ResponsesEvent { event_type: "keepalive", json: "" }) { return .Some("client disconnected") }
     }
     .None
 }
 
 @cold
 priv fn spawn_retry_entry_for_plan(
-    retry_plan: PreOutputRetryKind,
-    req: openai_responses.ResponsesRequest,
-    handles: view ProxyHandles,
-    response_id: str,
-    opts: StreamDriverOptions,
-    tried_accounts: Vec<str>,
+    plan: PreOutputRetryKind, req: openai_responses.ResponsesRequest, handles: view ProxyHandles,
+    response_id: str, opts: StreamDriverOptions, tried: Vec<str>,
 ) -> Result<Option<HeldRunEntry>, openai_responses.HttpErrorResponse>
     needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let res = match retry_plan {
-        .QuotaFailover { now_ms } => spawn_fresh_run_entry(req, opts.trace, handles, response_id, now_ms, opts.ttl_ms, opts.max_held, opts.read_only, false, tried_accounts),
+    let res = match plan {
+        .QuotaFailover { now_ms } => spawn_fresh_run_entry(req, opts.trace, handles, response_id, now_ms, opts.ttl_ms, opts.max_held, opts.read_only, false, tried),
         .AuthRefresh => spawn_fresh_run_entry(req, opts.trace, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, true),
         .TransportReset => spawn_fresh_run_entry(req, opts.trace, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, false),
         .None => return .Ok(.None),
     }
-    match move res {
-        .Ok(entry) => .Ok(.Some(move entry)),
-        .Err(err) => .Err(err),
-    }
+    match move res { .Ok(e) => .Ok(.Some(move e)), .Err(err) => .Err(err) }
 }
 
 priv fn finish_stream_terminal(
-    move active_entry: HeldRunEntry,
-    is_completed: bool,
-    incomplete_reason: str,
-    usage: openai_responses.TurnUsage,
-    checkpoint: Vec<u8>,
-    mut builder: openai_responses.ResponseStreamBuilder,
-    mut emitted_start: bool,
-    req: openai_responses.ResponsesRequest,
-    handles: view ProxyHandles,
-    response_id: str,
-    opts: StreamDriverOptions,
-    cache_dir: Option<str>,
-    on_event: openai_responses.ResponsesEvent -> bool,
+    move active_entry: HeldRunEntry, is_completed: bool, incomplete_reason: str,
+    usage: openai_responses.TurnUsage, checkpoint: Vec<u8>,
+    mut builder: openai_responses.ResponseStreamBuilder, mut emitted_start: bool,
+    req: openai_responses.ResponsesRequest, handles: view ProxyHandles, response_id: str,
+    opts: StreamDriverOptions, cache_dir: Option<str>, on_event: openai_responses.ResponsesEvent -> bool,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let client_alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
-    let (term_evs, final_json) = if is_completed {
-        builder.finish_completed_with_json(usage)
-    } else {
+    let (term_evs, final_json) = if is_completed { builder.finish_completed_with_json(usage) } else {
         builder.usage = usage
-        let inc_evs = builder.finish_incomplete(incomplete_reason)
-        (inc_evs, builder.build_response_object_json("incomplete", .None))
+        (builder.finish_incomplete(incomplete_reason), builder.build_response_object_json("incomplete", .None))
     }
-    let conv_id = active_entry.conversation_id.clone()
-    let ok_acct = active_entry.account_name.clone()
+    let conv_id = active_entry.conversation_id.clone(); let ok_acct = active_entry.account_name.clone()
     HeldRunEntry.release_finished(move active_entry)
     persist_terminal_turn_state(conv_id, ok_acct, checkpoint, final_json, is_completed, req, handles, response_id, opts, cache_dir, builder)
-    if is_completed {
-        handles.metrics.record_turn_event(opts.backend.slug(), "stream_completed")
-        for i in 0..term_evs.len() { let _ = on_event(term_evs[i]) }
-    } else if client_alive {
-        handles.metrics.record_turn_event(opts.backend.slug(), "stream_incomplete")
-        for i in 0..term_evs.len() { let _ = on_event(term_evs[i]) }
+    if is_completed || client_alive {
+        handles.metrics.record_turn_event(opts.backend.slug(), if is_completed { "stream_completed" } else { "stream_incomplete" })
+        let _ = emit_responses_events(term_evs, on_event)
     }
     final_json
 }
 
 /// Unified OpenAI Responses API event-stream driver shared by Cursor and all ACP backends.
-/// Handles SSE/WS event emission, client-disconnect abort, held-run parking, and `ResponseRecord` persistence.
 pub fn drive_responses_stream(
-    move active_entry: HeldRunEntry,
-    req: openai_responses.ResponsesRequest,
-    handles: view ProxyHandles,
-    response_id: str,
-    created_s: u64,
-    opts: StreamDriverOptions,
-    cache_dir: Option<str>,
+    move active_entry: HeldRunEntry, req: openai_responses.ResponsesRequest, handles: view ProxyHandles,
+    response_id: str, created_s: u64, opts: StreamDriverOptions, cache_dir: Option<str>,
     on_event: openai_responses.ResponsesEvent -> bool,
 ) -> Result<str, openai_responses.HttpErrorResponse>
     needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let builder = openai_responses.ResponseStreamBuilder.from_request(response_id, req, created_s)
-    let emitted_start: bool = false
-    let retried_auth: bool = false
-    let retried_transport: bool = false
-    let tried_accounts: Vec<str> = []
-    let quota_failovers: u64 = 0u64
-    let last_keepalive_ns: u64 = std.sys.Clock.now()
+    let emitted_start = false; let retried_auth = false; let retried_transport = false
+    let tried_accounts: Vec<str> = []; let quota_failovers: u64 = 0u64; let last_ka_ns = std.sys.Clock.now()
 
     loop {
         let step_ev: bloodgate_core.RunStepEvent = match active_entry.ev_rx.recv_timeout(250_000_000u64) {
             .Ok(ev) => ev.clone(),
             .Err(.Timeout) => {
-                if handle_stream_poll_timeout(emitted_start, mut last_keepalive_ns, on_event) is .Some(abort_reason) {
-                    HeldRunEntry.abort_and_release(move active_entry, abort_reason)
+                if handle_stream_poll_timeout(emitted_start, mut last_ka_ns, on_event) is .Some(reason) {
+                    HeldRunEntry.abort_and_release(move active_entry, reason)
                     return .Ok(builder.build_response_object_json("incomplete", .None))
                 }
                 continue
             },
             .Err(.Closed) => {
-                let err = openai_responses.HttpErrorResponse {
-                    status: 502u16,
-                    should_retry: true,
-                    error_type: "server_error",
-                    error_code: "worker_closed",
-                    message: "Backend Run worker terminated unexpectedly",
-                }
                 HeldRunEntry.release_finished(move active_entry)
-                return finish_stream_failed(mut builder, emitted_start, opts.backend.slug(), err, handles, on_event)
+                return finish_stream_failed(mut builder, emitted_start, opts.backend.slug(), http_err(502u16, "worker_closed", "Backend Run worker terminated unexpectedly", "server_error", true), handles, on_event)
             },
         }
-        match step_ev {
+        let delta_evs: Vec<openai_responses.ResponsesEvent> = match step_ev {
             .Failed(err) => {
-                let retry_plan = plan_pre_output_cursor_retry(
-                    err,
-                    active_entry.account_name,
-                    emitted_start,
-                    opts,
-                    req,
-                    handles,
-                    mut tried_accounts,
-                    mut quota_failovers,
-                    mut retried_auth,
-                    mut retried_transport,
-                )
+                let plan = plan_pre_output_cursor_retry(err, active_entry.account_name, emitted_start, opts, req, handles, mut tried_accounts, mut quota_failovers, mut retried_auth, mut retried_transport)
                 HeldRunEntry.release_finished(move active_entry)
-                let next_opt = match spawn_retry_entry_for_plan(retry_plan, req, handles, response_id, opts, tried_accounts) {
-                    .Ok(opt) => move opt,
-                    .Err(err2) => return .Err(err2),
-                }
+                let next_opt = match spawn_retry_entry_for_plan(plan, req, handles, response_id, opts, tried_accounts) { .Ok(o) => move o, .Err(e2) => return .Err(e2) }
                 match move next_opt {
-                    .Some(next_entry) => {
-                        active_entry = move next_entry
-                        continue
-                    },
+                    .Some(next_e) => { active_entry = move next_e; continue },
                     .None => return finish_stream_failed(mut builder, emitted_start, opts.backend.slug(), err, handles, on_event),
                 }
             },
-            .ThinkingDelta { text } => {
-                let alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
-                    && emit_responses_events(builder.push_thinking_delta(text), on_event)
-                if !alive {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                    return .Ok(builder.build_response_object_json("incomplete", .None))
-                }
-            },
-            .TextDelta { text } => {
-                let alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
-                    && emit_responses_events(builder.push_text_delta(text), on_event)
-                if !alive {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                    return .Ok(builder.build_response_object_json("incomplete", .None))
-                }
-            },
-            .ToolCall(pc) => {
-                let alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
-                    && emit_responses_events(builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom), on_event)
-                if !alive {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                    return .Ok(builder.build_response_object_json("incomplete", .None))
-                }
-            },
-            .StepPaused { pending, usage, checkpoint } => {
-                return .Ok(handle_stream_step_paused(
-                    move active_entry,
-                    pending,
-                    usage,
-                    checkpoint,
-                    mut builder,
-                    mut emitted_start,
-                    req,
-                    handles,
-                    response_id,
-                    opts,
-                    on_event,
-                ))
-            },
-            .TurnIncomplete { reason, usage, checkpoint } => {
-                return .Ok(finish_stream_terminal(
-                    move active_entry,
-                    false,
-                    reason,
-                    usage,
-                    checkpoint,
-                    mut builder,
-                    mut emitted_start,
-                    req,
-                    handles,
-                    response_id,
-                    opts,
-                    cache_dir,
-                    on_event,
-                ))
-            },
-            .TurnDone { usage, checkpoint } => {
-                return .Ok(finish_stream_terminal(
-                    move active_entry,
-                    true,
-                    "",
-                    usage,
-                    checkpoint,
-                    mut builder,
-                    mut emitted_start,
-                    req,
-                    handles,
-                    response_id,
-                    opts,
-                    cache_dir,
-                    on_event,
-                ))
-            },
+            .StepPaused { pending, usage, checkpoint } =>
+                return .Ok(handle_stream_step_paused(move active_entry, pending, usage, checkpoint, mut builder, mut emitted_start, req, handles, response_id, opts, on_event)),
+            .TurnIncomplete { reason, usage, checkpoint } =>
+                return .Ok(finish_stream_terminal(move active_entry, false, reason, usage, checkpoint, mut builder, mut emitted_start, req, handles, response_id, opts, cache_dir, on_event)),
+            .TurnDone { usage, checkpoint } =>
+                return .Ok(finish_stream_terminal(move active_entry, true, "", usage, checkpoint, mut builder, mut emitted_start, req, handles, response_id, opts, cache_dir, on_event)),
+            .ThinkingDelta { text } => builder.push_thinking_delta(text),
+            .TextDelta { text } => builder.push_text_delta(text),
+            .ToolCall(pc) => builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom),
+        }
+        if !(ensure_stream_started(mut builder, mut emitted_start, on_event) && emit_responses_events(delta_evs, on_event)) {
+            HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
+            return .Ok(builder.build_response_object_json("incomplete", .None))
         }
     }
 }
 
-priv fn is_existing_session_explicitly_stored(st: ProxyState, prompt_cache_key: Option<str>) -> bool {
-    let .Some(pck) = prompt_cache_key else { return false }
-    if pck.is_empty() { return false }
-    let .Some(ecid) = st.cache_key_to_conv.get_view_str(pck) else { return false }
-    let .Some(crec) = st.conversations.get_view_str(ecid) else { return false }
-    crec.explicitly_stored
-}
-
-priv fn is_known_cursor_previous_response(
-    st: ProxyState,
-    req: openai_responses.ResponsesRequest,
-    prev_id: str,
-    now_ms: u64,
-) -> bool {
+priv fn is_known_cursor_previous_response(st: ProxyState, req: openai_responses.ResponsesRequest, prev_id: str, now_ms: u64) -> bool {
     if st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) is .Some(rec) {
         return rec.backend is .Cursor && rec.pending_call_ids.is_empty() && !rec.checkpoint.is_empty()
             && (req.prompt_cache_key.is_none() || rec.prompt_cache_key.is_none() || req.prompt_cache_key == rec.prompt_cache_key)
     }
     let .Some(pck) = req.prompt_cache_key else { return false }
     let .Some(cid) = st.cache_key_to_conv.get_view(pck) else { return false }
-    let .Some(rec) = st.conversations.get_view(cid) else { return false }
-    rec.last_response_id == prev_id && !rec.checkpoint.is_empty()
+    st.conversations.get_view(cid) is .Some(rec) && rec.last_response_id == prev_id && !rec.checkpoint.is_empty()
 }
 
-/// Execute one OpenAI Responses API turn (either continuing a held live Cursor Run or opening a fresh
-/// checkpointed / seeded Run), invoking `on_event` for every OpenAI Responses event as it streams!
 pub fn execute_responses_turn(
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    handles: view ProxyHandles,
+    req: openai_responses.ResponsesRequest, trace: bloodgate_core.TraceContext, handles: view ProxyHandles,
     on_event: openai_responses.ResponsesEvent -> bool,
 ) -> Result<str, openai_responses.HttpErrorResponse>
     needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let now_ms = wall_epoch_ms()
-    let created_s: u64 = now_ms / 1_000u64
-    let response_id = "resp_${new_uuid_v4()}"
+    let now_ms = wall_epoch_ms(); let response_id = "resp_${new_uuid_v4()}"
+    let (cache_dir, ttl_ms, run_workers) = handles.config.with { c => (c.cache_dir_override.clone(), c.held_run_ttl_ms, c.run_workers) }
+    if req.prompt_cache_key is .Some(pck) { hydrate_session_if_missing(handles.state, pck, cache_dir, now_ms) }
 
-    let (cache_dir, ttl_ms, run_workers) = handles.config.with { cfg =>
-        (cfg.cache_dir_override.clone(), cfg.held_run_ttl_ms, cfg.run_workers)
-    }
-    if req.prompt_cache_key is .Some(pck) {
-        hydrate_session_if_missing(handles.state, pck, cache_dir, now_ms)
-    }
+    let existing_stored = req.prompt_cache_key is .Some(pck) && !pck.is_empty() && (std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.cache_key_to_conv.get_view_str(pck) is .Some(ecid) && st.conversations.get_view_str(ecid) is .Some(c) && c.explicitly_stored
+    })
+    let max_held = if run_workers > 4u64 { run_workers - 4u64 } else if run_workers > 1u64 { run_workers - 1u64 } else { 1u64 }
+    abort_held_runs(std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }, "held run expired")
 
-    let existing_explicitly_stored: bool = if req.prompt_cache_key is .Some(_) {
-        std.sync.Shared.with_mutex(handles.state) { mut st =>
-            is_existing_session_explicitly_stored(st, req.prompt_cache_key)
-        }
-    } else {
-        false
-    }
-    let max_held: u64 = if run_workers > 4u64 { run_workers - 4u64 } else if run_workers > 1u64 { run_workers - 1u64 } else { 1u64 }
-    let expired_held = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }
-    abort_held_runs(move expired_held, "held run expired")
-
-    let read_only = !req.store && existing_explicitly_stored && req.tools.is_empty() && req.tool_outputs.is_empty()
-
-    let active_opt = match resume_held_turn(.Cursor, req, handles, response_id, now_ms) {
-        .Ok(entry) => move entry,
-        .Err(err) => return .Err(err),
-    }
+    let read_only = !req.store && existing_stored && req.tools.is_empty() && req.tool_outputs.is_empty()
+    let active_opt = match resume_held_turn(.Cursor, req, handles, response_id, now_ms) { .Ok(e) => move e, .Err(err) => return .Err(err) }
     let is_fresh_run = active_opt.is_none()
     let active_entry: HeldRunEntry = match move active_opt {
         .Some(e) => move e,
         .None => {
             if !has_tool_replay_history(req) {
                 if !req.tool_outputs.is_empty() { return .Err(missing_previous_response()) }
-                if req.previous_response_id is .Some(prev_id) {
-                    let known = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        is_known_cursor_previous_response(st, req, prev_id, now_ms)
-                    }
-                    if !known { return .Err(missing_previous_response()) }
+                if req.previous_response_id is .Some(prev_id) && !(std.sync.Shared.with_mutex(handles.state) { mut st => is_known_cursor_previous_response(st, req, prev_id, now_ms) }) {
+                    return .Err(missing_previous_response())
                 }
             }
-            match spawn_fresh_run_entry(req, trace, handles, response_id, now_ms, ttl_ms, max_held, read_only, false) {
-                .Ok(e) => move e,
-                .Err(err) => return .Err(err),
-            }
+            match spawn_fresh_run_entry(req, trace, handles, response_id, now_ms, ttl_ms, max_held, read_only, false) { .Ok(e) => move e, .Err(err) => return .Err(err) }
         },
     }
-
     drive_responses_stream(
-        move active_entry,
-        req,
-        handles,
-        response_id,
-        created_s,
-        StreamDriverOptions {
-            trace: trace.clone(),
-            backend: .Cursor,
-            read_only,
-            is_fresh_cursor_run: is_fresh_run,
-            persist_cursor_conv: true,
-            ttl_ms,
-            max_held,
-        },
-        cache_dir,
-        on_event,
+        move active_entry, req, handles, response_id, now_ms / 1_000u64,
+        StreamDriverOptions { trace: trace.clone(), backend: .Cursor, read_only, is_fresh_cursor_run: is_fresh_run, persist_cursor_conv: true, ttl_ms, max_held },
+        cache_dir, on_event,
     )
 }

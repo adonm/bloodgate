@@ -1,25 +1,15 @@
 namespace bloodgate
 
-/// Check if any submitted tool output matches a call_id pending on `held_entry`
-/// (scanning from the end since full-history clients append newest outputs last).
 priv fn outputs_match_pending(pending_ids: Vec<str>, outputs: Vec<openai_responses.SubmittedToolOutput>) -> bool {
     if outputs.is_empty() || pending_ids.is_empty() { return false }
     let n = outputs.len()
-    for i in 0..n {
-        let idx = n - 1u64 - i
-        if pending_ids.contains(outputs[idx].call_id) { return true }
-    }
+    for i in 0..n { if pending_ids.contains(outputs[n - 1u64 - i].call_id) { return true } }
     false
 }
-
 pub fn has_tool_replay_history(req: openai_responses.ResponsesRequest) -> bool {
-    // Output deltas may contain user context too. A replay includes the assistant/tool-call side.
-    for i in 0..req.history.len() {
-        if req.history[i].role == "assistant" { return true }
-    }
+    for i in 0..req.history.len() { if req.history[i].role == "assistant" { return true } }
     false
 }
-
 @cold
 pub fn missing_previous_response() -> openai_responses.HttpErrorResponse {
     bloodgate_core.bad_request_error("previous_response_not_found", "Cannot resume this response. Retry with the full conversation and tool results.")
@@ -27,17 +17,11 @@ pub fn missing_previous_response() -> openai_responses.HttpErrorResponse {
 
 /// Take a matching run exactly once; a repeated submission must not start a second backend turn.
 pub fn resume_held_turn(
-    backend: bloodgate_core.BackendKind,
-    req: openai_responses.ResponsesRequest,
-    handles: view ProxyHandles,
-    response_id: str,
-    now_ms: u64,
+    backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest,
+    handles: view ProxyHandles, response_id: str, now_ms: u64,
 ) -> Result<Option<HeldRunEntry>, openai_responses.HttpErrorResponse> needs { std.sys.Clock } {
-    if req.tool_outputs.is_empty() || (req.previous_response_id.is_none() && !req.tool_output_tail) {
-        return .Ok(.None)
-    }
-    let slug = backend.slug()
-    let session = req.prompt_cache_key ?? ""
+    if req.tool_outputs.is_empty() || (req.previous_response_id.is_none() && !req.tool_output_tail) { return .Ok(.None) }
+    let slug = backend.slug(); let session = req.prompt_cache_key ?? ""
     let key = match req.previous_response_id {
         .Some(id) => "${slug}:response:${id}",
         .None => {
@@ -46,29 +30,19 @@ pub fn resume_held_turn(
         },
     }
     let now_ns = std.sys.Clock.now()
-    let candidate = match (std.sync.Shared.with_mutex(handles.held) { mut pool =>
-        pool.claim_continuation(backend, req, key, now_ns)
-    }) {
+    let candidate = match (std.sync.Shared.with_mutex(handles.held) { mut pool => pool.claim_continuation(backend, req, key, now_ns) }) {
         .Ok(entry) => move entry,
-        .Err(err) => {
-            handles.metrics.record_turn_event(slug, "continuation_duplicate")
-            return .Err(err)
-        },
+        .Err(err) => { handles.metrics.record_turn_event(slug, "continuation_duplicate"); return .Err(err) },
     }
-    let .Some(entry) = move candidate else {
-        handles.metrics.record_turn_event(slug, "continuation_miss")
-        return .Ok(.None)
-    }
+    let .Some(entry) = move candidate else { handles.metrics.record_turn_event(slug, "continuation_miss"); return .Ok(.None) }
 
-    let outputs = req.tool_outputs.filter { output => entry.pending_call_ids.contains(output.call_id) }
-    let extra_text = req.latest_user_text.trim()
-    if !extra_text.is_empty() && !outputs.is_empty() {
-        let last = outputs.len() - 1u64
-        let previous = outputs[last].output
-        let sep = if previous.is_empty() { "" } else { "\n\n" }
-        outputs[last].output = "${previous}${sep}<additional_context>\n${extra_text}\n</additional_context>"
+    let outputs = req.tool_outputs.filter { o => entry.pending_call_ids.contains(o.call_id) }
+    let extra = req.latest_user_text.trim()
+    if !extra.is_empty() && !outputs.is_empty() {
+        let last = outputs.len() - 1u64; let prev = outputs[last].output
+        outputs[last].output = "${prev}${if prev.is_empty() { "" } else { "\n\n" }}<additional_context>\n${extra}\n</additional_context>"
     }
-    let delivered_ids = if backend is .Cursor { outputs.map { output => output.call_id.clone() } } else { [] }
+    let delivered_ids = if backend is .Cursor { outputs.map { o => o.call_id.clone() } } else { [] }
     let replays_history = req.previous_response_id.is_none() && has_tool_replay_history(req)
     if entry.cmd_tx.try_send(.Continue { response_id: response_id.clone(), outputs: move outputs, replays_history }) is .Err(_) {
         HeldRunEntry.abort_and_release(move entry, "held run worker closed")
@@ -77,119 +51,71 @@ pub fn resume_held_turn(
         return .Ok(.None)
     }
     handles.metrics.record_turn_event(slug, "continuation_resumed")
-    if entry.parked_ns > 0u64 && now_ns >= entry.parked_ns {
-        handles.metrics.record_continuation_wait(slug, (now_ns - entry.parked_ns) / 1_000_000u64)
-    }
+    if entry.parked_ns > 0u64 && now_ns >= entry.parked_ns { handles.metrics.record_continuation_wait(slug, (now_ns - entry.parked_ns) / 1_000_000u64) }
     if !delivered_ids.is_empty() {
         let conv_id = entry.conversation_id.clone()
         std.sync.Shared.with_mutex(handles.state) { mut st =>
             let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id, st.sip_key)
             for i in 0..delivered_ids.len() { rec.delivered_call_ids.insert(delivered_ids[i].clone(), true) }
-            rec.updated_ms = now_ms
-            st.conversations.insert(conv_id.clone(), move rec)
+            rec.updated_ms = now_ms; st.conversations.insert(conv_id.clone(), move rec)
         }
     }
     .Ok(.Some(move entry))
 }
 
 pub fn evict_held_runs(move entries: Vec<HeldRunEntry>, metrics: GatewayMetrics) {
-    Vec.drain_with(move entries) { move entry =>
-        metrics.record_turn_event(entry.backend.slug(), "held_run_evicted")
-        HeldRunEntry.abort_and_release(move entry, "evicted to free worker slot")
-    }
+    Vec.drain_with(move entries) { move e => metrics.record_turn_event(e.backend.slug(), "held_run_evicted"); HeldRunEntry.abort_and_release(move e, "evicted to free worker slot") }
 }
 
 pub fn discard_undelivered_pause(backend: bloodgate_core.BackendKind, response_id: str, handles: view ProxyHandles) needs { std.sys.Clock } {
-    let parked = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-        pool.checkout_by_response_for_backend(backend, response_id)
-    }
-    if move parked is .Some(entry) {
-        HeldRunEntry.abort_and_release(move entry, "client disconnected during step pause")
-        std.sync.Shared.with_mutex(handles.state) { mut st =>
-            let _ = st.remove_response(response_id, wall_epoch_ms() * 1_000_000u64)
-        }
+    if checkout_and_abort_held(handles.held, backend, response_id, "client disconnected during step pause") {
+        std.sync.Shared.with_mutex(handles.state) { mut st => let _ = st.remove_response(response_id, wall_epoch_ms() * 1_000_000u64) }
     }
 }
 
-/// Check whether every submitted tool output in a full-history request was already
-/// delivered inside `crec`, so resuming `crec.checkpoint` won't drop unseen tool results.
 priv fn save_conversation_checkpoint(
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    conv_id: str,
-    read_only: bool,
-    move bytes: Vec<u8>,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, conv_id: str, read_only: bool, move bytes: Vec<u8>,
 ) needs { std.sys.Clock } {
     if read_only || conv_id.is_empty() { return }
-    let cp_ts = wall_epoch_ms()
-    let bytes_opt: Option<Vec<u8>> = .Some(move bytes)
+    let cp_ts = wall_epoch_ms(); let bytes_opt: Option<Vec<u8>> = .Some(move bytes)
     std.sync.Shared.with_mutex(state_shared) { mut st =>
         let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id, st.sip_key)
         if std.mem.take(mut bytes_opt) is .Some(b) { rec.checkpoint = move b }
-        rec.updated_ms = cp_ts
-        st.conversations.insert(conv_id.clone(), move rec)
-        st.blobs.touch(conv_id, cp_ts)
+        rec.updated_ms = cp_ts; st.conversations.insert(conv_id.clone(), move rec); st.blobs.touch(conv_id, cp_ts)
     }
 }
 
-priv fn all_outputs_already_delivered(
-    delivered: std.SecureMap<str, bool>,
-    outputs: Vec<openai_responses.SubmittedToolOutput>,
-) -> bool {
-    for i in 0..outputs.len() {
-        if !delivered.contains_str(outputs[i].call_id) { return false }
-    }
+priv fn all_outputs_already_delivered(delivered: std.SecureMap<str, bool>, outputs: Vec<openai_responses.SubmittedToolOutput>) -> bool {
+    for i in 0..outputs.len() { if !delivered.contains_str(outputs[i].call_id) { return false } }
     true
 }
-
-priv fn is_pre_output_retryable_auth(err: openai_responses.HttpErrorResponse) -> bool {
-    err.status == 401u16 && err.error_code != "content_filter"
-}
-
+priv fn is_pre_output_retryable_auth(err: openai_responses.HttpErrorResponse) -> bool { err.status == 401u16 && err.error_code != "content_filter" }
 priv fn is_pre_output_retryable_transport(err: openai_responses.HttpErrorResponse) -> bool {
-    err.error_code == "upstream_connect_error"
-        || err.error_code == "http2_error"
-        || err.error_code == "tls_error"
-        || err.error_code == "unexpected_eof"
-        || err.error_code == "stream_closed"
-        || err.error_code.starts_with("h2_reset_")
+    match err.error_code {
+        "upstream_connect_error" | "http2_error" | "tls_error" | "unexpected_eof" | "stream_closed" => true,
+        c => c.starts_with("h2_reset_"),
+    }
 }
 
 priv fn hydrate_session_if_missing(
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    cache_key: str,
-    cache_dir: Option<str>,
-    now_ms: u64,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, cache_key: str, cache_dir: Option<str>, now_ms: u64,
 ) needs { std.sys.Env, std.sys.Fs } {
-    if cache_key.is_empty() { return }
-    let already_loaded = std.sync.Shared.with_mutex(state_shared) { mut st =>
-        st.cache_key_to_conv.contains(cache_key)
-    }
-    if already_loaded { return }
+    if cache_key.is_empty() || (std.sync.Shared.with_mutex(state_shared) { mut st => st.cache_key_to_conv.contains(cache_key) }) { return }
     let .Some(snap) = load_session_snapshot(cache_dir, cache_key, now_ms, bloodgate_core.CONVERSATION_TTL_MS) else { return }
     std.sync.Shared.with_mutex(state_shared) { mut st =>
         if st.cache_key_to_conv.contains(cache_key) { return }
         let rec = bloodgate_core.ConversationRecord.new(snap.conversation_id, st.sip_key)
-        rec.checkpoint = snap.checkpoint
-        rec.last_response_id = snap.last_response_id
-        rec.model_id = snap.model_id
+        rec.checkpoint = snap.checkpoint; rec.last_response_id = snap.last_response_id; rec.model_id = snap.model_id
         rec.updated_ms = if snap.updated_ms > 0u64 { snap.updated_ms } else { now_ms }
-        rec.explicitly_stored = snap.explicitly_stored
-        rec.last_history_len = snap.last_history_len
-        rec.history_fingerprint = snap.history_fingerprint
-        for i in 0..snap.delivered_call_ids.len() {
-            rec.delivered_call_ids.insert(snap.delivered_call_ids[i].clone(), true)
-        }
+        rec.explicitly_stored = snap.explicitly_stored; rec.last_history_len = snap.last_history_len; rec.history_fingerprint = snap.history_fingerprint
+        for i in 0..snap.delivered_call_ids.len() { rec.delivered_call_ids.insert(snap.delivered_call_ids[i].clone(), true) }
         let cid = snap.conversation_id.clone()
         st.blobs.import_conversation(cid, snap.blobs, rec.updated_ms)
-        st.conversations.insert(cid.clone(), move rec)
-        st.cache_key_to_conv.insert(cache_key.clone(), move cid)
+        st.conversations.insert(cid.clone(), move rec); st.cache_key_to_conv.insert(cache_key.clone(), move cid)
     }
 }
 
-/// Background disk persistence worker loop: encodes/writes session snapshots off the HTTP worker thread
-/// and periodically prunes expired or over-quota session files on disk.
-pub fn persist_worker_loop(rx: view std.sync.Channel<PersistJob>)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn persist_worker_loop(rx: view std.sync.Channel<PersistJob>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let last_prune_ms: u64 = 0u64
     loop {
         let job = try { rx.recv()? } catch { std.sync.ChannelClosed => break }
@@ -203,186 +129,84 @@ pub fn persist_worker_loop(rx: view std.sync.Channel<PersistJob>)
 }
 
 priv fn persist_conversation_snapshot(
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    persist_tx: view std.sync.Sink<PersistJob>,
-    cache_key: str,
-    conv_id: str,
-    cache_dir: Option<str>,
-    now_ms: u64,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, persist_tx: view std.sync.Sink<PersistJob>,
+    cache_key: str, conv_id: str, cache_dir: Option<str>, now_ms: u64,
 ) needs { std.sys.Env, std.sys.Fs } {
     if cache_key.is_empty() || conv_id.is_empty() { return }
     let snap_opt: Option<PersistedSession> = std.sync.Shared.with_mutex(state_shared) { mut st =>
         let .Some(rec) = st.conversations.get_view(conv_id) else { return .None }
         if rec.checkpoint.is_empty() { return .None }
-        let delivered: Vec<str> = []
-        let items = rec.delivered_call_ids.keys_view()
+        let delivered: Vec<str> = []; let items = rec.delivered_call_ids.keys_view()
         for i in 0..items.len { delivered.push(items[i].clone()) }
         .Some(PersistedSession {
-            conversation_id: rec.conversation_id.clone(),
-            model_id: rec.model_id.clone(),
-            updated_ms: rec.updated_ms,
-            explicitly_stored: rec.explicitly_stored,
-            last_history_len: rec.last_history_len,
-            history_fingerprint: rec.history_fingerprint,
-            last_response_id: rec.last_response_id.clone(),
-            checkpoint: rec.checkpoint.clone(),
-            delivered_call_ids: delivered,
-            blobs: st.blobs.export_conversation(conv_id),
+            conversation_id: rec.conversation_id.clone(), model_id: rec.model_id.clone(), updated_ms: rec.updated_ms,
+            explicitly_stored: rec.explicitly_stored, last_history_len: rec.last_history_len,
+            history_fingerprint: rec.history_fingerprint, last_response_id: rec.last_response_id.clone(),
+            checkpoint: rec.checkpoint.clone(), delivered_call_ids: delivered, blobs: st.blobs.export_conversation(conv_id),
         })
     }
-    if snap_opt is .Some(snap) {
-        let job = PersistJob {
-            cache_dir: cache_dir.clone(),
-            cache_key: cache_key.clone(),
-            snap,
-            now_ms,
-        }
-        match persist_tx.try_send(move job) {
-            .Ok(()) => (),
-            .Err(se) => {
-                // Bounded queue full or shutting down: fall back synchronously so durability is never lost.
-                let fallback = match move se {
-                    .Full { item } => item,
-                    .Closed { item } => item,
-                }
-                save_session_snapshot(fallback.cache_dir, fallback.cache_key, fallback.snap)
-            },
-        }
+    let .Some(snap) = snap_opt else { return }
+    if persist_tx.try_send(PersistJob { cache_dir: cache_dir.clone(), cache_key: cache_key.clone(), snap, now_ms }) is .Err(se) {
+        let fb = match move se { .Full { item } => item, .Closed { item } => item }
+        save_session_snapshot(fb.cache_dir, fb.cache_key, fb.snap)
     }
 }
 
 priv fn resolve_cursor_prev_response_conv(
-    st: ProxyState,
-    req: openai_responses.ResponsesRequest,
-    now_ms: u64,
-    read_only: bool,
+    st: ProxyState, req: openai_responses.ResponsesRequest, now_ms: u64, read_only: bool,
 ) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
     let .Some(prev_id) = req.previous_response_id else { return ("", [], .None) }
-    let .Some(prev_rec) = st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) else { return ("", [], .None) }
-    let cache_key_ok = req.prompt_cache_key.is_none() || prev_rec.prompt_cache_key.is_none() || req.prompt_cache_key == prev_rec.prompt_cache_key
-    if !(prev_rec.backend == .Cursor && cache_key_ok) { return ("", [], .None) }
-    let prev_cid = prev_rec.conversation_id.clone()
-    let cid = prev_cid.clone()
-    let cp: Vec<u8> = []
-    if req.tool_outputs.is_empty() && !prev_rec.checkpoint.is_empty() {
-        cp = prev_rec.checkpoint.clone()
-    } else if !prev_rec.checkpoint.is_empty() {
-        cid = new_uuid_v4()
-        cp = []
-    }
-    let abort_cid: Option<str> = if !read_only { .Some(prev_cid) } else { .None }
-    (cid, cp, abort_cid)
+    let .Some(rec) = st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) else { return ("", [], .None) }
+    let key_ok = req.prompt_cache_key.is_none() || rec.prompt_cache_key.is_none() || req.prompt_cache_key == rec.prompt_cache_key
+    if !(rec.backend == .Cursor && key_ok) { return ("", [], .None) }
+    let prev_cid = rec.conversation_id.clone()
+    let (cid, cp): (str, Vec<u8>) = if req.tool_outputs.is_empty() && !rec.checkpoint.is_empty() { (prev_cid.clone(), rec.checkpoint.clone()) }
+        else if !rec.checkpoint.is_empty() { (new_uuid_v4(), []) } else { (prev_cid.clone(), []) }
+    (cid, cp, if !read_only { .Some(prev_cid) } else { .None })
 }
 
-priv fn resolve_cursor_sticky_conv(
-    mut st: ProxyState,
-    req: openai_responses.ResponsesRequest,
-    read_only: bool,
-) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
+priv fn resolve_cursor_sticky_conv(mut st: ProxyState, req: openai_responses.ResponsesRequest, read_only: bool) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
     let .Some(pck) = req.prompt_cache_key else { return ("", [], .None) }
     if pck.is_empty() { return ("", [], .None) }
     let .Some(existing_cid) = st.cache_key_to_conv.get_cloned_str(pck) else {
-        let fresh_cid = new_uuid_v4()
-        if !read_only {
-            st.cache_key_to_conv.insert(pck.clone(), fresh_cid.clone())
-        }
-        return (fresh_cid, [], .None)
+        let fresh = new_uuid_v4()
+        if !read_only { st.cache_key_to_conv.insert(pck.clone(), fresh.clone()) }
+        return (fresh, [], .None)
     }
-    let has_user_turn = req.has_latest_user_turn || !req.latest_user_text.is_empty() || !req.images.is_empty()
+    let has_user = req.has_latest_user_turn || !req.latest_user_text.is_empty() || !req.images.is_empty()
     let abort_cid: Option<str> = if !read_only { .Some(existing_cid.clone()) } else { .None }
-    if st.conversations.get_view_str(existing_cid) is .Some(crec) {
-        let fp_matches = crec.last_history_len == 0u64
-            || crec.history_fingerprint == 0u64
-            || compute_history_fingerprint(req.history, crec.last_history_len) == crec.history_fingerprint
-        let explicit_previous = req.previous_response_id == .Some(crec.last_response_id.clone()) && req.tool_outputs.is_empty()
-        let matching_history = has_user_turn && req.history.len() >= crec.last_history_len && fp_matches
-            && all_outputs_already_delivered(crec.delivered_call_ids, req.tool_outputs)
-        if !crec.checkpoint.is_empty() && (explicit_previous || matching_history) {
-            return (existing_cid.clone(), crec.checkpoint.clone(), abort_cid)
-        }
+    if st.conversations.get_view_str(existing_cid) is .Some(c) && !c.checkpoint.is_empty() {
+        let fp_ok = c.last_history_len == 0u64 || c.history_fingerprint == 0u64 || compute_history_fingerprint(req.history, c.last_history_len) == c.history_fingerprint
+        let explicit_prev = req.previous_response_id == .Some(c.last_response_id.clone()) && req.tool_outputs.is_empty()
+        let match_hist = has_user && req.history.len() >= c.last_history_len && fp_ok && all_outputs_already_delivered(c.delivered_call_ids, req.tool_outputs)
+        if explicit_prev || match_hist { return (existing_cid.clone(), c.checkpoint.clone(), abort_cid) }
     }
-    // Re-seeding from full history (compaction, edit/rewind, expired held Run, etc.):
-    // mint a fresh conversation_id and prune the replaced conversation's blobs.
     let cid = new_uuid_v4()
     if !read_only {
         st.cache_key_to_conv.insert(pck.clone(), cid.clone())
-        if !conv_referenced_by_other_cache_key(st, existing_cid, pck) {
-            let _ = st.conversations.remove(existing_cid)
-            st.blobs.clear_conversation(existing_cid)
-        }
+        if !conv_referenced_by_other_cache_key(st, existing_cid, pck) { let _ = st.conversations.remove(existing_cid); st.blobs.clear_conversation(existing_cid) }
     }
     (cid, [], abort_cid)
 }
 
 priv fn resolve_or_create_cursor_conv(
-    mut st: ProxyState,
-    req: openai_responses.ResponsesRequest,
-    wire_model_id: str,
-    now_ms: u64,
-    read_only: bool,
+    mut st: ProxyState, req: openai_responses.ResponsesRequest, wire_model_id: str, now_ms: u64, read_only: bool,
 ) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
-    // Case A: previous_response_id points to a known Cursor response snapshot -> resume its checkpoint (or branch cleanly).
     let (cid, cp, abort_cid) = resolve_cursor_prev_response_conv(st, req, now_ms, read_only)
-    // Case B: prompt_cache_key maps to a sticky conversation.
-    if cid.is_empty() {
-        let (scid, scp, sabort) = resolve_cursor_sticky_conv(mut st, req, read_only)
-        cid = scid
-        cp = scp
-        abort_cid = sabort
-    }
-    if cid.is_empty() {
-        cid = new_uuid_v4()
-    }
+    if cid.is_empty() { let (s, c, a) = resolve_cursor_sticky_conv(mut st, req, read_only); cid = s; cp = c; abort_cid = a }
+    if cid.is_empty() { cid = new_uuid_v4() }
     if !read_only {
         let rec = st.conversations.remove(cid) ?? bloodgate_core.ConversationRecord.new(cid, st.sip_key)
-        rec.model_id = wire_model_id.clone()
-        rec.updated_ms = now_ms
+        rec.model_id = wire_model_id.clone(); rec.updated_ms = now_ms
         if req.store { rec.explicitly_stored = true }
-        st.conversations.insert(cid.clone(), move rec)
-        st.blobs.touch(cid, now_ms)
-        st.prune(now_ms, cid)
+        st.conversations.insert(cid.clone(), move rec); st.blobs.touch(cid, now_ms); st.prune(now_ms, cid)
     }
     (cid, cp, abort_cid)
 }
 
-priv fn enqueue_spawn_run_request(
-    handles: view ProxyHandles,
-    move spawn_req: SpawnRunRequest,
-) -> Result<(), openai_responses.HttpErrorResponse> {
-    match handles.spawn_tx.try_send(move spawn_req) {
-        .Ok(()) => .Ok(()),
-        .Err(se) => {
-            let (code, retry, msg) = match move se {
-                .Full { item } => {
-                    SpawnRunRequest.drop_unused(move item)
-                    ("worker_queue_full", true, "Run worker pool saturated")
-                },
-                .Closed { item } => {
-                    SpawnRunRequest.drop_unused(move item)
-                    ("proxy_shutting_down", false, "Proxy is shutting down")
-                },
-            }
-            .Err(openai_responses.HttpErrorResponse {
-                status: 503u16,
-                should_retry: retry,
-                error_type: "server_error",
-                error_code: code,
-                message: msg,
-            })
-        },
-    }
-}
-
 priv fn spawn_fresh_run_entry(
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    handles: view ProxyHandles,
-    response_id: str,
-    now_ms: u64,
-    ttl_ms: u64,
-    max_held: u64,
-    read_only: bool,
-    force_refresh_token: bool,
+    req: openai_responses.ResponsesRequest, trace: bloodgate_core.TraceContext, handles: view ProxyHandles,
+    response_id: str, now_ms: u64, ttl_ms: u64, max_held: u64, read_only: bool, force_refresh_token: bool,
     exclude_accounts: Vec<str> = [],
 ) -> Result<HeldRunEntry, openai_responses.HttpErrorResponse>
     needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
@@ -391,90 +215,40 @@ priv fn spawn_fresh_run_entry(
     let origin = try { resolve_proxy_agent_origin(handles.state, handles.auth, token)? } catch { e => return .Err(e) }
     let sel = resolve_proxy_model_selection_with_handles(handles, token, req.model, req.reasoning_effort)
 
-    // Resolve sticky conversation_id and optional checkpoint snapshot.
-    let (conv_id, checkpoint, abort_conv_id, ids, compress, allow_local) =
-        std.sync.Shared.with_mutex(handles.state) { mut st =>
-            let (cid, cp, abort_cid) = resolve_or_create_cursor_conv(mut st, req, sel.wire_model_id, now_ms, read_only)
-            (
-                cid,
-                cp,
-                abort_cid,
-                st.device_ids.clone(),
-                st.config.compress_runs,
-                st.config.allow_insecure_local,
-            )
-        }
-
+    let (conv_id, checkpoint, abort_conv_id, ids, compress, allow_local) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let (cid, cp, abort_cid) = resolve_or_create_cursor_conv(mut st, req, sel.wire_model_id, now_ms, read_only)
+        (cid, cp, abort_cid, st.device_ids.clone(), st.config.compress_runs, st.config.allow_insecure_local)
+    }
     if abort_conv_id is .Some(old_cid) {
-        let superseded = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-            pool.take_conversation_for_backend(.Cursor, old_cid)
-        }
-        abort_held_runs(move superseded, "superseded by new turn")
+        abort_held_runs(std.sync.Shared.with_mutex(handles.held) { mut p => p.take_conversation_for_backend(.Cursor, old_cid) }, "superseded by new turn")
     }
-    // Keep headroom in the Cursor Run worker pool without evicting unrelated ACP held runs or aborting under mutex.
-    let evicted = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-        pool.take_evicted_if_over_for_pool(false, max_held)
-    }
-    evict_held_runs(move evicted, handles.metrics)
+    evict_held_runs(std.sync.Shared.with_mutex(handles.held) { mut p => p.take_evicted_if_over_for_pool(false, max_held) }, handles.metrics)
 
-    let user_text = if !req.latest_user_text.is_empty() {
-        req.latest_user_text.clone()
-    } else if !req.tool_outputs.is_empty() {
-        "Continue based on the tool outputs provided in the conversation history."
-    } else {
-        ""
-    }
-    let run_spec = bloodgate_core.RunRequestSpec {
-        conversation_id: conv_id.clone(),
-        conversation_group_id: req.prompt_cache_key.clone() ?? conv_id.clone(),
-        run_id: new_uuid_v4(),
-        model_id: sel.wire_model_id,
-        max_mode: sel.max_mode,
-        parameters: sel.parameters,
-        text: user_text,
-        instructions: req.instructions.clone(),
-        history: req.history.clone(),
-        images: req.images.clone(),
-        tools: req.tools.clone(),
-        conversation_state: checkpoint,
-        workspace_dir: req.workspace_dir.clone(),
-        resume: false,
-    }
-
-    let cmd_ch = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
-    let cmd_tx = cmd_ch.sink()
-    let ev_ch = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    let ev_tx = ev_ch.sink()
+    let user_text = if !req.latest_user_text.is_empty() { req.latest_user_text.clone() }
+        else if !req.tool_outputs.is_empty() { "Continue based on the tool outputs provided in the conversation history." } else { "" }
+    let cmd_ch = std.sync.Channel.unbounded<bloodgate_core.RunCommand>(); let cmd_tx = cmd_ch.sink()
+    let ev_ch = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>(); let ev_tx = ev_ch.sink()
     let spawn_req = SpawnRunRequest {
-        origin,
-        token,
-        device_ids: ids,
-        compress,
-        allow_insecure_local: allow_local,
-        held_run_ttl_ms: ttl_ms,
-        read_only,
-        req_spec: run_spec,
-        trace: trace.clone(),
-        cmd_rx: move cmd_ch,
-        ev_tx: move ev_tx,
+        origin, token, device_ids: ids, compress, allow_insecure_local: allow_local, held_run_ttl_ms: ttl_ms, read_only,
+        req_spec: bloodgate_core.RunRequestSpec {
+            conversation_id: conv_id.clone(), conversation_group_id: req.prompt_cache_key.clone() ?? conv_id.clone(),
+            run_id: new_uuid_v4(), model_id: sel.wire_model_id, max_mode: sel.max_mode, parameters: sel.parameters,
+            text: user_text, instructions: req.instructions.clone(), history: req.history.clone(), images: req.images.clone(),
+            tools: req.tools.clone(), conversation_state: checkpoint, workspace_dir: req.workspace_dir.clone(), resume: false,
+        },
+        trace: trace.clone(), cmd_rx: move cmd_ch, ev_tx: move ev_tx,
     }
-    if enqueue_spawn_run_request(handles, move spawn_req) is .Err(err) {
-        std.sync.Sink.release(move cmd_tx)
-        std.sync.Channel.release(move ev_ch)
-        return .Err(err)
+    if handles.spawn_tx.try_send(move spawn_req) is .Err(se) {
+        std.sync.Sink.release(move cmd_tx); std.sync.Channel.release(move ev_ch)
+        let (code, retry, msg) = match move se {
+            .Full { item } => { SpawnRunRequest.drop_unused(move item); ("worker_queue_full", true, "Run worker pool saturated") },
+            .Closed { item } => { SpawnRunRequest.drop_unused(move item); ("proxy_shutting_down", false, "Proxy is shutting down") },
+        }
+        return .Err(http_err(503u16, code, msg, "server_error", retry))
     }
-
     .Ok(HeldRunEntry {
-        backend: .Cursor,
-        held_id: new_uuid_v4(),
-        response_id: response_id.clone(),
-        conversation_id: conv_id,
-        prompt_cache_key: req.prompt_cache_key.clone(),
-        pending_call_ids: [],
-        account_name: selected_account,
-        created_ms: now_ms,
-        last_active_ms: now_ms,
-        cmd_tx: move cmd_tx,
-        ev_rx: move ev_ch,
+        backend: .Cursor, held_id: new_uuid_v4(), response_id: response_id.clone(), conversation_id: conv_id,
+        prompt_cache_key: req.prompt_cache_key.clone(), pending_call_ids: [], account_name: selected_account,
+        created_ms: now_ms, last_active_ms: now_ms, cmd_tx: move cmd_tx, ev_rx: move ev_ch,
     })
 }
