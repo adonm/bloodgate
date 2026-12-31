@@ -176,6 +176,76 @@ pub fn fetch_agent_url(api_base: str, token: str, ids: bloodgate_core.DeviceIds)
 pub const H2_POOL_MAX_IDLE: u64 = 8u64
 pub const H2_POOL_IDLE_TTL_MS: u64 = 55_000u64
 
+/// Pure metadata snapshot of an idle HTTP/2 socket used by `H2ConnPool` checkout/checkin planners.
+@derive(Eq, Show)
+pub struct H2PoolEntryMeta {
+    pub origin: str,
+    pub idle_since_ms: u64 = 0u64,
+    pub draining: bool = false,
+    pub active_streams: u64 = 0u64,
+}
+
+/// Returns true when an idle HTTP/2 socket has exceeded `idle_ttl_ms`, is draining, or has active streams.
+pub fn h2_pool_entry_unhealthy(meta: H2PoolEntryMeta, now_ms: u64, idle_ttl_ms: u64) -> bool {
+    let expired = now_ms > 0u64 && meta.idle_since_ms > 0u64
+        && now_ms >= meta.idle_since_ms
+        && (now_ms - meta.idle_since_ms) > idle_ttl_ms
+    expired || meta.draining || meta.active_streams > 0u64
+}
+
+/// Plan an `H2ConnPool` checkout, returning `(matched_idx, drop_indices)` over `entries`.
+pub fn h2_pool_plan_checkout(
+    entries: Vec<H2PoolEntryMeta>,
+    origin: str,
+    now_ms: u64,
+    idle_ttl_ms: u64,
+) -> (Option<u64>, Vec<u64>) {
+    let drop_idxs: Vec<u64> = []
+    let found: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if h2_pool_entry_unhealthy(e, now_ms, idle_ttl_ms) {
+            drop_idxs.push(i)
+        } else if found is .None && e.origin == origin {
+            found = .Some(i)
+        }
+    }
+    (found, drop_idxs)
+}
+
+/// Plan an `H2ConnPool` checkin, returning `(accept_incoming, drop_indices)` over existing `entries`.
+/// When `accept_incoming` is false, existing entries are untouched.
+pub fn h2_pool_plan_checkin(
+    entries: Vec<H2PoolEntryMeta>,
+    incoming_draining: bool,
+    incoming_active: u64,
+    now_ms: u64,
+    idle_ttl_ms: u64,
+    max_idle: u64,
+) -> (bool, Vec<u64>) {
+    if max_idle == 0u64 || incoming_draining || incoming_active > 0u64 {
+        return (false, [])
+    }
+    let drop_idxs: Vec<u64> = []
+    let healthy_idxs: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        if h2_pool_entry_unhealthy(entries[i], now_ms, idle_ttl_ms) {
+            drop_idxs.push(i)
+        } else {
+            healthy_idxs.push(i)
+        }
+    }
+    let overflow: u64 = if healthy_idxs.len() >= max_idle {
+        (healthy_idxs.len() - max_idle) + 1u64
+    } else {
+        0u64
+    }
+    for j in 0u64..overflow {
+        drop_idxs.push(healthy_idxs[j])
+    }
+    (true, drop_idxs)
+}
+
 priv linear struct IdleH2Conn {
     pub origin: str,
     pub socket: http.H2Socket,
@@ -191,6 +261,19 @@ pub fn H2ConnPool.new() -> H2ConnPool {
     H2ConnPool { entries: Vec.new_linear() }
 }
 
+priv fn h2_pool_snapshot_meta(entries: Vec<IdleH2Conn>) -> Vec<H2PoolEntryMeta> {
+    let out: Vec<H2PoolEntryMeta> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        out.push(H2PoolEntryMeta {
+            origin: entries[i].origin.clone(),
+            idle_since_ms: entries[i].idle_since_ms,
+            draining: entries[i].socket.draining(),
+            active_streams: entries[i].socket.active(),
+        })
+    }
+    out
+}
+
 priv fn replace_idle_conns(mut pool: H2ConnPool, move next: Vec<IdleH2Conn>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let prev = std.mem.replace(mut pool.entries, move next)
@@ -203,27 +286,27 @@ priv fn replace_idle_conns(mut pool: H2ConnPool, move next: Vec<IdleH2Conn>)
 pub fn H2ConnPool.checkout(mut pool: H2ConnPool, origin: str, now_ms: u64) -> Option<http.H2Socket>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if pool.entries.is_empty() { return .None }
+    let meta = h2_pool_snapshot_meta(pool.entries)
+    let (matched_idx, drop_idxs) = h2_pool_plan_checkout(meta, origin, now_ms, H2_POOL_IDLE_TTL_MS)
     let old = std.mem.replace(mut pool.entries, Vec.new_linear())
     let kept: Vec<IdleH2Conn> = Vec.new_linear()
     let found: Option<http.H2Socket> = .None
+    let idx: u64 = 0u64
     Vec.drain_with(move old) { move entry =>
-        let expired = now_ms > 0u64 && entry.idle_since_ms > 0u64
-            && now_ms >= entry.idle_since_ms
-            && (now_ms - entry.idle_since_ms) > H2_POOL_IDLE_TTL_MS
-        let unhealthy = expired || entry.socket.draining() || entry.socket.active() > 0u64
-        if unhealthy {
-            let IdleH2Conn { socket, .. } = move entry
-            http.H2Socket.close(move socket)
-        } else if found is .None && entry.origin == origin {
+        if matched_idx == .Some(idx) {
             let IdleH2Conn { socket, .. } = move entry
             let prev = std.mem.replace(mut found, .Some(move socket))
             match move prev {
                 .Some(s) => http.H2Socket.close(move s),
                 .None => (),
             }
+        } else if u64_vec_contains(drop_idxs, idx) {
+            let IdleH2Conn { socket, .. } = move entry
+            http.H2Socket.close(move socket)
         } else {
             Vec.push_linear(mut kept, move entry)
         }
+        idx += 1u64
     }
     replace_idle_conns(mut pool, move kept)
     found
@@ -231,38 +314,26 @@ pub fn H2ConnPool.checkout(mut pool: H2ConnPool, origin: str, now_ms: u64) -> Op
 
 pub fn H2ConnPool.checkin(mut pool: H2ConnPool, origin: str, move socket: http.H2Socket, now_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    if socket.draining() || socket.active() > 0u64 {
+    let meta = h2_pool_snapshot_meta(pool.entries)
+    let (accept, drop_idxs) = h2_pool_plan_checkin(
+        meta, socket.draining(), socket.active(), now_ms, H2_POOL_IDLE_TTL_MS, H2_POOL_MAX_IDLE,
+    )
+    if !accept {
         http.H2Socket.close(move socket)
         return
     }
-    if !pool.entries.is_empty() {
+    if !drop_idxs.is_empty() {
         let old = std.mem.replace(mut pool.entries, Vec.new_linear())
         let kept: Vec<IdleH2Conn> = Vec.new_linear()
+        let idx: u64 = 0u64
         Vec.drain_with(move old) { move entry =>
-            let expired = now_ms > 0u64 && entry.idle_since_ms > 0u64
-                && now_ms >= entry.idle_since_ms
-                && (now_ms - entry.idle_since_ms) > H2_POOL_IDLE_TTL_MS
-            if expired || entry.socket.draining() || entry.socket.active() > 0u64 {
+            if u64_vec_contains(drop_idxs, idx) {
                 let IdleH2Conn { socket: s, .. } = move entry
                 http.H2Socket.close(move s)
             } else {
                 Vec.push_linear(mut kept, move entry)
             }
-        }
-        replace_idle_conns(mut pool, move kept)
-    }
-    while pool.entries.len() >= H2_POOL_MAX_IDLE {
-        let old = std.mem.replace(mut pool.entries, Vec.new_linear())
-        let kept: Vec<IdleH2Conn> = Vec.new_linear()
-        let dropped: bool = false
-        Vec.drain_with(move old) { move entry =>
-            if !dropped {
-                dropped = true
-                let IdleH2Conn { socket: s, .. } = move entry
-                http.H2Socket.close(move s)
-            } else {
-                Vec.push_linear(mut kept, move entry)
-            }
+            idx += 1u64
         }
         replace_idle_conns(mut pool, move kept)
     }

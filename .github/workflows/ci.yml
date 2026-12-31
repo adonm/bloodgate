@@ -8,15 +8,21 @@ on:
 env:
   BLOOD_VERSION: "0.0.28"
   BANDAGE_VERSION: "0.3.2"
+  OPENCODE_VERSION: "2.6.7"
+  OPENCODE_LINUX_X64_SHA256: "fdde270813c51927d3b1344f91465c253b92141c476639b72048be7a4448a1ab"
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  fast-gate:
+    name: Check, lint, Bandage, fast tests & bench smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check install.sh syntax
-        run: sh -n install.sh
+      - name: Check install.sh and Python test scripts syntax
+        run: |
+          sh -n install.sh
+          python3 -m py_compile scripts/test_opencode_code_mode.py scripts/mock_opencode_cursor.py
 
       - name: Install Blood ${{ env.BLOOD_VERSION }} & Bandage ${{ env.BANDAGE_VERSION }} (SHA-256 verified)
         run: |
@@ -48,7 +54,7 @@ jobs:
           restore-keys: |
             blood-pkgs-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
 
-      - name: Check, lint, Bandage gate, test, and build bloodgate
+      - name: Check, lint, Bandage gate, fast VM/native lanes, bench smoke & build
         run: |
           blood --version
           bandage --version
@@ -59,10 +65,91 @@ jobs:
           bandage complexity --fail-on warn
           bandage arch
           BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
-          blood test pkg/bloodgate
+          blood test --skip-tag slow pkg/bloodgate
+          blood bench pkg/bloodgate-core --samples 3 --warmup-ms 10 --min-ms 10
           blood build --dev pkg/bloodgate -o ./bloodgate-dev
           ./bloodgate-dev --version
           ./bloodgate-dev --help
+
+      - name: Upload dev binary for Code Mode integration test
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodgate-dev
+          path: ./bloodgate-dev
+          retention-days: 1
+
+  slow-and-sanitizers:
+    name: Slow integration & --guard/--asan/--tsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          BASE="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl -fsSL -o /tmp/SHA256SUMS.txt "${BASE}/SHA256SUMS.txt"
+          curl -fsSL -o "/tmp/${ARCHIVE}" "${BASE}/${ARCHIVE}"
+          (cd /tmp && grep "  ${ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -)
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'pkg/*/package.blood', 'package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Slow integration tests & sanitizer lanes
+        run: |
+          blood pkg fetch
+          blood test --tag slow pkg/bloodgate
+          blood test --guard pkg/bloodgate-core
+          blood test --asan pkg/bloodgate-core
+          blood test --tsan pkg/bloodgate-core
+          blood test --guard pkg/bloodgate/acp_verify_tests.blood pkg/bloodgate/h2_pool_verify_tests.blood pkg/bloodgate/cli_stdio_tests.blood
+          blood test --tsan pkg/bloodgate/acp_verify_tests.blood pkg/bloodgate/h2_pool_verify_tests.blood pkg/bloodgate/cli_stdio_tests.blood
+
+  opencode-code-mode:
+    name: OpenCode Code Mode round-trip
+    needs: [fast-gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download bloodgate-dev binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bloodgate-dev
+          path: .
+
+      - name: Install bubblewrap & OpenCode ${{ env.OPENCODE_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          chmod +x ./bloodgate-dev
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          TMP_OC="$(mktemp -d)"
+          echo "TMP_OC=${TMP_OC}" >> "$GITHUB_ENV"
+          curl -fsSL -o "${TMP_OC}/opencode.tgz" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"
+          echo "${OPENCODE_LINUX_X64_SHA256}  ${TMP_OC}/opencode.tgz" | sha256sum -c -
+          tar -xzf "${TMP_OC}/opencode.tgz" -C "${TMP_OC}"
+          OC_BIN="$(find "${TMP_OC}" -type f -name opencode | head -1)"
+          chmod +x "${OC_BIN}"
+          echo "OC_BIN=${OC_BIN}" >> "$GITHUB_ENV"
+          "${OC_BIN}" --version
+
+      - name: Run offline OpenCode Code Mode test (antigravity & cursor)
+        run: |
+          python3 scripts/test_opencode_code_mode.py --bloodgate ./bloodgate-dev --opencode "${OC_BIN}"
 
   docs:
     name: Bloody documentation check

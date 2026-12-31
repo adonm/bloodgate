@@ -31,8 +31,8 @@ icon: check
 
 ## Wave 3 — Verification Expansion, Performance & `.Blood` Convergence (`v0.6.0`)
 
-- **Expand `pkg/verify` to ACP & H2 pools:** Add stateful `Model`/`Sut` exploration, conformance, `verify.refine`, and `verify.breaks` mutation gates for `AcpIdlePool`, `AcpMuxHost`, `AcpUsageTracker`, `McpBridgeRegistry`, and `H2ConnPool`.
-- **CLI tests with `std.sys.Stdio.Capture`:** Deterministic captured-stdio unit tests for `doctor`, `usage`, `auth status`, `setup opencode --print`, and `--help`.
+- [x] **Expand `pkg/verify` to ACP & H2 pools (Track B4 — Complete):** Added stateful `Model`/`Sut` exploration, conformance, `verify.refine_out`, and `verify.breaks` fail-first mutation gates for `AcpUsageTracker` (`pkg/bloodgate-core/acp_usage_verify_tests.blood`), `McpBridgeRegistry`, `AcpMuxHost`, `AcpIdlePool` (`pkg/bloodgate/acp_verify_tests.blood`), and `H2ConnPool` (`pkg/bloodgate/h2_pool_verify_tests.blood`).
+- [x] **CLI tests with `std.sys.Stdio.Capture` & CI lanes (Track B4 — Complete):** Added `5` captured-stdio CLI tests (`pkg/bloodgate/cli_stdio_tests.blood`), `4` pure-core `blood bench` microbenchmarks (`pkg/bloodgate-core/bench.blood`), and CI lanes for `BLOOD_TEST_VM=1`, `--skip-tag slow` / `--tag slow`, `--guard`/`--asan`/`--tsan`, `blood bench` smoke, and automated OpenCode `2.6.7` Code Mode round-trip testing (`scripts/test_opencode_code_mode.py`).
 - **Concurrency & microbenchmarks:** Switch read-heavy `ProxyState` and `AcpMetaState` locks to `RwLock`, pad hot atomics with `std.sync.CachePadded`, annotate slow paths with `@cold`, and add native `blood bench` + `blood profile` regression checks.
 - **Evaluate additional `.Blood` packages:** `pkg/pool`, `pkg/schedule`, `pkg/log`, `pkg/otel`, and `pkg/watch`.
 

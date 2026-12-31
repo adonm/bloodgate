@@ -1,0 +1,285 @@
+namespace bloodgate
+
+// Deterministic CLI command tests backed by `std.sys.Stdio.Capture`, `std.sys.MemFs`,
+// `std.sys.Env.Test`, `std.sys.Clock.Test`, `Upstream.Stub`, and `AcpRuntime.Stub` —
+// zero real disk writes, zero subprocesses, and zero network I/O.
+
+priv fn cli_test_jwt(sub: str, exp_secs: u64) -> str {
+    let payload = std.enc.base64_str(
+        "{\"sub\":\"${sub}\",\"exp\":${exp_secs}}",
+        std.enc.Base64.UrlNoPad,
+    )
+    "eyJhbGciOiJIUzI1NiJ9.${payload}.sig"
+}
+
+priv fn cli_test_acp_stub(with_bins: bool) -> AcpRuntimeStubConfig {
+    let bins: Map<str, str> = Map.new()
+    let versions: Map<str, str> = Map.new()
+    if with_bins {
+        bins.insert("antigravity", "/virtual/bin/agy")
+        bins.insert("grok", "/virtual/bin/grok")
+        versions.insert("/virtual/bin/agy", "agy 0.1.0-test")
+        versions.insert("/virtual/bin/grok", "grok 1.2.3-test")
+    }
+    AcpRuntimeStubConfig {
+        bins,
+        versions,
+        agy_usage: .Ok(bloodgate_core.AntigravityUsageSnapshot {
+            status: "OK",
+            groups: [bloodgate_core.AntigravityQuotaGroup {
+                name: "Gemini",
+                description: "Test tier",
+                buckets: [bloodgate_core.AntigravityQuotaBucket {
+                    id: "flash",
+                    name: "Flash",
+                    window: "5h",
+                    remaining_pct: 88u64,
+                    reset_time: .Some("2026-12-31T18:00:00Z"),
+                }],
+            }],
+        }),
+        grok_usage_raw: .Ok(r#"{"plan":"pro","remaining":42}"#),
+    }
+}
+
+test "cli: print_usage writes complete command reference to stderr via Stdio.Capture" {
+    provide { std.sys.Stdio.Capture } {
+        print_usage()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.is_empty()
+        assert err.contains("bloodgate setup opencode")
+        assert err.contains("bloodgate doctor")
+        assert err.contains("bloodgate bench")
+        assert err.contains("bloodgate auth status")
+        assert err.contains("GET    /metrics")
+    }
+}
+
+test "cli: auth status, auth use, and logout text + json + errors via Stdio.Capture" {
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        AuthStore.Live,
+    } {
+        let store_path = "/virtual/cli/auth.json"
+        let cfg = bloodgate_core.ProxyConfig {
+            auth_file_override: .Some(store_path.clone()),
+        }
+
+        // 1. Empty store: status reports no active account
+        assert run_cli_auth_status(cfg, false) == 0u8
+        let out_empty = std.sys.Stdio.Capture.stdout_text()?
+        assert out_empty.contains("Active: none")
+        assert out_empty.contains("Saved accounts: none")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. Empty logout fails cleanly to stderr
+        assert run_cli_logout(cfg, .None) == 1u8
+        let err_empty = std.sys.Stdio.Capture.stderr_text()?
+        assert err_empty.contains("bloodgate:")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // 3. Seed two saved accounts in MemFs
+        let jwt_a = cli_test_jwt("auth0|acct_alpha", 4_000_000_000u64)
+        let jwt_b = cli_test_jwt("auth0|acct_beta", 4_000_000_000u64)
+        let _ = AuthStore.save_account(
+            store_path,
+            "alpha",
+            .OAuth { access: jwt_a.clone(), refresh: jwt_a, expires_ms: 4_000_000_000_000u64 },
+            true,
+        )?
+        let _ = AuthStore.save_account(
+            store_path,
+            "beta",
+            .OAuth { access: jwt_b.clone(), refresh: jwt_b, expires_ms: 4_000_000_000_000u64 },
+            false,
+        )?
+
+        // 4. `auth status --json` produces valid pretty JSON with both accounts
+        assert run_cli_auth_status(cfg, true) == 0u8
+        let out_json = std.sys.Stdio.Capture.stdout_text()?
+        let cur = std.json.Cursor.new(out_json)
+        assert bloodgate_core.json_str(cur, "activeAccount", "") == "alpha"
+        assert out_json.contains("acct_alpha")
+        assert out_json.contains("acct_beta")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. `auth use` switches active account; unknown account fails to stderr
+        assert run_cli_auth_use(cfg, "beta") == 0u8
+        let out_use = std.sys.Stdio.Capture.stdout_text()?
+        assert out_use.contains("Active account switched to 'beta'")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli_auth_use(cfg, "missing") == 1u8
+        let err_missing = std.sys.Stdio.Capture.stderr_text()?
+        assert err_missing.contains("bloodgate:")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // 6. `logout` removes active ('beta') and falls back to 'alpha'
+        assert run_cli_logout(cfg, .None) == 0u8
+        let out_logout = std.sys.Stdio.Capture.stdout_text()?
+        assert out_logout.contains("Removed account 'beta'")
+        assert out_logout.contains("Active account is now 'alpha'")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 7. `auth status` text reflects 'alpha' after logout
+        assert run_cli_auth_status(cfg, false) == 0u8
+        let out_text = std.sys.Stdio.Capture.stdout_text()?
+        assert out_text.contains("Active: alpha")
+        assert out_text.contains("* alpha")
+    }
+}
+
+test "cli: setup opencode dry-run, MemFs write, idempotency, and error via Stdio.Capture" {
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        AcpRuntime.Stub(cli_test_acp_stub(true)),
+    } {
+        let cfg = bloodgate_core.ProxyConfig {
+            host: "127.0.0.1",
+            port: 8787u16,
+        }
+        let dest = "/virtual/opencode/opencode.jsonc"
+
+        // 1. Dry-run prints merged JSONC to stdout without writing file
+        assert run_cli_setup_opencode(cfg, "antigravity,grok", .Some(dest.clone()), "openrouter", true) == 0u8
+        let dry_out = std.sys.Stdio.Capture.stdout_text()?
+        assert dry_out.contains("bloodgate-antigravity")
+        assert dry_out.contains("bloodgate-grok")
+        assert !(std.sys.Fs.exists(dest)?)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. Real write persists JSONC to MemFs and logs summary to stdout
+        assert run_cli_setup_opencode(cfg, "antigravity,grok", .Some(dest.clone()), "openrouter", false) == 0u8
+        let write_out = std.sys.Stdio.Capture.stdout_text()?
+        assert write_out.contains(dest)
+        assert std.sys.Fs.exists(dest)?
+        let written_1 = std.sys.Fs.read_text(dest)?
+        assert written_1.contains("http://127.0.0.1:8787/antigravity/v1")
+        assert written_1.contains("http://127.0.0.1:8787/grok/v1")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. Re-running setup is idempotent
+        assert run_cli_setup_opencode(cfg, "antigravity,grok", .Some(dest.clone()), "openrouter", false) == 0u8
+        let written_2 = std.sys.Fs.read_text(dest)?
+        assert written_2 == written_1
+
+        // 4. Invalid backend name writes error to stderr and exits 1
+        assert run_cli_setup_opencode(cfg, "nonexistent-backend", .Some(dest), "openrouter", true) == 1u8
+        let err_bad = std.sys.Stdio.Capture.stderr_text()?
+        assert err_bad.contains("bloodgate:")
+    }
+}
+
+test "cli: backend usage text/json and missing-binary errors via Stdio.Capture" {
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        Upstream.Stub(UpstreamStubConfig {}),
+        AcpRuntime.Stub(cli_test_acp_stub(true)),
+    } {
+        let cfg = bloodgate_core.ProxyConfig {}
+
+        // 1. Antigravity text output
+        assert run_cli_backend_usage(cfg, .Antigravity, false) == 0u8
+        let agy_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert agy_txt.contains("Antigravity")
+        assert agy_txt.contains("88%")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. Antigravity JSON output
+        assert run_cli_backend_usage(cfg, .Antigravity, true) == 0u8
+        let agy_json = std.sys.Stdio.Capture.stdout_text()?
+        let cur = std.json.Cursor.new(agy_json)
+        assert bloodgate_core.json_str(cur, "status", "") == "OK"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. Grok JSON output
+        assert run_cli_backend_usage(cfg, .Grok, true) == 0u8
+        let grok_json = std.sys.Stdio.Capture.stdout_text()?
+        let gcur = std.json.Cursor.new(grok_json)
+        assert bloodgate_core.json_str(gcur, "plan", "") == "pro"
+    }
+
+    // Missing binaries return exit 1 with diagnostic on stderr
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        Upstream.Stub(UpstreamStubConfig {}),
+        AcpRuntime.Stub(cli_test_acp_stub(false)),
+    } {
+        let cfg = bloodgate_core.ProxyConfig {}
+        assert run_cli_backend_usage(cfg, .Antigravity, false) == 1u8
+        let err_a = std.sys.Stdio.Capture.stderr_text()?
+        assert err_a.contains("Antigravity CLI")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli_backend_usage(cfg, .Grok, false) == 1u8
+        let err_g = std.sys.Stdio.Capture.stderr_text()?
+        assert err_g.contains("Grok Build CLI")
+    }
+}
+
+test "cli: doctor text/json output and ready vs unready exit codes via Stdio.Capture" {
+    provide { std.sys.Host } {
+        // Offline host string makes SocketAddr.parse short-circuit with zero network I/O.
+        let cfg_ready = bloodgate_core.ProxyConfig {
+            host: "offline.invalid",
+            port: 8787u16,
+            auth_file_override: .Some("/virtual/doc/auth.json"),
+            cache_dir_override: .Some("/virtual/doc/cache"),
+            agy_profile_override: .Some("/virtual/doc/agy"),
+            cursor_enabled: false,
+            cursor_acp_enabled: false,
+        }
+
+        // 1. Ready backends (antigravity + grok stubbed) -> exit 0, JSON & text formatted cleanly
+        provide {
+            std.sys.MemFs(),
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Stdio.Capture,
+            AuthStore.Live,
+            AcpRuntime.Stub(cli_test_acp_stub(true)),
+        } {
+            assert run_cli_doctor(cfg_ready, true) == 0u8
+            let doc_json = std.sys.Stdio.Capture.stdout_text()?
+            let cur = std.json.Cursor.new(doc_json)
+            assert bloodgate_core.json_opt_u64(cur, "ready_backends") == .Some(2u64)
+            assert doc_json.contains("agy 0.1.0-test")
+            assert doc_json.contains("grok 1.2.3-test")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run_cli_doctor(cfg_ready, false) == 0u8
+            let doc_txt = std.sys.Stdio.Capture.stdout_text()?
+            assert doc_txt.contains("bloodgate doctor")
+            assert doc_txt.contains("Ready backends: 2")
+        }
+
+        // 2. Zero ready backends -> exit 1
+        provide {
+            std.sys.MemFs(),
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Stdio.Capture,
+            AuthStore.Live,
+            AcpRuntime.Stub(cli_test_acp_stub(false)),
+        } {
+            assert run_cli_doctor(cfg_ready, true) == 1u8
+            let doc_unready = std.sys.Stdio.Capture.stdout_text()?
+            let cur = std.json.Cursor.new(doc_unready)
+            assert bloodgate_core.json_opt_u64(cur, "ready_backends") == .Some(0u64)
+        }
+    }
+}

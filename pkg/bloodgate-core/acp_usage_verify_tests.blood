@@ -1,0 +1,341 @@
+namespace bloodgate_core
+
+// Formal state-machine verification (`pkg/verify`) for `AcpUsageTracker`:
+//   - Exhaustive BFS exploration (`Spec.explore`)
+//   - Prefix conformance (`Spec.conform`)
+//   - Snapshot-backed refinement with output oracle (`Spec.refine_out`)
+//   - Fail-first mutation gates (`verify.breaks`)
+
+@derive(Copy, Eq, Hash, Show)
+priv struct UsageView {
+    last_used: u16,
+    cum_in: u16,
+    cum_out: u16,
+    cum_cached: u16,
+    cum_thought: u16,
+    step_in: u16,
+    step_out: u16,
+    step_cached: u16,
+    step_thought: u16,
+    emitted_out: u16,
+    emitted_thought: u16,
+    dirty: bool,
+    // Violation latches (always false in valid model & valid SUT)
+    double_emit_violated: bool,
+    clamp_violated: bool,
+}
+
+priv fn UsageView.empty() -> UsageView {
+    UsageView {
+        last_used: 0u16,
+        cum_in: 0u16,
+        cum_out: 0u16,
+        cum_cached: 0u16,
+        cum_thought: 0u16,
+        step_in: 0u16,
+        step_out: 0u16,
+        step_cached: 0u16,
+        step_thought: 0u16,
+        emitted_out: 0u16,
+        emitted_thought: 0u16,
+        dirty: false,
+        double_emit_violated: false,
+        clamp_violated: false,
+    }
+}
+
+priv fn UsageView.from_tracker(t: AcpUsageTracker) -> UsageView {
+    UsageView {
+        last_used: t.last_used.to_u16(),
+        cum_in: t.cum_in.to_u16(),
+        cum_out: t.cum_out.to_u16(),
+        cum_cached: t.cum_cached.to_u16(),
+        cum_thought: t.cum_thought.to_u16(),
+        step_in: t.step_in.to_u16(),
+        step_out: t.step_out.to_u16(),
+        step_cached: t.step_cached.to_u16(),
+        step_thought: t.step_thought.to_u16(),
+        emitted_out: t.emitted_out.to_u16(),
+        emitted_thought: t.emitted_thought.to_u16(),
+        dirty: t.dirty,
+        double_emit_violated: false,
+        clamp_violated: false,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UsageAction {
+    ObsStep1,    // used=20, in=10, out=4, cached=5, thought=2
+    ObsStep2,    // used=40, in=20, out=8, cached=30 (tests cache_read clamp), thought=6
+    ObsTailOut,  // used=None, in=None, out=8, cached=None, thought=6 (tail delta accumulation)
+    ObsReset,    // used=None, in=10, out=4, cached=5, thought=6 (counter reset + thought clamp)
+    TakeStep,
+}
+
+priv fn usage_expected_take(s: UsageView) -> TurnUsage {
+    if !s.dirty { return TurnUsage {} }
+    let out_delta: u64 = if s.cum_out >= s.emitted_out {
+        (s.cum_out - s.emitted_out).to_u64()
+    } else {
+        s.step_out.to_u64()
+    }
+    let thought_delta: u64 = if s.cum_thought >= s.emitted_thought {
+        (s.cum_thought - s.emitted_thought).to_u64()
+    } else {
+        s.step_thought.to_u64()
+    }
+    let inp: u64 = if s.last_used > 0u16 {
+        if s.last_used > s.step_out { (s.last_used - s.step_out).to_u64() } else { 0u64 }
+    } else {
+        (s.step_in + s.step_cached).to_u64()
+    }
+    let cr = std.num.min<u64>(s.step_cached.to_u64(), inp)
+    let reas = std.num.min<u64>(thought_delta, out_delta)
+    TurnUsage {
+        input_tokens: inp,
+        output_tokens: out_delta,
+        cache_read: cr,
+        reasoning_tokens: reas,
+    }
+}
+
+priv fn usage_model_observe(
+    orig: UsageView,
+    used_opt: Option<u16>,
+    in_opt: Option<u16>,
+    out_opt: Option<u16>,
+    cached_opt: Option<u16>,
+    thought_opt: Option<u16>,
+) -> UsageView {
+    let s = orig
+    if used_opt is .Some(u) {
+        if u > 0u16 {
+            if u != s.last_used { s.dirty = true }
+            s.last_used = u
+        }
+    }
+    let ni = in_opt ?? s.cum_in
+    let no = out_opt ?? s.cum_out
+    let nc = cached_opt ?? s.cum_cached
+    let nt = thought_opt ?? s.cum_thought
+    if ni == s.cum_in && no == s.cum_out && nc == s.cum_cached && nt == s.cum_thought {
+        return s
+    }
+    let d_in = if ni >= s.cum_in { ni - s.cum_in } else { ni }
+    let d_out = if no >= s.cum_out { no - s.cum_out } else {
+        s.emitted_out = 0u16
+        no
+    }
+    let d_cached = if nc >= s.cum_cached { nc - s.cum_cached } else { nc }
+    let d_thought = if nt >= s.cum_thought { nt - s.cum_thought } else {
+        s.emitted_thought = 0u16
+        nt
+    }
+    if used_opt.is_none() && d_in == 0u16 && d_cached == 0u16 && (s.step_in > 0u16 || s.step_cached > 0u16) {
+        s.step_out = s.step_out + d_out
+        s.step_thought = s.step_thought + d_thought
+    } else {
+        s.step_in = d_in
+        s.step_out = d_out
+        s.step_cached = d_cached
+        s.step_thought = d_thought
+    }
+    s.cum_in = ni
+    s.cum_out = no
+    s.cum_cached = nc
+    s.cum_thought = nt
+    s.dirty = true
+    s
+}
+
+@derive(Copy, Eq, Show)
+priv struct UsageModel {
+    bug_allow_double_emit: bool = false,
+    bug_skip_clamp: bool = false,
+}
+
+impl verify.Named<UsageAction> for UsageModel {
+    fn action_name(_m: Self, a: UsageAction) -> str {
+        match a {
+            .ObsStep1 => "obs_step1",
+            .ObsStep2 => "obs_step2",
+            .ObsTailOut => "obs_tail_out",
+            .ObsReset => "obs_reset",
+            .TakeStep => "take_step",
+        }
+    }
+}
+
+impl verify.Model<UsageView, UsageAction> for UsageModel {
+    fn init(_m: Self, mut out: Vec<UsageView>) { out.push(UsageView.empty()) }
+
+    fn actions(_m: Self, s: UsageView, mut out: Vec<UsageAction>) {
+        out.push(.ObsStep1)
+        out.push(.ObsStep2)
+        if s.cum_out < 8u16 || s.cum_thought < 6u16 {
+            out.push(.ObsTailOut)
+        }
+        if s.cum_in > 6u16 {
+            out.push(.ObsReset)
+        }
+        out.push(.TakeStep)
+    }
+
+    fn step(m: Self, s: UsageView, a: UsageAction) -> Option<UsageView> {
+        match a {
+            .ObsStep1 => .Some(usage_model_observe(s, .Some(20u16), .Some(10u16), .Some(4u16), .Some(5u16), .Some(2u16))),
+            .ObsStep2 => .Some(usage_model_observe(s, .Some(30u16), .Some(20u16), .Some(8u16), .Some(35u16), .Some(6u16))),
+            .ObsTailOut => {
+                if !(s.cum_out < 8u16 || s.cum_thought < 6u16) { return .None }
+                .Some(usage_model_observe(s, .None, .None, .Some(8u16), .None, .Some(6u16)))
+            },
+            .ObsReset => {
+                if s.cum_in <= 6u16 { return .None }
+                .Some(usage_model_observe(s, .None, .Some(6u16), .Some(4u16), .Some(3u16), .Some(6u16)))
+            },
+            .TakeStep => {
+                let next = s
+                if !s.dirty {
+                    if m.bug_allow_double_emit && s.cum_out > 0u16 {
+                        next.double_emit_violated = true
+                    }
+                    return .Some(next)
+                }
+                let tu = usage_expected_take(s)
+                if m.bug_skip_clamp && s.step_cached.to_u64() > tu.input_tokens {
+                    next.clamp_violated = true
+                }
+                next.emitted_out = next.cum_out
+                next.emitted_thought = next.cum_thought
+                next.dirty = false
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: UsageView, mut broken: Vec<verify.FailureId>) {
+        if s.double_emit_violated {
+            broken.push(verify.FailureId.invariant("usage_no_double_emit", .Custom("double_emit")))
+        }
+        if s.clamp_violated {
+            broken.push(verify.FailureId.invariant("usage_clamp_bounds", .Custom("cache_exceeds_input")))
+        }
+        if s.emitted_out > s.cum_out && s.cum_out > 0u16 {
+            broken.push(verify.FailureId.invariant("usage_emitted_bounds", .Custom("emitted_out_gt_cum")))
+        }
+    }
+}
+
+priv struct UsageSut {
+    tracker: AcpUsageTracker,
+    last_taken: TurnUsage,
+    bug_skip_clear_dirty: bool = false,
+    bug_skip_clamp_cache: bool = false,
+}
+
+impl verify.Sut<UsageView, UsageAction> for UsageSut {
+    fn reset(mut sut: Self) {
+        sut.tracker = AcpUsageTracker {}
+        sut.last_taken = TurnUsage {}
+    }
+
+    fn apply(mut sut: Self, a: UsageAction) fails { verify.Refused } {
+        sut.last_taken = TurnUsage {}
+        match a {
+            .ObsStep1 => sut.tracker.observe_raw(.Some(20u64), .Some(10u64), .Some(4u64), .Some(5u64), .Some(2u64)),
+            .ObsStep2 => sut.tracker.observe_raw(.Some(30u64), .Some(20u64), .Some(8u64), .Some(35u64), .Some(6u64)),
+            .ObsTailOut => {
+                if !(sut.tracker.cum_out < 8u64 || sut.tracker.cum_thought < 6u64) { fail verify.Refused {} }
+                sut.tracker.observe_raw(.None, .None, .Some(8u64), .None, .Some(6u64))
+            },
+            .ObsReset => {
+                if sut.tracker.cum_in <= 6u64 { fail verify.Refused {} }
+                sut.tracker.observe_raw(.None, .Some(6u64), .Some(4u64), .Some(3u64), .Some(6u64))
+            },
+            .TakeStep => {
+                let was_dirty = sut.tracker.dirty
+                let cached_before = sut.tracker.step_cached
+                let taken = sut.tracker.take_step_usage()
+                if sut.bug_skip_clear_dirty && was_dirty {
+                    sut.tracker.dirty = true
+                }
+                if sut.bug_skip_clamp_cache && was_dirty && cached_before > taken.input_tokens {
+                    taken.cache_read = cached_before
+                }
+                sut.last_taken = taken
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> UsageView {
+        UsageView.from_tracker(sut.tracker)
+    }
+}
+
+impl verify.Snapshot<AcpUsageTracker> for UsageSut {
+    fn save(sut: Self) -> AcpUsageTracker {
+        sut.tracker.clone()
+    }
+
+    fn restore(mut sut: Self, move snap: AcpUsageTracker) {
+        sut.tracker = snap
+        sut.last_taken = TurnUsage {}
+    }
+}
+
+priv fn check_usage_out(pre: UsageView, a: UsageAction, sut: UsageSut) -> bool {
+    if !(a is .TakeStep) { return true }
+    let want = usage_expected_take(pre)
+    sut.last_taken == want
+        && sut.last_taken.cache_read <= sut.last_taken.input_tokens
+        && sut.last_taken.reasoning_tokens <= sut.last_taken.output_tokens
+}
+
+test "verify: AcpUsageTracker explore, conform, refine_out, and fail-first mutation gates" {
+    let model = UsageModel {}
+    let sp = verify.spec<UsageModel, UsageView, UsageAction>(model)
+    let explored = sp.try_explore(verify.ExploreOptions { name: "acp_usage_tracker", max_states: .Some(2_000u64) })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() >= 10u64
+
+    let sut_c = UsageSut { tracker: AcpUsageTracker {}, last_taken: TurnUsage {} }
+    sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "acp_usage_conform" })
+
+    let sut_r = UsageSut { tracker: AcpUsageTracker {}, last_taken: TurnUsage {} }
+    sp.refine_out(
+        explored.space,
+        mut sut_r,
+        verify.RefineOptions { name: "acp_usage_refine_out" },
+        |v: UsageView| -> UsageView { v },
+        check_usage_out,
+    )
+
+    // Fail-first mutation gates
+    let m_dup = verify.spec<UsageModel, UsageView, UsageAction>(UsageModel { bug_allow_double_emit: true })
+    let e_dup = m_dup.try_explore(verify.ExploreOptions { name: "mut_usage_double_emit", max_states: .Some(2_000u64) })
+    assert verify.breaks("model_double_emit", e_dup.verdict, verify.BreakOptions { op: .Some("usage_no_double_emit") }) is .Caught
+
+    let m_clamp = verify.spec<UsageModel, UsageView, UsageAction>(UsageModel { bug_skip_clamp: true })
+    let e_clamp = m_clamp.try_explore(verify.ExploreOptions { name: "mut_usage_clamp", max_states: .Some(2_000u64) })
+    assert verify.breaks("model_skip_clamp", e_clamp.verdict, verify.BreakOptions { op: .Some("usage_clamp_bounds") }) is .Caught
+
+    let sut_dirty = UsageSut { tracker: AcpUsageTracker {}, last_taken: TurnUsage {}, bug_skip_clear_dirty: true }
+    let r_dirty = sp.try_refine_out(
+        explored.space,
+        mut sut_dirty,
+        verify.RefineOptions { name: "mut_usage_dirty" },
+        |v: UsageView| -> UsageView { v },
+        check_usage_out,
+    )
+    assert verify.breaks("sut_skip_clear_dirty", r_dirty, verify.BreakOptions {}) is .Caught
+
+    let sut_unclamp = UsageSut { tracker: AcpUsageTracker {}, last_taken: TurnUsage {}, bug_skip_clamp_cache: true }
+    let r_unclamp = sp.try_refine_out(
+        explored.space,
+        mut sut_unclamp,
+        verify.RefineOptions { name: "mut_usage_unclamp" },
+        |v: UsageView| -> UsageView { v },
+        check_usage_out,
+    )
+    assert verify.breaks("sut_skip_clamp_cache", r_unclamp, verify.BreakOptions { kind: .Some(.ConformOutput) }) is .Caught
+}

@@ -49,10 +49,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
 
 ## Wave 3 — Verification Expansion, Performance & `.Blood` Convergence (`v0.6.0`)
 
-### Track B4 — Formal Verification, CLI Testing & CI Gates
-- [ ] **Expand `pkg/verify` to ACP & H2 pools:** Add stateful `Model`/`Sut` exploration, conformance, `verify.refine` refinement checks, and `verify.breaks` fail-first mutation gates for `AcpIdlePool`, `AcpMuxHost`, `AcpUsageTracker`, `McpBridgeRegistry`, and `H2ConnPool`.
-- [ ] **CLI tests with `std.sys.Stdio.Capture`:** Add deterministic captured-stdio unit tests for `doctor`, `usage`, `auth status`, `setup opencode --print`, and `--help` (currently `0` `Stdio.Capture` uses).
-- [ ] **Strengthen CI coverage:** Add separate fast `BLOOD_TEST_VM=1` (`bloodgate-core`) + `--skip-tag slow` lanes, `blood test --guard`/`--asan`/`--tsan`, `blood bench` smoke, and an automated CI job running `scripts/test_opencode_code_mode.py`.
+### Track B4 — Formal Verification, CLI Testing & CI Gates (Complete)
+- [x] **Expand `pkg/verify` to ACP & H2 pools:** Added stateful `Model`/`Sut` exploration, conformance, `verify.refine_out` refinement checks, and `verify.breaks` fail-first mutation gates for `AcpUsageTracker` (`pkg/bloodgate-core/acp_usage_verify_tests.blood`), `McpBridgeRegistry`, `AcpMuxHost`, `AcpIdlePool` (`pkg/bloodgate/acp_verify_tests.blood`), and `H2ConnPool` (`pkg/bloodgate/h2_pool_verify_tests.blood`), extracting pure planning helpers (`acp_idle_plan_checkout`/`checkin`, `h2_pool_plan_checkout`/`checkin`).
+- [x] **CLI tests with `std.sys.Stdio.Capture`:** Added `5` deterministic captured-stdio CLI tests in `pkg/bloodgate/cli_stdio_tests.blood` covering `--help` (`print_usage`), `auth status`/`auth use`/`logout`, `setup opencode` (dry-run, `MemFs` write, idempotency, errors), `usage` (Antigravity/Grok text+JSON and missing binaries), and `doctor` (text/JSON and ready vs unready exit codes) with zero real disk writes, subprocesses, or network I/O.
+- [x] **Strengthen CI coverage:** Split `.github/workflows/ci.yml` into `fast-gate` (`blood check`, `blood lint --dead`, `bandage`, `BLOOD_TEST_VM=1` `bloodgate-core`, `--skip-tag slow` `bloodgate`, `blood bench` smoke on `pkg/bloodgate-core/bench.blood`, dev build), `slow-and-sanitizers` (`--tag slow` + `--guard`/`--asan`/`--tsan`), `opencode-code-mode` (SHA-256 verified OpenCode `2.6.7` + `bwrap` running `scripts/test_opencode_code_mode.py`), and `docs`.
 
 ### Track B5 — Concurrency, Microbenchmarks & Upstream `.Blood` Adoption
 - [ ] **Concurrency & hot-path optimization:**

@@ -331,6 +331,59 @@ priv fn mux_dispatch_cmd(
     }
 }
 
+/// Prune expired and over-cap inactive sessions from `AcpMuxState`, returning `(rpc_id, session_id)`
+/// pairs to close on the shared ACP host. Active sessions in `active_sids` are never evicted.
+pub fn acp_mux_prune_state(
+    mut st: AcpMuxState,
+    active_sids: Set<str>,
+    now_ms: u64,
+    ttl_ms: u64,
+    max_open: u64,
+) -> Vec<(u64, str)> {
+    let close_list: Vec<(u64, str)> = []
+    let keys = st.sessions.keys_view()
+    let expired_keys: Vec<str> = []
+    for i in 0u64..keys.len {
+        let k = keys[i]
+        if st.sessions.get_view(k) is .Some(rec) {
+            if !active_sids.contains(rec.session_id)
+                && now_ms >= rec.last_used_ms
+                && (now_ms - rec.last_used_ms) >= ttl_ms {
+                expired_keys.push(k.clone())
+            }
+        }
+    }
+    for i in 0u64..expired_keys.len() {
+        if st.sessions.remove(expired_keys[i]) is .Some(rec) {
+            let cid = st.next_rpc_id
+            st.next_rpc_id += 1u64
+            close_list.push((cid, rec.session_id))
+        }
+    }
+    if st.sessions.len() > max_open {
+        let rem_keys = st.sessions.keys_view()
+        let order: Vec<(u64, str)> = Vec.with_capacity(rem_keys.len)
+        for i in 0u64..rem_keys.len {
+            let k = rem_keys[i]
+            if st.sessions.get_view(k) is .Some(rec) {
+                if !active_sids.contains(rec.session_id) {
+                    order.push((rec.last_used_ms, k.clone()))
+                }
+            }
+        }
+        order.sort_by_key { p => p.0 }
+        for i in 0u64..order.len() {
+            if st.sessions.len() <= max_open { break }
+            if st.sessions.remove(order[i].1) is .Some(rec) {
+                let cid = st.next_rpc_id
+                st.next_rpc_id += 1u64
+                close_list.push((cid, rec.session_id))
+            }
+        }
+    }
+    close_list
+}
+
 priv fn mux_prune_inactive_sessions(
     mut acp: AcpChild,
     subs: Vec<MuxPromptSub>,
@@ -342,48 +395,7 @@ priv fn mux_prune_inactive_sessions(
         let _ = active_sids.insert(subs[i].session_id.clone())
     }
     let to_close: Vec<(u64, str)> = std.sync.Shared.with_mutex(mux_state) { mut st =>
-        let close_list: Vec<(u64, str)> = []
-        let keys = st.sessions.keys_view()
-        let expired_keys: Vec<str> = []
-        for i in 0u64..keys.len {
-            let k = keys[i]
-            if st.sessions.get_view(k) is .Some(rec) {
-                if !active_sids.contains(rec.session_id)
-                    && now_ms >= rec.last_used_ms
-                    && (now_ms - rec.last_used_ms) >= ACP_MUX_SESSION_TTL_MS {
-                    expired_keys.push(k.clone())
-                }
-            }
-        }
-        for i in 0u64..expired_keys.len() {
-            if st.sessions.remove(expired_keys[i]) is .Some(rec) {
-                let cid = st.next_rpc_id
-                st.next_rpc_id += 1u64
-                close_list.push((cid, rec.session_id))
-            }
-        }
-        if st.sessions.len() > ACP_MUX_MAX_OPEN_SESSIONS {
-            let rem_keys = st.sessions.keys_view()
-            let order: Vec<(u64, str)> = Vec.with_capacity(rem_keys.len)
-            for i in 0u64..rem_keys.len {
-                let k = rem_keys[i]
-                if st.sessions.get_view(k) is .Some(rec) {
-                    if !active_sids.contains(rec.session_id) {
-                        order.push((rec.last_used_ms, k.clone()))
-                    }
-                }
-            }
-            order.sort_by_key { p => p.0 }
-            for i in 0u64..order.len() {
-                if st.sessions.len() <= ACP_MUX_MAX_OPEN_SESSIONS { break }
-                if st.sessions.remove(order[i].1) is .Some(rec) {
-                    let cid = st.next_rpc_id
-                    st.next_rpc_id += 1u64
-                    close_list.push((cid, rec.session_id))
-                }
-            }
-        }
-        close_list
+        acp_mux_prune_state(mut st, active_sids, now_ms, ACP_MUX_SESSION_TTL_MS, ACP_MUX_MAX_OPEN_SESSIONS)
     }
     if acp.supports_session_close {
         for i in 0u64..to_close.len() {

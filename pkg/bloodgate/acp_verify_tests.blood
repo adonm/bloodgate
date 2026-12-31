@@ -1,0 +1,1191 @@
+namespace bloodgate
+
+// Formal state-machine verification (`pkg/verify`) for ACP pools & registries:
+//   1. `McpBridgeRegistry` — slot/index bijection across `swap_remove` & overwrites
+//   2. `AcpMuxHost` — shared host epoch guard, active-lease isolation & `acp_mux_prune_state`
+//   3. `AcpIdlePool` — exact > unbound > LRU `session/close` checkout, TTL expiry & per-backend cap
+
+// ============================================================================
+// Suite 1: McpBridgeRegistry (explore + conform + refine_out + verify.breaks)
+// ============================================================================
+
+priv fn mcp_bid(id: u8) -> str {
+    if id == 0u8 { "b0" } else if id == 1u8 { "b1" } else { "b2" }
+}
+
+priv fn mcp_bid_to_u8(s: str) -> u8 {
+    if s == "b0" { 0u8 } else if s == "b1" { 1u8 } else { 2u8 }
+}
+
+priv fn make_mcp_tools(count: u8) -> Vec<bloodgate_core.ToolSpec> {
+    let out: Vec<bloodgate_core.ToolSpec> = []
+    for i in 0u8..count {
+        out.push(bloodgate_core.ToolSpec { name: "t${i}", description: "d", parameters_json: "{}" })
+    }
+    out
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct McpRegView {
+    t0: u8, // 0 = absent, 1 = 1 tool, 2 = 2 tools
+    t1: u8,
+    t2: u8,
+    bijection_broken: bool,
+}
+
+priv fn McpRegView.empty() -> McpRegView {
+    McpRegView { t0: 0u8, t1: 0u8, t2: 0u8, bijection_broken: false }
+}
+
+priv fn McpRegView.get(s: McpRegView, id: u8) -> u8 {
+    if id == 0u8 { s.t0 } else if id == 1u8 { s.t1 } else { s.t2 }
+}
+
+priv fn McpRegView.set(mut s: McpRegView, id: u8, val: u8) {
+    if id == 0u8 { s.t0 = val } else if id == 1u8 { s.t1 = val } else { s.t2 = val }
+}
+
+priv fn McpRegView.count(s: McpRegView) -> u64 {
+    let c: u64 = 0u64
+    if s.t0 > 0u8 { c += 1u64 }
+    if s.t1 > 0u8 { c += 1u64 }
+    if s.t2 > 0u8 { c += 1u64 }
+    c
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum McpRegAction {
+    Register { id: u8, tools: u8 },
+    Unregister { id: u8 },
+}
+
+@derive(Copy, Eq, Show)
+priv struct McpRegModel {
+    bug_stale_index: bool = false,
+}
+
+impl verify.Named<McpRegAction> for McpRegModel {
+    fn action_name(_m: Self, a: McpRegAction) -> str {
+        match a {
+            .Register { .. } => "register",
+            .Unregister { .. } => "unregister",
+        }
+    }
+}
+
+impl verify.Model<McpRegView, McpRegAction> for McpRegModel {
+    fn init(_m: Self, mut out: Vec<McpRegView>) { out.push(McpRegView.empty()) }
+
+    fn actions(_m: Self, _s: McpRegView, mut out: Vec<McpRegAction>) {
+        for id in 0u8..3u8 {
+            out.push(.Register { id, tools: 1u8 })
+            out.push(.Register { id, tools: 2u8 })
+            out.push(.Unregister { id })
+        }
+    }
+
+    fn step(m: Self, s: McpRegView, a: McpRegAction) -> Option<McpRegView> {
+        let next = s
+        match a {
+            .Register { id, tools } => {
+                next.set(id, tools)
+                .Some(next)
+            },
+            .Unregister { id } => {
+                let had = next.get(id) > 0u8
+                let count_before = next.count()
+                next.set(id, 0u8)
+                if m.bug_stale_index && had && count_before >= 2u64 {
+                    next.bijection_broken = true
+                }
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: McpRegView, mut broken: Vec<verify.FailureId>) {
+        if s.bijection_broken {
+            broken.push(verify.FailureId.invariant("mcp_reg_bijection", .Custom("index_slot_mismatch")))
+        }
+    }
+}
+
+priv fn mcp_reg_release_all(move reg: McpBridgeRegistry) {
+    let McpBridgeRegistry { slots, index_by_id: _ } = move reg
+    Vec.drain_with(move slots) { move slot => McpBridgeSlot.release(move slot) }
+}
+
+priv fn mcp_reg_new_sink() -> std.sync.Sink<McpToolInvocation> {
+    let ch = std.sync.Channel.unbounded<McpToolInvocation>()
+    let sink = ch.sink()
+    std.sync.Channel.close_drain(move ch) { move inv => McpToolInvocation.abort_and_release(move inv, "verify") }
+    move sink
+}
+
+priv fn mcp_reg_check_bijection(reg: McpBridgeRegistry) -> bool {
+    if reg.slots.len() != reg.index_by_id.len() { return false }
+    for i in 0u64..reg.slots.len() {
+        let bid = reg.slots[i].bridge_id
+        if reg.index_by_id.get_cloned_str(bid) != .Some(i) { return false }
+    }
+    true
+}
+
+/// Snapshot-backed SUT driving the real linear `McpBridgeRegistry` on every edge.
+priv struct McpRegSut {
+    slots_order: Vec<(u8, u8)>, // exact concrete slot ordering of `(id, tool_count)`
+    bijection_broken: bool = false,
+    last_len: u64 = 0u64,
+    bug_wrong_len_output: bool = false,
+    bug_drop_unregister: bool = false,
+}
+
+impl verify.Sut<McpRegView, McpRegAction> for McpRegSut {
+    fn reset(mut sut: Self) {
+        sut.slots_order = []
+        sut.bijection_broken = false
+        sut.last_len = 0u64
+    }
+
+    fn apply(mut sut: Self, a: McpRegAction) fails { verify.Refused } {
+        let reg = McpBridgeRegistry.new()
+        defer mcp_reg_release_all(move reg)
+        for i in 0u64..sut.slots_order.len() {
+            let (id, tc) = sut.slots_order[i]
+            reg.register(mcp_bid(id), make_mcp_tools(tc), mcp_reg_new_sink())
+        }
+        match a {
+            .Register { id, tools } => {
+                reg.register(mcp_bid(id), make_mcp_tools(tools), mcp_reg_new_sink())
+            },
+            .Unregister { id } => {
+                if !sut.bug_drop_unregister {
+                    reg.unregister(mcp_bid(id))
+                }
+            },
+        }
+        if !mcp_reg_check_bijection(reg) {
+            sut.bijection_broken = true
+        }
+        let next_order: Vec<(u8, u8)> = []
+        for i in 0u64..reg.slots.len() {
+            next_order.push((mcp_bid_to_u8(reg.slots[i].bridge_id), reg.slots[i].tools.len().to_u8()))
+        }
+        sut.slots_order = next_order
+        sut.last_len = if sut.bug_wrong_len_output && reg.len() > 0u64 {
+            reg.len() + 1u64
+        } else {
+            reg.len()
+        }
+    }
+
+    fn observe(sut: Self) -> McpRegView {
+        let v = McpRegView.empty()
+        v.bijection_broken = sut.bijection_broken
+        for i in 0u64..sut.slots_order.len() {
+            let (id, tc) = sut.slots_order[i]
+            v.set(id, tc)
+        }
+        v
+    }
+}
+
+@derive(Eq, Show)
+priv struct McpRegSnap {
+    slots_order: Vec<(u8, u8)>,
+    bijection_broken: bool,
+}
+
+impl verify.Snapshot<McpRegSnap> for McpRegSut {
+    fn save(sut: Self) -> McpRegSnap {
+        McpRegSnap { slots_order: sut.slots_order.clone(), bijection_broken: sut.bijection_broken }
+    }
+
+    fn restore(mut sut: Self, move snap: McpRegSnap) {
+        sut.slots_order = snap.slots_order
+        sut.bijection_broken = snap.bijection_broken
+        sut.last_len = 0u64
+    }
+}
+
+priv fn check_mcp_reg_out(pre: McpRegView, a: McpRegAction, sut: McpRegSut) -> bool {
+    let want_v = match (McpRegModel {}).step(pre, a) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    sut.last_len == want_v.count()
+}
+
+test "verify: McpBridgeRegistry explore, conform, refine_out, and fail-first mutation gates" {
+    let model = McpRegModel {}
+    let sp = verify.spec<McpRegModel, McpRegView, McpRegAction>(model)
+    let explored = sp.try_explore(verify.ExploreOptions { name: "mcp_bridge_registry", max_states: .Some(1_000u64) })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() == 27u64
+
+    let sut_c = McpRegSut { slots_order: [] }
+    sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "mcp_reg_conform" })
+
+    let sut_r = McpRegSut { slots_order: [] }
+    sp.refine_out(
+        explored.space,
+        mut sut_r,
+        verify.RefineOptions { name: "mcp_reg_refine_out" },
+        |v: McpRegView| -> McpRegView { v },
+        check_mcp_reg_out,
+    )
+
+    let m_bad = verify.spec<McpRegModel, McpRegView, McpRegAction>(McpRegModel { bug_stale_index: true })
+    let e_bad = m_bad.try_explore(verify.ExploreOptions { name: "mut_mcp_stale_idx", max_states: .Some(1_000u64) })
+    assert verify.breaks("model_stale_index", e_bad.verdict, verify.BreakOptions { op: .Some("mcp_reg_bijection") }) is .Caught
+
+    let sut_drop = McpRegSut { slots_order: [], bug_drop_unregister: true }
+    let r_drop = sp.try_refine_out(
+        explored.space,
+        mut sut_drop,
+        verify.RefineOptions { name: "mut_mcp_drop_unreg" },
+        |v: McpRegView| -> McpRegView { v },
+        check_mcp_reg_out,
+    )
+    assert verify.breaks("sut_drop_unregister", r_drop, verify.BreakOptions {}) is .Caught
+
+    let sut_len = McpRegSut { slots_order: [], bug_wrong_len_output: true }
+    let r_len = sp.try_refine_out(
+        explored.space,
+        mut sut_len,
+        verify.RefineOptions { name: "mut_mcp_wrong_len" },
+        |v: McpRegView| -> McpRegView { v },
+        check_mcp_reg_out,
+    )
+    assert verify.breaks("sut_wrong_len", r_len, verify.BreakOptions { kind: .Some(.ConformOutput) }) is .Caught
+}
+
+// ============================================================================
+// Suite 2: AcpMuxHost (AcpMuxState + AcpSessionLease + acp_mux_prune_state)
+// ============================================================================
+
+priv const VERIFY_MUX_T0_MS: u64 = 1_000_000u64
+priv const VERIFY_MUX_TTL_MS: u64 = 60_000u64
+priv const VERIFY_MUX_T1_MS: u64 = 1_100_000u64 // T0 + 100s > TTL
+priv const VERIFY_MUX_MAX_OPEN: u64 = 1u64
+
+priv fn mux_key(k: u8) -> str {
+    if k == 0u8 { "pck_0" } else { "pck_1" }
+}
+
+priv fn mux_sid(k: u8) -> str {
+    if k == 0u8 { "sid_0" } else { "sid_1" }
+}
+
+priv fn mux_tick_ms(tick: u8) -> u64 {
+    if tick == 0u8 { VERIFY_MUX_T0_MS } else { VERIFY_MUX_T1_MS }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MuxHostView {
+    alive: bool,
+    epoch: u8, // 0..=2
+    tick: u8,  // 0 or 1
+    s0: u8,    // 0 = absent, 1 = stored at tick 0, 2 = stored at tick 1
+    s1: u8,
+    a0: bool,  // active prompt / session lease held on key 0
+    a1: bool,
+    active_evicted: bool,
+    stale_epoch_inserted: bool,
+    dual_attach_hijack: bool,
+}
+
+priv fn MuxHostView.empty() -> MuxHostView {
+    MuxHostView {
+        alive: false,
+        epoch: 0u8,
+        tick: 0u8,
+        s0: 0u8,
+        s1: 0u8,
+        a0: false,
+        a1: false,
+        active_evicted: false,
+        stale_epoch_inserted: false,
+        dual_attach_hijack: false,
+    }
+}
+
+priv fn MuxHostView.set_slot(mut s: MuxHostView, k: u8, v: u8) {
+    if k == 0u8 { s.s0 = v } else { s.s1 = v }
+}
+
+priv fn MuxHostView.active(s: MuxHostView, k: u8) -> bool {
+    if k == 0u8 { s.a0 } else { s.a1 }
+}
+
+priv fn MuxHostView.set_active(mut s: MuxHostView, k: u8, v: bool) {
+    if k == 0u8 { s.a0 = v } else { s.a1 = v }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MuxHostAction {
+    StartHost,
+    BeginPrompt { k: u8 },
+    FinishClean { k: u8 },
+    FinishStaleEpoch { k: u8 },
+    Prune,
+    AdvanceTick,
+    HostCrash,
+}
+
+priv fn mux_expected_prune_closed(s: MuxHostView) -> u64 {
+    if !s.alive { return 0u64 }
+    let rem0 = s.s0
+    let rem1 = s.s1
+    let closed: u64 = 0u64
+    if s.tick == 1u8 {
+        if rem0 == 1u8 && !s.a0 { rem0 = 0u8; closed += 1u64 }
+        if rem1 == 1u8 && !s.a1 { rem1 = 0u8; closed += 1u64 }
+    }
+    if rem0 != 0u8 && rem1 != 0u8 {
+        // LRU tie-break: s0 has timestamp base + 0, s1 has timestamp base + 100
+        if !s.a0 && !s.a1 {
+            closed += 1u64
+        } else if !s.a0 || !s.a1 {
+            closed += 1u64
+        }
+    }
+    closed
+}
+
+@derive(Copy, Eq, Show)
+priv struct MuxHostModel {
+    bug_evict_active: bool = false,
+}
+
+impl verify.Named<MuxHostAction> for MuxHostModel {
+    fn action_name(_m: Self, a: MuxHostAction) -> str {
+        match a {
+            .StartHost => "start_host",
+            .BeginPrompt { .. } => "begin_prompt",
+            .FinishClean { .. } => "finish_clean",
+            .FinishStaleEpoch { .. } => "finish_stale_epoch",
+            .Prune => "prune",
+            .AdvanceTick => "advance_tick",
+            .HostCrash => "host_crash",
+        }
+    }
+}
+
+impl verify.Model<MuxHostView, MuxHostAction> for MuxHostModel {
+    fn init(_m: Self, mut out: Vec<MuxHostView>) { out.push(MuxHostView.empty()) }
+
+    fn actions(_m: Self, s: MuxHostView, mut out: Vec<MuxHostAction>) {
+        if !s.alive && s.epoch < 2u8 {
+            out.push(.StartHost)
+        }
+        if s.alive {
+            out.push(.BeginPrompt { k: 0u8 })
+            out.push(.BeginPrompt { k: 1u8 })
+            out.push(.FinishClean { k: 0u8 })
+            out.push(.FinishClean { k: 1u8 })
+            if s.epoch >= 2u8 {
+                out.push(.FinishStaleEpoch { k: 0u8 })
+            }
+            out.push(.Prune)
+            out.push(.HostCrash)
+        }
+        if s.tick == 0u8 {
+            out.push(.AdvanceTick)
+        }
+    }
+
+    fn step(m: Self, s: MuxHostView, a: MuxHostAction) -> Option<MuxHostView> {
+        let next = s
+        match a {
+            .StartHost => {
+                if next.alive || next.epoch >= 2u8 { return .None }
+                next.alive = true
+                next.epoch += 1u8
+                .Some(next)
+            },
+            .BeginPrompt { k } => {
+                if !next.alive { return .None }
+                if !next.active(k) {
+                    next.set_active(k, true)
+                }
+                .Some(next)
+            },
+            .FinishClean { k } => {
+                if !next.alive || !next.active(k) { return .None }
+                next.set_active(k, false)
+                next.set_slot(k, if next.tick == 0u8 { 1u8 } else { 2u8 })
+                .Some(next)
+            },
+            .FinishStaleEpoch { k } => {
+                if !next.alive || next.epoch < 2u8 { return .None }
+                // Stale-epoch turn finishing after restart MUST NOT mutate current sessions.
+                let _ = k
+                .Some(next)
+            },
+            .Prune => {
+                if !next.alive { return .None }
+                if next.tick == 1u8 {
+                    if next.s0 == 1u8 && (!next.a0 || m.bug_evict_active) {
+                        if next.a0 { next.active_evicted = true }
+                        next.s0 = 0u8
+                    }
+                    if next.s1 == 1u8 && (!next.a1 || m.bug_evict_active) {
+                        if next.a1 { next.active_evicted = true }
+                        next.s1 = 0u8
+                    }
+                }
+                if next.s0 != 0u8 && next.s1 != 0u8 {
+                    let evict_0 = !next.a0 && (next.a1 || next.s0 <= next.s1)
+                    let evict_1 = !evict_0 && !next.a1
+                    if evict_0 {
+                        next.s0 = 0u8
+                    } else if evict_1 {
+                        next.s1 = 0u8
+                    } else if m.bug_evict_active {
+                        next.active_evicted = true
+                        next.s0 = 0u8
+                    }
+                }
+                .Some(next)
+            },
+            .AdvanceTick => {
+                if next.tick != 0u8 { return .None }
+                next.tick = 1u8
+                .Some(next)
+            },
+            .HostCrash => {
+                if !next.alive { return .None }
+                next.alive = false
+                next.s0 = 0u8
+                next.s1 = 0u8
+                next.a0 = false
+                next.a1 = false
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: MuxHostView, mut broken: Vec<verify.FailureId>) {
+        if s.active_evicted {
+            broken.push(verify.FailureId.invariant("mux_active_protected", .Custom("active_session_evicted")))
+        }
+        if s.stale_epoch_inserted {
+            broken.push(verify.FailureId.invariant("mux_epoch_guard", .Custom("stale_epoch_inserted")))
+        }
+        if s.dual_attach_hijack {
+            broken.push(verify.FailureId.invariant("mux_lease_guard", .Custom("dual_attach_hijack")))
+        }
+        if !s.alive && (s.s0 != 0u8 || s.s1 != 0u8 || s.a0 || s.a1) {
+            broken.push(verify.FailureId.invariant("mux_crash_cleanup", .Custom("leaked_state_after_crash")))
+        }
+    }
+}
+
+priv fn make_mux_record(epoch: u64, k: u8, tick: u8) -> AcpMuxSessionRecord {
+    AcpMuxSessionRecord {
+        host_epoch: epoch,
+        session_id: mux_sid(k),
+        bridge_id: .None,
+        cache_key: mux_key(k),
+        cwd: "/tmp",
+        model: "gemini-4-neon",
+        thought_level: "medium",
+        has_tools: false,
+        tools_hash: 0u64,
+        instructions_hash: 0u64,
+        history: bloodgate_core.AcpHistoryPrefix {},
+        last_used_ms: mux_tick_ms(tick) + k.to_u64() * 100u64,
+    }
+}
+
+/// Real `AcpMuxState` + `AcpSessionLease` + `acp_mux_prune_state` SUT.
+priv struct MuxHostSut {
+    st: AcpMuxState,
+    tick: u8 = 0u8,
+    a0: bool = false,
+    a1: bool = false,
+    active_evicted: bool = false,
+    stale_epoch_inserted: bool = false,
+    dual_attach_hijack: bool = false,
+    last_closed: u64 = 0u64,
+    bug_ignore_active_on_prune: bool = false,
+    bug_allow_stale_epoch_insert: bool = false,
+}
+
+priv fn mux_sut_probe_lease_conflict(a0: bool, a1: bool, k: u8) -> bool {
+    let meta = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16))
+    defer std.sync.Shared.release_mutex(move meta)
+    let l0: Option<AcpSessionLease> = if a0 { try_acquire_acp_session_lease(meta, .Antigravity, mux_sid(0u8)) } else { .None }
+    let l1: Option<AcpSessionLease> = if a1 { try_acquire_acp_session_lease(meta, .Antigravity, mux_sid(1u8)) } else { .None }
+    let probe = try_acquire_acp_session_lease(meta, .Antigravity, mux_sid(k))
+    let got_lease = probe.is_some()
+    release_opt_session_lease(move probe, meta)
+    release_opt_session_lease(move l1, meta)
+    release_opt_session_lease(move l0, meta)
+    got_lease
+}
+
+impl verify.Sut<MuxHostView, MuxHostAction> for MuxHostSut {
+    fn reset(mut sut: Self) {
+        sut.st = AcpMuxState.new()
+        sut.tick = 0u8
+        sut.a0 = false
+        sut.a1 = false
+        sut.active_evicted = false
+        sut.stale_epoch_inserted = false
+        sut.dual_attach_hijack = false
+        sut.last_closed = 0u64
+    }
+
+    fn apply(mut sut: Self, a: MuxHostAction) fails { verify.Refused } {
+        sut.last_closed = 0u64
+        match a {
+            .StartHost => {
+                if sut.st.child_alive || sut.st.host_epoch >= 2u64 { fail verify.Refused {} }
+                sut.st.child_alive = true
+                sut.st.host_epoch += 1u64
+            },
+            .BeginPrompt { k } => {
+                if !sut.st.child_alive { fail verify.Refused {} }
+                let already = if k == 0u8 { sut.a0 } else { sut.a1 }
+                // Verify real `try_acquire_acp_session_lease` enforces single-owner session lease.
+                let probe_ok = mux_sut_probe_lease_conflict(sut.a0, sut.a1, k)
+                if already && probe_ok {
+                    sut.dual_attach_hijack = true
+                }
+                if !already {
+                    if !probe_ok { sut.dual_attach_hijack = true }
+                    if k == 0u8 { sut.a0 = true } else { sut.a1 = true }
+                }
+            },
+            .FinishClean { k } => {
+                let is_active = if k == 0u8 { sut.a0 } else { sut.a1 }
+                if !sut.st.child_alive || !is_active { fail verify.Refused {} }
+                if k == 0u8 { sut.a0 = false } else { sut.a1 = false }
+                let ep = sut.st.host_epoch
+                if sut.st.child_alive && sut.st.host_epoch == ep {
+                    sut.st.sessions.insert(mux_key(k), make_mux_record(ep, k, sut.tick))
+                }
+            },
+            .FinishStaleEpoch { k } => {
+                if !sut.st.child_alive || sut.st.host_epoch < 2u64 { fail verify.Refused {} }
+                let stale_epoch = sut.st.host_epoch - 1u64
+                if sut.bug_allow_stale_epoch_insert || (sut.st.child_alive && sut.st.host_epoch == stale_epoch) {
+                    sut.st.sessions.insert(mux_key(k), make_mux_record(stale_epoch, k, sut.tick))
+                    sut.stale_epoch_inserted = true
+                }
+            },
+            .Prune => {
+                if !sut.st.child_alive { fail verify.Refused {} }
+                let active_sids: Set<str> = Set.new()
+                if !sut.bug_ignore_active_on_prune {
+                    if sut.a0 { let _ = active_sids.insert(mux_sid(0u8)) }
+                    if sut.a1 { let _ = active_sids.insert(mux_sid(1u8)) }
+                }
+                let closed = acp_mux_prune_state(
+                    mut sut.st,
+                    active_sids,
+                    mux_tick_ms(sut.tick),
+                    VERIFY_MUX_TTL_MS,
+                    VERIFY_MUX_MAX_OPEN,
+                )
+                for i in 0u64..closed.len() {
+                    let (_, sid) = closed[i]
+                    if (sid == mux_sid(0u8) && sut.a0) || (sid == mux_sid(1u8) && sut.a1) {
+                        sut.active_evicted = true
+                    }
+                }
+                sut.last_closed = closed.len()
+            },
+            .AdvanceTick => {
+                if sut.tick != 0u8 { fail verify.Refused {} }
+                sut.tick = 1u8
+            },
+            .HostCrash => {
+                if !sut.st.child_alive { fail verify.Refused {} }
+                sut.st.child_alive = false
+                sut.st.active_prompts = 0u64
+                sut.st.rpc_waiters = 0u64
+                sut.st.sessions.clear()
+                sut.a0 = false
+                sut.a1 = false
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> MuxHostView {
+        let s0: u8 = match sut.st.sessions.get_view(mux_key(0u8)) {
+            .Some(rec) => if rec.last_used_ms >= VERIFY_MUX_T1_MS { 2u8 } else { 1u8 },
+            .None => 0u8,
+        }
+        let s1: u8 = match sut.st.sessions.get_view(mux_key(1u8)) {
+            .Some(rec) => if rec.last_used_ms >= VERIFY_MUX_T1_MS { 2u8 } else { 1u8 },
+            .None => 0u8,
+        }
+        MuxHostView {
+            alive: sut.st.child_alive,
+            epoch: sut.st.host_epoch.to_u8(),
+            tick: sut.tick,
+            s0,
+            s1,
+            a0: sut.a0,
+            a1: sut.a1,
+            active_evicted: sut.active_evicted,
+            stale_epoch_inserted: sut.stale_epoch_inserted,
+            dual_attach_hijack: sut.dual_attach_hijack,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct MuxHostSnap {
+    alive: bool,
+    epoch: u64,
+    tick: u8,
+    s0: u8,
+    s1: u8,
+    a0: bool,
+    a1: bool,
+    active_evicted: bool,
+    stale_epoch_inserted: bool,
+    dual_attach_hijack: bool,
+}
+
+impl verify.Snapshot<MuxHostSnap> for MuxHostSut {
+    fn save(sut: Self) -> MuxHostSnap {
+        let v = sut.observe()
+        MuxHostSnap {
+            alive: sut.st.child_alive,
+            epoch: sut.st.host_epoch,
+            tick: sut.tick,
+            s0: v.s0,
+            s1: v.s1,
+            a0: sut.a0,
+            a1: sut.a1,
+            active_evicted: sut.active_evicted,
+            stale_epoch_inserted: sut.stale_epoch_inserted,
+            dual_attach_hijack: sut.dual_attach_hijack,
+        }
+    }
+
+    fn restore(mut sut: Self, move snap: MuxHostSnap) {
+        let st = AcpMuxState.new()
+        st.child_alive = snap.alive
+        st.host_epoch = snap.epoch
+        if snap.s0 != 0u8 {
+            st.sessions.insert(mux_key(0u8), make_mux_record(snap.epoch, 0u8, if snap.s0 == 2u8 { 1u8 } else { 0u8 }))
+        }
+        if snap.s1 != 0u8 {
+            st.sessions.insert(mux_key(1u8), make_mux_record(snap.epoch, 1u8, if snap.s1 == 2u8 { 1u8 } else { 0u8 }))
+        }
+        sut.st = st
+        sut.tick = snap.tick
+        sut.a0 = snap.a0
+        sut.a1 = snap.a1
+        sut.active_evicted = snap.active_evicted
+        sut.stale_epoch_inserted = snap.stale_epoch_inserted
+        sut.dual_attach_hijack = snap.dual_attach_hijack
+        sut.last_closed = 0u64
+    }
+}
+
+priv fn check_mux_out(pre: MuxHostView, a: MuxHostAction, sut: MuxHostSut) -> bool {
+    if !(a is .Prune) { return true }
+    sut.last_closed == mux_expected_prune_closed(pre)
+}
+
+test "verify: AcpMuxHost explore, conform, refine_out, and fail-first mutation gates" {
+    let model = MuxHostModel {}
+    let sp = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(model)
+    let explored = sp.try_explore(verify.ExploreOptions { name: "acp_mux_host", max_states: .Some(3_000u64) })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() >= 20u64
+
+    let sut_c = MuxHostSut { st: AcpMuxState.new() }
+    sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "acp_mux_conform" })
+
+    let sut_r = MuxHostSut { st: AcpMuxState.new() }
+    sp.refine_out(
+        explored.space,
+        mut sut_r,
+        verify.RefineOptions { name: "acp_mux_refine_out" },
+        |v: MuxHostView| -> MuxHostView { v },
+        check_mux_out,
+    )
+
+    let m_evict = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(MuxHostModel { bug_evict_active: true })
+    let e_evict = m_evict.try_explore(verify.ExploreOptions { name: "mut_mux_evict_active", max_states: .Some(3_000u64) })
+    assert verify.breaks("model_evict_active", e_evict.verdict, verify.BreakOptions { op: .Some("mux_active_protected") }) is .Caught
+
+    let sut_ig = MuxHostSut { st: AcpMuxState.new(), bug_ignore_active_on_prune: true }
+    let r_ig = sp.try_refine_out(
+        explored.space,
+        mut sut_ig,
+        verify.RefineOptions { name: "mut_mux_ignore_active" },
+        |v: MuxHostView| -> MuxHostView { v },
+        check_mux_out,
+    )
+    assert verify.breaks("sut_ignore_active_on_prune", r_ig, verify.BreakOptions {}) is .Caught
+
+    let sut_stale = MuxHostSut { st: AcpMuxState.new(), bug_allow_stale_epoch_insert: true }
+    let r_stale = sp.try_refine_out(
+        explored.space,
+        mut sut_stale,
+        verify.RefineOptions { name: "mut_mux_stale_epoch" },
+        |v: MuxHostView| -> MuxHostView { v },
+        check_mux_out,
+    )
+    assert verify.breaks("sut_allow_stale_epoch", r_stale, verify.BreakOptions {}) is .Caught
+}
+
+// ============================================================================
+// Suite 3: AcpIdlePool (acp_idle_plan_checkout / acp_idle_plan_checkin)
+// ============================================================================
+
+priv const VERIFY_IDLE_T0_MS: u64 = 1_000_000u64
+priv const VERIFY_IDLE_TTL_MS: u64 = 60_000u64
+priv const VERIFY_IDLE_T1_MS: u64 = 1_100_000u64
+priv const VERIFY_IDLE_CAP: u64 = 2u64
+
+priv fn idle_backend(b: u8) -> bloodgate_core.BackendKind {
+    if b == 0u8 { .Antigravity } else { .Grok }
+}
+
+priv fn idle_tick_ms(tick: u8) -> u64 {
+    if tick == 0u8 { VERIFY_IDLE_T0_MS } else { VERIFY_IDLE_T1_MS }
+}
+
+// Slot kind encoding:
+//   0 = ExactK0 (bound to "k0", supports_session_close = false)
+//   1 = CloseableK1 (bound to "k1", supports_session_close = true)
+//   2 = Unbound (no session, no cache_key)
+priv fn make_idle_slot(b: u8, kind: u8, ts: u64, alive: bool) -> AcpIdleSlotMeta {
+    if kind == 0u8 {
+        AcpIdleSlotMeta {
+            backend: idle_backend(b),
+            cwd: "/ws",
+            cache_key: .Some("k0"),
+            has_session: true,
+            supports_session_close: false,
+            last_used_ms: ts,
+            alive,
+        }
+    } else if kind == 1u8 {
+        AcpIdleSlotMeta {
+            backend: idle_backend(b),
+            cwd: "/ws",
+            cache_key: .Some("k1"),
+            has_session: true,
+            supports_session_close: true,
+            last_used_ms: ts,
+            alive,
+        }
+    } else {
+        AcpIdleSlotMeta {
+            backend: idle_backend(b),
+            cwd: "/ws",
+            cache_key: .None,
+            has_session: false,
+            supports_session_close: false,
+            last_used_ms: ts,
+            alive,
+        }
+    }
+}
+
+// Compact packed slot tag: 0 = empty, else (kind + 1) + (tick_tag * 4) where kind in 0..3, tick_tag in 0..2.
+priv fn idle_pack(kind: u8, tick_tag: u8) -> u8 {
+    (kind + 1u8) + (tick_tag * 4u8)
+}
+
+priv fn idle_unpack_kind(packed: u8) -> u8 {
+    ((packed - 1u8) % 4u8)
+}
+
+priv fn idle_unpack_tick(packed: u8) -> u8 {
+    (packed - 1u8) / 4u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct IdlePoolView {
+    tick: u8,
+    // Up to 2 slots per backend, ordered oldest -> newest (0 = empty)
+    a0: u8,
+    a1: u8,
+    g0: u8,
+    g1: u8,
+    cap_broken: bool,
+    isolation_broken: bool,
+}
+
+priv fn IdlePoolView.empty() -> IdlePoolView {
+    IdlePoolView { tick: 0u8, a0: 0u8, a1: 0u8, g0: 0u8, g1: 0u8, cap_broken: false, isolation_broken: false }
+}
+
+priv fn idle_push_pair(s0: u8, s1: u8, packed: u8) -> (u8, u8) {
+    if s0 == 0u8 { return (packed, 0u8) }
+    if s1 == 0u8 { return (s0, packed) }
+    // At cap=2: evict oldest (`s0`), keep `s1`, insert `packed` as newest.
+    (s1, packed)
+}
+
+priv fn idle_checkout_pair(s0: u8, s1: u8, tick: u8, want_k0: bool) -> (u8, u8, u8) {
+    // Returns (next_s0, next_s1, matched_kind_plus1) where 0 = miss.
+    let live: Vec<u8> = []
+    if s0 != 0u8 && !(tick == 1u8 && idle_unpack_tick(s0) == 0u8) { live.push(s0) }
+    if s1 != 0u8 && !(tick == 1u8 && idle_unpack_tick(s1) == 0u8) { live.push(s1) }
+
+    // 1. Exact match ("k0" -> kind == 0)
+    let pick: Option<u64> = .None
+    if want_k0 {
+        for i in 0u64..live.len() {
+            if idle_unpack_kind(live[i]) == 0u8 {
+                pick = .Some(i)
+                break
+            }
+        }
+    }
+    // 2. Unbound fallback (last matching unbound index, matching loop in acp_idle_plan_checkout)
+    if pick.is_none() {
+        for i in 0u64..live.len() {
+            if idle_unpack_kind(live[i]) == 2u8 {
+                pick = .Some(i)
+            }
+        }
+    }
+    // 3. LRU closeable recycle only when count_same >= cap (2)
+    if pick.is_none() && live.len() >= VERIFY_IDLE_CAP {
+        for i in 0u64..live.len() {
+            if idle_unpack_kind(live[i]) == 1u8 {
+                pick = .Some(i)
+                break
+            }
+        }
+    }
+    let matched_tag: u8 = 0u8
+    let rem: Vec<u8> = []
+    for i in 0u64..live.len() {
+        if pick == .Some(i) {
+            matched_tag = idle_unpack_kind(live[i]) + 1u8
+        } else {
+            rem.push(live[i])
+        }
+    }
+    let n0 = if rem.len() > 0u64 { rem[0] } else { 0u8 }
+    let n1 = if rem.len() > 1u64 { rem[1] } else { 0u8 }
+    (n0, n1, matched_tag)
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum IdlePoolAction {
+    Checkin { backend: u8, kind: u8, alive: bool },
+    Checkout { backend: u8, want_k0: bool },
+    AdvanceTime,
+}
+
+@derive(Copy, Eq, Show)
+priv struct IdlePoolModel {
+    bug_exceed_cap: bool = false,
+}
+
+impl verify.Named<IdlePoolAction> for IdlePoolModel {
+    fn action_name(_m: Self, a: IdlePoolAction) -> str {
+        match a {
+            .Checkin { .. } => "checkin",
+            .Checkout { .. } => "checkout",
+            .AdvanceTime => "advance_time",
+        }
+    }
+}
+
+impl verify.Model<IdlePoolView, IdlePoolAction> for IdlePoolModel {
+    fn init(_m: Self, mut out: Vec<IdlePoolView>) { out.push(IdlePoolView.empty()) }
+
+    fn actions(_m: Self, s: IdlePoolView, mut out: Vec<IdlePoolAction>) {
+        out.push(.Checkin { backend: 0u8, kind: 0u8, alive: true })
+        out.push(.Checkin { backend: 0u8, kind: 1u8, alive: true })
+        out.push(.Checkin { backend: 0u8, kind: 2u8, alive: true })
+        out.push(.Checkin { backend: 0u8, kind: 0u8, alive: false })
+        out.push(.Checkout { backend: 0u8, want_k0: true })
+        out.push(.Checkout { backend: 0u8, want_k0: false })
+        // Second backend exercises cross-backend isolation & expiry sweeping.
+        out.push(.Checkin { backend: 1u8, kind: 0u8, alive: true })
+        out.push(.Checkout { backend: 1u8, want_k0: true })
+        if s.tick == 0u8 {
+            out.push(.AdvanceTime)
+        }
+    }
+
+    fn step(m: Self, s: IdlePoolView, a: IdlePoolAction) -> Option<IdlePoolView> {
+        let next = s
+        match a {
+            .Checkin { backend, kind, alive } => {
+                if !alive { return .Some(next) }
+                let packed = idle_pack(kind, next.tick)
+                if backend == 0u8 {
+                    if m.bug_exceed_cap && next.a0 != 0u8 && next.a1 != 0u8 {
+                        next.cap_broken = true
+                    }
+                    let (n0, n1) = idle_push_pair(next.a0, next.a1, packed)
+                    next.a0 = n0
+                    next.a1 = n1
+                } else {
+                    let (n0, n1) = idle_push_pair(next.g0, next.g1, packed)
+                    next.g0 = n0
+                    next.g1 = n1
+                }
+                .Some(next)
+            },
+            .Checkout { backend, want_k0 } => {
+                // Expired entries across ALL backends are swept on checkout!
+                if next.tick == 1u8 {
+                    if next.a0 != 0u8 && idle_unpack_tick(next.a0) == 0u8 { next.a0 = next.a1; next.a1 = 0u8 }
+                    if next.a0 != 0u8 && idle_unpack_tick(next.a0) == 0u8 { next.a0 = 0u8 }
+                    if next.a1 != 0u8 && idle_unpack_tick(next.a1) == 0u8 { next.a1 = 0u8 }
+                    if next.g0 != 0u8 && idle_unpack_tick(next.g0) == 0u8 { next.g0 = next.g1; next.g1 = 0u8 }
+                    if next.g0 != 0u8 && idle_unpack_tick(next.g0) == 0u8 { next.g0 = 0u8 }
+                    if next.g1 != 0u8 && idle_unpack_tick(next.g1) == 0u8 { next.g1 = 0u8 }
+                }
+                if backend == 0u8 {
+                    let (n0, n1, _) = idle_checkout_pair(next.a0, next.a1, next.tick, want_k0)
+                    next.a0 = n0
+                    next.a1 = n1
+                } else {
+                    let (n0, n1, _) = idle_checkout_pair(next.g0, next.g1, next.tick, want_k0)
+                    next.g0 = n0
+                    next.g1 = n1
+                }
+                .Some(next)
+            },
+            .AdvanceTime => {
+                if next.tick != 0u8 { return .None }
+                next.tick = 1u8
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: IdlePoolView, mut broken: Vec<verify.FailureId>) {
+        if s.cap_broken {
+            broken.push(verify.FailureId.invariant("acp_idle_cap", .Custom("exceeded_max_idle_per_backend")))
+        }
+        if s.isolation_broken {
+            broken.push(verify.FailureId.invariant("acp_idle_isolation", .Custom("cross_backend_match")))
+        }
+    }
+}
+
+/// Real `acp_idle_plan_checkout` / `acp_idle_plan_checkin` SUT with concrete slot vector.
+priv struct IdlePoolSut {
+    slots: Vec<AcpIdleSlotMeta>,
+    tick: u8 = 0u8,
+    last_matched_tag: u8 = 0u8, // 0 = miss, 1..=3 = kind + 1
+    cap_broken: bool = false,
+    isolation_broken: bool = false,
+    bug_admit_dead: bool = false,
+    bug_cross_backend_match: bool = false,
+}
+
+priv fn idle_normalize_slot_timestamps(mut slots: Vec<AcpIdleSlotMeta>) {
+    for b in 0u8..2u8 {
+        let bk = idle_backend(b)
+        for t in 0u8..2u8 {
+            let base = idle_tick_ms(t)
+            let idxs: Vec<(u64, u64)> = []
+            for i in 0u64..slots.len() {
+                if slots[i].backend == bk && idle_slot_tick_tag(slots[i]) == t {
+                    idxs.push((slots[i].last_used_ms, i))
+                }
+            }
+            idxs.sort_by_key { p => p.0 }
+            for rank in 0u64..idxs.len() {
+                let slot_i = idxs[rank].1
+                slots[slot_i].last_used_ms = base + rank * 100u64
+            }
+        }
+    }
+}
+
+priv fn idle_slot_kind(s: AcpIdleSlotMeta) -> u8 {
+    if !s.has_session && s.cache_key.is_none() {
+        2u8
+    } else if s.supports_session_close {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn idle_slot_tick_tag(s: AcpIdleSlotMeta) -> u8 {
+    if s.last_used_ms >= VERIFY_IDLE_T1_MS { 1u8 } else { 0u8 }
+}
+
+impl verify.Sut<IdlePoolView, IdlePoolAction> for IdlePoolSut {
+    fn reset(mut sut: Self) {
+        sut.slots = []
+        sut.tick = 0u8
+        sut.last_matched_tag = 0u8
+        sut.cap_broken = false
+        sut.isolation_broken = false
+    }
+
+    fn apply(mut sut: Self, a: IdlePoolAction) fails { verify.Refused } {
+        sut.last_matched_tag = 0u8
+        match a {
+            .Checkin { backend, kind, alive } => {
+                let eff_alive = if sut.bug_admit_dead { true } else { alive }
+                let bk = idle_backend(backend)
+                let plan = acp_idle_plan_checkin(sut.slots, bk, eff_alive, VERIFY_IDLE_CAP)
+                if plan is .RejectIncoming { return }
+                if plan is .EvictAndInsert { evict_idx } {
+                    let _ = try { sut.slots.swap_remove(evict_idx)?; true } catch { std.NotFound => false }
+                }
+                let ts = idle_tick_ms(sut.tick) + 500u64
+                sut.slots.push(make_idle_slot(backend, kind, ts, eff_alive))
+                idle_normalize_slot_timestamps(mut sut.slots)
+                // Verify per-backend cap invariant on concrete slots
+                let cnt: u64 = 0u64
+                for i in 0u64..sut.slots.len() {
+                    if sut.slots[i].backend == bk { cnt += 1u64 }
+                }
+                if cnt > VERIFY_IDLE_CAP { sut.cap_broken = true }
+            },
+            .Checkout { backend, want_k0 } => {
+                let bk = idle_backend(backend)
+                let ck: Option<str> = if want_k0 { .Some("k0") } else { .Some("k_other") }
+                let (matched_idx, evicted_idxs) = acp_idle_plan_checkout(
+                    sut.slots, bk, ck, "/ws", idle_tick_ms(sut.tick), VERIFY_IDLE_TTL_MS, VERIFY_IDLE_CAP,
+                )
+                let eff_matched = matched_idx
+                if sut.bug_cross_backend_match && eff_matched.is_none() {
+                    for i in 0u64..sut.slots.len() {
+                        if !u64_vec_contains(evicted_idxs, i) && sut.slots[i].backend != bk {
+                            eff_matched = .Some(i)
+                            break
+                        }
+                    }
+                }
+                let next_slots: Vec<AcpIdleSlotMeta> = []
+                for i in 0u64..sut.slots.len() {
+                    if eff_matched == .Some(i) {
+                        if sut.slots[i].backend != bk { sut.isolation_broken = true }
+                        sut.last_matched_tag = idle_slot_kind(sut.slots[i]) + 1u8
+                    } else if !u64_vec_contains(evicted_idxs, i) {
+                        next_slots.push(sut.slots[i].clone())
+                    }
+                }
+                idle_normalize_slot_timestamps(mut next_slots)
+                sut.slots = next_slots
+            },
+            .AdvanceTime => {
+                if sut.tick != 0u8 { fail verify.Refused {} }
+                sut.tick = 1u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> IdlePoolView {
+        // Project per-backend slots ordered by timestamp (oldest -> newest).
+        let a_list: Vec<(u64, u8)> = []
+        let g_list: Vec<(u64, u8)> = []
+        for i in 0u64..sut.slots.len() {
+            let s = sut.slots[i]
+            let packed = idle_pack(idle_slot_kind(s), idle_slot_tick_tag(s))
+            if s.backend is .Antigravity {
+                a_list.push((s.last_used_ms, packed))
+            } else {
+                g_list.push((s.last_used_ms, packed))
+            }
+        }
+        a_list.sort_by_key { p => p.0 }
+        g_list.sort_by_key { p => p.0 }
+        IdlePoolView {
+            tick: sut.tick,
+            a0: if a_list.len() > 0u64 { a_list[0].1 } else { 0u8 },
+            a1: if a_list.len() > 1u64 { a_list[1].1 } else { 0u8 },
+            g0: if g_list.len() > 0u64 { g_list[0].1 } else { 0u8 },
+            g1: if g_list.len() > 1u64 { g_list[1].1 } else { 0u8 },
+            cap_broken: sut.cap_broken,
+            isolation_broken: sut.isolation_broken,
+        }
+    }
+}
+
+@derive(Eq, Show)
+priv struct IdlePoolSnap {
+    slots: Vec<AcpIdleSlotMeta>,
+    tick: u8,
+    cap_broken: bool,
+    isolation_broken: bool,
+}
+
+impl verify.Snapshot<IdlePoolSnap> for IdlePoolSut {
+    fn save(sut: Self) -> IdlePoolSnap {
+        IdlePoolSnap {
+            slots: sut.slots.clone(),
+            tick: sut.tick,
+            cap_broken: sut.cap_broken,
+            isolation_broken: sut.isolation_broken,
+        }
+    }
+
+    fn restore(mut sut: Self, move snap: IdlePoolSnap) {
+        sut.slots = snap.slots
+        sut.tick = snap.tick
+        sut.cap_broken = snap.cap_broken
+        sut.isolation_broken = snap.isolation_broken
+        sut.last_matched_tag = 0u8
+    }
+}
+
+priv fn check_idle_out(pre: IdlePoolView, a: IdlePoolAction, sut: IdlePoolSut) -> bool {
+    let .Checkout { backend, want_k0 } = a else { return true }
+    let (_, _, want_tag) = if backend == 0u8 {
+        idle_checkout_pair(pre.a0, pre.a1, pre.tick, want_k0)
+    } else {
+        idle_checkout_pair(pre.g0, pre.g1, pre.tick, want_k0)
+    }
+    sut.last_matched_tag == want_tag
+}
+
+test "verify: AcpIdlePool explore, conform, refine_out, and fail-first mutation gates" {
+    let model = IdlePoolModel {}
+    let sp = verify.spec<IdlePoolModel, IdlePoolView, IdlePoolAction>(model)
+    let explored = sp.try_explore(verify.ExploreOptions { name: "acp_idle_pool", max_states: .Some(12_000u64) })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() >= 100u64
+
+    let sut_r = IdlePoolSut { slots: [] }
+    sp.refine_out(
+        explored.space,
+        mut sut_r,
+        verify.RefineOptions { name: "acp_idle_refine_out" },
+        |v: IdlePoolView| -> IdlePoolView { v },
+        check_idle_out,
+    )
+
+    let m_cap = verify.spec<IdlePoolModel, IdlePoolView, IdlePoolAction>(IdlePoolModel { bug_exceed_cap: true })
+    let e_cap = m_cap.try_explore(verify.ExploreOptions { name: "mut_idle_cap", max_states: .Some(12_000u64) })
+    assert verify.breaks("model_exceed_cap", e_cap.verdict, verify.BreakOptions { op: .Some("acp_idle_cap") }) is .Caught
+
+    let sut_dead = IdlePoolSut { slots: [], bug_admit_dead: true }
+    let r_dead = sp.try_refine_out(
+        explored.space,
+        mut sut_dead,
+        verify.RefineOptions { name: "mut_idle_admit_dead" },
+        |v: IdlePoolView| -> IdlePoolView { v },
+        check_idle_out,
+    )
+    assert verify.breaks("sut_admit_dead", r_dead, verify.BreakOptions {}) is .Caught
+
+    let sut_cross = IdlePoolSut { slots: [], bug_cross_backend_match: true }
+    let r_cross = sp.try_refine_out(
+        explored.space,
+        mut sut_cross,
+        verify.RefineOptions { name: "mut_idle_cross_backend" },
+        |v: IdlePoolView| -> IdlePoolView { v },
+        check_idle_out,
+    )
+    assert verify.breaks("sut_cross_backend", r_cross, verify.BreakOptions {}) is .Caught
+}
