@@ -1,19 +1,17 @@
 namespace bloodgate
 
 /// Bounded multi-backend pool of warm, already-initialized ACP child processes.
-pub linear struct AcpIdlePool {
-    pub items: Vec<AcpChild>,
-}
+pub linear struct AcpIdlePool { pub items: Vec<AcpChild> }
 
-pub fn AcpIdlePool.new() -> AcpIdlePool {
-    AcpIdlePool { items: Vec.new_linear() }
-}
+pub fn AcpIdlePool.new() -> AcpIdlePool { AcpIdlePool { items: Vec.new_linear() } }
+pub fn AcpIdlePool.len(pool: AcpIdlePool) -> u64 { pool.items.len() }
+pub fn AcpIdlePool.release_all(move pool: AcpIdlePool) needs { std.sys.Process } { let AcpIdlePool { items } = move pool; abort_acp_children(move items) }
+pub fn abort_acp_children(move children: Vec<AcpChild>) needs { std.sys.Process } { Vec.drain_with(move children) { move c => AcpChild.abort(move c) } }
 
 pub fn acp_entry_expired(last_used_ms: u64, now_ms: u64, idle_ttl_ms: u64) -> bool {
     now_ms >= last_used_ms && (now_ms - last_used_ms) >= idle_ttl_ms
 }
 
-/// Pure metadata snapshot of an idle `AcpChild` used by `AcpIdlePool` checkout/checkin planners.
 @derive(Eq, Show)
 pub struct AcpIdleSlotMeta {
     pub backend: bloodgate_core.BackendKind,
@@ -26,24 +24,7 @@ pub struct AcpIdleSlotMeta {
 }
 
 @derive(Copy, Eq, Show)
-pub enum AcpIdleCheckinPlan {
-    RejectIncoming,
-    InsertOnly,
-    EvictAndInsert { evict_idx: u64 },
-}
-
-priv fn acp_slot_exact_match(
-    meta: AcpIdleSlotMeta,
-    backend: bloodgate_core.BackendKind,
-    cache_key: Option<str>,
-    cwd: str,
-) -> bool {
-    if meta.backend != backend || meta.cwd != cwd { return false }
-    match (cache_key, meta.cache_key) {
-        (.Some(ck), .Some(eck)) => !ck.is_empty() && ck == eck,
-        _ => false,
-    }
-}
+pub enum AcpIdleCheckinPlan { RejectIncoming, InsertOnly, EvictAndInsert { evict_idx: u64 } }
 
 /// Plan an `AcpIdlePool` checkout over slot metadata, returning `(matched_idx, evicted_indices)`.
 pub fn acp_idle_plan_checkout(
@@ -59,38 +40,26 @@ pub fn acp_idle_plan_checkout(
     let matched: Option<u64> = .None
     let unbound_idx: Option<u64> = .None
     let count_same: u64 = 0u64
-    let lru_closeable_idx: Option<u64> = .None
-    let lru_closeable_ts: u64 = std.u64.MAX
+    let lru_idx: Option<u64> = .None
+    let lru_ts: u64 = std.u64.MAX
     for i in 0u64..slots.len() {
         let s = slots[i]
-        let alive = !acp_entry_expired(s.last_used_ms, now_ms, idle_ttl_ms) && s.alive
-        if !alive {
-            evicted.push(i)
-            continue
-        }
-        if matched.is_none() && acp_slot_exact_match(s, backend, cache_key, cwd) {
-            matched = .Some(i)
-            continue
-        }
+        if acp_entry_expired(s.last_used_ms, now_ms, idle_ttl_ms) || !s.alive { evicted.push(i); continue }
         if s.backend != backend { continue }
+        let exact = s.cwd == cwd && match (cache_key, s.cache_key) { (.Some(a), .Some(b)) => !a.is_empty() && a == b, _ => false }
+        if matched.is_none() && exact { matched = .Some(i); continue }
         count_same += 1u64
         if s.cwd != cwd { continue }
         if !s.has_session && s.cache_key.is_none() {
             unbound_idx = .Some(i)
-        } else if s.supports_session_close && s.last_used_ms < lru_closeable_ts {
-            lru_closeable_ts = s.last_used_ms
-            lru_closeable_idx = .Some(i)
+        } else if s.supports_session_close && s.last_used_ms < lru_ts {
+            lru_ts = s.last_used_ms
+            lru_idx = .Some(i)
         }
     }
-    if matched.is_some() {
-        return (matched, evicted)
-    }
-    if unbound_idx.is_some() {
-        return (unbound_idx, evicted)
-    }
-    if max_idle_per_backend > 0u64 && count_same >= max_idle_per_backend {
-        return (lru_closeable_idx, evicted)
-    }
+    if matched.is_some() { return (matched, evicted) }
+    if unbound_idx.is_some() { return (unbound_idx, evicted) }
+    if max_idle_per_backend > 0u64 && count_same >= max_idle_per_backend { return (lru_idx, evicted) }
     (.None, evicted)
 }
 
@@ -101,78 +70,65 @@ pub fn acp_idle_plan_checkin(
     incoming_alive: bool,
     max_idle_per_backend: u64,
 ) -> AcpIdleCheckinPlan {
-    if max_idle_per_backend == 0u64 || !incoming_alive {
-        return .RejectIncoming
-    }
+    if max_idle_per_backend == 0u64 || !incoming_alive { return .RejectIncoming }
     let count_same: u64 = 0u64
     let oldest_idx: Option<u64> = .None
     let oldest_ts: u64 = std.u64.MAX
     for i in 0u64..slots.len() {
         if slots[i].backend == incoming_backend {
             count_same += 1u64
-            if slots[i].last_used_ms < oldest_ts {
-                oldest_ts = slots[i].last_used_ms
-                oldest_idx = .Some(i)
-            }
+            if slots[i].last_used_ms < oldest_ts { oldest_ts = slots[i].last_used_ms; oldest_idx = .Some(i) }
         }
     }
-    if count_same >= max_idle_per_backend {
-        if oldest_idx is .Some(oi) {
-            return .EvictAndInsert { evict_idx: oi }
-        }
-    }
+    if count_same >= max_idle_per_backend && oldest_idx is .Some(evict_idx) { return .EvictAndInsert { evict_idx } }
     .InsertOnly
 }
 
-pub fn abort_acp_children(move children: Vec<AcpChild>) needs { std.sys.Process } {
-    Vec.drain_with(move children) { move c => AcpChild.abort(move c) }
-}
-
-priv fn replace_acp_idle_items_empty(mut pool: AcpIdlePool, move kept: Vec<AcpChild>, mut evicted: Vec<AcpChild>) {
-    let empty = std.mem.replace(mut pool.items, move kept)
-    Vec.drain_with(move empty) { move c => Vec.push_linear(mut evicted, move c) }
-}
-
-pub fn AcpIdlePool.len(pool: AcpIdlePool) -> u64 {
-    pool.items.len()
-}
-
-/// Remove expired or exited idle ACP children and return them so callers can abort outside the mutex.
-pub fn AcpIdlePool.take_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms: u64) -> Vec<AcpChild> {
-    if pool.items.len() == 0u64 { return Vec.new_linear() }
-    let expired_out: Vec<AcpChild> = Vec.new_linear()
+priv fn acp_pool_partition(mut pool: AcpIdlePool, matched_idx: Option<u64>, evicted_idxs: Vec<u64>) -> (Option<AcpChild>, Vec<AcpChild>) {
     let old = std.mem.replace(mut pool.items, Vec.new_linear())
     let kept: Vec<AcpChild> = Vec.new_linear()
+    let evicted: Vec<AcpChild> = Vec.new_linear()
+    let matched: Option<AcpChild> = .None
+    let idx: u64 = 0u64
     Vec.drain_with(move old) { move entry =>
-        let expired = acp_entry_expired(entry.last_used_ms, now_ms, idle_ttl_ms)
-        let alive = !expired && entry.is_alive()
-        if !alive {
-            Vec.push_linear(mut expired_out, move entry)
+        if matched_idx == .Some(idx) {
+            if std.mem.replace(mut matched, .Some(move entry)) is .Some(c) { Vec.push_linear(mut evicted, move c) }
+        } else if u64_vec_contains(evicted_idxs, idx) {
+            Vec.push_linear(mut evicted, move entry)
         } else {
             Vec.push_linear(mut kept, move entry)
         }
+        idx += 1u64
     }
-    replace_acp_idle_items_empty(mut pool, move kept, mut expired_out)
-    move expired_out
+    let empty = std.mem.replace(mut pool.items, move kept)
+    Vec.drain_with(move empty) { move c => Vec.push_linear(mut evicted, move c) }
+    (move matched, move evicted)
 }
 
 priv fn acp_idle_pool_snapshot_meta(mut items: Vec<AcpChild>, probe_alive: bool) -> Vec<AcpIdleSlotMeta> {
     let out: Vec<AcpIdleSlotMeta> = Vec.with_capacity(items.len())
     for i in 0u64..items.len() {
         out.push(AcpIdleSlotMeta {
-            backend: items[i].backend,
-            cwd: items[i].cwd.clone(),
-            cache_key: items[i].cache_key.clone(),
-            has_session: items[i].session_id.is_some(),
-            supports_session_close: items[i].supports_session_close,
-            last_used_ms: items[i].last_used_ms,
-            alive: if probe_alive { items[i].is_alive() } else { true },
+            backend: items[i].backend, cwd: items[i].cwd.clone(), cache_key: items[i].cache_key.clone(),
+            has_session: items[i].session_id.is_some(), supports_session_close: items[i].supports_session_close,
+            last_used_ms: items[i].last_used_ms, alive: if probe_alive { items[i].is_alive() } else { true },
         })
     }
     out
 }
 
-/// Check out a warm ACP child and return any expired/dead children to abort outside the mutex.
+pub fn AcpIdlePool.take_expired(mut pool: AcpIdlePool, now_ms: u64, idle_ttl_ms: u64) -> Vec<AcpChild> {
+    if pool.items.is_empty() { return Vec.new_linear() }
+    let evicted_idxs: Vec<u64> = []
+    for i in 0u64..pool.items.len() {
+        if acp_entry_expired(pool.items[i].last_used_ms, now_ms, idle_ttl_ms) || !pool.items[i].is_alive() { evicted_idxs.push(i) }
+    }
+    if evicted_idxs.is_empty() { return Vec.new_linear() }
+    let (unused_match, evicted) = acp_pool_partition(mut pool, .None, evicted_idxs)
+    if move unused_match is .Some(c) { Vec.push_linear(mut evicted, move c) }
+    move evicted
+}
+
 pub fn AcpIdlePool.checkout_with_evicted(
     mut pool: AcpIdlePool,
     backend: bloodgate_core.BackendKind,
@@ -182,67 +138,24 @@ pub fn AcpIdlePool.checkout_with_evicted(
     idle_ttl_ms: u64,
     max_idle_per_backend: u64 = bloodgate_core.ACP_MAX_IDLE_PER_BACKEND,
 ) -> (Option<AcpChild>, Vec<AcpChild>) {
-    let meta = acp_idle_pool_snapshot_meta(mut pool.items, true)
     let (matched_idx, evicted_idxs) = acp_idle_plan_checkout(
-        meta, backend, cache_key, cwd, now_ms, idle_ttl_ms, max_idle_per_backend,
+        acp_idle_pool_snapshot_meta(mut pool.items, true), backend, cache_key, cwd, now_ms, idle_ttl_ms, max_idle_per_backend,
     )
-    let old = std.mem.replace(mut pool.items, Vec.new_linear())
-    let kept: Vec<AcpChild> = Vec.new_linear()
-    let evicted: Vec<AcpChild> = Vec.new_linear()
-    let matched: Option<AcpChild> = .None
-    let idx: u64 = 0u64
-    Vec.drain_with(move old) { move entry =>
-        if matched_idx == .Some(idx) {
-            let prev = std.mem.replace(mut matched, .Some(move entry))
-            if move prev is .Some(c) { Vec.push_linear(mut evicted, move c) }
-        } else if u64_vec_contains(evicted_idxs, idx) {
-            Vec.push_linear(mut evicted, move entry)
-        } else {
-            Vec.push_linear(mut kept, move entry)
-        }
-        idx += 1u64
-    }
-    replace_acp_idle_items_empty(mut pool, move kept, mut evicted)
-    (move matched, move evicted)
+    acp_pool_partition(mut pool, matched_idx, evicted_idxs)
 }
 
-/// Check in a warm ACP child, returning any evicted (or dead) child so the caller can abort outside the mutex.
 pub fn AcpIdlePool.checkin_evicting(
     mut pool: AcpIdlePool,
     move acp: AcpChild,
     now_ms: u64,
     max_idle_per_backend: u64 = bloodgate_core.ACP_MAX_IDLE_PER_BACKEND,
 ) -> Option<AcpChild> {
-    let incoming_alive = acp.is_alive()
-    let meta = acp_idle_pool_snapshot_meta(mut pool.items, false)
-    let plan = acp_idle_plan_checkin(meta, acp.backend, incoming_alive, max_idle_per_backend)
-    if plan is .RejectIncoming {
-        return .Some(move acp)
-    }
+    let plan = acp_idle_plan_checkin(acp_idle_pool_snapshot_meta(mut pool.items, false), acp.backend, acp.is_alive(), max_idle_per_backend)
+    if plan is .RejectIncoming { return .Some(move acp) }
     acp.last_used_ms = now_ms
-    let evicted: Option<AcpChild> = .None
-    if plan is .EvictAndInsert { evict_idx } {
-        let removed_opt: Option<AcpChild> = try {
-            Option.Some(pool.items.swap_remove(evict_idx)?)
-        } catch { std.NotFound => .None }
-        match move removed_opt {
-            .Some(rem) => {
-                let prev = std.mem.replace(mut evicted, .Some(move rem))
-                match move prev {
-                    .Some(p) => Vec.push_linear(mut pool.items, move p),
-                    .None => (),
-                }
-            },
-            .None => (),
-        }
-    }
+    let evicted: Option<AcpChild> = if plan is .EvictAndInsert { evict_idx } {
+        try { Option.Some(pool.items.swap_remove(evict_idx)?) } catch { std.NotFound => .None }
+    } else { .None }
     Vec.push_linear(mut pool.items, move acp)
     move evicted
 }
-
-pub fn AcpIdlePool.release_all(move pool: AcpIdlePool) needs { std.sys.Process } {
-    let AcpIdlePool { items } = move pool
-    Vec.drain_with(move items) { move c => AcpChild.abort(move c) }
-}
-
-// ── Shared Per-Backend ACP Catalog Cache + Bound Server Address ──

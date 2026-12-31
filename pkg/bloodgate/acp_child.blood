@@ -1,8 +1,5 @@
 namespace bloodgate
 
-// Warm ACP child process wrapper, stderr diagnostic capture, multi-backend idle pool,
-// and lazy per-backend model catalog discovery.
-
 priv const ACP_STDERR_TAIL_MAX: u64 = 4_096u64
 priv const ACP_MAX_SAVED_SESSIONS: u64 = 256u64
 priv const ACP_MAX_LINE_BYTES: u64 = 32 * 1024 * 1024u64
@@ -10,12 +7,7 @@ priv const ACP_RX_COMPACT_THRESHOLD: u64 = 65_536u64
 priv const ACP_ISOLATED_AGY_SETTINGS_JSON: str = r#"{"allowNonWorkspaceAccess":false,"artifactReviewPolicy":"always-proceed","toolPermission":"ask","trustedWorkspaces":[]}"#
 
 @derive(Eq, Show)
-pub enum AcpReadLine {
-    Line(str),
-    Timeout,
-    Eof,
-    Error(str),
-}
+pub enum AcpReadLine { Line(str), Timeout, Eof, Error(str) }
 
 pub linear struct AcpChild {
     pub backend: bloodgate_core.BackendKind,
@@ -40,123 +32,88 @@ pub linear struct AcpChild {
     pub last_used_ms: u64,
 }
 
+priv fn acp_alloc_id(mut acp: AcpChild) -> u64 { let id = acp.next_id; acp.next_id += 1u64; id }
+
+priv fn acp_reset_session(mut acp: AcpChild) {
+    acp.session_id = .None; acp.bridge_id = .None; acp.cache_key = .None
+    acp.model = ""; acp.thought_level = ""; acp.fast_mode = false
+    acp.has_tools = false; acp.tools_hash = 0u64; acp.instructions_hash = 0u64
+    acp.history = bloodgate_core.AcpHistoryPrefix {}
+}
+
+priv fn push_agy_profile_args(mut args: Vec<str>, profile_opt: Option<str>) {
+    if profile_opt is .Some(prof) {
+        let t = prof.trim()
+        if !t.is_empty() && t != "user" && t != "default" { args.push("--app-data-dir"); args.push(t.clone()) }
+    }
+}
+
 priv fn build_env_with_cursor_token(tok_opt: Option<str>) -> Option<Vec<str>> needs { std.sys.Env } {
     let .Some(tok) = tok_opt else { return .None }
     if tok.is_empty() { return .None }
     let existing = std.sys.Env.vars()
-    let out: Vec<str> = []
+    let out: Vec<str> = Vec.with_capacity(existing.len() + 1u64)
     let replaced: bool = false
     for i in 0..existing.len() {
         let (k, v) = existing[i]
-        if k == "CURSOR_AUTH_TOKEN" {
-            out.push("CURSOR_AUTH_TOKEN=${tok}")
-            replaced = true
-        } else {
-            out.push("${k}=${v}")
-        }
+        if k == "CURSOR_AUTH_TOKEN" { out.push("CURSOR_AUTH_TOKEN=${tok}"); replaced = true } else { out.push("${k}=${v}") }
     }
-    if !replaced {
-        out.push("CURSOR_AUTH_TOKEN=${tok}")
-    }
+    if !replaced { out.push("CURSOR_AUTH_TOKEN=${tok}") }
     .Some(out)
 }
 
-priv fn prepare_isolated_agy_gemini_dir() -> Option<str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn prepare_isolated_agy_gemini_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? return .None
     if home.is_empty() { return .None }
-    let rel_dir: str = match std.sys.Env.var("BLOODGATE_AGY_GEMINI_DIR") {
-        .Some(v) => {
-            let t = v.trim()
-            if t.is_empty() { ".cache/bloodgate/agy-gemini" } else { t.clone() }
-        },
-        .None => ".cache/bloodgate/agy-gemini",
+    let rel = match std.sys.Env.var("BLOODGATE_AGY_GEMINI_DIR") {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone(),
+        _ => ".cache/bloodgate/agy-gemini",
     }
-    let full_gemini = if rel_dir.starts_with("/") { rel_dir.clone() } else { std.path.join(home, rel_dir) }
+    let full_gemini = if rel.starts_with("/") { rel } else { std.path.join(home, rel) }
     let app_dir = std.path.join(full_gemini, "antigravity-cli")
-    if !fs_exists_quiet(app_dir) {
-        try { std.sys.Fs.make_dir_all(app_dir)? } catch { std.sys.IoError => return .None }
-    }
-
-    // Write locked-down settings.json so native agy tools must ask session/request_permission
-    // (which bloodgate denies) instead of silently bypassing OpenCode with `always-proceed`.
+    if !fs_exists_quiet(app_dir) { try { std.sys.Fs.make_dir_all(app_dir)? } catch { std.sys.IoError => return .None } }
     let settings_path = std.path.join(app_dir, "settings.json")
-    let cur_settings = fs_read_text_opt(settings_path) ?? ""
-    if cur_settings.trim() != ACP_ISOLATED_AGY_SETTINGS_JSON {
+    if (fs_read_text_opt(settings_path) ?? "").trim() != ACP_ISOLATED_AGY_SETTINGS_JSON {
         let _ = write_private_atomic_quiet(settings_path, std.bytes.of_str(ACP_ISOLATED_AGY_SETTINGS_JSON).view_of())
     }
-
-    // Symlink the user's OAuth token into the isolated dir so `bloodgate login --backend antigravity`
-    // and token refreshes stay synchronized without inheriting plugins or toolPermission settings.
     let src_tok = "${home}/.gemini/antigravity-cli/antigravity-oauth-token"
     let dst_tok = std.path.join(app_dir, "antigravity-oauth-token")
     if fs_exists_quiet(src_tok) && !fs_exists_quiet(dst_tok) {
         let ln_cmd = std.sys.command("ln")
         ln_cmd.args = ["-sfn", src_tok, dst_tok]
-        let _ = try {
-            let _ = std.sys.Process.run(ln_cmd)?
-            true
-        } catch { std.sys.IoError => false, std.sys.Nonzero => false }
+        let _ = try { let _ = std.sys.Process.run(ln_cmd)?; true } catch { std.sys.IoError | std.sys.Nonzero => false }
     }
-
     .Some(full_gemini)
 }
 
 priv fn resolve_valid_acp_cwd(cwd: str) -> str needs { std.sys.Fs } {
-    let trimmed = cwd.trim()
-    if !trimmed.is_empty() && fs_is_dir_quiet(trimmed) {
-        return trimmed.clone()
-    }
-    "/tmp"
+    let t = cwd.trim()
+    if !t.is_empty() && fs_is_dir_quiet(t) { t.clone() } else { "/tmp" }
 }
 
 priv fn make_acp_spawn_command(
-    backend: bloodgate_core.BackendKind,
-    bin: str,
-    cfg: bloodgate_core.ProxyConfig,
-    cwd: str,
-    cursor_token_opt: Option<str>,
-    cached_agy_dir: Option<str> = .None,
+    backend: bloodgate_core.BackendKind, bin: str, cfg: bloodgate_core.ProxyConfig,
+    cwd: str, cursor_token_opt: Option<str>, cached_agy_dir: Option<str> = .None,
 ) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args: Vec<str> = match backend {
         .Antigravity => {
             let a: Vec<str> = ["acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false"]
-            match cfg.agy_profile_override {
-                .Some(prof) => {
-                    let trimmed = prof.trim()
-                    if !trimmed.is_empty() && trimmed != "user" && trimmed != "default" {
-                        a.push("--app-data-dir")
-                        a.push(trimmed.clone())
-                    }
-                },
-                .None => {
-                    let iso_opt = if cached_agy_dir.is_some() { cached_agy_dir } else { prepare_isolated_agy_gemini_dir() }
-                    if iso_opt is .Some(rel_dir) {
-                        a.push("--gemini-dir")
-                        a.push(rel_dir)
-                    }
-                },
+            if cfg.agy_profile_override.is_some() {
+                push_agy_profile_args(mut a, cfg.agy_profile_override)
+            } else if (if cached_agy_dir.is_some() { cached_agy_dir } else { prepare_isolated_agy_gemini_dir() }) is .Some(d) {
+                a.push("--gemini-dir"); a.push(d)
             }
             a
         },
         .CursorAcp => ["acp"],
         .Grok => ["agent", "stdio"],
-        .Custom(_) => match bloodgate_core.custom_acp_spec(backend, cfg) {
-            .Some(spec) => spec.args,
-            .None => ["acp"],
-        },
+        .Custom(_) => match bloodgate_core.custom_acp_spec(backend, cfg) { .Some(spec) => spec.args, .None => ["acp"] },
         .Cursor => [],
     }
-    let valid_cwd = resolve_valid_acp_cwd(cwd)
     let cmd = std.sys.command(bin)
-    cmd.args = args
-    cmd.cwd = valid_cwd
-    cmd.env = match backend {
-        .CursorAcp => build_env_with_cursor_token(cursor_token_opt),
-        _ => .None,
-    }
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.Capture
+    cmd.args = args; cmd.cwd = resolve_valid_acp_cwd(cwd)
+    cmd.env = if backend is .CursorAcp { build_env_with_cursor_token(cursor_token_opt) } else { .None }
+    cmd.stdout = std.sys.Stream.Capture; cmd.stderr = std.sys.Stream.Capture
     cmd
 }
 
@@ -164,8 +121,7 @@ pub fn AcpChild.drain_stderr(mut acp: AcpChild, wait_ns: u64) {
     let _ = try { acp.child.read_stderr_within(mut acp.stderr_buf, wait_ns)? } catch { std.sys.IoError => 0u64 }
     if acp.stderr_buf.len() > ACP_STDERR_TAIL_MAX {
         let drop_raw = acp.stderr_buf.len() - ACP_STDERR_TAIL_MAX
-        let safe_drop = bloodgate_core.utf8_ceil_boundary(acp.stderr_buf.view_of(), drop_raw)
-        acp.stderr_buf.consume(safe_drop)
+        acp.stderr_buf.consume(bloodgate_core.utf8_ceil_boundary(acp.stderr_buf.view_of(), drop_raw))
     }
 }
 
@@ -173,170 +129,105 @@ pub fn AcpChild.stderr_tail(mut acp: AcpChild) -> str {
     acp.drain_stderr(5_000_000u64)
     let raw = bloodgate_core.utf8_slice_or(acp.stderr_buf.view_of(), "")
     let trimmed = raw.trim()
-    if trimmed.len() <= 400u64 {
-        return trimmed.clone()
-    }
-    let start = trimmed.len() - 400u64
-    while start < trimmed.len() && (trimmed.byte(start) & 0xC0u8) == 0x80u8 {
-        start += 1u64
-    }
+    if trimmed.len() <= 400u64 { return trimmed.clone() }
+    let start = bloodgate_core.utf8_ceil_boundary(std.bytes.of_str(trimmed).view_of(), trimmed.len() - 400u64)
     trimmed[start..trimmed.len()].trim().clone()
 }
 
 pub fn AcpChild.with_stderr_context(mut acp: AcpChild, base_msg: str) -> str {
     let tail = acp.stderr_tail()
-    if tail.is_empty() {
-        return base_msg.clone()
-    }
-    "${base_msg} (stderr: ${tail})"
+    if tail.is_empty() { base_msg.clone() } else { "${base_msg} (stderr: ${tail})" }
 }
 
 pub fn AcpChild.send_line(mut child_acp: AcpChild, json_line: str) -> bool {
     let framed = try { acp.encode_ndjson_line(json_line)? } catch { acp.Error => return false }
-    try {
-        child_acp.child.write_all(framed.view_of())?
-        true
-    } catch { std.sys.IoError => false }
+    try { child_acp.child.write_all(framed.view_of())?; true } catch { std.sys.IoError => false }
 }
 
 priv fn acp_pump_framer(mut acp: AcpChild) -> Option<AcpReadLine> {
     if acp.rx_pos >= acp.rx.len() {
-        if acp.rx_pos > 0u64 {
-            acp.rx.clear()
-            acp.rx_pos = 0u64
-        }
+        if acp.rx_pos > 0u64 { acp.rx.clear(); acp.rx_pos = 0u64 }
         return .None
     }
     let out = std.bytes.Bytes.new()
-    let step = acp.framer.feed(acp.rx.view_range(acp.rx_pos, acp.rx.len()), mut out)
-    match step {
+    match acp.framer.feed(acp.rx.view_range(acp.rx_pos, acp.rx.len()), mut out) {
         .Line { consumed } => {
             acp.rx_pos += consumed
-            if acp.rx_pos >= acp.rx.len() {
-                acp.rx.clear()
-                acp.rx_pos = 0u64
-            } else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD {
-                acp.rx.consume(acp.rx_pos)
-                acp.rx_pos = 0u64
-            }
-            let line = bloodgate_core.bytes_into_str_or(move out, "")
-            .Some(.Line(line.trim().clone()))
+            if acp.rx_pos >= acp.rx.len() { acp.rx.clear(); acp.rx_pos = 0u64 }
+            else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD { acp.rx.consume(acp.rx_pos); acp.rx_pos = 0u64 }
+            .Some(.Line(bloodgate_core.bytes_into_str_or(move out, "").trim().clone()))
         },
-        .TooLong { consumed } => {
-            acp.rx_pos += consumed
-            .Some(.Error(acp.with_stderr_context("ACP stdout line exceeded max size")))
-        },
-        .NeedMore => {
-            acp.rx.clear()
-            acp.rx_pos = 0u64
-            .None
-        },
+        .TooLong { consumed } => { acp.rx_pos += consumed; .Some(.Error(acp.with_stderr_context("ACP stdout line exceeded max size"))) },
+        .NeedMore => { acp.rx.clear(); acp.rx_pos = 0u64; .None },
     }
 }
 
 pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine needs { std.sys.Clock } {
-    if acp_pump_framer(mut acp) is .Some(res) {
-        return res
-    }
+    if acp_pump_framer(mut acp) is .Some(res) { return res }
     let start_ms = acp_monotonic_ms()
     loop {
-        let now_ms = acp_monotonic_ms()
-        let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
-        let rem_ms = if elapsed < timeout_ms { timeout_ms - elapsed } else { 0u64 }
-        let n = try {
-            acp.child.read_stdout_within(mut acp.rx, rem_ms * 1_000_000u64)?
-        } catch {
+        let rem_ms = std.u64.saturating_sub(timeout_ms, std.u64.saturating_sub(acp_monotonic_ms(), start_ms))
+        let n = try { acp.child.read_stdout_within(mut acp.rx, rem_ms * 1_000_000u64)? } catch {
             e => {
-                if e.kind is .TimedOut {
-                    acp.drain_stderr(0u64)
-                    return .Timeout
-                }
+                if e.kind is .TimedOut { acp.drain_stderr(0u64); return .Timeout }
                 return .Error(acp.with_stderr_context(std.text.show(e)))
             },
         }
-        if acp_pump_framer(mut acp) is .Some(res) {
-            return res
-        }
+        if acp_pump_framer(mut acp) is .Some(res) { return res }
         if n == 0u64 {
             let tail_buf = std.bytes.Bytes.new()
-            match acp.framer.finish_into(mut tail_buf) {
-                .Line => {
-                    let tail = bloodgate_core.bytes_into_str_or(move tail_buf, "")
-                    return .Line(tail.trim().clone())
-                },
-                .TooLong => return .Error(acp.with_stderr_context("ACP stdout line exceeded max size")),
-                .Empty => {
-                    acp.drain_stderr(0u64)
-                    return .Eof
-                },
+            return match acp.framer.finish_into(mut tail_buf) {
+                .Line => .Line(bloodgate_core.bytes_into_str_or(move tail_buf, "").trim().clone()),
+                .TooLong => .Error(acp.with_stderr_context("ACP stdout line exceeded max size")),
+                .Empty => { acp.drain_stderr(0u64); .Eof },
             }
         }
-        let after_ms = acp_monotonic_ms()
-        let after_elapsed = if after_ms >= start_ms { after_ms - start_ms } else { 0u64 }
-        if after_elapsed >= timeout_ms {
-            return .Timeout
-        }
+        if std.u64.saturating_sub(acp_monotonic_ms(), start_ms) >= timeout_ms { return .Timeout }
     }
 }
 
-pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } {
-    let AcpChild {
-        backend: _, child, rx: _, rx_pos: _, framer: _, stderr_buf: _, next_id: _, session_id: _, bridge_id: _, cache_key: _,
-        cwd: _, model: _, thought_level: _, fast_mode: _, has_tools: _, tools_hash: _, instructions_hash: _, history: _, last_used_ms: _,
-    } = move acp
-    std.sys.IoChild.abort(move child)
-}
+pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } { let AcpChild { child, .. } = move acp; std.sys.IoChild.abort(move child) }
+pub fn AcpChild.is_alive(mut acp: AcpChild) -> bool { (try { acp.child.try_wait()? } catch { std.sys.IoError => return false }).is_none() }
 
-pub fn AcpChild.is_alive(mut acp: AcpChild) -> bool {
-    let exited = try { acp.child.try_wait()? } catch { std.sys.IoError => return false }
-    exited.is_none()
-}
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpPermissionOutcomeInner { outcome: str, @std.Json(omit_empty: true) option_id: Option<str> = .None }
+@derive(std.Json)
+priv struct AcpPermissionResultJson { outcome: AcpPermissionOutcomeInner }
 
 pub fn send_acp_permission_outcome(mut acp: AcpChild, req_id_raw: str, option_id: str) {
     let .Ok(id) = try jsonrpc.parse_id(req_id_raw) else { return }
     if id.is_null() { return }
-    let res = std.bytes.Bytes.with_capacity(64u64 + option_id.len())
-    if option_id.is_empty() {
-        res.push_str(r#"{"outcome":{"outcome":"cancelled"}}"#)
-    } else {
-        res.push_str(r#"{"outcome":{"outcome":"selected","optionId":"#)
-        std.json.push_str(mut res, option_id)
-        res.push_str(r#"}}"#)
-    }
-    let _ = acp.send_line(bloodgate_core.jsonrpc_encode_result_raw(id, bloodgate_core.bytes_into_str_or(move res, "{}")))
+    let inner = if option_id.is_empty() { AcpPermissionOutcomeInner { outcome: "cancelled" } }
+        else { AcpPermissionOutcomeInner { outcome: "selected", option_id: .Some(option_id.clone()) } }
+    let _ = acp.send_line(bloodgate_core.jsonrpc_encode_result_raw(id, std.json.encode<AcpPermissionResultJson>(AcpPermissionResultJson { outcome: inner })))
 }
 
 pub fn send_acp_method_not_found(mut acp: AcpChild, req_id_raw: str, method: str) {
     let .Ok(id) = try jsonrpc.parse_id(req_id_raw) else { return }
-    if id.is_null() { return }
-    let _ = acp.send_line(bloodgate_core.jsonrpc_encode_error(id, jsonrpc.RpcError.method_not_found_name(method)))
+    if !id.is_null() { let _ = acp.send_line(bloodgate_core.jsonrpc_encode_error(id, jsonrpc.RpcError.method_not_found_name(method))) }
 }
 
 pub fn extract_jsonrpc_error_msg(cur: std.json.Cursor) -> Option<str> {
     let .Some(ec) = bloodgate_core.json_opt_field(cur, "error") else { return .None }
     let msg = bloodgate_core.json_str(ec, "message", "ACP JSON-RPC error")
     if bloodgate_core.json_opt_field(ec, "data") is .Some(dc) {
-        let dk = bloodgate_core.json_kind(dc)
-        if dk is .Str {
-            let ds = bloodgate_core.json_as_str(dc) ?? ""
-            if !ds.is_empty() && ds != msg { return .Some("${msg}: ${ds}") }
-        } else if dk is .Object {
-            let detail = bloodgate_core.json_opt_field(dc, "error") ?? dc
-            let code = bloodgate_core.json_str(detail, "code", "")
-            let dm = bloodgate_core.json_str(detail, "message", "")
-            if bloodgate_core.is_context_overflow(std.text.ascii_lower_str(code)) {
-                return .Some("${msg}: ${code}: ${dm}")
-            }
-            if !dm.is_empty() && dm != msg { return .Some("${msg}: ${dm}") }
+        match bloodgate_core.json_kind(dc) {
+            .Str => { let ds = bloodgate_core.json_as_str(dc) ?? ""; if !ds.is_empty() && ds != msg { return .Some("${msg}: ${ds}") } },
+            .Object => {
+                let d = bloodgate_core.json_opt_field(dc, "error") ?? dc
+                let code = bloodgate_core.json_str(d, "code", "")
+                let dm = bloodgate_core.json_str(d, "message", "")
+                if bloodgate_core.is_context_overflow(std.text.ascii_lower_str(code)) { return .Some("${msg}: ${code}: ${dm}") }
+                if !dm.is_empty() && dm != msg { return .Some("${msg}: ${dm}") }
+            },
+            _ => (),
         }
     }
     .Some(msg)
 }
 
-priv fn acp_remaining_poll_ms(start_ms: u64, timeout_ms: u64, max_step_ms: u64) -> Option<u64>
-    needs { std.sys.Clock } {
-    let now_ms = acp_monotonic_ms()
-    let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+priv fn acp_remaining_poll_ms(start_ms: u64, timeout_ms: u64, max_step_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    let elapsed = std.u64.saturating_sub(acp_monotonic_ms(), start_ms)
     if elapsed >= timeout_ms { return .None }
     let rem = timeout_ms - elapsed
     .Some(if rem > max_step_ms { max_step_ms } else { rem })
@@ -347,175 +238,104 @@ priv fn acp_reply_unsolicited_request(mut acp: AcpChild, cur: std.json.Cursor, m
     let id_raw = bloodgate_core.json_raw_str(ic, "")
     if id_raw.is_empty() || id_raw == "null" { return }
     if method == "session/request_permission" {
-        let params_str = match bloodgate_core.json_opt_field(cur, "params") {
-            .Some(pc) => bloodgate_core.json_raw_str(pc, "{}"),
-            .None => "{}",
-        }
-        send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, false))
-    } else {
-        send_acp_method_not_found(mut acp, id_raw, method)
-    }
+        let p = match bloodgate_core.json_opt_field(cur, "params") { .Some(pc) => bloodgate_core.json_raw_str(pc, "{}"), .None => "{}" }
+        send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(p, false))
+    } else { send_acp_method_not_found(mut acp, id_raw, method) }
 }
 
-priv fn acp_try_match_response_line(
-    mut acp: AcpChild,
-    line: str,
-    expected_id: u64,
-) -> Option<str> fails { bloodgate_core.AcpError } {
-    if line.is_empty() || !line.starts_with("{") { return .None }
-    let cur = std.json.Cursor.new(line)
-    let method = bloodgate_core.json_str(cur, "method", "")
-    if !method.is_empty() {
-        // Handle unsolicited server-to-client requests so the child never deadlocks.
-        acp_reply_unsolicited_request(mut acp, cur, method)
-        return .None
-    }
-    let .Some(rid) = bloodgate_core.json_opt_u64(cur, "id") else { return .None }
-    if rid != expected_id { return .None }
-    if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
-        fail .Rpc { detail: emsg }
-    }
-    if bloodgate_core.json_opt_field(cur, "result") is .Some(rc) {
-        return .Some(bloodgate_core.json_raw_str(rc, "{}"))
-    }
-    .Some("{}")
-}
-
-pub fn acp_wait_for_response(mut acp: AcpChild, expected_id: u64, timeout_ms: u64) -> str
+priv fn acp_wait_for_responses(mut acp: AcpChild, expected_ids: Vec<u64>, timeout_ms: u64) -> Map<u64, Result<str, str>>
     needs { std.sys.Clock } fails { bloodgate_core.AcpError } {
+    let results: Map<u64, Result<str, str>> = Map.new()
+    if expected_ids.is_empty() { return results }
     let start_ms = acp_monotonic_ms()
-    loop {
+    while results.len() < expected_ids.len() {
         let .Some(step) = acp_remaining_poll_ms(start_ms, timeout_ms, 250u64) else {
-            fail .Timeout { detail: acp.with_stderr_context("Timed out waiting for ${acp.backend.display_name()} ACP response (id=${expected_id})") }
+            fail .Timeout { detail: acp.with_stderr_context("Timed out waiting for ${acp.backend.display_name()} ACP response (id=${expected_ids[0]})") }
         }
         match acp.read_line(step) {
             .Timeout => continue,
             .Eof => fail .Closed { detail: acp.with_stderr_context("${acp.backend.display_name()} ACP process exited unexpectedly") },
             .Error(e) => fail .Io { detail: "${acp.backend.display_name()} ACP read error: $e" },
             .Line(line) => {
-                if acp_try_match_response_line(mut acp, line, expected_id)? is .Some(res) {
-                    return res
+                if line.is_empty() || !line.starts_with("{") { continue }
+                let cur = std.json.Cursor.new(line)
+                let method = bloodgate_core.json_str(cur, "method", "")
+                if !method.is_empty() { acp_reply_unsolicited_request(mut acp, cur, method); continue }
+                if bloodgate_core.json_opt_u64(cur, "id") is .Some(rid) && expected_ids.contains(rid) {
+                    let reply: Result<str, str> = match extract_jsonrpc_error_msg(cur) {
+                        .Some(emsg) => .Err(emsg),
+                        .None => .Ok(match bloodgate_core.json_opt_field(cur, "result") { .Some(rc) => bloodgate_core.json_raw_str(rc, "{}"), .None => "{}" }),
+                    }
+                    results.insert(rid, reply)
                 }
             },
         }
     }
+    results
+}
+
+pub fn acp_wait_for_response(mut acp: AcpChild, expected_id: u64, timeout_ms: u64) -> str
+    needs { std.sys.Clock } fails { bloodgate_core.AcpError } {
+    let results = acp_wait_for_responses(mut acp, [expected_id], timeout_ms)?
+    match results.lookup(expected_id) { .Some(.Ok(res)) => res, .Some(.Err(emsg)) => fail .Rpc { detail: emsg }, .None => "{}" }
 }
 
 priv fn acp_auth_method_for_backend(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> Option<str> {
     match backend {
         .CursorAcp => .Some("cursor_login"),
         .Grok => .Some("grok.com"),
-        .Custom(_) => match bloodgate_core.custom_acp_spec(backend, cfg) {
-            .Some(spec) => spec.auth_method,
-            .None => .None,
-        },
+        .Custom(_) => match bloodgate_core.custom_acp_spec(backend, cfg) { .Some(spec) => spec.auth_method, .None => .None },
         _ => .None,
     }
 }
 
+@derive(Copy, std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpInitFsCaps { read_text_file: bool = false, write_text_file: bool = false }
+@derive(Copy, std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpInitClientCaps { fs: AcpInitFsCaps = AcpInitFsCaps {}, terminal: bool = false }
+@derive(std.Json)
+priv struct AcpInitClientInfo { name: str = "bloodgate", title: str = "bloodgate", version: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AcpInitParams { protocol_version: u64 = 1u64, client_capabilities: AcpInitClientCaps = AcpInitClientCaps {}, client_info: AcpInitClientInfo }
+
 pub fn AcpChild.spawn_and_init(
-    backend: bloodgate_core.BackendKind,
-    bin: str,
-    cfg: bloodgate_core.ProxyConfig,
-    cwd: str,
-    cursor_token_opt: Option<str>,
-    cached_agy_dir: Option<str> = .None,
+    backend: bloodgate_core.BackendKind, bin: str, cfg: bloodgate_core.ProxyConfig,
+    cwd: str, cursor_token_opt: Option<str>, cached_agy_dir: Option<str> = .None,
 ) -> AcpChild needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bloodgate_core.AcpError } {
     let valid_cwd = resolve_valid_acp_cwd(cwd)
     let cmd = make_acp_spawn_command(backend, bin, cfg, valid_cwd, cursor_token_opt, cached_agy_dir)
     let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Pipe,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        own_group: true,
-        reset_sigpipe: true,
+        stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture,
+        own_group: true, reset_sigpipe: true,
     }
-    let line_framer = match (try acp.LineFramer.new(ACP_MAX_LINE_BYTES)) {
-        .Ok(f) => move f,
-        .Err(_) => fail .Spawn { detail: "Invalid ACP line framer limit" },
-    }
-    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
-        e => fail .Spawn { detail: "Failed to spawn ${backend.display_name()} CLI ($bin): ${std.text.show(e)}" },
-    }
+    let line_framer = match (try acp.LineFramer.new(ACP_MAX_LINE_BYTES)) { .Ok(f) => move f, .Err(_) => fail .Spawn { detail: "Invalid ACP line framer limit" } }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail .Spawn { detail: "Failed to spawn ${backend.display_name()} CLI ($bin): ${std.text.show(e)}" } }
     let acp = AcpChild {
-        backend,
-        child,
-        rx: std.bytes.Bytes.new(),
-        rx_pos: 0u64,
-        framer: move line_framer,
-        stderr_buf: std.bytes.Bytes.new(),
-        next_id: 2u64,
-        session_id: .None,
-        bridge_id: .None,
-        cache_key: .None,
-        cwd: valid_cwd,
-        model: "",
-        thought_level: "",
-        fast_mode: false,
-        has_tools: false,
-        tools_hash: 0u64,
-        instructions_hash: 0u64,
-        supports_session_close: false,
-        last_used_ms: acp_monotonic_ms(),
+        backend, child, rx: std.bytes.Bytes.new(), rx_pos: 0u64, framer: move line_framer, stderr_buf: std.bytes.Bytes.new(),
+        next_id: 2u64, session_id: .None, bridge_id: .None, cache_key: .None, cwd: valid_cwd,
+        model: "", thought_level: "", fast_mode: false, has_tools: false, tools_hash: 0u64, instructions_hash: 0u64,
+        supports_session_close: false, last_used_ms: acp_monotonic_ms(),
     }
     errdefer AcpChild.abort(move acp)
-    let init_req = bloodgate_core.jsonrpc_encode_request_raw(
-        1u64,
-        "initialize",
-        "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodgate\",\"title\":\"bloodgate\",\"version\":\"${BLOODGATE_VERSION}\"}}",
-    )
-    if !acp.send_line(init_req) {
-        fail .Io { detail: acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI") }
-    }
-    let init_res_json = acp_wait_for_response(mut acp, 1u64, bloodgate_core.ACP_INIT_TIMEOUT_MS)?
-    acp.supports_session_close = bloodgate_core.parse_acp_init_supports_session_close(init_res_json)
-
-    // Call ACP `authenticate` for backends that require explicit method handshake (Cursor ACP, Grok Build, or custom).
+    let init_req = bloodgate_core.jsonrpc_encode_request_typed(1u64, "initialize", AcpInitParams { client_info: AcpInitClientInfo { version: BLOODGATE_VERSION } })
+    if !acp.send_line(init_req) { fail .Io { detail: acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI") } }
+    acp.supports_session_close = bloodgate_core.parse_acp_init_supports_session_close(acp_wait_for_response(mut acp, 1u64, bloodgate_core.ACP_INIT_TIMEOUT_MS)?)
     if acp_auth_method_for_backend(backend, cfg) is .Some(method_id) {
-        let aid = acp.next_id
-        acp.next_id += 1u64
-        let auth_req = bloodgate_core.jsonrpc_encode_request_typed(aid, "authenticate", bloodgate_core.AcpAuthenticateParams { method_id: method_id.clone() })
-        if !acp.send_line(auth_req) {
+        let aid = acp_alloc_id(mut acp)
+        if !acp.send_line(bloodgate_core.jsonrpc_encode_request_typed(aid, "authenticate", bloodgate_core.AcpAuthenticateParams { method_id: method_id.clone() })) {
             fail .Auth { detail: acp.with_stderr_context("Failed to send ACP authenticate to ${backend.display_name()} CLI") }
         }
-        let _ = try { acp_wait_for_response(mut acp, aid, 10_000u64)? } catch {
-            err => fail .Auth { detail: "${backend.display_name()} authentication failed: ${err.detail()}" },
-        }
+        let _ = try { acp_wait_for_response(mut acp, aid, 10_000u64)? } catch { err => fail .Auth { detail: "${backend.display_name()} authentication failed: ${err.detail()}" } }
     }
-
     move acp
 }
 
-/// Close an active ACP session on a warm child that advertises `session/close`,
-/// resetting its session binding so the subprocess can be recycled cleanly.
 pub fn AcpChild.try_close_session(mut acp: AcpChild) -> bool needs { std.sys.Clock } {
     if !acp.supports_session_close { return false }
     let .Some(sid) = acp.session_id else { return true }
-    if sid.is_empty() {
-        acp.session_id = .None
-        acp.bridge_id = .None
-        acp.cache_key = .None
-        return true
-    }
-    let close_id = acp.next_id
-    acp.next_id += 1u64
-    if !acp.send_line(bloodgate_core.encode_acp_session_close_json(close_id, sid)) {
-        return false
-    }
-    match try acp_wait_for_response(mut acp, close_id, 3_000u64) {
-        .Ok(_) => {
-            acp.session_id = .None
-            acp.bridge_id = .None
-            acp.cache_key = .None
-            acp.model = ""
-            acp.thought_level = ""
-            acp.fast_mode = false
-            acp.has_tools = false
-            acp.tools_hash = 0u64
-            acp.instructions_hash = 0u64
-            acp.history = bloodgate_core.AcpHistoryPrefix {}
-            true
-        },
-        .Err(_) => false,
-    }
+    if sid.is_empty() { acp_reset_session(mut acp); return true }
+    let close_id = acp_alloc_id(mut acp)
+    if !acp.send_line(bloodgate_core.encode_acp_session_close_json(close_id, sid)) { return false }
+    if (try acp_wait_for_response(mut acp, close_id, 3_000u64)) is .Ok(_) { acp_reset_session(mut acp); return true }
+    false
 }

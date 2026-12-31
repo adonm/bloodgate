@@ -1,629 +1,537 @@
 namespace bloodgate
 
 @derive(Copy, Eq, Show)
-pub enum AcpAttemptOutcome {
-    Done,
-    RetryFresh,
+pub enum AcpAttemptOutcome { Done, RetryFresh }
+
+priv linear struct AcpMuxTurnHandle {
+    pub mux_tx: std.sync.Sink<AcpMuxCmd>, pub mux_state: std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    pub spawn: MuxSpawnSpec, pub session_epoch: u64 = 0u64, pub cur_model: str = "", pub cur_thought: str = "",
+    pub host_died: bool = false, pub stream_ch: Vec<std.sync.Channel<AcpMuxStreamMsg>>,
+}
+
+priv fn acp_mux_handle_release(move h: AcpMuxTurnHandle) {
+    let AcpMuxTurnHandle { mux_tx, mux_state, stream_ch, .. } = move h
+    Vec.drain_with(move stream_ch) { move ch => std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    std.sync.Sink.release(move mux_tx)
+    std.sync.Shared.release_mutex(move mux_state)
+}
+
+priv linear struct AcpTurnTransport { pub direct: Vec<AcpChild>, pub mux: Vec<AcpMuxTurnHandle> }
+
+priv fn tr_from_direct(move acp: AcpChild) -> AcpTurnTransport {
+    let d: Vec<AcpChild> = Vec.new_linear(); Vec.push_linear(mut d, move acp)
+    AcpTurnTransport { direct: move d, mux: Vec.new_linear() }
+}
+
+priv fn tr_from_mux(move h: AcpMuxTurnHandle) -> AcpTurnTransport {
+    let m: Vec<AcpMuxTurnHandle> = Vec.new_linear(); Vec.push_linear(mut m, move h)
+    AcpTurnTransport { direct: Vec.new_linear(), mux: move m }
+}
+
+priv fn tr_is_mux(tr: AcpTurnTransport) -> bool { !tr.mux.is_empty() }
+priv fn tr_alloc_id(mut tr: AcpTurnTransport) -> u64 { if tr_is_mux(tr) { acp_mux_alloc_id(tr.mux[0].mux_state) } else { acp_alloc_id(mut tr.direct[0]) } }
+priv fn tr_send_cancel_if_direct(mut tr: AcpTurnTransport, sid: str) { if !tr_is_mux(tr) { let _ = tr.direct[0].send_line(encode_acp_session_cancel_json(sid)) } }
+priv fn tr_close_session_if_mux(tr: AcpTurnTransport, sid: str) { if tr_is_mux(tr) { mux_send_close_session(tr.mux[0].mux_tx, tr.mux[0].mux_state, sid) } }
+priv fn tr_stderr_context(mut tr: AcpTurnTransport, msg: str) -> str { if tr_is_mux(tr) { msg.clone() } else { tr.direct[0].with_stderr_context(msg) } }
+
+priv fn tr_abort(move tr: AcpTurnTransport) needs { std.sys.Process } {
+    let AcpTurnTransport { direct, mux } = move tr
+    abort_acp_children(move direct)
+    Vec.drain_with(move mux) { move h => acp_mux_handle_release(move h) }
+}
+
+priv fn tr_call_rpc(mut tr: AcpTurnTransport, id: u64, json_line: str, direct_ms: u64, mux_ms: u64) -> str
+    needs { std.sys.Clock } fails { bloodgate_core.AcpError } {
+    if tr_is_mux(tr) {
+        let sp = tr.mux[0].spawn.clone()
+        return acp_mux_call_rpc(tr.mux[0].mux_tx, tr.mux[0].mux_state, sp.cli_bin, sp.cfg, sp.cached_agy_dir, id, json_line, mux_ms)?
+    }
+    if !tr.direct[0].send_line(json_line) { fail .Io { detail: tr.direct[0].with_stderr_context("Failed to send ACP RPC request") } }
+    acp_wait_for_response(mut tr.direct[0], id, direct_ms)?
+}
+
+priv fn tr_start_prompt(mut tr: AcpTurnTransport, sid: str, prompt_id: u64, prompt_json: str, tools: Vec<openai_responses.ToolSpec>) -> Option<str> {
+    if !tr_is_mux(tr) {
+        return if tr.direct[0].send_line(prompt_json) { .None } else { .Some(tr.direct[0].with_stderr_context("Failed to send ACP session/prompt")) }
+    }
+    let stream_ch = std.sync.Channel.unbounded<AcpMuxStreamMsg>()
+    let cmd = AcpMuxCmd.StartPrompt {
+        spawn: tr.mux[0].spawn.clone(), host_epoch: tr.mux[0].session_epoch, session_id: sid.clone(),
+        prompt_id, json_line: prompt_json.clone(), registered_tools: tools.clone(), ev_tx: stream_ch.sink(),
+    }
+    if !mux_try_send(tr.mux[0].mux_tx, move cmd) {
+        std.sync.Channel.close(stream_ch); std.sync.Channel.release(move stream_ch)
+        return .Some("Shared Antigravity ACP host unavailable")
+    }
+    let old = std.mem.replace(mut tr.mux[0].stream_ch, Vec.new_linear())
+    Vec.drain_with(move old) { move ch => std.sync.Channel.close(ch); std.sync.Channel.release(move ch) }
+    Vec.push_linear(mut tr.mux[0].stream_ch, move stream_ch)
+    .None
+}
+
+priv fn tr_read_stream(mut tr: AcpTurnTransport, wait_ms: u64) -> AcpReadLine needs { std.sys.Clock } {
+    if !tr_is_mux(tr) { return tr.direct[0].read_line(wait_ms) }
+    if tr.mux[0].stream_ch.is_empty() { tr.mux[0].host_died = true; return .Eof }
+    match tr.mux[0].stream_ch[0].recv_timeout(wait_ms * 1_000_000u64) {
+        .Ok(.Line(line)) => .Line(line),
+        .Ok(.HostDied(msg)) => { tr.mux[0].host_died = true; .Error(msg) },
+        .Err(.Closed) => { tr.mux[0].host_died = true; .Eof },
+        .Err(.Timeout) => .Timeout,
+    }
+}
+
+priv struct AcpTurnCtx {
+    pub backend: bloodgate_core.BackendKind, pub req: openai_responses.ResponsesRequest,
+    pub trace: bloodgate_core.TraceContext, pub cfg: bloodgate_core.ProxyConfig,
+    pub cli_bin: str, pub cwd: str, pub cursor_token: Option<str>, pub cached_agy_dir: Option<str>,
+    pub has_tools: bool, pub cur_tools_hash: u64, pub cur_instructions_hash: u64,
+    pub allow_warm: bool, pub can_retry_warm: bool, pub bridge_id: str,
+    pub mcp_url_opt: Option<str> = .None, pub session_id: str = "",
+    pub history: bloodgate_core.AcpHistoryPrefix = bloodgate_core.AcpHistoryPrefix { known: true },
+    pub replay_from: u64 = 0u64, pub is_fresh_session: bool = true,
+    pub concurrent_collision: bool = false, pub warm_mismatch: bool = false, pub invoke_close_reason: str = "turn ended",
 }
 
 priv fn acp_effective_prompt_timeout(cfg: bloodgate_core.ProxyConfig, emitted_output: bool) -> u64 {
-    let prompt_timeout_ms = if cfg.acp_prompt_timeout_ms == 0u64 { bloodgate_core.ACP_PROMPT_IDLE_TIMEOUT_MS } else { cfg.acp_prompt_timeout_ms }
-    if emitted_output { return prompt_timeout_ms }
-    let raw_ttft_ms = if cfg.acp_ttft_timeout_ms == 0u64 { bloodgate_core.ACP_TTFT_TIMEOUT_MS } else { cfg.acp_ttft_timeout_ms }
-    if raw_ttft_ms < prompt_timeout_ms { raw_ttft_ms } else { prompt_timeout_ms }
+    let pt = if cfg.acp_prompt_timeout_ms == 0u64 { bloodgate_core.ACP_PROMPT_IDLE_TIMEOUT_MS } else { cfg.acp_prompt_timeout_ms }
+    if emitted_output { return pt }
+    let ttft = if cfg.acp_ttft_timeout_ms == 0u64 { bloodgate_core.ACP_TTFT_TIMEOUT_MS } else { cfg.acp_ttft_timeout_ms }
+    if ttft < pt { ttft } else { pt }
 }
 
 priv fn acp_held_poll_backoff_ms(held_for: u64, cap_ms: u64) -> u64 {
-    let raw: u64 = if held_for < 200u64 {
-        5u64
-    } else if held_for < 1_000u64 {
-        15u64
-    } else if held_for < 5_000u64 {
-        50u64
-    } else {
-        100u64
-    }
+    let raw: u64 = if held_for < 200u64 { 5u64 } else if held_for < 1_000u64 { 15u64 } else if held_for < 5_000u64 { 50u64 } else { 100u64 }
     if raw > cap_ms { cap_ms } else { raw }
 }
 
 priv fn acp_stream_idle_poll_ms(has_tools: bool, idle_polls: u64, no_tools_ms: u64) -> u64 {
-    if !has_tools { return no_tools_ms }
-    if idle_polls < 4u64 { return 5u64 }
-    if idle_polls < 16u64 { return 10u64 }
-    25u64
+    if !has_tools { no_tools_ms } else if idle_polls < 4u64 { 5u64 } else if idle_polls < 16u64 { 10u64 } else { 25u64 }
 }
 
 @cold
 priv fn acp_held_timeout_error(backend: bloodgate_core.BackendKind) -> openai_responses.HttpErrorResponse {
     openai_responses.HttpErrorResponse {
-        status: 504u16,
-        should_retry: true,
-        error_type: "timeout_error",
-        error_code: "held_run_timeout",
+        status: 504u16, should_retry: true, error_type: "timeout_error", error_code: "held_run_timeout",
         message: "Held ${backend.display_name()} ACP Run timed out waiting for tool output",
     }
 }
 
-priv fn acp_check_cmd_abort(cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>) -> bool {
-    match cmd_rx.try_recv() {
-        .Ok(.Abort) => true,
-        .Ok(_) => false,
-        .Err(.Closed) => true,
-        .Err(_) => false,
-    }
-}
-
-priv fn acp_apply_mid_turn_line_action(
-    backend: bloodgate_core.BackendKind,
-    action: AcpLineAction,
-    mut counters: AcpPromptCounters,
-    mut clean_finish: bool,
-) -> bool {
+priv fn acp_apply_mid_turn_line_action(backend: bloodgate_core.BackendKind, action: AcpLineAction, mut counters: AcpPromptCounters, mut clean_finish: bool) -> bool {
     match action {
         .Continue => false,
-        .TurnDone => {
-            clean_finish = true
-            true
-        },
-        .TurnIncomplete => {
-            clean_finish = true
-            true
-        },
-        .Failed => {
-            counters.finish = .Some(.Failed(bloodgate_core.classify_acp_error(backend, counters.failed_msg)))
-            true
-        },
+        .TurnDone | .TurnIncomplete => { clean_finish = true; true },
+        .Failed => { counters.finish = .Some(.Failed(bloodgate_core.classify_acp_error(backend, counters.failed_msg))); true },
     }
 }
 
 priv fn acp_finalize_resumed_lease(
-    backend: bloodgate_core.BackendKind,
-    saved_sid: str,
-    returned_sid: str,
-    move saved_lease: AcpSessionLease,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    mut concurrent_collision: bool,
+    backend: bloodgate_core.BackendKind, saved_sid: str, returned_sid: str, move saved_lease: AcpSessionLease,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, mut concurrent_collision: bool,
 ) -> (str, Option<AcpSessionLease>) {
     let active_sid = if returned_sid.is_empty() { saved_sid.clone() } else { returned_sid.clone() }
-    if active_sid == saved_sid {
-        return (active_sid, .Some(move saved_lease))
-    }
+    if active_sid == saved_sid { return (active_sid, .Some(move saved_lease)) }
     AcpSessionLease.release(move saved_lease, acp_meta)
     match try_acquire_acp_session_lease(acp_meta, backend, active_sid) {
         .Some(new_l) => (active_sid, .Some(move new_l)),
-        .None => {
-            concurrent_collision = true
-            ("", .None)
-        },
+        .None => { concurrent_collision = true; ("", .None) },
     }
 }
 
-priv fn acp_apply_child_session_metadata(
-    mut acp: AcpChild,
-    session_id: str,
-    bridge_id: str,
-    cache_key: Option<str>,
-    cwd: str,
-    has_tools: bool,
-    tools_hash: u64,
-    instructions_hash: u64,
-) {
-    acp.session_id = .Some(session_id.clone())
-    acp.bridge_id = if has_tools { .Some(bridge_id.clone()) } else { .None }
-    acp.cache_key = cache_key.clone()
-    acp.cwd = cwd.clone()
-    acp.model = ""
-    acp.thought_level = ""
-    acp.fast_mode = false
-    acp.has_tools = has_tools
-    acp.tools_hash = tools_hash
-    acp.instructions_hash = instructions_hash
+priv fn acp_apply_child_session_metadata(mut acp: AcpChild, ctx: AcpTurnCtx, cache_key: Option<str>) {
+    acp.session_id = .Some(ctx.session_id.clone())
+    acp.bridge_id = if ctx.has_tools { .Some(ctx.bridge_id.clone()) } else { .None }
+    acp.cache_key = cache_key.clone(); acp.cwd = ctx.cwd.clone()
+    acp.model = ""; acp.thought_level = ""; acp.fast_mode = false
+    acp.has_tools = ctx.has_tools; acp.tools_hash = ctx.cur_tools_hash; acp.instructions_hash = ctx.cur_instructions_hash
 }
 
-priv fn acp_checkout_or_spawn_child(
-    backend: bloodgate_core.BackendKind,
-    cfg: bloodgate_core.ProxyConfig,
-    cli_bin: str,
-    cwd: str,
-    cursor_token: Option<str>,
-    cached_agy_dir: Option<str>,
-    allow_warm: bool,
-    prompt_cache_key: Option<str>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
-) -> (Option<AcpChild>, bool) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let checked_out: Option<AcpChild> = if allow_warm {
-        let (matched, expired_evicted) = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
-            pool.checkout_with_evicted(backend, prompt_cache_key, cwd, acp_monotonic_ms(), cfg.acp_idle_ttl_ms, cfg.acp_max_idle_per_backend)
+priv fn acp_open_transport(
+    use_mux: bool, mut ctx: AcpTurnCtx, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>, acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+) -> Option<AcpTurnTransport> needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if use_mux {
+        ctx.can_retry_warm = ctx.allow_warm
+        return .Some(tr_from_mux(AcpMuxTurnHandle {
+            mux_tx: std.sync.Sink.share(acp_mux_tx), mux_state: std.sync.Shared.share(acp_mux_state),
+            spawn: MuxSpawnSpec { cli_bin: ctx.cli_bin.clone(), cfg: ctx.cfg.clone(), cached_agy_dir: ctx.cached_agy_dir.clone() },
+            stream_ch: Vec.new_linear(),
+        }))
+    }
+    let checked_out: Option<AcpChild> = if ctx.allow_warm {
+        let (matched, evicted) = std.sync.Shared.with_mutex(acp_idle) { mut pool =>
+            pool.checkout_with_evicted(ctx.backend, ctx.req.prompt_cache_key, ctx.cwd, acp_monotonic_ms(), ctx.cfg.acp_idle_ttl_ms, ctx.cfg.acp_max_idle_per_backend)
         }
-        abort_acp_children(move expired_evicted)
+        abort_acp_children(move evicted)
         move matched
-    } else {
-        .None
-    }
+    } else { .None }
     match move checked_out {
         .Some(c) => {
-            log_event(.Debug, "acp", "${backend.slug()} checked out warm child (has_session=${c.session_id.is_some()}, closeable=${c.supports_session_close})")
-            (.Some(move c), true)
+            ctx.can_retry_warm = ctx.allow_warm
+            log_event(.Debug, "acp", "${ctx.backend.slug()} checked out warm child (has_session=${c.session_id.is_some()}, closeable=${c.supports_session_close})")
+            .Some(tr_from_direct(move c))
         },
         .None => {
-            log_event(.Debug, "acp", "${backend.slug()} spawning fresh ACP child (${cli_bin})")
-            match try AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir) {
-                .Ok(c) => (.Some(move c), false),
+            ctx.can_retry_warm = false
+            log_event(.Debug, "acp", "${ctx.backend.slug()} spawning fresh ACP child (${ctx.cli_bin})")
+            match try AcpChild.spawn_and_init(ctx.backend, ctx.cli_bin, ctx.cfg, ctx.cwd, ctx.cursor_token, ctx.cached_agy_dir) {
+                .Ok(c) => .Some(tr_from_direct(move c)),
                 .Err(err) => {
-                    log_event(.Warn, "acp", "${backend.slug()} spawn/init failed: ${err.detail()}")
-                    let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error_typed(backend, err)))
-                    (.None, false)
+                    log_event(.Warn, "acp", "${ctx.backend.slug()} spawn/init failed: ${err.detail()}")
+                    let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error_typed(ctx.backend, err)))
+                    .None
                 },
             }
         },
     }
 }
 
+priv fn acp_check_warm_config_and_history(
+    ctx: AcpTurnCtx, cwd: str, has_tools: bool, tools_hash: u64, instructions_hash: u64,
+    bridge_id: Option<str>, hist: bloodgate_core.AcpHistoryPrefix, allow: bool,
+) -> Option<u64> {
+    let cfg_ok = allow && cwd == ctx.cwd && has_tools == ctx.has_tools && tools_hash == ctx.cur_tools_hash
+        && instructions_hash == ctx.cur_instructions_hash && (!ctx.has_tools || bridge_id.is_some())
+    if cfg_ok { hist.reuse(ctx.req) } else { .None }
+}
+
+priv fn acp_commit_warm_reuse(mut ctx: AcpTurnCtx, sid: str, hist: bloodgate_core.AcpHistoryPrefix, skip: u64, bridge_id: Option<str>) {
+    ctx.session_id = sid.clone(); ctx.history = hist.clone(); ctx.replay_from = skip; ctx.is_fresh_session = false
+    if bridge_id is .Some(bid) { ctx.bridge_id = bid.clone() }
+}
+
 priv fn acp_try_reuse_warm_session(
-    backend: bloodgate_core.BackendKind,
-    acp: AcpChild,
-    req: openai_responses.ResponsesRequest,
-    cwd: str,
-    has_tools: bool,
-    cur_tools_hash: u64,
-    cur_instructions_hash: u64,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    mut history: bloodgate_core.AcpHistoryPrefix,
-    mut replay_from: u64,
-    mut warm_mismatch: bool,
-    mut concurrent_collision: bool,
+    mut tr: AcpTurnTransport, mut ctx: AcpTurnCtx, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> Option<AcpSessionLease> {
-    let .Some(sid) = acp.session_id else { return .None }
-    let same_conv = match (acp.cache_key, req.prompt_cache_key) {
-        (.Some(a), .Some(b)) => !a.is_empty() && a == b && acp.cwd == cwd,
-        _ => false,
+    if !tr_is_mux(tr) {
+        let .Some(sid) = tr.direct[0].session_id else { return .None }
+        let same_conv = tr.direct[0].cwd == ctx.cwd && match (tr.direct[0].cache_key, ctx.req.prompt_cache_key) { (.Some(a), .Some(b)) => !a.is_empty() && a == b, _ => false }
+        if same_conv { ctx.history.full = tr.direct[0].history.full }
+        let reuse = acp_check_warm_config_and_history(ctx, tr.direct[0].cwd, tr.direct[0].has_tools, tr.direct[0].tools_hash, tr.direct[0].instructions_hash, tr.direct[0].bridge_id, tr.direct[0].history, same_conv)
+        if same_conv && reuse.is_none() { ctx.warm_mismatch = true }
+        let .Some(skip) = reuse else { return .None }
+        return match try_acquire_acp_session_lease(acp_meta, ctx.backend, sid) {
+            .Some(l) => { acp_commit_warm_reuse(mut ctx, sid, tr.direct[0].history, skip, tr.direct[0].bridge_id); .Some(move l) },
+            .None => { ctx.concurrent_collision = true; .None },
+        }
     }
-    let config_matches = acp.has_tools == has_tools
-        && acp.tools_hash == cur_tools_hash
-        && acp.instructions_hash == cur_instructions_hash
-        && (!has_tools || acp.bridge_id.is_some())
-    if same_conv { history.full = acp.history.full }
-    let reuse: Option<u64> = if same_conv && config_matches { acp.history.reuse(req) } else { .None }
-    if same_conv && reuse.is_none() { warm_mismatch = true }
-    let .Some(skip) = reuse else { return .None }
-    match try_acquire_acp_session_lease(acp_meta, backend, sid) {
-        .Some(l) => {
-            history = acp.history.clone()
-            replay_from = skip
-            .Some(move l)
-        },
-        .None => {
-            concurrent_collision = true
-            .None
-        },
+    let .Some(pck) = ctx.req.prompt_cache_key else { return .None }
+    let rec_opt: Option<AcpMuxSessionRecord> = std.sync.Shared.with_mutex(tr.mux[0].mux_state) { mut st =>
+        if st.sessions.remove(pck) is .Some(rec) && st.child_alive && rec.host_epoch == st.host_epoch { .Some(rec) } else { .None }
     }
+    let .Some(rec) = rec_opt else { return .None }
+    let .Some(rec_lease) = try_acquire_acp_session_lease(acp_meta, .Antigravity, rec.session_id) else { ctx.concurrent_collision = true; return .None }
+    ctx.history.full = rec.history.full
+    if acp_check_warm_config_and_history(ctx, rec.cwd, rec.has_tools, rec.tools_hash, rec.instructions_hash, rec.bridge_id, rec.history, ctx.allow_warm) is .Some(skip) {
+        acp_commit_warm_reuse(mut ctx, rec.session_id, rec.history, skip, rec.bridge_id)
+        tr.mux[0].session_epoch = rec.host_epoch; tr.mux[0].cur_model = rec.model.clone(); tr.mux[0].cur_thought = rec.thought_level.clone()
+        return .Some(move rec_lease)
+    }
+    ctx.warm_mismatch = true
+    tr_close_session_if_mux(tr, rec.session_id)
+    AcpSessionLease.release(move rec_lease, acp_meta)
+    .None
 }
 
 priv fn acp_try_resume_saved_session(
-    backend: bloodgate_core.BackendKind,
-    move acp: AcpChild,
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    cfg: bloodgate_core.ProxyConfig,
-    cli_bin: str,
-    cwd: str,
-    bridge_id: str,
-    mcp_url_opt: Option<str>,
-    cursor_token: Option<str>,
-    cached_agy_dir: Option<str>,
-    has_tools: bool,
-    cur_tools_hash: u64,
-    cur_instructions_hash: u64,
-    allow_warm: bool,
-    warm_mismatch: bool,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    move tr: AcpTurnTransport, mut ctx: AcpTurnCtx, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    mut session_id: str,
-    mut history: bloodgate_core.AcpHistoryPrefix,
-    mut replay_from: u64,
-    mut is_fresh_session: bool,
-    mut concurrent_collision: bool,
-    mut invoke_close_reason: str,
-) -> (Option<AcpChild>, Option<AcpSessionLease>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if !allow_warm || !(backend is .Antigravity) || warm_mismatch || concurrent_collision {
-        return (.Some(move acp), .None)
-    }
-    let .Some(pck) = req.prompt_cache_key else { return (.Some(move acp), .None) }
-    if pck.is_empty() { return (.Some(move acp), .None) }
-    let .Some(saved) = load_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override, wall_epoch_ms()) else {
-        return (.Some(move acp), .None)
-    }
-    history.full = history.full || saved.history.full
-    let .Some(skip) = saved.reuse(req, cwd, cur_tools_hash, cur_instructions_hash) else {
-        return (.Some(move acp), .None)
-    }
-    let .Some(saved_lease) = try_acquire_acp_session_lease(acp_meta, backend, saved.session_id) else {
-        concurrent_collision = true
-        return (.Some(move acp), .None)
-    }
-    forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
+) -> (Option<AcpTurnTransport>, Option<AcpSessionLease>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !ctx.allow_warm || !(ctx.backend is .Antigravity) || ctx.warm_mismatch || ctx.concurrent_collision { return (.Some(move tr), .None) }
+    let .Some(pck) = ctx.req.prompt_cache_key else { return (.Some(move tr), .None) }
+    if pck.is_empty() { return (.Some(move tr), .None) }
+    let .Some(saved) = load_acp_saved_session(acp_meta, ctx.backend, pck, ctx.cfg.cache_dir_override, wall_epoch_ms()) else { return (.Some(move tr), .None) }
+    ctx.history.full = ctx.history.full || saved.history.full
+    let .Some(skip) = saved.reuse(ctx.req, ctx.cwd, ctx.cur_tools_hash, ctx.cur_instructions_hash) else { return (.Some(move tr), .None) }
+    let .Some(saved_lease) = try_acquire_acp_session_lease(acp_meta, ctx.backend, saved.session_id) else { ctx.concurrent_collision = true; return (.Some(move tr), .None) }
+    forget_acp_saved_session(acp_meta, ctx.backend, pck, ctx.cfg.cache_dir_override)
 
-    let res_id = acp.next_id
-    acp.next_id += 1u64
-    let res_json_req = bloodgate_core.encode_acp_session_resume_json(
-        backend, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools, trace,
-    )
-    let res_opt: Option<str> = if acp.send_line(res_json_req) {
-        try { Option.Some(acp_wait_for_response(mut acp, res_id, 25_000u64)?) } catch {
-            bloodgate_core.AcpError.Spawn { .. } | bloodgate_core.AcpError.Io { .. } | bloodgate_core.AcpError.Auth { .. } | bloodgate_core.AcpError.Timeout { .. } | bloodgate_core.AcpError.Rpc { .. } | bloodgate_core.AcpError.Closed { .. } | bloodgate_core.AcpError.Usage { .. } => .None,
-        }
-    } else {
-        .None
-    }
-    if res_opt is .Some(res_json) {
-        let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(backend, res_json, random_sip_key())
-        update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
+    let res_id = tr_alloc_id(mut tr)
+    let res_req = bloodgate_core.encode_acp_session_resume_json(ctx.backend, res_id, saved.session_id, ctx.cwd, ctx.mcp_url_opt, ctx.req.instructions, ctx.has_tools, ctx.trace)
+    if (try tr_call_rpc(mut tr, res_id, res_req, 20_000u64, 30_000u64)) is .Ok(res_json) {
+        let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(ctx.backend, res_json, random_sip_key())
+        store_acp_catalog(acp_meta, ctx.backend, parsed_models, move wire_map, false)
         let returned_sid = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
-        let (active_sid, active_lease) = acp_finalize_resumed_lease(
-            backend, saved.session_id, returned_sid, move saved_lease, acp_meta, mut concurrent_collision,
-        )
-        session_id = active_sid
-        if !session_id.is_empty() {
-            history = saved.history.clone()
-            replay_from = skip
-            is_fresh_session = false
-            acp_apply_child_session_metadata(mut acp, session_id, bridge_id, req.prompt_cache_key, cwd, has_tools, cur_tools_hash, cur_instructions_hash)
+        let (active_sid, active_lease) = acp_finalize_resumed_lease(ctx.backend, saved.session_id, returned_sid, move saved_lease, acp_meta, mut ctx.concurrent_collision)
+        ctx.session_id = active_sid
+        if !ctx.session_id.is_empty() {
+            ctx.history = saved.history.clone(); ctx.replay_from = skip; ctx.is_fresh_session = false
+            if !tr_is_mux(tr) { acp_apply_child_session_metadata(mut tr.direct[0], ctx, ctx.req.prompt_cache_key) }
         }
-        return (.Some(move acp), move active_lease)
+        return (.Some(move tr), move active_lease)
     }
-
     AcpSessionLease.release(move saved_lease, acp_meta)
-    if !acp.is_alive() {
-        AcpChild.abort(move acp)
-        let fresh = try { AcpChild.spawn_and_init(backend, cli_bin, cfg, cwd, cursor_token, cached_agy_dir)? } catch {
-            err => {
-                invoke_close_reason = "respawn after resume failed"
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error_typed(backend, err)))
-                return (.None, .None)
-            },
+    if !tr_is_mux(tr) && !tr.direct[0].is_alive() {
+        tr_abort(move tr)
+        let fresh = try { AcpChild.spawn_and_init(ctx.backend, ctx.cli_bin, ctx.cfg, ctx.cwd, ctx.cursor_token, ctx.cached_agy_dir)? } catch {
+            err => { ctx.invoke_close_reason = "respawn after resume failed"; let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error_typed(ctx.backend, err))); return (.None, .None) },
         }
-        return (.Some(move fresh), .None)
+        return (.Some(tr_from_direct(move fresh)), .None)
     }
-    (.Some(move acp), .None)
+    (.Some(move tr), .None)
 }
 
 priv fn acp_open_fresh_session(
-    backend: bloodgate_core.BackendKind,
-    move acp: AcpChild,
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    cwd: str,
-    bridge_id: str,
-    mcp_url_opt: Option<str>,
-    has_tools: bool,
-    cur_tools_hash: u64,
-    cur_instructions_hash: u64,
-    can_retry_warm: bool,
-    concurrent_collision: bool,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    move tr: AcpTurnTransport, mut ctx: AcpTurnCtx, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    mut session_id: str,
-    mut invoke_close_reason: str,
-) -> (Option<AcpChild>, Option<AcpSessionLease>, AcpAttemptOutcome) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let new_id = acp.next_id
-    acp.next_id += 1u64
-    let new_json = bloodgate_core.encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools, trace)
-    if !acp.send_line(new_json) {
-        let err_msg = acp.with_stderr_context("Failed to send ACP session/new")
-        AcpChild.abort(move acp)
-        invoke_close_reason = "session/new failed"
-        if can_retry_warm { return (.None, .None, .RetryFresh) }
-        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err_msg)))
+) -> (Option<AcpTurnTransport>, Option<AcpSessionLease>, AcpAttemptOutcome) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let new_id = tr_alloc_id(mut tr)
+    let new_json = bloodgate_core.encode_acp_session_new_json(ctx.backend, new_id, ctx.cwd, ctx.mcp_url_opt, ctx.req.instructions, ctx.has_tools, ctx.trace)
+    let res_json = try { tr_call_rpc(mut tr, new_id, new_json, 25_000u64, 30_000u64)? } catch {
+        err => {
+            let err_msg = err.detail()
+            tr_abort(move tr); ctx.invoke_close_reason = err_msg.clone()
+            if ctx.can_retry_warm && bloodgate_core.classify_acp_error(ctx.backend, err_msg).should_retry { return (.None, .None, .RetryFresh) }
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(ctx.backend, err_msg)))
+            return (.None, .None, .Done)
+        },
+    }
+    let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(ctx.backend, res_json, random_sip_key())
+    store_acp_catalog(acp_meta, ctx.backend, parsed_models, move wire_map, false)
+    ctx.session_id = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
+    if ctx.session_id.is_empty() {
+        tr_abort(move tr); ctx.invoke_close_reason = "empty sessionId"
+        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(ctx.backend, "ACP session/new returned empty sessionId")))
         return (.None, .None, .Done)
     }
-    match try acp_wait_for_response(mut acp, new_id, 25_000u64) {
-        .Ok(res_json) => {
-            let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(backend, res_json, random_sip_key())
-            update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
-            session_id = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
-            if session_id.is_empty() {
-                AcpChild.abort(move acp)
-                invoke_close_reason = "empty sessionId"
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, "ACP session/new returned empty sessionId")))
-                return (.None, .None, .Done)
-            }
-            let new_lease = try_acquire_acp_session_lease(acp_meta, backend, session_id)
-            let cache_k: Option<str> = if concurrent_collision { .None } else { req.prompt_cache_key.clone() }
-            acp_apply_child_session_metadata(mut acp, session_id, bridge_id, cache_k, cwd, has_tools, cur_tools_hash, cur_instructions_hash)
-            (.Some(move acp), move new_lease, .Done)
-        },
-        .Err(err) => {
-            let err_msg = err.detail()
-            AcpChild.abort(move acp)
-            invoke_close_reason = err_msg.clone()
-            if can_retry_warm && bloodgate_core.classify_acp_error(backend, err_msg).should_retry {
-                return (.None, .None, .RetryFresh)
-            }
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err_msg)))
-            (.None, .None, .Done)
-        },
+    let new_lease = try_acquire_acp_session_lease(acp_meta, ctx.backend, ctx.session_id)
+    if tr_is_mux(tr) && new_lease.is_none() {
+        release_opt_session_lease(move new_lease, acp_meta); tr_abort(move tr); ctx.invoke_close_reason = "session lease collision"
+        if ctx.can_retry_warm { return (.None, .None, .RetryFresh) }
+        let _ = ev_tx.try_send(.Failed(acp_backend_503("acp_session_lease_conflict", "ACP session/new returned an already-leased sessionId (${ctx.session_id})", true)))
+        return (.None, .None, .Done)
     }
+    if !tr_is_mux(tr) {
+        acp_apply_child_session_metadata(mut tr.direct[0], ctx, if ctx.concurrent_collision { .None } else { ctx.req.prompt_cache_key.clone() })
+    }
+    (.Some(move tr), move new_lease, .Done)
+}
+
+priv fn acp_establish_session(
+    move tr: AcpTurnTransport, move initial_lease: Option<AcpSessionLease>, mut ctx: AcpTurnCtx,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) -> (Option<AcpTurnTransport>, Option<AcpSessionLease>, AcpAttemptOutcome)
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if move initial_lease is .Some(l) { ctx.session_id = l.session_id.clone(); return (.Some(move tr), .Some(move l), .Done) }
+    if !tr_is_mux(tr) && !ctx.concurrent_collision && tr.direct[0].session_id.is_some() && tr.direct[0].supports_session_close {
+        if !tr.direct[0].try_close_session() { log_event(.Debug, "acp", "${ctx.backend.slug()} session/close failed on recycled child; continuing with fresh session") }
+    }
+    let (after_resume, resumed_opt) = acp_try_resume_saved_session(move tr, mut ctx, ev_tx, acp_meta)
+    let .Some(live_tr) = move after_resume else { release_opt_session_lease(move resumed_opt, acp_meta); return (.None, .None, .Done) }
+    if !ctx.session_id.is_empty() { return (.Some(move live_tr), move resumed_opt, .Done) }
+    release_opt_session_lease(move resumed_opt, acp_meta)
+    acp_open_fresh_session(move live_tr, mut ctx, ev_tx, acp_meta)
 }
 
 priv fn acp_coalesce_tool_invocations(
-    backend: bloodgate_core.BackendKind,
-    mut acp: AcpChild,
-    prompt_id: u64,
-    registered_tools: Vec<openai_responses.ToolSpec>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    invoke_ch: view std.sync.Channel<McpToolInvocation>,
-    mut batch: Vec<McpToolInvocation>,
-    mut counters: AcpPromptCounters,
-    mut clean_finish: bool,
+    mut tr: AcpTurnTransport, ctx: AcpTurnCtx, prompt_id: u64, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    invoke_ch: view std.sync.Channel<McpToolInvocation>, mut batch: Vec<McpToolInvocation>,
+    mut counters: AcpPromptCounters, mut clean_finish: bool,
 ) -> bool needs { std.Log, std.sys.Clock } {
     let coal_start = acp_monotonic_ms()
     loop {
         let .Some(step_c) = acp_remaining_poll_ms(coal_start, 60u64, 5u64) else { return false }
-        if invoke_ch.try_recv() is .Ok(extra) {
-            Vec.push_linear(mut batch, move extra)
-            continue
-        }
-        match acp.read_line(step_c) {
+        if invoke_ch.try_recv() is .Ok(extra) { Vec.push_linear(mut batch, move extra); continue }
+        match tr_read_stream(mut tr, step_c) {
             .Timeout => (),
             .Line(cline) => {
-                let action = process_acp_stdout_line(mut acp, prompt_id, cline, registered_tools, ev_tx, mut counters)
-                if acp_apply_mid_turn_line_action(backend, action, mut counters, mut clean_finish) {
-                    return true
-                }
+                let action = process_acp_transport_line(mut tr, prompt_id, cline, ctx.req.tools, ev_tx, mut counters)
+                if acp_apply_mid_turn_line_action(ctx.backend, action, mut counters, mut clean_finish) { return true }
             },
-            .Eof => {
-                let msg = acp.with_stderr_context("${backend.display_name()} ACP process exited during tool coalescing")
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-                return true
-            },
-            .Error(err) => {
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err)))
-                return true
-            },
+            .Eof => { let msg = tr_stderr_context(mut tr, "${ctx.backend.display_name()} ACP process exited during tool coalescing"); let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(ctx.backend, msg))); return true },
+            .Error(err) => { let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(ctx.backend, err))); return true },
         }
     }
 }
 
-priv fn acp_poll_held_child_line(
-    backend: bloodgate_core.BackendKind,
-    mut acp: AcpChild,
-    prompt_id: u64,
-    wait_ms: u64,
-    registered_tools: Vec<openai_responses.ToolSpec>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
-    mut clean_finish: bool,
+priv fn acp_poll_held_stream(
+    mut tr: AcpTurnTransport, ctx: AcpTurnCtx, prompt_id: u64, wait_ms: u64,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters, mut clean_finish: bool,
 ) -> Option<str> needs { std.Log, std.sys.Clock } {
-    match acp.read_line(wait_ms) {
+    match tr_read_stream(mut tr, wait_ms) {
         .Timeout => .None,
         .Eof => {
-            let msg = acp.with_stderr_context("${backend.display_name()} ACP process exited while waiting for tool output")
-            log_event(.Warn, "acp", msg)
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-            .Some("ACP child exited while held")
+            let msg = if tr_is_mux(tr) { "Shared Antigravity ACP stream closed while waiting for tool output" }
+                else { tr_stderr_context(mut tr, "${ctx.backend.display_name()} ACP process exited while waiting for tool output") }
+            log_event(.Warn, "acp", msg); let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(ctx.backend, msg)))
+            .Some("ACP process exited while held")
         },
         .Error(err) => {
-            log_event(.Warn, "acp", "${backend.slug()} ACP error while held: ${err}")
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err)))
-            .Some("ACP child error while held")
+            log_event(.Warn, "acp", "${ctx.backend.slug()} ACP error while held: ${err}")
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(ctx.backend, err)))
+            .Some("ACP error while held")
         },
         .Line(hline) => {
-            let action = process_acp_stdout_line(mut acp, prompt_id, hline, registered_tools, ev_tx, mut counters)
-            if !acp_apply_mid_turn_line_action(backend, action, mut counters, mut clean_finish) {
-                return .None
-            }
-            match action {
-                .TurnDone => .Some("prompt finished while held"),
-                .TurnIncomplete => .Some("prompt incomplete while held"),
-                .Failed => .Some("prompt failed while held"),
-                .Continue => .None,
-            }
+            let action = process_acp_transport_line(mut tr, prompt_id, hline, ctx.req.tools, ev_tx, mut counters)
+            if !acp_apply_mid_turn_line_action(ctx.backend, action, mut counters, mut clean_finish) { return .None }
+            match action { .TurnDone => .Some("prompt finished while held"), .TurnIncomplete => .Some("prompt incomplete while held"), .Failed => .Some("prompt failed while held"), .Continue => .None }
         },
     }
 }
 
 priv fn acp_wait_held_tool_outputs(
-    backend: bloodgate_core.BackendKind,
-    mut acp: AcpChild,
-    session_id: str,
-    prompt_id: u64,
-    hold_ttl: u64,
-    registered_tools: Vec<openai_responses.ToolSpec>,
-    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    move batch: Vec<McpToolInvocation>,
-    mut counters: AcpPromptCounters,
-    mut clean_finish: bool,
+    mut tr: AcpTurnTransport, ctx: AcpTurnCtx, prompt_id: u64, hold_ttl: u64,
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    move batch: Vec<McpToolInvocation>, mut counters: AcpPromptCounters, mut clean_finish: bool,
 ) -> bool needs { std.Log, std.sys.Clock } {
     let hold_start = acp_monotonic_ms()
     loop {
         match cmd_rx.try_recv() {
-            .Ok(.Abort { reason }) => {
-                abort_all_pending_invocations(move batch, reason)
-                let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
-                return false
+            .Ok(.Abort { reason }) => { abort_all_pending_invocations(move batch, reason); tr_send_cancel_if_direct(mut tr, ctx.session_id); return false },
+            .Ok(.Continue { response_id, outputs, replays_history }) => {
+                if !apply_acp_continue_outputs(mut batch, response_id, outputs, replays_history, ev_tx, mut counters) { hold_start = counters.last_activity_ms; continue }
+                abort_all_pending_invocations(move batch, "completed"); return true
             },
-            .Ok(.Continue { response_id: next_response_id, outputs, replays_history }) => {
-                if !apply_acp_continue_outputs(mut batch, next_response_id, outputs, replays_history, ev_tx, mut counters) {
-                    hold_start = counters.last_activity_ms
-                    continue
-                }
-                abort_all_pending_invocations(move batch, "completed")
-                return true
-            },
-            .Err(.Closed) => {
-                abort_all_pending_invocations(move batch, "client channel closed")
-                let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
-                return false
-            },
+            .Err(.Closed) => { abort_all_pending_invocations(move batch, "client channel closed"); tr_send_cancel_if_direct(mut tr, ctx.session_id); return false },
             .Err(.Empty) => (),
         }
-        let now_hold = acp_monotonic_ms()
-        let held_for = if now_hold >= hold_start { now_hold - hold_start } else { 0u64 }
+        let held_for = std.u64.saturating_sub(acp_monotonic_ms(), hold_start)
         if held_for >= hold_ttl {
-            abort_all_pending_invocations(move batch, "held run TTL expired")
-            let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
-            log_event(.Warn, "acp", "${backend.slug()} held run timed out after ${held_for}ms waiting for tool output")
-            let _ = ev_tx.try_send(.Failed(acp_held_timeout_error(backend)))
+            abort_all_pending_invocations(move batch, "held run TTL expired"); tr_send_cancel_if_direct(mut tr, ctx.session_id)
+            log_event(.Warn, "acp", "${ctx.backend.slug()} held run timed out after ${held_for}ms waiting for tool output")
+            let _ = ev_tx.try_send(.Failed(acp_held_timeout_error(ctx.backend)))
             return false
         }
-        let wait_ms = acp_held_poll_backoff_ms(held_for, 50u64)
-        if acp_poll_held_child_line(backend, mut acp, prompt_id, wait_ms, registered_tools, ev_tx, mut counters, mut clean_finish) is .Some(abort_reason) {
-            abort_all_pending_invocations(move batch, abort_reason)
-            return false
+        if acp_poll_held_stream(mut tr, ctx, prompt_id, acp_held_poll_backoff_ms(held_for, 50u64), ev_tx, mut counters, mut clean_finish) is .Some(r) {
+            abort_all_pending_invocations(move batch, r); return false
         }
     }
 }
 
-priv fn acp_handle_tool_invocation_batch(
-    backend: bloodgate_core.BackendKind,
-    mut acp: AcpChild,
-    session_id: str,
-    prompt_id: u64,
-    req: openai_responses.ResponsesRequest,
-    cfg: bloodgate_core.ProxyConfig,
-    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    invoke_ch: view std.sync.Channel<McpToolInvocation>,
-    move first_inv: McpToolInvocation,
-    mut counters: AcpPromptCounters,
-    mut clean_finish: bool,
-) -> bool needs { std.Log, std.sys.Clock } {
-    counters.last_activity_ms = acp_monotonic_ms()
-    let batch: Vec<McpToolInvocation> = Vec.new_linear()
-    Vec.push_linear(mut batch, move first_inv)
-    if req.parallel_tool_calls {
-        if acp_coalesce_tool_invocations(backend, mut acp, prompt_id, req.tools, ev_tx, invoke_ch, mut batch, mut counters, mut clean_finish) {
-            abort_all_pending_invocations(move batch, "prompt finished before tool pause")
-            return false
-        }
+priv fn acp_fail_or_retry_stream(
+    ctx: AcpTurnCtx, emitted_output: bool, msg: str, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut should_retry_fresh: bool,
+) needs { std.Log } {
+    let classified = bloodgate_core.classify_acp_error(ctx.backend, msg)
+    if ctx.can_retry_warm && !emitted_output && classified.should_retry {
+        log_event_traced(.Warn, "acp", ctx.trace, "${ctx.backend.slug()} stream ended before output; retrying fresh")
+        should_retry_fresh = true
+        return
     }
-    emit_acp_tool_pause_batch(batch, ev_tx, mut counters)
-    let hold_ttl = if cfg.held_run_ttl_ms == 0u64 { bloodgate_core.HELD_RUN_TTL_MS } else { cfg.held_run_ttl_ms }
-    acp_wait_held_tool_outputs(backend, mut acp, session_id, prompt_id, hold_ttl, req.tools, cmd_rx, ev_tx, move batch, mut counters, mut clean_finish)
+    log_event_traced(.Warn, "acp", ctx.trace, "${ctx.backend.slug()} stream error during prompt: ${msg}")
+    let _ = ev_tx.try_send(.Failed(classified))
 }
 
 priv fn acp_poll_stream_step(
-    backend: bloodgate_core.BackendKind,
-    mut acp: AcpChild,
-    prompt_id: u64,
-    registered_tools: Vec<openai_responses.ToolSpec>,
-    trace: bloodgate_core.TraceContext,
-    cfg: bloodgate_core.ProxyConfig,
-    has_tools: bool,
-    can_retry_warm: bool,
-    turn_start_ms: u64,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    mut counters: AcpPromptCounters,
-    mut idle_polls: u64,
-    mut clean_finish: bool,
-    mut should_retry_fresh: bool,
+    mut tr: AcpTurnTransport, ctx: AcpTurnCtx, prompt_id: u64, turn_start_ms: u64,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters,
+    mut idle_polls: u64, mut clean_finish: bool, mut should_retry_fresh: bool,
 ) -> bool needs { std.Log, std.sys.Clock } {
-    let effective_timeout_ms = acp_effective_prompt_timeout(cfg, counters.emitted_output)
-    let now_p = acp_monotonic_ms()
-    let deadline_base_ms = if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms }
-    if now_p >= deadline_base_ms && (now_p - deadline_base_ms) >= effective_timeout_ms {
-        if !counters.emitted_output && can_retry_warm {
-            log_event_traced(.Warn, "acp", trace, "${backend.slug()} warm child exceeded TTFT timeout (${effective_timeout_ms}ms); retrying fresh")
-            should_retry_fresh = true
-            return false
+    let timeout_ms = acp_effective_prompt_timeout(ctx.cfg, counters.emitted_output)
+    let elapsed_ms = std.u64.saturating_sub(acp_monotonic_ms(), if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms })
+    if elapsed_ms >= timeout_ms {
+        if !tr_is_mux(tr) && !counters.emitted_output && ctx.can_retry_warm {
+            log_event_traced(.Warn, "acp", ctx.trace, "${ctx.backend.slug()} warm child exceeded TTFT timeout (${timeout_ms}ms); retrying fresh")
+            should_retry_fresh = true; return false
         }
-        let kind_label = if counters.emitted_output { "stream" } else { "TTFT" }
-        let msg = acp.with_stderr_context("${backend.display_name()} ACP ${kind_label} timed out after ${effective_timeout_ms}ms")
-        log_event_traced(.Warn, "acp", trace, "${backend.slug()} ${kind_label} timed out after ${effective_timeout_ms}ms")
-        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
+        let kind = if counters.emitted_output { "stream" } else { "TTFT" }
+        let msg = tr_stderr_context(mut tr, "${ctx.backend.display_name()} ACP ${kind} timed out after ${timeout_ms}ms")
+        log_event_traced(.Warn, "acp", ctx.trace, "${ctx.backend.slug()} ${kind} timed out after ${timeout_ms}ms")
+        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(ctx.backend, msg)))
         return false
     }
-
-    let poll_ms = acp_stream_idle_poll_ms(has_tools, idle_polls, 50u64)
-    match acp.read_line(poll_ms) {
-        .Timeout => {
-            idle_polls += 1u64
-            true
-        },
+    let rem_ms = timeout_ms - elapsed_ms
+    let base_poll = acp_stream_idle_poll_ms(ctx.has_tools, idle_polls, if tr_is_mux(tr) { 25u64 } else { 50u64 })
+    match tr_read_stream(mut tr, if base_poll < rem_ms { base_poll } else { rem_ms }) {
+        .Timeout => { idle_polls += 1u64; true },
         .Eof => {
-            let msg = acp.with_stderr_context("${backend.display_name()} ACP process exited during prompt")
-            if can_retry_warm && !counters.emitted_output && bloodgate_core.classify_acp_error(backend, msg).should_retry {
-                log_event_traced(.Warn, "acp", trace, "${backend.slug()} warm child exited before output; retrying fresh")
-                should_retry_fresh = true
-                return false
-            }
-            log_event_traced(.Warn, "acp", trace, "${backend.slug()} child EOF during prompt: ${msg}")
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-            false
+            let msg = if tr_is_mux(tr) { "Shared Antigravity ACP stream closed during prompt" }
+                else { tr_stderr_context(mut tr, "${ctx.backend.display_name()} ACP process exited during prompt") }
+            acp_fail_or_retry_stream(ctx, counters.emitted_output, msg, ev_tx, mut should_retry_fresh); false
         },
-        .Error(err) => {
-            if can_retry_warm && !counters.emitted_output && bloodgate_core.classify_acp_error(backend, err).should_retry {
-                should_retry_fresh = true
-                return false
-            }
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err)))
-            false
-        },
+        .Error(err) => { acp_fail_or_retry_stream(ctx, counters.emitted_output, err, ev_tx, mut should_retry_fresh); false },
         .Line(line) => {
             idle_polls = 0u64
-            match process_acp_stdout_line(mut acp, prompt_id, line, registered_tools, ev_tx, mut counters) {
+            match process_acp_transport_line(mut tr, prompt_id, line, ctx.req.tools, ev_tx, mut counters) {
                 .Continue => true,
-                .TurnDone => {
-                    clean_finish = true
-                    false
-                },
-                .TurnIncomplete => {
-                    clean_finish = true
-                    false
-                },
+                .TurnDone | .TurnIncomplete => { clean_finish = true; false },
                 .Failed => {
-                    let classified = bloodgate_core.classify_acp_error(backend, counters.failed_msg)
-                    if can_retry_warm && !counters.emitted_output && classified.should_retry {
-                        should_retry_fresh = true
-                        return false
-                    }
-                    counters.finish = .Some(.Failed(classified))
-                    false
+                    let classified = bloodgate_core.classify_acp_error(ctx.backend, counters.failed_msg)
+                    if ctx.can_retry_warm && !counters.emitted_output && classified.should_retry { should_retry_fresh = true; return false }
+                    counters.finish = .Some(.Failed(classified)); false
                 },
             }
         },
     }
 }
 
-priv fn acp_persist_and_recycle_child(
-    backend: bloodgate_core.BackendKind,
-    move acp: AcpChild,
-    move session_lease: Option<AcpSessionLease>,
-    session_id: str,
-    cwd: str,
-    cur_tools_hash: u64,
-    cur_instructions_hash: u64,
-    cfg: bloodgate_core.ProxyConfig,
-    clean_finish: bool,
-    concurrent_collision: bool,
-    history: bloodgate_core.AcpHistoryPrefix,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if clean_finish && !concurrent_collision && session_lease.is_some() {
-        acp.history = history.clone()
-        if backend is .Antigravity && acp.cache_key is .Some(pck) {
-            save_acp_saved_session(acp_meta, backend, pck, AcpSavedSession {
-                session_id: session_id.clone(),
-                cwd: cwd.clone(),
-                updated_ms: wall_epoch_ms(),
-                tools_hash: .Some(cur_tools_hash),
-                instructions_hash: .Some(cur_instructions_hash),
-                history: history.clone(),
-            }, cfg.cache_dir_override)
+priv fn acp_run_prompt_loop(
+    mut tr: AcpTurnTransport, ctx: AcpTurnCtx, prompt_id: u64, turn_start_ms: u64,
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    invoke_ch: view std.sync.Channel<McpToolInvocation>, mut counters: AcpPromptCounters,
+) -> (bool, bool) needs { std.Log, std.sys.Clock } {
+    let clean_finish: bool = false
+    let should_retry_fresh: bool = false
+    let idle_polls: u64 = 0u64
+    let hold_ttl = if ctx.cfg.held_run_ttl_ms == 0u64 { bloodgate_core.HELD_RUN_TTL_MS } else { ctx.cfg.held_run_ttl_ms }
+    loop {
+        if ctx.has_tools && invoke_ch.try_recv() is .Ok(first_inv) {
+            idle_polls = 0u64
+            counters.last_activity_ms = acp_monotonic_ms()
+            let batch: Vec<McpToolInvocation> = Vec.new_linear()
+            Vec.push_linear(mut batch, move first_inv)
+            if ctx.req.parallel_tool_calls && acp_coalesce_tool_invocations(mut tr, ctx, prompt_id, ev_tx, invoke_ch, mut batch, mut counters, mut clean_finish) {
+                abort_all_pending_invocations(move batch, "prompt finished before tool pause"); break
+            }
+            emit_acp_tool_pause_batch(batch, ev_tx, mut counters)
+            if !acp_wait_held_tool_outputs(mut tr, ctx, prompt_id, hold_ttl, cmd_rx, ev_tx, move batch, mut counters, mut clean_finish) { break }
+            continue
         }
+        if cmd_rx.try_recv() is .Ok(.Abort) | .Err(.Closed) { tr_send_cancel_if_direct(mut tr, ctx.session_id); break }
+        if !acp_poll_stream_step(mut tr, ctx, prompt_id, turn_start_ms, ev_tx, mut counters, mut idle_polls, mut clean_finish, mut should_retry_fresh) { break }
+    }
+    (clean_finish, should_retry_fresh)
+}
+
+priv fn acp_save_session_record(
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, ctx: AcpTurnCtx, pck: str,
+    now_ms: u64, history: bloodgate_core.AcpHistoryPrefix,
+) needs { std.sys.Env, std.sys.Fs } {
+    save_acp_saved_session(acp_meta, ctx.backend, pck, AcpSavedSession {
+        session_id: ctx.session_id.clone(), cwd: ctx.cwd.clone(), updated_ms: now_ms,
+        tools_hash: .Some(ctx.cur_tools_hash), instructions_hash: .Some(ctx.cur_instructions_hash), history: history.clone(),
+    }, ctx.cfg.cache_dir_override)
+}
+
+priv fn acp_finalize_turn(
+    move tr: AcpTurnTransport, move session_lease: Option<AcpSessionLease>, ctx: AcpTurnCtx,
+    prompt_id: u64, clean_finish: bool, history: bloodgate_core.AcpHistoryPrefix,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let AcpTurnTransport { direct, mux } = move tr
+    let has_lease = session_lease.is_some()
+    Vec.drain_with(move direct) { move acp =>
+        if clean_finish && !ctx.concurrent_collision && has_lease {
+            acp.history = history.clone()
+            if ctx.backend is .Antigravity && acp.cache_key is .Some(pck) { acp_save_session_record(acp_meta, ctx, pck, wall_epoch_ms(), history) }
+        }
+        if clean_finish && acp.is_alive() && ctx.cfg.acp_max_idle_per_backend > 0u64
+            && ((!ctx.concurrent_collision && acp.cache_key.is_some()) || (acp.supports_session_close && acp.try_close_session() && acp.is_alive())) {
+            checkin_or_abort_acp_child(move acp, acp_idle, ctx.cfg.acp_max_idle_per_backend)
+        } else { AcpChild.abort(move acp) }
+    }
+    Vec.drain_with(move mux) { move h =>
+        if !h.host_died {
+            mux_send_end_prompt(h.mux_tx, ctx.session_id, prompt_id, !clean_finish)
+            let pck = ctx.req.prompt_cache_key ?? ""
+            if !clean_finish || ctx.concurrent_collision || pck.is_empty() {
+                mux_send_close_session(h.mux_tx, h.mux_state, ctx.session_id)
+            } else {
+                let now_w = wall_epoch_ms()
+                acp_save_session_record(acp_meta, ctx, pck, now_w, history)
+                std.sync.Shared.with_mutex(h.mux_state) { mut st =>
+                    if st.child_alive && st.host_epoch == h.session_epoch {
+                        st.sessions.insert(pck.clone(), AcpMuxSessionRecord {
+                            host_epoch: st.host_epoch, session_id: ctx.session_id.clone(),
+                            bridge_id: if ctx.has_tools { .Some(ctx.bridge_id.clone()) } else { .None },
+                            cache_key: pck.clone(), cwd: ctx.cwd.clone(), model: h.cur_model.clone(), thought_level: h.cur_thought.clone(),
+                            has_tools: ctx.has_tools, tools_hash: ctx.cur_tools_hash, instructions_hash: ctx.cur_instructions_hash,
+                            history: history.clone(), last_used_ms: now_w,
+                        })
+                    }
+                }
+            }
+        }
+        acp_mux_handle_release(move h)
     }
     release_opt_session_lease(move session_lease, acp_meta)
-
-    if clean_finish && acp.is_alive() && cfg.acp_max_idle_per_backend > 0u64 {
-        let can_keep = (!concurrent_collision && acp.cache_key.is_some())
-            || (acp.supports_session_close && acp.try_close_session() && acp.is_alive())
-        if can_keep {
-            checkin_or_abort_acp_child(move acp, acp_idle, cfg.acp_max_idle_per_backend)
-            return
-        }
-    }
-    AcpChild.abort(move acp)
 }

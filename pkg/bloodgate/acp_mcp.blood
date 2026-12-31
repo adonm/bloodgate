@@ -1,19 +1,13 @@
 namespace bloodgate
 
-// Shared in-process loopback HTTP MCP bridge (`POST /_internal/mcp/<bridge_id>`)
-// plus ACP permission filtering and tool-argument normalization.
-
-/// Return true only when `schema_json` explicitly declares `"toolSummary"` under `"properties"`.
 priv fn schema_declares_tool_summary(schema_json: str) -> bool {
-    let scur = std.json.Cursor.new(schema_json)
-    let .Some(props) = bloodgate_core.json_opt_field(scur, "properties") else { return false }
+    let .Some(props) = bloodgate_core.json_opt_field(std.json.Cursor.new(schema_json), "properties") else { return false }
     bloodgate_core.json_get_field(props, "toolSummary").is_some()
 }
 
-/// Remove Antigravity's auto-injected `toolSummary` field from tool arguments unless the tool schema declares it.
+/// Remove Antigravity's auto-injected `toolSummary` field unless the tool schema declares it.
 pub fn strip_tool_summary_if_undeclared(args_json: str, schema_json: str) -> str {
-    if (!args_json.contains("toolSummary") && !args_json.contains("\\u"))
-        || schema_declares_tool_summary(schema_json) {
+    if (!args_json.contains("toolSummary") && !args_json.contains("\\u")) || schema_declares_tool_summary(schema_json) {
         return args_json.clone()
     }
     let cur = std.json.Cursor.new(args_json)
@@ -28,39 +22,21 @@ pub fn strip_tool_summary_if_undeclared(args_json: str, schema_json: str) -> str
         let raw_val = try { field.value.raw()? } catch { std.json.Bad => continue }
         if !first { out.push_byte(',') }
         first = false
-        std.json.push_str(mut out, key)
-        out.push_byte(':')
-        out.push_bytes(raw_val)
+        std.json.push_str(mut out, key); out.push_byte(':'); out.push_bytes(raw_val)
     }
     out.push_byte('}')
     bloodgate_core.bytes_into_str_or(move out, args_json)
 }
 
 priv fn is_known_native_acp_tool(name: str) -> bool {
-    let lower = std.text.ascii_lower_str(name.trim())
-    lower == "run_command"
-        || lower == "command_status"
-        || lower == "send_command_input"
-        || lower == "write_file"
-        || lower == "write_to_file"
-        || lower == "edit_file"
-        || lower == "replace_file_content"
-        || lower == "multi_replace_file_content"
-        || lower == "read_file"
-        || lower == "view_file"
-        || lower == "view_file_outline"
-        || lower == "view_code_item"
-        || lower == "delete_file"
-        || lower == "shell"
-        || lower == "bash"
-        || lower == "terminal"
-        || lower == "exec"
-        || lower == "find_by_name"
-        || lower == "grep_search"
-        || lower == "list_dir"
-        || lower == "read_url_content"
-        || lower == "search_web"
-        || lower == "browser_subagent"
+    match std.text.ascii_lower_str(name.trim()) {
+        "run_command" | "command_status" | "send_command_input" | "write_file" | "write_to_file"
+        | "edit_file" | "replace_file_content" | "multi_replace_file_content" | "read_file" | "view_file"
+        | "view_file_outline" | "view_code_item" | "delete_file" | "shell" | "bash" | "terminal"
+        | "exec" | "find_by_name" | "grep_search" | "list_dir" | "read_url_content" | "search_web"
+        | "browser_subagent" => true,
+        _ => false,
+    }
 }
 
 priv fn is_ascii_hex_str(s: str) -> bool {
@@ -68,51 +44,33 @@ priv fn is_ascii_hex_str(s: str) -> bool {
     let b = std.bytes.of_str(s)
     for i in 0u64..b.len() {
         let c = b[i]
-        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-        if !ok { return false }
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
     }
     true
 }
 
-/// Match `"bloodgate"` or Antigravity's disambiguated `"bloodgate_<hex>"` server names.
 priv fn is_bloodgate_mcp_server_name(srv: str) -> bool {
-    let trimmed = srv.trim()
-    if trimmed == bloodgate_core.ACP_MCP_SERVER_NAME { return true }
-    if trimmed.starts_with("bloodgate_") && trimmed.len() > 10u64 {
-        let suffix = trimmed[10u64..trimmed.len()]
-        if is_ascii_hex_str(suffix) { return true }
-    }
-    false
+    let t = srv.trim()
+    t == bloodgate_core.ACP_MCP_SERVER_NAME || (t.starts_with("bloodgate_") && t.len() > 10u64 && is_ascii_hex_str(t[10u64..t.len()]))
 }
 
-/// Strip `"mcp_bloodgate_"`, `"mcp_bloodgate_<hex>_"`, `"bloodgate/"`, `"bloodgate_<hex>/"`,
-/// or `"bloodgate_"` prefixes to recover the canonical registered tool name.
+priv fn strip_hex_prefix(rest: str, sep: str, min_len: u64, max_len: u64) -> Option<str> {
+    let .Some(pos) = bloodgate_core.str_find_opt(rest, sep) else { return .None }
+    if pos >= min_len && pos <= max_len && (pos + 1u64) < rest.len() && is_ascii_hex_str(rest[0u64..pos]) {
+        return .Some(rest[(pos + 1u64)..rest.len()].clone())
+    }
+    .None
+}
+
 priv fn strip_bloodgate_tool_prefix(raw: str) -> Option<str> {
     if raw.starts_with(bloodgate_core.ACP_MCP_TOOL_PREFIX) {
         let rest = raw[bloodgate_core.ACP_MCP_TOOL_PREFIX.len()..raw.len()]
-        if bloodgate_core.str_find_opt(rest, "_") is .Some(u) {
-            if u >= 4u64 && u <= 16u64 && is_ascii_hex_str(rest[0u64..u]) && (u + 1u64) < rest.len() {
-                return .Some(rest[(u + 1u64)..rest.len()].clone())
-            }
-        }
-        return .Some(rest.clone())
+        return .Some(strip_hex_prefix(rest, "_", 4u64, 16u64) ?? rest.clone())
     }
-    if raw.starts_with("bloodgate/") && raw.len() > 10u64 {
-        return .Some(raw[10u64..raw.len()].clone())
-    }
+    if raw.starts_with("bloodgate/") && raw.len() > 10u64 { return .Some(raw[10u64..raw.len()].clone()) }
     if raw.starts_with("bloodgate_") && raw.len() > 10u64 {
         let rest = raw[10u64..raw.len()]
-        if bloodgate_core.str_find_opt(rest, "/") is .Some(sl) {
-            if is_ascii_hex_str(rest[0u64..sl]) && (sl + 1u64) < rest.len() {
-                return .Some(rest[(sl + 1u64)..rest.len()].clone())
-            }
-        }
-        if bloodgate_core.str_find_opt(rest, "_") is .Some(u) {
-            if u >= 4u64 && u <= 16u64 && is_ascii_hex_str(rest[0u64..u]) && (u + 1u64) < rest.len() {
-                return .Some(rest[(u + 1u64)..rest.len()].clone())
-            }
-        }
-        return .Some(rest.clone())
+        return .Some(strip_hex_prefix(rest, "/", 1u64, rest.len()) ?? (strip_hex_prefix(rest, "_", 4u64, 16u64) ?? rest.clone()))
     }
     .None
 }
@@ -121,24 +79,13 @@ priv fn first_non_empty_json_str3(cur: std.json.Cursor, k1: str, k2: str, k3: st
     let v1 = bloodgate_core.json_str(cur, k1, "")
     if !v1.is_empty() { return v1 }
     let v2 = bloodgate_core.json_str(cur, k2, "")
-    if !v2.is_empty() { return v2 }
-    bloodgate_core.json_str(cur, k3, "")
+    if !v2.is_empty() { v2 } else { bloodgate_core.json_str(cur, k3, "") }
 }
 
 priv fn extract_mcp_fields_from_object(tc: std.json.Cursor, field: str) -> (str, str) {
     let .Some(obj) = bloodgate_core.json_opt_field(tc, field) else { return ("", "") }
     if !(bloodgate_core.json_kind(obj) is .Object) { return ("", "") }
-    let srv = first_non_empty_json_str3(obj, "ServerName", "serverName", "server_name")
-    let tname = first_non_empty_json_str3(obj, "ToolName", "toolName", "tool_name")
-    (srv, tname)
-}
-
-priv fn extract_mcp_server_and_tool(tc: std.json.Cursor) -> (str, str) {
-    let (srv, tname) = extract_mcp_fields_from_object(tc, "rawInput")
-    if !srv.is_empty() { return (srv, tname) }
-    let (arg_srv, arg_tool) = extract_mcp_fields_from_object(tc, "args")
-    let final_tool = if tname.is_empty() { arg_tool } else { tname }
-    (arg_srv, final_tool)
+    (first_non_empty_json_str3(obj, "ServerName", "serverName", "server_name"), first_non_empty_json_str3(obj, "ToolName", "toolName", "tool_name"))
 }
 
 priv fn matches_registered_tool(candidate: str, registered_tools: Vec<openai_responses.ToolSpec>) -> bool {
@@ -146,95 +93,41 @@ priv fn matches_registered_tool(candidate: str, registered_tools: Vec<openai_res
     let stripped_opt = strip_bloodgate_tool_prefix(candidate)
     for i in 0u64..registered_tools.len() {
         let tn = registered_tools[i].name
-        if tn == candidate { return true }
-        if stripped_opt is .Some(st) {
-            if tn == st { return true }
-        }
+        if tn == candidate || (stripped_opt is .Some(st) && tn == st) { return true }
     }
     false
 }
 
-/// Verify permission requests against the session's registered MCP tools (handles Antigravity's
-/// `call_mcp_tool` + `rawInput.ServerName="bloodgate[_<hex>]"`/`ToolName`, prefixed
-/// `mcp_bloodgate[_<hex>]_<name>`, and `MCP:` / `MCP Tool ` titles).
-/// Never approves known native ACP tools (`shell`, `run_command`, `write_file`, etc.) or bare
-/// `call_mcp_tool` requests without explicit bloodgate server/prefix proof.
+/// Never approves native ACP tools or bare `call_mcp_tool` without explicit bloodgate proof.
 pub fn should_approve_acp_permission_for_tools(params_json: str, registered_tools: Vec<openai_responses.ToolSpec>) -> bool {
     if registered_tools.is_empty() { return false }
-    let cur = std.json.Cursor.new(params_json)
-    let .Some(tc) = bloodgate_core.json_opt_field(cur, "toolCall") else { return false }
+    let .Some(tc) = bloodgate_core.json_opt_field(std.json.Cursor.new(params_json), "toolCall") else { return false }
     let name = bloodgate_core.json_str(tc, "name", "")
-
-    // 1. Structured Antigravity ACP `call_mcp_tool` payload (`rawInput` / `args` with `ServerName` + `ToolName`).
-    let (mcp_srv, mcp_tool) = extract_mcp_server_and_tool(tc)
-    if !mcp_srv.is_empty() {
-        if !is_bloodgate_mcp_server_name(mcp_srv) { return false }
-        return matches_registered_tool(mcp_tool, registered_tools)
+    let (raw_srv, raw_tool) = extract_mcp_fields_from_object(tc, "rawInput")
+    let (mcp_srv, mcp_tool) = if !raw_srv.is_empty() { (raw_srv, raw_tool) } else {
+        let (a_srv, a_tool) = extract_mcp_fields_from_object(tc, "args")
+        (a_srv, if raw_tool.is_empty() { a_tool } else { raw_tool })
     }
-
-    // 2. Direct bloodgate-prefixed `toolCall.name` (with optional `<hex>` disambiguator).
+    if !mcp_srv.is_empty() { return is_bloodgate_mcp_server_name(mcp_srv) && matches_registered_tool(mcp_tool, registered_tools) }
     if strip_bloodgate_tool_prefix(name) is .Some(stripped) {
         return matches_registered_tool(stripped, registered_tools) || matches_registered_tool(name, registered_tools)
     }
-
-    // 3. Explicit MCP title prefix (`MCP: ...` or `MCP Tool ...`) for Cursor ACP / Grok / generic ACP CLIs.
-    //    `call_mcp_tool` without `ServerName` is never approved here; bare native tool names require
-    //    explicit bloodgate server/prefix proof in `name` or `title`.
     let title = bloodgate_core.json_str(tc, "title", "")
-    let is_mcp_title = title.starts_with("MCP:") || title.starts_with("MCP Tool ")
-    if is_mcp_title {
-        if !name.is_empty() {
-            if name == "call_mcp_tool" || is_known_native_acp_tool(name) {
-                return false
-            }
-            return matches_registered_tool(name, registered_tools)
-        }
-        let rest: str = if title.starts_with("MCP Tool ") {
-            title[9u64..title.len()].trim().clone()
-        } else {
-            title[4u64..title.len()].trim().clone()
-        }
-        let token: str = match bloodgate_core.str_find_opt(rest, " ") {
-            .Some(sp) => rest[0u64..sp].clone(),
-            .None => rest.clone(),
-        }
-        if strip_bloodgate_tool_prefix(token) is .Some(stripped) {
-            return matches_registered_tool(stripped, registered_tools)
-        }
-        if !is_known_native_acp_tool(token) && matches_registered_tool(token, registered_tools) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn approve_option_tier(kind: str, lower_id: str, name: str) -> u8 {
-    if kind == "allow_once" || lower_id == "allow_once" { return 3u8 }
-    if kind == "allow_always" || lower_id == "allow_always" { return 2u8 }
-    if kind.contains("allow") || lower_id.contains("allow") || name.contains("allow") { return 1u8 }
-    0u8
-}
-
-priv fn reject_option_tier(kind: str, lower_id: str, name: str) -> u8 {
-    if kind == "reject_once" || lower_id == "reject_once" { return 3u8 }
-    if kind == "reject_always" || lower_id == "reject_always" { return 2u8 }
-    let matches_reject = kind.contains("reject")
-        || lower_id.contains("reject")
-        || lower_id.contains("deny")
-        || name.contains("reject")
-        || name.contains("deny")
-    if matches_reject { return 1u8 }
-    0u8
+    let prefix_len: u64 = if title.starts_with("MCP Tool ") { 9u64 } else if title.starts_with("MCP:") { 4u64 } else { return false }
+    if !name.is_empty() { return name != "call_mcp_tool" && !is_known_native_acp_tool(name) && matches_registered_tool(name, registered_tools) }
+    let rest = title[prefix_len..title.len()].trim()
+    let token = match bloodgate_core.str_find_opt(rest, " ") { .Some(sp) => rest[0u64..sp].clone(), .None => rest.clone() }
+    if strip_bloodgate_tool_prefix(token) is .Some(stripped) { return matches_registered_tool(stripped, registered_tools) }
+    !is_known_native_acp_tool(token) && matches_registered_tool(token, registered_tools)
 }
 
 pub fn pick_permission_option_id(params_json: str, approve: bool) -> str {
-    let cur = std.json.Cursor.new(params_json)
-    let .Some(ocur) = bloodgate_core.json_opt_field(cur, "options") else {
+    let .Some(ocur) = bloodgate_core.json_opt_field(std.json.Cursor.new(params_json), "options") else {
         return if approve { "allow_once" } else { "" }
     }
-    let best_once: str = ""
-    let best_always: str = ""
-    let best_other: str = ""
+    let (once_tok, always_tok, word_tok) = if approve { ("allow_once", "allow_always", "allow") } else { ("reject_once", "reject_always", "reject") }
+    let best_tier: u8 = 0u8
+    let best_id: str = ""
     let first_id: str = ""
     let iter = ocur
     while bloodgate_core.json_next_elem(mut iter) is .Some(item) {
@@ -243,83 +136,65 @@ pub fn pick_permission_option_id(params_json: str, approve: bool) -> str {
         if first_id.is_empty() { first_id = oid.clone() }
         let kind = std.text.ascii_lower_str(bloodgate_core.json_str(item, "kind", ""))
         let name = std.text.ascii_lower_str(bloodgate_core.json_str(item, "name", ""))
-        let lower_id = std.text.ascii_lower_str(oid)
-        let tier = if approve {
-            approve_option_tier(kind, lower_id, name)
-        } else {
-            reject_option_tier(kind, lower_id, name)
-        }
-        if tier == 3u8 && best_once.is_empty() {
-            best_once = oid.clone()
-        } else if tier == 2u8 && best_always.is_empty() {
-            best_always = oid.clone()
-        } else if tier == 1u8 && best_other.is_empty() {
-            best_other = oid.clone()
-        }
+        let lid = std.text.ascii_lower_str(oid)
+        let tier: u8 = if kind == once_tok || lid == once_tok { 3u8 }
+            else if kind == always_tok || lid == always_tok { 2u8 }
+            else if kind.contains(word_tok) || lid.contains(word_tok) || name.contains(word_tok) || (!approve && (lid.contains("deny") || name.contains("deny"))) { 1u8 }
+            else { 0u8 }
+        if tier > best_tier { best_tier = tier; best_id = oid.clone() }
     }
-    if !best_once.is_empty() { return best_once }
-    if !best_always.is_empty() { return best_always }
-    if !best_other.is_empty() { return best_other }
+    if !best_id.is_empty() { return best_id }
     if approve && !first_id.is_empty() { return first_id }
     if approve { "allow_once" } else { "" }
 }
 
 @derive(Eq, Show)
-pub struct McpToolReply {
-    pub output: str,
-    pub is_error: bool = false,
-}
+pub struct McpToolReply { pub output: str, pub is_error: bool = false }
 
 pub linear struct McpToolInvocation {
-    pub call_id: str,
-    pub tool_name: str,
-    pub args_json: str,
-    pub is_custom: bool,
+    pub call_id: str, pub tool_name: str, pub args_json: str, pub is_custom: bool,
     pub reply_tx: std.sync.Sink<McpToolReply>,
 }
 
+priv fn mcp_inv_to_pending_call(inv: McpToolInvocation) -> bloodgate_core.PendingToolCall {
+    bloodgate_core.PendingToolCall {
+        call_id: inv.call_id.clone(), name: inv.tool_name.clone(), args_json: inv.args_json.clone(),
+        is_custom: inv.is_custom, exec_id: 0u32, exec_id_str: inv.call_id.clone(), reply_kind: .Mcp,
+    }
+}
+
 pub fn McpToolInvocation.abort_and_release(move inv: McpToolInvocation, reason: str) {
-    let McpToolInvocation { call_id: _, tool_name: _, args_json: _, is_custom: _, reply_tx } = move inv
-    let _ = reply_tx.try_send(McpToolReply { output: "Tool call aborted: $reason", is_error: true })
-    std.sync.Sink.close(reply_tx)
-    std.sync.Sink.release(move reply_tx)
+    McpToolInvocation.reply_and_release(move inv, "Tool call aborted: $reason", true)
 }
 
 pub fn McpToolInvocation.reply_and_release(move inv: McpToolInvocation, output: str, is_error: bool) {
-    let McpToolInvocation { call_id: _, tool_name: _, args_json: _, is_custom: _, reply_tx } = move inv
-    let _ = reply_tx.try_send(McpToolReply { output: output.clone(), is_error })
-    std.sync.Sink.close(reply_tx)
-    std.sync.Sink.release(move reply_tx)
+    let McpToolInvocation { reply_tx, .. } = move inv
+    close_sink_send(move reply_tx, McpToolReply { output: output.clone(), is_error })
 }
 
 pub linear struct McpBridgeSlot {
-    pub bridge_id: str,
-    pub tools: Vec<openai_responses.ToolSpec>,
-    pub trace: bloodgate_core.TraceContext,
+    pub bridge_id: str, pub tools: Vec<openai_responses.ToolSpec>, pub trace: bloodgate_core.TraceContext,
     pub invoke_tx: std.sync.Sink<McpToolInvocation>,
 }
 
-pub fn McpBridgeSlot.release(move slot: McpBridgeSlot) {
-    let McpBridgeSlot { bridge_id: _, tools: _, trace: _, invoke_tx } = move slot
-    std.sync.Sink.close(invoke_tx)
-    std.sync.Sink.release(move invoke_tx)
-}
+pub fn McpBridgeSlot.release(move slot: McpBridgeSlot) { let McpBridgeSlot { invoke_tx, .. } = move slot; close_sink(move invoke_tx) }
 
-pub linear struct McpBridgeRegistry {
-    pub slots: Vec<McpBridgeSlot>,
-    pub index_by_id: std.SecureMap<str, u64>,
-}
+pub linear struct McpBridgeRegistry { pub slots: Vec<McpBridgeSlot>, pub index_by_id: std.SecureMap<str, u64> }
 
 pub fn McpBridgeRegistry.new(key: std.crypto.SipKey = bloodgate_core.default_sip_key()) -> McpBridgeRegistry {
     McpBridgeRegistry { slots: Vec.new_linear(), index_by_id: std.SecureMap.with_key(key) }
 }
 
+pub fn McpBridgeRegistry.len(reg: McpBridgeRegistry) -> u64 { reg.slots.len() }
+
+pub fn McpBridgeRegistry.release_all(move reg: McpBridgeRegistry) {
+    let McpBridgeRegistry { slots, .. } = move reg
+    Vec.drain_with(move slots) { move slot => McpBridgeSlot.release(move slot) }
+}
+
 pub fn McpBridgeRegistry.register(
-    mut reg: McpBridgeRegistry,
-    bridge_id: str,
-    tools: Vec<openai_responses.ToolSpec>,
-    move invoke_tx: std.sync.Sink<McpToolInvocation>,
-    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
+    mut reg: McpBridgeRegistry, bridge_id: str, tools: Vec<openai_responses.ToolSpec>,
+    move invoke_tx: std.sync.Sink<McpToolInvocation>, trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
 ) {
     reg.unregister(bridge_id)
     let new_idx = reg.slots.len()
@@ -327,110 +202,52 @@ pub fn McpBridgeRegistry.register(
     reg.index_by_id.insert(bridge_id.clone(), new_idx)
 }
 
-/// Return the parent turn's `TraceContext` associated with `bridge_id`, or empty if absent.
 pub fn McpBridgeRegistry.trace_for_bridge(reg: McpBridgeRegistry, bridge_id: str) -> bloodgate_core.TraceContext {
-    match reg.index_by_id.get_cloned_str(bridge_id) {
-        .Some(idx) => reg.slots[idx].trace.clone(),
-        .None => bloodgate_core.TraceContext {},
-    }
+    match reg.index_by_id.get_cloned_str(bridge_id) { .Some(idx) => reg.slots[idx].trace.clone(), .None => bloodgate_core.TraceContext {} }
 }
 
 pub fn McpBridgeRegistry.unregister(mut reg: McpBridgeRegistry, bridge_id: str) {
     let .Some(idx) = reg.index_by_id.remove(bridge_id) else { return }
-    let removed_opt: Option<McpBridgeSlot> = try {
-        Option.Some(reg.slots.swap_remove(idx)?)
-    } catch { std.NotFound => .None }
-    match move removed_opt {
-        .Some(removed) => McpBridgeSlot.release(move removed),
-        .None => (),
-    }
-    if idx < reg.slots.len() {
-        reg.index_by_id.insert(reg.slots[idx].bridge_id.clone(), idx)
-    }
+    if (try reg.slots.swap_remove(idx)) is .Ok(removed) { McpBridgeSlot.release(move removed) }
+    if idx < reg.slots.len() { reg.index_by_id.insert(reg.slots[idx].bridge_id.clone(), idx) }
 }
 
-pub fn McpBridgeRegistry.len(reg: McpBridgeRegistry) -> u64 {
-    reg.slots.len()
-}
-
-pub fn McpBridgeRegistry.release_all(move reg: McpBridgeRegistry) {
-    let McpBridgeRegistry { slots, index_by_id: _ } = move reg
-    Vec.drain_with(move slots) { move s => McpBridgeSlot.release(move s) }
-}
-
-/// Register a per-turn loopback MCP bridge when `has_tools` is true; otherwise close & release `invoke_tx`.
 pub fn register_mcp_bridge_or_close(
-    has_tools: bool,
-    bridge_id: str,
-    tools: Vec<openai_responses.ToolSpec>,
-    move invoke_tx: std.sync.Sink<McpToolInvocation>,
-    loopback_host: str,
-    mcp_port: u16,
+    has_tools: bool, bridge_id: str, tools: Vec<openai_responses.ToolSpec>,
+    move invoke_tx: std.sync.Sink<McpToolInvocation>, loopback_host: str, mcp_port: u16,
     acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
     trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
 ) -> Option<str> {
-    if has_tools {
-        std.sync.Shared.with_mutex(acp_mcp) { mut reg =>
-            reg.register(bridge_id, tools, move invoke_tx, trace)
-        }
-        .Some("http://${loopback_host}:${mcp_port}/_internal/mcp/${bridge_id}")
-    } else {
-        std.sync.Sink.close(invoke_tx)
-        std.sync.Sink.release(move invoke_tx)
-        .None
-    }
+    if !has_tools { close_sink(move invoke_tx); return .None }
+    std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.register(bridge_id, tools, move invoke_tx, trace) }
+    .Some("http://${loopback_host}:${mcp_port}/_internal/mcp/${bridge_id}")
 }
 
 priv fn negotiate_mcp_protocol_version(params_opt: Option<str>) -> str {
-    let requested: str = match params_opt {
-        .Some(raw) => bloodgate_core.json_str(std.json.Cursor.new(raw), "protocolVersion", ""),
-        .None => "",
-    }
-    if requested == "2024-11-05"
-        || requested == "2025-03-26"
-        || requested == "2025-06-18"
-        || requested == "2025-11-25" {
-        return requested
-    }
-    "2025-11-25"
+    let req = match params_opt { .Some(raw) => bloodgate_core.json_str(std.json.Cursor.new(raw), "protocolVersion", ""), .None => "" }
+    match req { "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => req, _ => "2025-11-25" }
 }
 
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct McpToolDefJson { name: str, description: str, @std.Json(raw: true) input_schema: str }
-@derive(std.Json)
-priv struct McpToolsListJson { tools: Vec<McpToolDefJson> }
-@derive(std.Json)
-priv struct McpTextContentJson { @std.Json(rename: "type") kind: str = "text", text: str }
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct McpToolResultJson { content: Vec<McpTextContentJson>, is_error: bool }
-@derive(std.Json)
-priv struct McpServerInfoJson { name: str = "bloodgate", version: str }
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct McpInitResultJson {
-    protocol_version: str,
-    @std.Json(raw: true) capabilities: str = r#"{"tools":{}}"#,
-    server_info: McpServerInfoJson,
-}
+@derive(std.Json) priv struct McpToolsListJson { tools: Vec<McpToolDefJson> }
+@derive(std.Json) priv struct McpTextContentJson { @std.Json(rename: "type") kind: str = "text", text: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase") priv struct McpToolResultJson { content: Vec<McpTextContentJson>, is_error: bool }
+@derive(std.Json) priv struct McpServerInfoJson { name: str = "bloodgate", version: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct McpInitResultJson { protocol_version: str, @std.Json(raw: true) capabilities: str = r#"{"tools":{}}"#, server_info: McpServerInfoJson }
 
 priv fn format_mcp_tools_list_json(id: jsonrpc.Id, tools: Vec<openai_responses.ToolSpec>) -> str {
     let out_tools: Vec<McpToolDefJson> = Vec.with_capacity(tools.len())
     for i in 0..tools.len() {
         let t = tools[i]
         let desc = if t.description.is_empty() { "Client tool ${t.name}" } else { t.description.clone() }
+        let trimmed = t.parameters_json.trim()
         let input_schema: str = if t.is_custom {
             r#"{"type":"object","properties":{"input":{"type":"string","description":"Freeform tool input"}},"required":["input"]}"#
-        } else {
-            let trimmed = t.parameters_json.trim()
-            if trimmed.starts_with("{") && trimmed.ends_with("}")
-                && (try jsonrpc.validate_json_value_bytes(trimmed)) is .Ok(_) {
-                trimmed.clone()
-            } else {
-                r#"{"type":"object","properties":{}}"#
-            }
-        }
+        } else if trimmed.starts_with("{") && trimmed.ends_with("}") && (try jsonrpc.validate_json_value_bytes(trimmed)) is .Ok(_) {
+            trimmed.clone()
+        } else { r#"{"type":"object","properties":{}}"# }
         out_tools.push(McpToolDefJson { name: t.name.clone(), description: desc, input_schema })
     }
     bloodgate_core.jsonrpc_encode_result_raw(id, std.json.encode<McpToolsListJson>(McpToolsListJson { tools: move out_tools }))
@@ -438,130 +255,60 @@ priv fn format_mcp_tools_list_json(id: jsonrpc.Id, tools: Vec<openai_responses.T
 
 priv fn format_mcp_tool_result_json(id: jsonrpc.Id, output: str, is_error: bool) -> str {
     bloodgate_core.jsonrpc_encode_result_raw(id, std.json.encode<McpToolResultJson>(McpToolResultJson {
-        content: [McpTextContentJson { text: output.clone() }],
-        is_error,
+        content: [McpTextContentJson { text: output.clone() }], is_error,
     }))
 }
 
-/// Handle a loopback HTTP MCP JSON-RPC request from any ACP child (`POST /_internal/mcp/<bridge_id>`).
 pub fn handle_internal_mcp_request(
-    bridge_id: str,
-    body: [u8],
-    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    bridge_id: str, body: [u8], registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
 ) -> (u16, str) needs { std.sys.Random } {
     handle_internal_mcp_request_inner(bridge_id, body, registry, false) { false }
 }
 
-/// Handle a loopback HTTP MCP JSON-RPC request with cooperative shutdown (`stop`) cancellation
-/// so blocked `tools/call` waits release MCP workers within ~100ms on SIGINT/SIGTERM.
 pub fn handle_internal_mcp_request_with_stop(
-    bridge_id: str,
-    body: [u8],
-    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    bridge_id: str, body: [u8], registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> (u16, str) needs { std.sys.Random } {
     handle_internal_mcp_request_inner(bridge_id, body, registry, true) { is_stop_requested(stop) }
 }
 
-priv fn parse_mcp_tool_call_params(params_opt: Option<str>) -> (str, str) {
-    let .Some(raw) = params_opt else { return ("", "{}") }
-    let pc = std.json.Cursor.new(raw)
-    let tname = bloodgate_core.json_str(pc, "name", "")
-    let args = match bloodgate_core.json_opt_field(pc, "arguments") {
-        .Some(ac) => bloodgate_core.json_raw_str(ac, "{}"),
-        .None => "{}",
-    }
-    (tname, args)
-}
-
 priv fn mcp_lookup_bridge_tool(
-    bridge_id: str,
-    tool_name: str,
-    lookup_name: str,
+    bridge_id: str, tool_name: str, lookup_name: str,
     registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
 ) -> (bool, bool, str, bool, str) {
     std.sync.Shared.with_mutex(registry) { mut reg =>
-        match reg.index_by_id.get_cloned_str(bridge_id) {
-            .None => (false, false, "", false, "{}"),
-            .Some(idx) => {
-                let matched: bool = false
-                let cname: str = ""
-                let is_c: bool = false
-                let sch: str = "{}"
-                for ti in 0u64..reg.slots[idx].tools.len() {
-                    let tn = reg.slots[idx].tools[ti].name
-                    if tn == tool_name || tn == lookup_name {
-                        matched = true
-                        cname = tn.clone()
-                        is_c = reg.slots[idx].tools[ti].is_custom
-                        sch = reg.slots[idx].tools[ti].parameters_json.clone()
-                        break
-                    }
-                }
-                (true, matched, cname, is_c, sch)
-            },
+        let .Some(idx) = reg.index_by_id.get_cloned_str(bridge_id) else { return (false, false, "", false, "{}") }
+        for ti in 0u64..reg.slots[idx].tools.len() {
+            let t = reg.slots[idx].tools[ti]
+            if t.name == tool_name || t.name == lookup_name { return (true, true, t.name.clone(), t.is_custom, t.parameters_json.clone()) }
         }
+        (true, false, "", false, "{}")
     }
-}
-
-priv struct McpDispatchRequest {
-    pub bridge_id: str,
-    pub call_id: str,
-    pub canonical_name: str,
-    pub clean_args: str,
-    pub is_custom: bool,
 }
 
 priv fn mcp_dispatch_tool_invocation(
-    req: McpDispatchRequest,
-    move reply_tx: std.sync.Sink<McpToolReply>,
-    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    bridge_id: str, move inv: McpToolInvocation, registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
 ) -> bool {
-    let (dispatched, leftover_tx): (bool, Option<std.sync.Sink<McpToolReply>>) = std.sync.Shared.with_mutex(registry) { mut reg =>
-        match reg.index_by_id.get_cloned_str(req.bridge_id) {
-            .None => (false, .Some(move reply_tx)),
-            .Some(idx) => {
-                let inv = McpToolInvocation {
-                    call_id: req.call_id.clone(),
-                    tool_name: req.canonical_name.clone(),
-                    args_json: req.clean_args.clone(),
-                    is_custom: req.is_custom,
-                    reply_tx: move reply_tx,
-                }
-                match reg.slots[idx].invoke_tx.try_send(move inv) {
-                    .Ok(_) => (true, .None),
-                    .Err(se) => {
-                        match move se {
-                            .Full { item } => McpToolInvocation.abort_and_release(move item, "bridge queue full"),
-                            .Closed { item } => McpToolInvocation.abort_and_release(move item, "bridge closed"),
-                        }
-                        (false, .None)
-                    },
-                }
+    let (ok, leftover): (bool, Option<McpToolInvocation>) = std.sync.Shared.with_mutex(registry) { mut reg =>
+        match reg.index_by_id.get_cloned_str(bridge_id) {
+            .None => (false, .Some(move inv)),
+            .Some(idx) => match reg.slots[idx].invoke_tx.try_send(move inv) {
+                .Ok(_) => (true, .None),
+                .Err(.Full { item }) => { McpToolInvocation.abort_and_release(move item, "bridge queue full"); (false, .None) },
+                .Err(.Closed { item }) => { McpToolInvocation.abort_and_release(move item, "bridge closed"); (false, .None) },
             },
         }
     }
-    if move leftover_tx is .Some(tx) {
-        std.sync.Sink.close(tx)
-        std.sync.Sink.release(move tx)
-    }
-    dispatched
+    if move leftover is .Some(unmatched) { McpToolInvocation.abort_and_release(move unmatched, "bridge inactive") }
+    ok
 }
 
-priv fn mcp_wait_tool_reply(
-    reply_ch: view std.sync.Channel<McpToolReply>,
-    check_stop: bool,
-    should_stop: () -> bool,
-) -> McpToolReply {
+priv fn mcp_wait_tool_reply(reply_ch: view std.sync.Channel<McpToolReply>, check_stop: bool, should_stop: () -> bool) -> McpToolReply {
     if !check_stop {
-        return try { reply_ch.recv()? } catch {
-            std.sync.ChannelClosed => McpToolReply { output: "Tool call cancelled", is_error: true },
-        }
+        return try { reply_ch.recv()? } catch { std.sync.ChannelClosed => McpToolReply { output: "Tool call cancelled", is_error: true } }
     }
     loop {
-        if should_stop() {
-            return McpToolReply { output: "Tool call cancelled (server shutting down)", is_error: true }
-        }
+        if should_stop() { return McpToolReply { output: "Tool call cancelled (server shutting down)", is_error: true } }
         match reply_ch.recv_timeout(100_000_000u64) {
             .Ok(r) => return r.clone(),
             .Err(.Timeout) => continue,
@@ -571,124 +318,69 @@ priv fn mcp_wait_tool_reply(
 }
 
 priv fn handle_mcp_tools_call(
-    bridge_id: str,
-    id: jsonrpc.Id,
-    params_opt: Option<str>,
-    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-    check_stop: bool,
-    should_stop: () -> bool,
+    bridge_id: str, id: jsonrpc.Id, params_opt: Option<str>,
+    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, check_stop: bool, should_stop: () -> bool,
 ) -> (u16, str) needs { std.sys.Random } {
-    let (tool_name, raw_args) = parse_mcp_tool_call_params(params_opt)
-    let lookup_name: str = match strip_bloodgate_tool_prefix(tool_name) {
-        .Some(s) => s,
-        .None => tool_name.clone(),
+    let (tool_name, raw_args) = match params_opt {
+        .Some(raw) => {
+            let pc = std.json.Cursor.new(raw)
+            let args = match bloodgate_core.json_opt_field(pc, "arguments") { .Some(ac) => bloodgate_core.json_raw_str(ac, "{}"), .None => "{}" }
+            (bloodgate_core.json_str(pc, "name", ""), args)
+        },
+        .None => ("", "{}"),
     }
-
-    // Look up slot and tool metadata under lock, then normalize JSON arguments OUTSIDE the lock.
-    let (bridge_found, tool_found, canonical_name, is_custom, schema_json) =
-        mcp_lookup_bridge_tool(bridge_id, tool_name, lookup_name, registry)
-    if !bridge_found {
-        return (200u16, format_mcp_tool_result_json(id, "ACP MCP bridge inactive for session", true))
-    }
-    if !tool_found {
-        return (200u16, format_mcp_tool_result_json(id, "Unknown tool: ${tool_name}", true))
-    }
-
+    let lookup_name = strip_bloodgate_tool_prefix(tool_name) ?? tool_name.clone()
+    let (bridge_found, tool_found, canonical_name, is_custom, schema_json) = mcp_lookup_bridge_tool(bridge_id, tool_name, lookup_name, registry)
+    if !bridge_found { return (200u16, format_mcp_tool_result_json(id, "ACP MCP bridge inactive for session", true)) }
+    if !tool_found { return (200u16, format_mcp_tool_result_json(id, "Unknown tool: ${tool_name}", true)) }
     let clean_args = if is_custom {
         bloodgate_core.json_opt_str(std.json.Cursor.new(raw_args), "input") ?? raw_args.clone()
-    } else {
-        strip_tool_summary_if_undeclared(raw_args, schema_json)
-    }
-
+    } else { strip_tool_summary_if_undeclared(raw_args, schema_json) }
     let reply_ch = std.sync.Channel.unbounded<McpToolReply>()
-    defer {
-        std.sync.Channel.close(reply_ch)
-        std.sync.Channel.release(move reply_ch)
-    }
-    let reply_tx = reply_ch.sink()
-    let call_id = "call_acp_${new_uuid_v4()}"
-
-    let dispatch_req = McpDispatchRequest {
-        bridge_id: bridge_id.clone(),
-        call_id,
-        canonical_name,
-        clean_args,
-        is_custom,
-    }
-    if !mcp_dispatch_tool_invocation(dispatch_req, move reply_tx, registry) {
+    defer { std.sync.Channel.close(reply_ch); std.sync.Channel.release(move reply_ch) }
+    let inv = McpToolInvocation { call_id: "call_acp_${new_uuid_v4()}", tool_name: canonical_name, args_json: clean_args, is_custom, reply_tx: reply_ch.sink() }
+    if !mcp_dispatch_tool_invocation(bridge_id, move inv, registry) {
         return (200u16, format_mcp_tool_result_json(id, "ACP MCP bridge inactive for session", true))
     }
-
     let reply = mcp_wait_tool_reply(reply_ch, check_stop, should_stop)
     (200u16, format_mcp_tool_result_json(id, reply.output, reply.is_error))
 }
 
 priv fn handle_internal_mcp_request_inner(
-    bridge_id: str,
-    body: [u8],
-    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-    check_stop: bool,
-    should_stop: () -> bool,
+    bridge_id: str, body: [u8], registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    check_stop: bool, should_stop: () -> bool,
 ) -> (u16, str) needs { std.sys.Random } {
-    let incoming = match try jsonrpc.parse_incoming_bytes_with(
-        body,
-        jsonrpc.Options { max_batch_len: 0u64, ..jsonrpc.Options.default() },
-    ) {
+    let incoming = match try jsonrpc.parse_incoming_bytes_with(body, jsonrpc.Options { max_batch_len: 0u64, ..jsonrpc.Options.default() }) {
         .Ok(v) => move v,
         .Err(err) => {
-            let rpc_err = if err.kind is .ParseError {
-                jsonrpc.RpcError.parse_error()
-            } else {
-                jsonrpc.RpcError.invalid_request()
-            }
+            let rpc_err = if err.kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }
             return (400u16, bloodgate_core.jsonrpc_encode_error(jsonrpc.Id.null(), rpc_err))
         },
     }
     let req = match move incoming {
-        .Batch => {
-            return (400u16, bloodgate_core.jsonrpc_encode_error(
-                jsonrpc.Id.null(),
-                jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"),
-            ))
-        },
+        .Batch => return (400u16, bloodgate_core.jsonrpc_encode_error(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"))),
         .Single { item } => match move item {
             .Invalid { id, error } => return (400u16, bloodgate_core.jsonrpc_encode_error(id, error)),
             .Notification => return (202u16, ""),
             .Request { request } => move request,
         },
     }
-    if req.method.is_empty() {
-        return (400u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.invalid_request()))
-    }
-
-    if req.method == "initialize" || req.method == "server/discover" {
-        let proto_ver = negotiate_mcp_protocol_version(req.params)
-        return (200u16, bloodgate_core.jsonrpc_encode_result_raw(req.id, std.json.encode<McpInitResultJson>(McpInitResultJson {
-            protocol_version: proto_ver,
-            server_info: McpServerInfoJson { version: BLOODGATE_VERSION },
-        })))
-    }
-
-    if req.method == "ping" {
-        return (200u16, bloodgate_core.jsonrpc_encode_result_raw(req.id, "{}"))
-    }
-
-    if req.method == "tools/list" {
-        let tools_opt: Option<Vec<openai_responses.ToolSpec>> = std.sync.Shared.with_mutex(registry) { mut reg =>
-            match reg.index_by_id.get_cloned_str(bridge_id) {
-                .Some(idx) => .Some(reg.slots[idx].tools.clone()),
-                .None => .None,
+    if req.method.is_empty() { return (400u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.invalid_request())) }
+    match req.method {
+        "initialize" | "server/discover" => (200u16, bloodgate_core.jsonrpc_encode_result_raw(req.id, std.json.encode<McpInitResultJson>(McpInitResultJson {
+            protocol_version: negotiate_mcp_protocol_version(req.params), server_info: McpServerInfoJson { version: BLOODGATE_VERSION },
+        }))),
+        "ping" => (200u16, bloodgate_core.jsonrpc_encode_result_raw(req.id, "{}")),
+        "tools/list" => {
+            let tools_opt: Option<Vec<openai_responses.ToolSpec>> = std.sync.Shared.with_mutex(registry) { mut reg =>
+                match reg.index_by_id.get_cloned_str(bridge_id) { .Some(idx) => .Some(reg.slots[idx].tools.clone()), .None => .None }
             }
-        }
-        return match tools_opt {
-            .Some(tools) => (200u16, format_mcp_tools_list_json(req.id, tools)),
-            .None => (200u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.new(-32001i32, "Unknown MCP bridge session"))),
-        }
+            match tools_opt {
+                .Some(tools) => (200u16, format_mcp_tools_list_json(req.id, tools)),
+                .None => (200u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.new(-32001i32, "Unknown MCP bridge session"))),
+            }
+        },
+        "tools/call" => handle_mcp_tools_call(bridge_id, req.id, req.params, registry, check_stop, should_stop),
+        _ => (200u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.method_not_found_name(req.method))),
     }
-
-    if req.method == "tools/call" {
-        return handle_mcp_tools_call(bridge_id, req.id, req.params, registry, check_stop, should_stop)
-    }
-
-    (200u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.method_not_found_name(req.method)))
 }

@@ -1,380 +1,109 @@
 namespace bloodgate
 
-priv fn acp_establish_session(
-    backend: bloodgate_core.BackendKind,
-    move acp: AcpChild,
-    move initial_lease: Option<AcpSessionLease>,
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    cfg: bloodgate_core.ProxyConfig,
-    cli_bin: str,
-    cwd: str,
-    bridge_id: str,
-    mcp_url_opt: Option<str>,
-    cursor_token: Option<str>,
-    cached_agy_dir: Option<str>,
-    has_tools: bool,
-    cur_tools_hash: u64,
-    cur_instructions_hash: u64,
-    allow_warm: bool,
-    can_retry_warm: bool,
-    warm_mismatch: bool,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    mut session_id: str,
-    mut history: bloodgate_core.AcpHistoryPrefix,
-    mut replay_from: u64,
-    mut is_fresh_session: bool,
-    mut concurrent_collision: bool,
-    mut invoke_close_reason: str,
-) -> (Option<AcpChild>, Option<AcpSessionLease>, AcpAttemptOutcome)
-    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if move initial_lease is .Some(l) {
-        session_id = l.session_id.clone()
-        return (.Some(move acp), .Some(move l), .Done)
-    }
-    if !concurrent_collision && acp.session_id.is_some() && acp.supports_session_close {
-        if !acp.try_close_session() {
-            log_event(.Debug, "acp", "${backend.slug()} session/close failed on recycled child; continuing with fresh session")
-        }
-    }
-    let (after_resume_acp, resumed_opt) = acp_try_resume_saved_session(
-        backend, move acp, req, trace, cfg, cli_bin, cwd, bridge_id, mcp_url_opt, cursor_token, cached_agy_dir,
-        has_tools, cur_tools_hash, cur_instructions_hash, allow_warm, warm_mismatch, ev_tx, acp_meta,
-        mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision, mut invoke_close_reason,
-    )
-    let .Some(live_acp) = move after_resume_acp else {
-        release_opt_session_lease(move resumed_opt, acp_meta)
-        return (.None, .None, .Done)
-    }
-    if !session_id.is_empty() {
-        return (.Some(move live_acp), move resumed_opt, .Done)
-    }
-    release_opt_session_lease(move resumed_opt, acp_meta)
-    acp_open_fresh_session(
-        backend, move live_acp, req, trace, cwd, bridge_id, mcp_url_opt, has_tools, cur_tools_hash, cur_instructions_hash,
-        can_retry_warm, concurrent_collision, ev_tx, acp_meta, mut session_id, mut invoke_close_reason,
-    )
-}
-
-priv fn acp_run_prompt_loop(
-    backend: bloodgate_core.BackendKind,
-    mut acp: AcpChild,
-    session_id: str,
-    prompt_id: u64,
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    cfg: bloodgate_core.ProxyConfig,
-    has_tools: bool,
-    can_retry_warm: bool,
-    turn_start_ms: u64,
-    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    invoke_ch: view std.sync.Channel<McpToolInvocation>,
-    mut counters: AcpPromptCounters,
-) -> (bool, bool) needs { std.Log, std.sys.Clock } {
-    let clean_finish: bool = false
-    let should_retry_fresh: bool = false
-    let idle_polls: u64 = 0u64
-
-    loop {
-        if has_tools {
-            if invoke_ch.try_recv() is .Ok(first_inv) {
-                idle_polls = 0u64
-                let resumed = acp_handle_tool_invocation_batch(
-                    backend, mut acp, session_id, prompt_id, req, cfg, cmd_rx, ev_tx, invoke_ch,
-                    move first_inv, mut counters, mut clean_finish,
-                )
-                if !resumed { break }
-                continue
-            }
-        }
-        if acp_check_cmd_abort(cmd_rx) {
-            let _ = acp.send_line(encode_acp_session_cancel_json(session_id))
-            break
-        }
-        if !acp_poll_stream_step(
-            backend, mut acp, prompt_id, req.tools, trace, cfg, has_tools, can_retry_warm, turn_start_ms,
-            ev_tx, mut counters, mut idle_polls, mut clean_finish, mut should_retry_fresh,
-        ) {
-            break
-        }
-    }
-    (clean_finish, should_retry_fresh)
-}
-
 priv fn run_live_acp_attempt(
-    backend: bloodgate_core.BackendKind,
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    response_id: str,
-    mut finish: Option<bloodgate_core.RunStepEvent>,
-    cfg: bloodgate_core.ProxyConfig,
-    cli_bin: str,
-    loopback_host: str,
-    mcp_port: u16,
-    cursor_token: Option<str>,
-    cached_agy_dir: Option<str>,
-    allow_warm: bool,
-    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
-    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
-    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
+    backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest, trace: bloodgate_core.TraceContext,
+    response_id: str, mut finish: Option<bloodgate_core.RunStepEvent>, cfg: bloodgate_core.ProxyConfig, cli_bin: str,
+    loopback_host: str, mcp_port: u16, cursor_token: Option<str>, cached_agy_dir: Option<str>, allow_warm: bool, use_mux: bool,
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) -> AcpAttemptOutcome needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let cwd = if req.workspace_dir.trim().is_empty() { "/tmp" } else { req.workspace_dir.trim().clone() }
-    let (acp_opt, used_warm_child) = acp_checkout_or_spawn_child(
-        backend, cfg, cli_bin, cwd, cursor_token, cached_agy_dir, allow_warm, req.prompt_cache_key, ev_tx, acp_idle,
-    )
-    let .Some(acp) = move acp_opt else { return .Done }
-    let can_retry_warm: bool = allow_warm && used_warm_child
-
-    let has_tools = !req.tools.is_empty()
-    let cur_tools_hash = hash_tools_spec(req.tools)
-    let cur_instructions_hash = hash_instructions_str(req.instructions)
-    let concurrent_collision: bool = false
-    let warm_mismatch: bool = false
-    let history = bloodgate_core.AcpHistoryPrefix { known: true }
-    let replay_from: u64 = 0u64
-
-    let initial_lease = acp_try_reuse_warm_session(
-        backend, acp, req, cwd, has_tools, cur_tools_hash, cur_instructions_hash, acp_meta,
-        mut history, mut replay_from, mut warm_mismatch, mut concurrent_collision,
-    )
-    let can_reuse_session: bool = initial_lease.is_some()
-
+    let ctx = AcpTurnCtx {
+        backend, req: req.clone(), trace: trace.clone(), cfg: cfg.clone(), cli_bin: cli_bin.clone(), cwd,
+        cursor_token: cursor_token.clone(), cached_agy_dir: cached_agy_dir.clone(), has_tools: !req.tools.is_empty(),
+        cur_tools_hash: hash_tools_spec(req.tools), cur_instructions_hash: hash_instructions_str(req.instructions),
+        allow_warm, can_retry_warm: allow_warm, bridge_id: new_uuid_v4(),
+    }
+    let .Some(tr) = acp_open_transport(use_mux, mut ctx, ev_tx, acp_idle, acp_mux_tx, acp_mux_state) else { return .Done }
+    let initial_lease = acp_try_reuse_warm_session(mut tr, mut ctx, acp_meta)
+    let can_reuse = initial_lease.is_some()
     let invoke_ch = std.sync.Channel.unbounded<McpToolInvocation>()
-    let invoke_tx = invoke_ch.sink()
-    let bridge_id: str = if can_reuse_session {
-        acp.bridge_id.clone() ?? new_uuid_v4()
-    } else {
-        new_uuid_v4()
-    }
-    let mcp_url_opt: Option<str> = register_mcp_bridge_or_close(has_tools, bridge_id, req.tools, move invoke_tx, loopback_host, mcp_port, acp_mcp, trace)
-    let invoke_close_reason: str = "turn ended"
+    ctx.mcp_url_opt = register_mcp_bridge_or_close(ctx.has_tools, ctx.bridge_id, req.tools, invoke_ch.sink(), loopback_host, mcp_port, acp_mcp, trace)
     defer {
-        if has_tools {
-            std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(bridge_id) }
-        }
-        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, invoke_close_reason) }
+        if ctx.has_tools { std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.unregister(ctx.bridge_id) } }
+        std.sync.Channel.close_drain(move invoke_ch) { move inv => McpToolInvocation.abort_and_release(move inv, ctx.invoke_close_reason) }
     }
-
-    let session_id: str = ""
-    let is_fresh_session: bool = !can_reuse_session
-    let (est_acp, session_lease, est_outcome) = acp_establish_session(
-        backend, move acp, move initial_lease, req, trace, cfg, cli_bin, cwd, bridge_id, mcp_url_opt,
-        cursor_token, cached_agy_dir, has_tools, cur_tools_hash, cur_instructions_hash,
-        allow_warm, can_retry_warm, warm_mismatch, ev_tx, acp_meta,
-        mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision, mut invoke_close_reason,
-    )
-    let .Some(acp) = move est_acp else {
-        release_opt_session_lease(move session_lease, acp_meta)
-        return est_outcome
+    let (est_tr, session_lease, est_outcome) = acp_establish_session(move tr, move initial_lease, mut ctx, ev_tx, acp_meta)
+    let .Some(tr) = move est_tr else { release_opt_session_lease(move session_lease, acp_meta); return est_outcome }
+    if !can_reuse && tr_is_mux(tr) {
+        tr.mux[0].session_epoch = std.sync.Shared.with_mutex(tr.mux[0].mux_state) { mut st => st.host_epoch }
     }
-
-    let .Some(prompt_req) = acp_prompt_request(backend, req, cfg, is_fresh_session) else {
-        release_opt_session_lease(move session_lease, acp_meta)
-        AcpChild.abort(move acp)
-        invoke_close_reason = "missing response history"
+    let .Some(prompt_req) = acp_prompt_request(backend, req, cfg, ctx.is_fresh_session) else {
+        tr_close_session_if_mux(tr, ctx.session_id); tr_abort(move tr); release_opt_session_lease(move session_lease, acp_meta)
+        ctx.invoke_close_reason = "missing response history"
         let _ = ev_tx.try_send(.Failed(missing_previous_response()))
         return .Done
     }
-    if backend is .Antigravity && !concurrent_collision {
-        if req.prompt_cache_key is .Some(pck) {
-            forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
-        }
+    if backend is .Antigravity && !ctx.concurrent_collision && req.prompt_cache_key is .Some(pck) {
+        forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
     }
-
-    if !apply_acp_session_config(backend, mut acp, session_id, req, acp_meta) {
-        let err_msg = acp.with_stderr_context("Failed to configure ACP session")
-        release_opt_session_lease(move session_lease, acp_meta)
-        AcpChild.abort(move acp)
-        invoke_close_reason = "session config failed"
-        if can_retry_warm { return .RetryFresh }
+    if !apply_acp_session_config(backend, mut tr, ctx.session_id, req, acp_meta) {
+        let err_msg = tr_stderr_context(mut tr, if tr_is_mux(tr) { "Failed to configure shared Antigravity ACP session" } else { "Failed to configure ACP session" })
+        tr_close_session_if_mux(tr, ctx.session_id); tr_abort(move tr); release_opt_session_lease(move session_lease, acp_meta)
+        ctx.invoke_close_reason = "session config failed"
+        if ctx.can_retry_warm { return .RetryFresh }
         let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err_msg)))
         return .Done
     }
-
-    // Send `session/prompt` with budgeted history so `latest_user_text` is never truncated.
-    let prompt_id = acp.next_id
-    acp.next_id += 1u64
-    let prompt_text = bloodgate_core.build_acp_prompt_text(backend, prompt_req, is_fresh_session, .Some(replay_from))
-    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images, trace)
-    if !acp.send_line(prompt_json) {
-        let err_msg = acp.with_stderr_context("Failed to send ACP session/prompt")
-        release_opt_session_lease(move session_lease, acp_meta)
-        AcpChild.abort(move acp)
-        invoke_close_reason = "prompt write failed"
-        if can_retry_warm { return .RetryFresh }
+    let prompt_id = tr_alloc_id(mut tr)
+    let prompt_text = bloodgate_core.build_acp_prompt_text(backend, prompt_req, ctx.is_fresh_session, .Some(ctx.replay_from))
+    let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, ctx.session_id, prompt_text, req.images, trace)
+    if tr_start_prompt(mut tr, ctx.session_id, prompt_id, prompt_json, req.tools) is .Some(err_msg) {
+        let is_mux = tr_is_mux(tr)
+        tr_abort(move tr); release_opt_session_lease(move session_lease, acp_meta)
+        ctx.invoke_close_reason = if is_mux { "mux queue closed" } else { "prompt write failed" }
+        if !is_mux && ctx.can_retry_warm { return .RetryFresh }
         let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err_msg)))
         return .Done
     }
-
     let turn_start_ms = acp_monotonic_ms()
-    history.advance(prompt_req, replay_from, response_id)
-    let counters = AcpPromptCounters { last_activity_ms: turn_start_ms, history }
-    let (clean_finish, should_retry_fresh) = acp_run_prompt_loop(
-        backend, mut acp, session_id, prompt_id, req, trace, cfg, has_tools, can_retry_warm, turn_start_ms,
-        cmd_rx, ev_tx, invoke_ch, mut counters,
-    )
-
+    ctx.history.advance(prompt_req, ctx.replay_from, response_id)
+    let counters = AcpPromptCounters { last_activity_ms: turn_start_ms, history: ctx.history.clone() }
+    let (clean_finish, should_retry_fresh) = acp_run_prompt_loop(mut tr, ctx, prompt_id, turn_start_ms, cmd_rx, ev_tx, invoke_ch, mut counters)
     finish = counters.finish.clone()
-    acp_persist_and_recycle_child(
-        backend, move acp, move session_lease, session_id, cwd, cur_tools_hash, cur_instructions_hash,
-        cfg, clean_finish, concurrent_collision, counters.history, acp_meta, acp_idle,
-    )
+    acp_finalize_turn(move tr, move session_lease, ctx, prompt_id, clean_finish, counters.history, acp_meta, acp_idle)
     if should_retry_fresh { .RetryFresh } else { .Done }
 }
 
-/// Run a single live ACP turn (for Antigravity, Cursor ACP, or Grok Build) including suspended MCP tool pauses.
 pub fn run_live_acp_worker(
-    move spawn: SpawnAcpRunRequest,
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
-    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-    acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    move spawn: SpawnAcpRunRequest, state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
     acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let SpawnAcpRunRequest { backend, req, trace, response_id, conversation_id: _, cursor_token, cmd_rx, ev_tx } = move spawn
     let cache_lease: Option<AcpCacheLease> = if req.prompt_cache_key is .Some(key) {
-        match try_acquire_acp_cache_lease(acp_meta, backend, key) {
-            .Some(l) => .Some(move l),
-            .None => {
-                req.prompt_cache_key = .None
-                .None
-            },
-        }
-    } else {
-        .None
-    }
+        match try_acquire_acp_cache_lease(acp_meta, backend, key) { .Some(l) => .Some(move l), .None => { req.prompt_cache_key = .None; .None } }
+    } else { .None }
     let finish: Option<bloodgate_core.RunStepEvent> = .None
     let cfg = std.sync.Shared.with_mutex(state_shared) { mut st => st.config.clone() }
-    let (bind_host, actual_port, mcp_port) = std.sync.Shared.with_mutex(acp_meta) { mut m =>
-        (m.bind_host.clone(), m.actual_port, m.mcp_port)
-    }
-    let loopback_host = if mcp_port != actual_port {
-        "127.0.0.1"
-    } else if bind_host == "0.0.0.0" || bind_host.is_empty() {
-        "127.0.0.1"
-    } else {
-        bind_host
-    }
-
-    let cli_bin_opt = resolve_acp_bin_cached(backend, cfg, acp_meta)
-    match cli_bin_opt {
-        .None => {
-            let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
-                status: 503u16,
-                should_retry: false,
-                error_type: "server_error",
-                error_code: "${backend.slug()}_not_installed",
-                message: "${backend.display_name()} CLI not found on PATH or ~/.local/bin",
-            }))
-        },
+    let (bind_host, actual_port, mcp_port) = std.sync.Shared.with_mutex(acp_meta) { mut m => (m.bind_host.clone(), m.actual_port, m.mcp_port) }
+    let loopback_host = if mcp_port != actual_port || bind_host == "0.0.0.0" || bind_host.is_empty() { "127.0.0.1" } else { bind_host }
+    match resolve_acp_bin_cached(backend, cfg, acp_meta) {
+        .None => { let _ = ev_tx.try_send(.Failed(acp_backend_503("${backend.slug()}_not_installed", "${backend.display_name()} CLI not found on PATH or ~/.local/bin"))) },
         .Some(cli_bin) => {
-            let cached_agy_dir: Option<str> = if backend is .Antigravity && cfg.agy_profile_override.is_none() {
-                resolve_cached_isolated_agy_dir(acp_meta)
-            } else {
-                .None
-            }
-            if (backend is .Antigravity) && cfg.acp_multiplex {
-                let first_outcome = run_live_acp_mux_attempt(
-                    req, trace,
-                    response_id,
-                    mut finish,
-                    cfg,
-                    cli_bin,
-                    loopback_host,
-                    mcp_port,
-                    cached_agy_dir,
-                    true,
-                    cmd_rx,
-                    ev_tx,
-                    acp_meta,
-                    acp_mcp,
-                    acp_mux_tx,
-                    acp_mux_state,
+            let cached_agy_dir: Option<str> = if backend is .Antigravity && cfg.agy_profile_override.is_none() { resolve_cached_isolated_agy_dir(acp_meta) } else { .None }
+            let use_mux = (backend is .Antigravity) && cfg.acp_multiplex
+            for allow_warm in [true, false] {
+                let outcome = run_live_acp_attempt(
+                    backend, req, trace, response_id, mut finish, cfg, cli_bin, loopback_host, mcp_port, cursor_token,
+                    cached_agy_dir, allow_warm, use_mux, cmd_rx, ev_tx, acp_meta, acp_idle, acp_mcp, acp_mux_tx, acp_mux_state,
                 )
-                if first_outcome is .RetryFresh {
-                    let _ = run_live_acp_mux_attempt(
-                        req, trace,
-                        response_id,
-                        mut finish,
-                        cfg,
-                        cli_bin,
-                        loopback_host,
-                        mcp_port,
-                        cached_agy_dir,
-                        false,
-                        cmd_rx,
-                        ev_tx,
-                        acp_meta,
-                        acp_mcp,
-                        acp_mux_tx,
-                        acp_mux_state,
-                    )
-                }
-            } else {
-                let first_outcome = run_live_acp_attempt(
-                    backend,
-                    req,
-                    trace,
-                    response_id,
-                    mut finish,
-                    cfg,
-                    cli_bin,
-                    loopback_host,
-                    mcp_port,
-                    cursor_token,
-                    cached_agy_dir,
-                    true,
-                    cmd_rx,
-                    ev_tx,
-                    acp_meta,
-                    acp_idle,
-                    acp_mcp,
-                )
-                if first_outcome is .RetryFresh {
-                    let _ = run_live_acp_attempt(
-                        backend,
-                        req,
-                        trace,
-                        response_id,
-                        mut finish,
-                        cfg,
-                        cli_bin,
-                        loopback_host,
-                        mcp_port,
-                        cursor_token,
-                        cached_agy_dir,
-                        false,
-                        cmd_rx,
-                        ev_tx,
-                        acp_meta,
-                        acp_idle,
-                        acp_mcp,
-                    )
-                }
+                if !(outcome is .RetryFresh) { break }
             }
         },
     }
-
     release_opt_cache_lease(move cache_lease, acp_meta)
     if finish is .Some(event) { let _ = ev_tx.try_send(event) }
-    std.sync.Channel.close(cmd_rx)
-    std.sync.Channel.release(move cmd_rx)
-    std.sync.Sink.close(ev_tx)
-    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.close(cmd_rx); std.sync.Channel.release(move cmd_rx); close_sink(move ev_tx)
 }
 
 pub fn acp_worker_loop(
-    spawn_rx: view std.sync.Channel<SpawnAcpRunRequest>,
-    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
-    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-    acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
-    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-    acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    spawn_rx: view std.sync.Channel<SpawnAcpRunRequest>, state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>, acp_idle: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, acp_mux_tx: view std.sync.Sink<AcpMuxCmd>,
     acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     loop {
@@ -383,195 +112,97 @@ pub fn acp_worker_loop(
     }
 }
 
-/// Execute one OpenAI Responses API turn against any ACP backend (`antigravity`, `cursor-acp`, `grok`),
-/// sharing the unified `drive_responses_stream` loop and `HeldRunPool` with Cursor.
-/// An explicit response link provides context by reference. Replay it only if the binding is lost.
 pub fn acp_prompt_request(backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest, cfg: bloodgate_core.ProxyConfig, fresh: bool) -> Option<openai_responses.ResponsesRequest>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let .Some(prev_id) = req.previous_response_id else { return .Some(req.clone()) }
-    if !req.store && req.tools.is_empty() && req.tool_outputs.is_empty() { return .Some(req.clone()) }
-    if !fresh || !req.tool_outputs.is_empty() || prev_id.is_empty() { return .Some(req.clone()) }
-    let .Some(prev_disk) = load_acp_response_disk(cfg.cache_dir_override, backend.slug(), prev_id, wall_epoch_ms(), bloodgate_core.RESPONSE_TTL_MS) else {
-        return .None
-    }
+    if (!req.store && req.tools.is_empty() && req.tool_outputs.is_empty()) || !fresh || !req.tool_outputs.is_empty() || prev_id.is_empty() { return .Some(req.clone()) }
+    let .Some(prev_disk) = load_acp_response_disk(cfg.cache_dir_override, backend.slug(), prev_id, wall_epoch_ms(), bloodgate_core.RESPONSE_TTL_MS) else { return .None }
     if prev_disk.transcript.is_empty() { return .None }
     let replay = req.clone()
     replay.history = prev_disk.transcript.clone()
-    for i in 0u64..req.history.len() {
-        replay.history.push(req.history[i].clone())
-    }
+    for i in 0u64..req.history.len() { replay.history.push(req.history[i].clone()) }
     .Some(replay)
 }
 
 priv fn prepare_fresh_acp_request(
-    backend: bloodgate_core.BackendKind,
-    req: openai_responses.ResponsesRequest,
-    cfg: bloodgate_core.ProxyConfig,
-    handles: view ProxyHandles,
-    now_ms: u64,
-    read_only: bool,
+    backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest, cfg: bloodgate_core.ProxyConfig,
+    handles: view ProxyHandles, now_ms: u64, read_only: bool,
 ) -> Result<openai_responses.ResponsesRequest, openai_responses.HttpErrorResponse> needs { std.sys.Env, std.sys.Fs } {
-    // A tool-output-only delta cannot seed a fresh prompt without the lost live tool calls.
-    if !req.tool_outputs.is_empty() && !has_tool_replay_history(req) {
-        return .Err(missing_previous_response())
-    }
+    if !req.tool_outputs.is_empty() && !has_tool_replay_history(req) { return .Err(missing_previous_response()) }
     let effective_req = req.clone()
-    if read_only {
-        effective_req.prompt_cache_key = .None
-        return .Ok(effective_req)
-    }
-    if effective_req.prompt_cache_key.is_none() {
-        if effective_req.previous_response_id is .Some(prev_id) {
-            if load_acp_response_disk(cfg.cache_dir_override, backend.slug(), prev_id, now_ms, bloodgate_core.RESPONSE_TTL_MS) is .Some(prev_disk) {
-                effective_req.prompt_cache_key = prev_disk.prompt_cache_key.clone()
-            }
+    if read_only { effective_req.prompt_cache_key = .None; return .Ok(effective_req) }
+    if effective_req.prompt_cache_key.is_none() && effective_req.previous_response_id is .Some(prev_id) {
+        if load_acp_response_disk(cfg.cache_dir_override, backend.slug(), prev_id, now_ms, bloodgate_core.RESPONSE_TTL_MS) is .Some(pd) {
+            effective_req.prompt_cache_key = pd.prompt_cache_key.clone()
         }
     }
-    // Immediately abort any stale held run for this session so it never pins an ACP worker until TTL.
     if effective_req.prompt_cache_key is .Some(pck) && !pck.is_empty() {
-        let superseded_held = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-            pool.take_cache_key_for_backend(backend, pck)
-        }
-        abort_held_runs(move superseded_held, "superseded by new turn")
+        let superseded = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_cache_key_for_backend(backend, pck) }
+        abort_held_runs(move superseded, "superseded by new turn")
     }
     .Ok(effective_req)
 }
 
 priv fn spawn_fresh_acp_held_entry(
-    backend: bloodgate_core.BackendKind,
-    req: openai_responses.ResponsesRequest,
-    cfg: bloodgate_core.ProxyConfig,
-    handles: view ProxyHandles,
-    response_id: str,
-    now_ms: u64,
-    read_only: bool,
-    max_held: u64,
-) -> Result<HeldRunEntry, openai_responses.HttpErrorResponse>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let effective_req = match prepare_fresh_acp_request(backend, req, cfg, handles, now_ms, read_only) {
-        .Ok(r) => r,
-        .Err(err) => return .Err(err),
-    }
-    let evicted_held = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-        pool.take_evicted_if_over_for_pool(true, max_held)
-    }
-    evict_held_runs(move evicted_held, handles.metrics)
-    let cid = match effective_req.prompt_cache_key {
-        .Some(k) => k.clone(),
-        .None => new_uuid_v4(),
-    }
-    let cursor_tok: Option<str> = if backend is .CursorAcp {
-        best_effort_cursor_token(backend, handles.auth)
-    } else {
-        .None
-    }
+    backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest, cfg: bloodgate_core.ProxyConfig,
+    handles: view ProxyHandles, response_id: str, now_ms: u64, read_only: bool, max_held: u64,
+) -> Result<HeldRunEntry, openai_responses.HttpErrorResponse> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let effective_req = match prepare_fresh_acp_request(backend, req, cfg, handles, now_ms, read_only) { .Ok(r) => r, .Err(err) => return .Err(err) }
+    let evicted = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_evicted_if_over_for_pool(true, max_held) }
+    evict_held_runs(move evicted, handles.metrics)
+    let cid = effective_req.prompt_cache_key.clone() ?? new_uuid_v4()
+    let cursor_tok: Option<str> = if backend is .CursorAcp { best_effort_cursor_token(backend, handles.auth) } else { .None }
     let cmd_ch = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
     let c_tx = cmd_ch.sink()
     let ev_ch = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    let e_tx = ev_ch.sink()
     let spawn_req = SpawnAcpRunRequest {
-        backend,
-        req: effective_req,
-        response_id: response_id.clone(),
-        conversation_id: cid.clone(),
-        cursor_token: cursor_tok,
-        cmd_rx: move cmd_ch,
-        ev_tx: move e_tx,
+        backend, req: effective_req, response_id: response_id.clone(), conversation_id: cid.clone(),
+        cursor_token: cursor_tok, cmd_rx: move cmd_ch, ev_tx: ev_ch.sink(),
     }
     if handles.acp_spawn_tx.try_send(move spawn_req) is .Err(se) {
-        match move se {
-            .Full { item } => SpawnAcpRunRequest.drop_unused(move item),
-            .Closed { item } => SpawnAcpRunRequest.drop_unused(move item),
-        }
-        std.sync.Sink.release(move c_tx)
-        std.sync.Channel.close(ev_ch)
-        std.sync.Channel.release(move ev_ch)
-        return .Err(openai_responses.HttpErrorResponse {
-            status: 503u16,
-            should_retry: true,
-            error_type: "server_error",
-            error_code: "acp_worker_unavailable",
-            message: "${backend.display_name()} ACP worker pool unavailable",
-        })
+        match move se { .Full { item } | .Closed { item } => SpawnAcpRunRequest.drop_unused(move item) }
+        std.sync.Sink.release(move c_tx); std.sync.Channel.close(ev_ch); std.sync.Channel.release(move ev_ch)
+        return .Err(acp_backend_503("acp_worker_unavailable", "${backend.display_name()} ACP worker pool unavailable", true))
     }
     .Ok(HeldRunEntry {
-        held_id: new_uuid_v4(),
-        backend,
-        response_id: response_id.clone(),
-        conversation_id: cid,
+        held_id: new_uuid_v4(), backend, response_id: response_id.clone(), conversation_id: cid,
         prompt_cache_key: if read_only { .None } else { req.prompt_cache_key.clone() },
-        pending_call_ids: [],
-        created_ms: now_ms,
-        last_active_ms: now_ms,
-        cmd_tx: move c_tx,
-        ev_rx: move ev_ch,
+        pending_call_ids: [], created_ms: now_ms, last_active_ms: now_ms, cmd_tx: move c_tx, ev_rx: move ev_ch,
     })
 }
 
 pub fn execute_acp_responses_turn(
-    backend: bloodgate_core.BackendKind,
-    req: openai_responses.ResponsesRequest,
-    trace: bloodgate_core.TraceContext,
-    handles: view ProxyHandles,
-    on_event: openai_responses.ResponsesEvent -> bool,
+    backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest, trace: bloodgate_core.TraceContext,
+    handles: view ProxyHandles, on_event: openai_responses.ResponsesEvent -> bool,
 ) -> Result<str, openai_responses.HttpErrorResponse>
     needs { std.Log, Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let now_ms = wall_epoch_ms()
-    let created_s: u64 = now_ms / 1_000u64
     let response_id = "resp_${new_uuid_v4()}"
-
     let (ttl_ms, max_held, enabled, cache_dir) = handles.config.with { cfg =>
-        let ttl = if cfg.held_run_ttl_ms == 0u64 { bloodgate_core.HELD_RUN_TTL_MS } else { cfg.held_run_ttl_ms }
-        let mh: u64 = if cfg.acp_workers > 2u64 { cfg.acp_workers - 2u64 } else { 1u64 }
-        (ttl, mh, backend_is_enabled(backend, cfg), cfg.cache_dir_override.clone())
+        (if cfg.held_run_ttl_ms == 0u64 { bloodgate_core.HELD_RUN_TTL_MS } else { cfg.held_run_ttl_ms },
+         if cfg.acp_workers > 2u64 { cfg.acp_workers - 2u64 } else { 1u64 },
+         backend_is_enabled(backend, cfg), cfg.cache_dir_override.clone())
     }
     if !enabled {
-        return .Err(openai_responses.HttpErrorResponse {
-            status: 503u16,
-            should_retry: false,
-            error_type: "server_error",
-            error_code: "${backend.slug()}_unavailable",
-            message: "${backend.display_name()} backend is disabled or its CLI is not installed",
-        })
+        return .Err(acp_backend_503("${backend.slug()}_unavailable", "${backend.display_name()} backend is disabled or its CLI is not installed"))
     }
-    let expired_held = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }
-    abort_held_runs(move expired_held, "held run expired")
-
+    let expired = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }
+    abort_held_runs(move expired, "held run expired")
     let read_only = !req.store && req.tools.is_empty() && req.tool_outputs.is_empty()
-
-    let resumed_entry: Option<HeldRunEntry> = match resume_held_turn(backend, req, handles, response_id, now_ms) {
-        .Ok(entry) => move entry,
+    let active_entry: HeldRunEntry = match resume_held_turn(backend, req, handles, response_id, now_ms) {
         .Err(err) => return .Err(err),
-    }
-
-    let active_entry: HeldRunEntry = match move resumed_entry {
-        .Some(entry) => move entry,
-        .None => {
+        .Ok(.Some(entry)) => move entry,
+        .Ok(.None) => {
             let cfg = handles.config.with { c => c.clone() }
             match spawn_fresh_acp_held_entry(backend, req, cfg, handles, response_id, now_ms, read_only, max_held) {
-            .Ok(entry) => move entry,
-            .Err(err) => return .Err(err),
+                .Ok(entry) => move entry,
+                .Err(err) => return .Err(err),
             }
         },
     }
-
-    // 2. Drive the unified Responses API SSE/JSON stream, held-run parking, and ResponseRecord storage.
     drive_responses_stream(
-        move active_entry,
-        req,
-        handles,
-        response_id,
-        created_s,
-        StreamDriverOptions {
-            trace: trace.clone(),
-            backend,
-            read_only,
-            is_fresh_cursor_run: false,
-            persist_cursor_conv: false,
-            ttl_ms,
-            max_held,
-        },
-        cache_dir,
-        on_event,
+        move active_entry, req, handles, response_id, now_ms / 1_000u64,
+        StreamDriverOptions { trace: trace.clone(), backend, read_only, is_fresh_cursor_run: false, persist_cursor_conv: false, ttl_ms, max_held },
+        cache_dir, on_event,
     )
 }
