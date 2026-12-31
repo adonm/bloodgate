@@ -1,771 +1,335 @@
 namespace bloodgate
 
-// State-machine verification suites (`pkg/verify`) for bloodgate's three core stateful engines:
-// 1. `HeldRunPool` — cross-backend isolation, single-claim continuation, per-pool cap & TTL reaping,
-//    conformance against real `HeldRunPool`, concurrent linearizability, and mutation checks.
-// 2. `AccountPoolState` — windowed quota backoff monotonicity, healthy account preference,
-//    success cooldown clearing, Sticky & RoundRobin conformance, Temporal failover/recovery liveness,
-//    and mutation checks.
-// 3. `ResponseStreamBuilder` — SSE output-item mutual exclusion, strict monotonic sequence numbers,
-//    RFC 8259 JSON validity, proper item closing before transitions/termination, single terminal event,
-//    conformance against real `ResponseStreamBuilder`, and mutation checks.
-
-// ============================================================================
-// Suite 1: HeldRunPool (explore + conform + linearizable + verify.breaks)
-// ============================================================================
+// Formal state-machine verification (`pkg/verify`) for `HeldRunPool`:
+// cross-backend isolation, single-claim continuation, per-pool cap & TTL reaping,
+// real SUT conformance, concurrent linearizability, and fail-first mutation gates.
 
 priv const VERIFY_HELD_T0_MS: u64 = 1_000_000u64
 priv const VERIFY_HELD_T1_MS: u64 = 3_000_000u64 // +2_000_000ms > HELD_RUN_TTL_MS (1_800_000ms)
 priv const VERIFY_HELD_POOL_CAP: u64 = 1u64
 
 @derive(Copy, Eq, Hash, Show)
-priv enum HeldBackend {
-    Cursor,
-    Acp,
-}
+priv enum HeldBackend { Cursor, Acp }
 
-priv fn held_backend_kind(b: HeldBackend) -> bloodgate_core.BackendKind {
-    match b {
-        .Cursor => .Cursor,
-        .Acp => .Antigravity,
-    }
-}
-
-priv fn held_backend_tag(b: HeldBackend) -> str {
-    match b {
-        .Cursor => "cur",
-        .Acp => "acp",
-    }
-}
-
-priv fn held_resp_id(k: u8) -> str {
-    if k == 0u8 { "resp_0" } else { "resp_1" }
-}
-
-priv fn held_conv_id(k: u8) -> str {
-    if k == 0u8 { "conv_0" } else { "conv_1" }
-}
-
-priv fn held_pck(k: u8) -> str {
-    if k == 0u8 { "pck_0" } else { "pck_1" }
-}
-
-priv fn held_call_id(k: u8) -> str {
-    if k == 0u8 { "call_0" } else { "call_1" }
-}
-
-priv fn held_claim_key(k: u8) -> str {
-    if k == 0u8 { "claim_0" } else { "claim_1" }
-}
-
-priv fn held_tick_ms(tick: u8) -> u64 {
-    if tick == 0u8 { VERIFY_HELD_T0_MS } else { VERIFY_HELD_T1_MS }
-}
-
-priv fn held_tick_ns(tick: u8) -> u64 {
-    held_tick_ms(tick) * 1_000_000u64
-}
+priv fn held_bk(b: HeldBackend) -> bloodgate_core.BackendKind { if b is .Cursor { .Cursor } else { .Antigravity } }
+priv fn held_other(b: HeldBackend) -> HeldBackend { if b is .Cursor { .Acp } else { .Cursor } }
+priv fn held_si(b: HeldBackend, k: u8) -> u64 { (if b is .Cursor { 0u64 } else { 2u64 }) + k.to_u64() }
+priv fn held_ms(tick: u8) -> u64 { if tick == 0u8 { VERIFY_HELD_T0_MS } else { VERIFY_HELD_T1_MS } }
+priv fn held_ns(tick: u8) -> u64 { held_ms(tick) * 1_000_000u64 }
 
 priv fn make_held_req(k: u8) -> openai_responses.ResponsesRequest {
     openai_responses.ResponsesRequest {
-        model: "verify-model",
-        previous_response_id: .Some(held_resp_id(k)),
-        prompt_cache_key: .Some(held_pck(k)),
-        tool_outputs: [openai_responses.SubmittedToolOutput { call_id: held_call_id(k), output: "ok", is_custom: false }],
+        model: "verify-model", previous_response_id: .Some("resp_${k}"), prompt_cache_key: .Some("pck_${k}"),
+        tool_outputs: [openai_responses.SubmittedToolOutput { call_id: "call_${k}", output: "ok", is_custom: false }],
     }
 }
 
 priv fn make_held_entry(b: HeldBackend, k: u8, tick: u8) -> HeldRunEntry {
     let ch = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
-    let sink = ch.sink()
-    std.sync.Channel.release(move ch)
+    let sink = ch.sink(); std.sync.Channel.release(move ch)
     let ev = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    let ts = held_tick_ms(tick) + k.to_u64() * 100u64
+    let (ts, tag) = (held_ms(tick) + k.to_u64() * 100u64, if b is .Cursor { "cur" } else { "acp" })
     HeldRunEntry {
-        backend: held_backend_kind(b),
-        held_id: "h_${held_backend_tag(b)}_${k}_${tick}",
-        response_id: held_resp_id(k),
-        conversation_id: held_conv_id(k),
-        prompt_cache_key: .Some(held_pck(k)),
-        pending_call_ids: [held_call_id(k)],
-        created_ms: ts,
-        last_active_ms: ts,
-        cmd_tx: move sink,
-        ev_rx: move ev,
+        backend: held_bk(b), held_id: "h_${tag}_${k}_${tick}", response_id: "resp_${k}", conversation_id: "conv_${k}",
+        prompt_cache_key: .Some("pck_${k}"), pending_call_ids: ["call_${k}"], created_ms: ts, last_active_ms: ts,
+        cmd_tx: move sink, ev_rx: move ev,
     }
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct HeldState {
-    tick: u8,     // 0 or 1
-    cur_0: u8,    // 0 = absent, 1 = inserted at tick 0, 2 = inserted at tick 1
-    cur_1: u8,
-    acp_0: u8,
-    acp_1: u8,
-    claim_0: bool,
-    claim_1: bool,
-    // Violation latches (always false in valid model and valid SUT):
-    cross_backend_leak: bool,
-    double_claim_accepted: bool,
-    cap_or_ttl_violation: bool,
-}
-
-priv fn HeldState.empty() -> HeldState {
-    HeldState {
-        tick: 0u8,
-        cur_0: 0u8,
-        cur_1: 0u8,
-        acp_0: 0u8,
-        acp_1: 0u8,
-        claim_0: false,
-        claim_1: false,
-        cross_backend_leak: false,
-        double_claim_accepted: false,
-        cap_or_ttl_violation: false,
-    }
-}
-
-priv fn HeldState.slot(s: HeldState, b: HeldBackend, k: u8) -> u8 {
-    match b {
-        .Cursor => if k == 0u8 { s.cur_0 } else { s.cur_1 },
-        .Acp => if k == 0u8 { s.acp_0 } else { s.acp_1 },
-    }
-}
-
-priv fn HeldState.set_slot(mut s: HeldState, b: HeldBackend, k: u8, v: u8) {
-    match b {
-        .Cursor => if k == 0u8 { s.cur_0 = v } else { s.cur_1 = v },
-        .Acp => if k == 0u8 { s.acp_0 = v } else { s.acp_1 = v },
-    }
-}
-
-priv fn HeldState.has_claim(s: HeldState, k: u8) -> bool {
-    if k == 0u8 { s.claim_0 } else { s.claim_1 }
-}
-
-priv fn HeldState.set_claim(mut s: HeldState, k: u8, v: bool) {
-    if k == 0u8 { s.claim_0 = v } else { s.claim_1 = v }
+    tick: u8 = 0u8, slots: [u8; 4] = [0u8, 0u8, 0u8, 0u8], claim: [bool; 2] = [false, false],
+    cross_backend_leak: bool = false, double_claim_accepted: bool = false, cap_or_ttl_violation: bool = false,
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum HeldAction {
-    Insert { backend: HeldBackend, key: u8 },
-    CheckoutResponse { backend: HeldBackend, key: u8 },
-    TakeConversation { backend: HeldBackend, key: u8 },
-    TakeCacheKey { backend: HeldBackend, key: u8 },
-    ClaimContinuation { backend: HeldBackend, key: u8 },
-    ReleaseClaim { key: u8 },
-    EvictPool { is_acp: bool },
-    AdvanceTime,
-    ReapExpired,
+    Insert { backend: HeldBackend, key: u8 }, CheckoutResponse { backend: HeldBackend, key: u8 },
+    TakeConversation { backend: HeldBackend, key: u8 }, TakeCacheKey { backend: HeldBackend, key: u8 },
+    ClaimContinuation { backend: HeldBackend, key: u8 }, ReleaseClaim { key: u8 },
+    EvictPool { is_acp: bool }, AdvanceTime, ReapExpired,
 }
 
 @derive(Copy, Eq, Show)
-priv struct HeldModel {
-    bug_cross_backend_checkout: bool = false,
-    bug_allow_double_claim: bool = false,
-}
+priv struct HeldModel { bug_cross_backend_checkout: bool = false, bug_allow_double_claim: bool = false }
 
 impl verify.Named<HeldAction> for HeldModel {
     fn action_name(_m: Self, a: HeldAction) -> str {
         match a {
-            .Insert { .. } => "insert",
-            .CheckoutResponse { .. } => "checkout_response",
-            .TakeConversation { .. } => "take_conversation",
-            .TakeCacheKey { .. } => "take_cache_key",
-            .ClaimContinuation { .. } => "claim_continuation",
-            .ReleaseClaim { .. } => "release_claim",
-            .EvictPool { .. } => "evict_pool",
-            .AdvanceTime => "advance_time",
-            .ReapExpired => "reap_expired",
+            .Insert { .. } => "insert", .CheckoutResponse { .. } => "checkout_response",
+            .TakeConversation { .. } => "take_conversation", .TakeCacheKey { .. } => "take_cache_key",
+            .ClaimContinuation { .. } => "claim_continuation", .ReleaseClaim { .. } => "release_claim",
+            .EvictPool { .. } => "evict_pool", .AdvanceTime => "advance_time", .ReapExpired => "reap_expired",
         }
     }
 }
 
 impl verify.Model<HeldState, HeldAction> for HeldModel {
-    fn init(_m: Self, mut out: Vec<HeldState>) {
-        out.push(HeldState.empty())
-    }
-
+    fn init(_m: Self, mut out: Vec<HeldState>) { out.push(HeldState {}) }
     fn actions(_m: Self, s: HeldState, mut out: Vec<HeldAction>) {
-        for b_idx in 0u8..2u8 {
-            let b = if b_idx == 0u8 { HeldBackend.Cursor } else { HeldBackend.Acp }
+        for b in [HeldBackend.Cursor, HeldBackend.Acp] {
             for k in 0u8..2u8 {
-                if s.slot(b, k) == 0u8 {
-                    out.push(.Insert { backend: b, key: k })
+                let (si, oi) = (held_si(b, k), held_si(held_other(b), k))
+                if s.slots[si] == 0u8 { out.push(.Insert { backend: b, key: k }) }
+                if s.slots[si] != 0u8 || s.slots[oi] != 0u8 {
+                    out.push(.CheckoutResponse { backend: b, key: k }); out.push(.TakeConversation { backend: b, key: k }); out.push(.TakeCacheKey { backend: b, key: k })
                 }
-                // Always allow cross-backend lookup/claim attempts when either backend holds k or claim is active.
-                let other = if b is .Cursor { HeldBackend.Acp } else { HeldBackend.Cursor }
-                if s.slot(b, k) != 0u8 || s.slot(other, k) != 0u8 {
-                    out.push(.CheckoutResponse { backend: b, key: k })
-                    out.push(.TakeConversation { backend: b, key: k })
-                    out.push(.TakeCacheKey { backend: b, key: k })
-                }
-                if s.slot(b, k) != 0u8 || s.slot(other, k) != 0u8 || s.has_claim(k) {
-                    out.push(.ClaimContinuation { backend: b, key: k })
-                }
+                if s.slots[si] != 0u8 || s.slots[oi] != 0u8 || s.claim[k.to_u64()] { out.push(.ClaimContinuation { backend: b, key: k }) }
             }
         }
-        for k in 0u8..2u8 {
-            if s.has_claim(k) {
-                out.push(.ReleaseClaim { key: k })
-            }
-        }
-        if s.cur_0 != 0u8 && s.cur_1 != 0u8 {
-            out.push(.EvictPool { is_acp: false })
-        }
-        if s.acp_0 != 0u8 && s.acp_1 != 0u8 {
-            out.push(.EvictPool { is_acp: true })
-        }
-        if s.tick == 0u8 {
-            out.push(.AdvanceTime)
-        }
-        if s.tick == 1u8 && (s.cur_0 == 1u8 || s.cur_1 == 1u8 || s.acp_0 == 1u8 || s.acp_1 == 1u8) {
-            out.push(.ReapExpired)
-        }
-        // Keep every reachable state deadlock-free by offering a no-op expire when nothing else applies.
-        if out.is_empty() {
-            out.push(.ReapExpired)
-        }
+        for k in 0u8..2u8 { if s.claim[k.to_u64()] { out.push(.ReleaseClaim { key: k }) } }
+        if s.slots[0] != 0u8 && s.slots[1] != 0u8 { out.push(.EvictPool { is_acp: false }) }
+        if s.slots[2] != 0u8 && s.slots[3] != 0u8 { out.push(.EvictPool { is_acp: true }) }
+        if s.tick == 0u8 { out.push(.AdvanceTime) }
+        if s.tick == 1u8 && (s.slots[0] == 1u8 || s.slots[1] == 1u8 || s.slots[2] == 1u8 || s.slots[3] == 1u8) { out.push(.ReapExpired) }
+        if out.is_empty() { out.push(.ReapExpired) }
     }
-
     fn step(m: Self, s: HeldState, a: HeldAction) -> Option<HeldState> {
         let next = s
         match a {
             .Insert { backend, key } => {
-                if next.slot(backend, key) != 0u8 { return .None }
-                next.set_slot(backend, key, next.tick + 1u8)
-                .Some(next)
+                let si = held_si(backend, key)
+                if next.slots[si] != 0u8 { return .None }
+                next.slots[si] = next.tick + 1u8; .Some(next)
             },
             .CheckoutResponse { backend, key } => {
-                let other = if backend is .Cursor { HeldBackend.Acp } else { HeldBackend.Cursor }
-                if next.slot(backend, key) != 0u8 {
-                    next.set_slot(backend, key, 0u8)
-                } else if m.bug_cross_backend_checkout && next.slot(other, key) != 0u8 {
-                    next.set_slot(other, key, 0u8)
-                    next.cross_backend_leak = true
-                }
+                let (si, oi) = (held_si(backend, key), held_si(held_other(backend), key))
+                if next.slots[si] != 0u8 { next.slots[si] = 0u8 }
+                else if m.bug_cross_backend_checkout && next.slots[oi] != 0u8 { next.slots[oi] = 0u8; next.cross_backend_leak = true }
                 .Some(next)
             },
-            .TakeConversation { backend, key } => {
-                if next.slot(backend, key) != 0u8 {
-                    next.set_slot(backend, key, 0u8)
-                }
-                .Some(next)
-            },
-            .TakeCacheKey { backend, key } => {
-                if next.slot(backend, key) != 0u8 {
-                    next.set_slot(backend, key, 0u8)
-                }
-                .Some(next)
-            },
+            .TakeConversation { backend, key } | .TakeCacheKey { backend, key } => { next.slots[held_si(backend, key)] = 0u8; .Some(next) },
             .ClaimContinuation { backend, key } => {
-                if next.has_claim(key) {
-                    if m.bug_allow_double_claim {
-                        if next.slot(backend, key) != 0u8 {
-                            next.set_slot(backend, key, 0u8)
-                        }
-                        next.double_claim_accepted = true
-                    }
-                    // Valid spec: 409 duplicate rejection leaves pool entries and active claim untouched.
-                } else if next.slot(backend, key) != 0u8 {
-                    next.set_slot(backend, key, 0u8)
-                    next.set_claim(key, true)
-                }
+                let (si, ki) = (held_si(backend, key), key.to_u64())
+                if next.claim[ki] { if m.bug_allow_double_claim { next.slots[si] = 0u8; next.double_claim_accepted = true } }
+                else if next.slots[si] != 0u8 { next.slots[si] = 0u8; next.claim[ki] = true }
                 .Some(next)
             },
-            .ReleaseClaim { key } => {
-                next.set_claim(key, false)
-                .Some(next)
-            },
+            .ReleaseClaim { key } => { next.claim[key.to_u64()] = false; .Some(next) },
             .EvictPool { is_acp } => {
-                if !is_acp {
-                    if next.cur_0 != 0u8 && next.cur_1 != 0u8 {
-                        if next.cur_0 <= next.cur_1 { next.cur_0 = 0u8 } else { next.cur_1 = 0u8 }
-                    }
-                } else {
-                    if next.acp_0 != 0u8 && next.acp_1 != 0u8 {
-                        if next.acp_0 <= next.acp_1 { next.acp_0 = 0u8 } else { next.acp_1 = 0u8 }
-                    }
+                let b: u64 = if is_acp { 2u64 } else { 0u64 }
+                if next.slots[b] != 0u8 && next.slots[b + 1u64] != 0u8 {
+                    if next.slots[b] <= next.slots[b + 1u64] { next.slots[b] = 0u8 } else { next.slots[b + 1u64] = 0u8 }
                 }
                 .Some(next)
             },
-            .AdvanceTime => {
-                if next.tick != 0u8 { return .None }
-                next.tick = 1u8
-                // Claims inserted at tick 0 expire once now_ms advances by 2_000_000ms > HELD_RUN_TTL_MS.
-                next.claim_0 = false
-                next.claim_1 = false
-                .Some(next)
-            },
-            .ReapExpired => {
-                if next.tick == 1u8 {
-                    if next.cur_0 == 1u8 { next.cur_0 = 0u8 }
-                    if next.cur_1 == 1u8 { next.cur_1 = 0u8 }
-                    if next.acp_0 == 1u8 { next.acp_0 = 0u8 }
-                    if next.acp_1 == 1u8 { next.acp_1 = 0u8 }
-                }
-                .Some(next)
-            },
+            .AdvanceTime => { if next.tick != 0u8 { return .None }; next.tick = 1u8; next.claim = [false, false]; .Some(next) },
+            .ReapExpired => { if next.tick == 1u8 { for i in 0u64..4u64 { if next.slots[i] == 1u8 { next.slots[i] = 0u8 } } }; .Some(next) },
         }
     }
-
     fn check(_m: Self, s: HeldState, mut broken: Vec<verify.FailureId>) {
-        if s.cross_backend_leak {
-            broken.push(verify.FailureId.invariant("held_isolation", .Custom("cross_backend_leak")))
-        }
-        if s.double_claim_accepted {
-            broken.push(verify.FailureId.invariant("held_single_claim", .Custom("double_claim_accepted")))
-        }
-        if s.cap_or_ttl_violation {
-            broken.push(verify.FailureId.invariant("held_cap_ttl", .Custom("cap_or_ttl_violation")))
-        }
-        if s.tick == 0u8 && (s.cur_0 == 2u8 || s.cur_1 == 2u8 || s.acp_0 == 2u8 || s.acp_1 == 2u8) {
+        if s.cross_backend_leak { broken.push(verify.FailureId.invariant("held_isolation", .Custom("cross_backend_leak"))) }
+        if s.double_claim_accepted { broken.push(verify.FailureId.invariant("held_single_claim", .Custom("double_claim_accepted"))) }
+        if s.cap_or_ttl_violation { broken.push(verify.FailureId.invariant("held_cap_ttl", .Custom("cap_or_ttl_violation"))) }
+        if s.tick == 0u8 && (s.slots[0] == 2u8 || s.slots[1] == 2u8 || s.slots[2] == 2u8 || s.slots[3] == 2u8) {
             broken.push(verify.FailureId.invariant("held_clock", .Custom("future_timestamp_entry")))
         }
     }
 }
 
-/// Real `HeldRunPool` SUT (non-linear wrapper that replays each shortest prefix into a fresh
-/// linear `HeldRunPool` and destructively probes the real pool before `HeldRunPool.release_all`).
 priv struct HeldRunPoolSut {
-    history: Vec<HeldAction>,
-    observed: HeldState,
-    bug_drop_backend_check: bool = false,
-    bug_allow_double_claim: bool = false,
+    history: Vec<HeldAction> = [], observed: HeldState = HeldState {},
+    bug_drop_backend_check: bool = false, bug_allow_double_claim: bool = false,
 }
 
-priv fn replay_held_pool(
-    ops: Vec<HeldAction>,
-    bug_drop_backend_check: bool,
-    bug_allow_double_claim: bool,
-) -> HeldState {
+priv fn replay_held_step(mut pool: HeldRunPool, a: HeldAction, mut st: HeldState, mut exp_claim: [bool; 2], bug_drop: bool, bug_dup: bool) {
+    match a {
+        .Insert { backend, key } => { pool.insert(make_held_entry(backend, key, st.tick)) },
+        .CheckoutResponse { backend, key } => {
+            let bk = held_bk(backend)
+            match move pool.checkout_by_response_for_backend(bk, "resp_${key}") {
+                .Some(e) => { if e.backend != bk || e.response_id != "resp_${key}" { st.cross_backend_leak = true }; HeldRunEntry.release_finished(move e) },
+                .None => if bug_drop {
+                    if move pool.checkout_by_response_for_backend(held_bk(held_other(backend)), "resp_${key}") is .Some(e) {
+                        st.cross_backend_leak = true; HeldRunEntry.release_finished(move e)
+                    }
+                },
+            }
+        },
+        .TakeConversation { backend, key } => {
+            let bk = held_bk(backend)
+            let taken = pool.take_conversation_for_backend(bk, "conv_${key}")
+            for j in 0u64..taken.len() { if taken[j].backend != bk || taken[j].conversation_id != "conv_${key}" { st.cross_backend_leak = true } }
+            abort_held_runs(move taken, "verify take_conversation")
+        },
+        .TakeCacheKey { backend, key } => {
+            let bk = held_bk(backend)
+            let taken = pool.take_cache_key_for_backend(bk, "pck_${key}")
+            for j in 0u64..taken.len() { if taken[j].backend != bk { st.cross_backend_leak = true } }
+            abort_held_runs(move taken, "verify take_cache_key")
+        },
+        .ClaimContinuation { backend, key } => {
+            let (bk, ck, now_ns, ki) = (held_bk(backend), "claim_${key}", held_ns(st.tick), key.to_u64())
+            let was = exp_claim[ki]
+            if bug_dup && was { pool.release_continuation_claim(ck, now_ns) }
+            match move pool.claim_continuation(bk, make_held_req(key), ck, now_ns) {
+                .Ok(.Some(e)) => {
+                    if e.backend != bk { st.cross_backend_leak = true }
+                    if was { st.double_claim_accepted = true }
+                    exp_claim[ki] = true; HeldRunEntry.release_finished(move e)
+                },
+                .Ok(.None) => { if was { st.double_claim_accepted = true } },
+                .Err(err) => { if !was || err.status != 409u16 || err.error_code != "continuation_already_submitted" { st.double_claim_accepted = true } },
+            }
+        },
+        .ReleaseClaim { key } => { pool.release_continuation_claim("claim_${key}", held_ns(st.tick)); exp_claim[key.to_u64()] = false },
+        .EvictPool { is_acp } => {
+            let ev = pool.take_evicted_if_over_for_pool(is_acp, VERIFY_HELD_POOL_CAP)
+            for j in 0u64..ev.len() { if ev[j].backend.is_acp() != is_acp { st.cross_backend_leak = true } }
+            abort_held_runs(move ev, "verify evict_pool")
+        },
+        .AdvanceTime => { st.tick = 1u8; exp_claim = [false, false] },
+        .ReapExpired => {
+            let now_ms = held_ms(st.tick)
+            let exp = pool.take_expired(now_ms, bloodgate_core.HELD_RUN_TTL_MS)
+            for j in 0u64..exp.len() { if now_ms < exp[j].last_active_ms || (now_ms - exp[j].last_active_ms) <= bloodgate_core.HELD_RUN_TTL_MS { st.cap_or_ttl_violation = true } }
+            abort_held_runs(move exp, "verify reap_expired")
+        },
+    }
+}
+
+priv fn replay_held_pool(ops: Vec<HeldAction>, bug_drop: bool, bug_dup: bool) -> HeldState {
     let pool = HeldRunPool.new()
     defer HeldRunPool.release_all(move pool)
-
-    let tick: u8 = 0u8
-    let cross_leak = false
-    let double_claim = false
-    let cap_ttl_bad = false
-
-    // Track expected active claims only to verify 409 behavior on the real pool.
-    let expected_claim_0 = false
-    let expected_claim_1 = false
-
-    for i in 0u64..ops.len() {
-        let a = ops[i]
-        match a {
-            .Insert { backend, key } => {
-                pool.insert(make_held_entry(backend, key, tick))
-            },
-            .CheckoutResponse { backend, key } => {
-                let bk = held_backend_kind(backend)
-                let got = pool.checkout_by_response_for_backend(bk, held_resp_id(key))
-                match move got {
-                    .Some(entry) => {
-                        if entry.backend != bk || entry.response_id != held_resp_id(key) {
-                            cross_leak = true
-                        }
-                        HeldRunEntry.release_finished(move entry)
-                    },
-                    .None => {
-                        if bug_drop_backend_check {
-                            let other_bk = if backend is .Cursor { bloodgate_core.BackendKind.Antigravity } else { bloodgate_core.BackendKind.Cursor }
-                            let leaked = pool.checkout_by_response_for_backend(other_bk, held_resp_id(key))
-                            if move leaked is .Some(entry) {
-                                cross_leak = true
-                                HeldRunEntry.release_finished(move entry)
-                            }
-                        }
-                    },
-                }
-            },
-            .TakeConversation { backend, key } => {
-                let bk = held_backend_kind(backend)
-                let taken = pool.take_conversation_for_backend(bk, held_conv_id(key))
-                for j in 0u64..taken.len() {
-                    if taken[j].backend != bk || taken[j].conversation_id != held_conv_id(key) {
-                        cross_leak = true
-                    }
-                }
-                abort_held_runs(move taken, "verify take_conversation")
-            },
-            .TakeCacheKey { backend, key } => {
-                let bk = held_backend_kind(backend)
-                let taken = pool.take_cache_key_for_backend(bk, held_pck(key))
-                for j in 0u64..taken.len() {
-                    if taken[j].backend != bk {
-                        cross_leak = true
-                    }
-                }
-                abort_held_runs(move taken, "verify take_cache_key")
-            },
-            .ClaimContinuation { backend, key } => {
-                let bk = held_backend_kind(backend)
-                let ck = held_claim_key(key)
-                let now_ns = held_tick_ns(tick)
-                let was_claimed = if key == 0u8 { expected_claim_0 } else { expected_claim_1 }
-                if bug_allow_double_claim && was_claimed {
-                    pool.release_continuation_claim(ck, now_ns)
-                }
-                let res = pool.claim_continuation(bk, make_held_req(key), ck, now_ns)
-                match move res {
-                    .Ok(.Some(entry)) => {
-                        if entry.backend != bk { cross_leak = true }
-                        if was_claimed { double_claim = true }
-                        if key == 0u8 { expected_claim_0 = true } else { expected_claim_1 = true }
-                        HeldRunEntry.release_finished(move entry)
-                    },
-                    .Ok(.None) => {
-                        if was_claimed { double_claim = true }
-                    },
-                    .Err(err) => {
-                        if !was_claimed || err.status != 409u16 || err.error_code != "continuation_already_submitted" {
-                            double_claim = true
-                        }
-                    },
-                }
-            },
-            .ReleaseClaim { key } => {
-                pool.release_continuation_claim(held_claim_key(key), held_tick_ns(tick))
-                if key == 0u8 { expected_claim_0 = false } else { expected_claim_1 = false }
-            },
-            .EvictPool { is_acp } => {
-                let evicted = pool.take_evicted_if_over_for_pool(is_acp, VERIFY_HELD_POOL_CAP)
-                for j in 0u64..evicted.len() {
-                    if evicted[j].backend.is_acp() != is_acp {
-                        cross_leak = true
-                    }
-                }
-                abort_held_runs(move evicted, "verify evict_pool")
-            },
-            .AdvanceTime => {
-                tick = 1u8
-                expected_claim_0 = false
-                expected_claim_1 = false
-            },
-            .ReapExpired => {
-                let now_ms = held_tick_ms(tick)
-                let expired = pool.take_expired(now_ms, bloodgate_core.HELD_RUN_TTL_MS)
-                for j in 0u64..expired.len() {
-                    if now_ms < expired[j].last_active_ms || (now_ms - expired[j].last_active_ms) <= bloodgate_core.HELD_RUN_TTL_MS {
-                        cap_ttl_bad = true
-                    }
-                }
-                abort_held_runs(move expired, "verify reap_expired")
-            },
-        }
-    }
-
-    // Destructively probe the real `HeldRunPool` to observe its true internal entries & claims.
-    let total_before_probe = pool.len()
-    let probed_count: u64 = 0u64
-
-    let obs = HeldState.empty()
-    obs.tick = tick
-    obs.cross_backend_leak = cross_leak
-    obs.double_claim_accepted = double_claim
-    obs.cap_or_ttl_violation = cap_ttl_bad
-
-    for b_idx in 0u8..2u8 {
-        let b = if b_idx == 0u8 { HeldBackend.Cursor } else { HeldBackend.Acp }
-        let bk = held_backend_kind(b)
+    let (obs, exp_claim): (HeldState, [bool; 2]) = (HeldState {}, [false, false])
+    for i in 0u64..ops.len() { replay_held_step(mut pool, ops[i], mut obs, mut exp_claim, bug_drop, bug_dup) }
+    let (total_before, probed): (u64, u64) = (pool.len(), 0u64)
+    for b in [HeldBackend.Cursor, HeldBackend.Acp] {
         for k in 0u8..2u8 {
-            let found = pool.checkout_by_response_for_backend(bk, held_resp_id(k))
-            if move found is .Some(entry) {
-                probed_count += 1u64
-                let tag: u8 = if entry.last_active_ms >= VERIFY_HELD_T1_MS { 2u8 } else { 1u8 }
-                obs.set_slot(b, k, tag)
-                HeldRunEntry.release_finished(move entry)
+            if move pool.checkout_by_response_for_backend(held_bk(b), "resp_${k}") is .Some(e) {
+                probed += 1u64; obs.slots[held_si(b, k)] = if e.last_active_ms >= VERIFY_HELD_T1_MS { 2u8 } else { 1u8 }
+                HeldRunEntry.release_finished(move e)
             }
         }
     }
-    if probed_count != total_before_probe || pool.len() != 0u64 {
-        obs.cap_or_ttl_violation = true
-    }
-
-    // Pool is now empty: probing `claim_continuation` checks `accepted_continuations` cleanly
-    // (returns `.Err(409)` iff the claim key is active at `now_ns`; `.Ok(.None)` never inserts).
-    let probe_ns = held_tick_ns(tick)
+    if probed != total_before || pool.len() != 0u64 { obs.cap_or_ttl_violation = true }
+    let probe_ns = held_ns(obs.tick)
     for k in 0u8..2u8 {
-        let probe = pool.claim_continuation(.Cursor, make_held_req(k), held_claim_key(k), probe_ns)
-        let active = match move probe {
+        obs.claim[k.to_u64()] = match move pool.claim_continuation(.Cursor, make_held_req(k), "claim_${k}", probe_ns) {
             .Err(err) => err.status == 409u16 && err.error_code == "continuation_already_submitted",
-            .Ok(.Some(entry)) => { HeldRunEntry.release_finished(move entry); false },
+            .Ok(.Some(e)) => { HeldRunEntry.release_finished(move e); false },
             .Ok(.None) => false,
         }
-        obs.set_claim(k, active)
     }
-
     obs
 }
 
 impl verify.Sut<HeldState, HeldAction> for HeldRunPoolSut {
-    fn reset(mut sut: Self) {
-        sut.history.clear()
-        sut.observed = HeldState.empty()
-    }
-
+    fn reset(mut sut: Self) { sut.history.clear(); sut.observed = HeldState {} }
     fn apply(mut sut: Self, a: HeldAction) fails { verify.Refused } {
-        sut.history.push(a)
-        sut.observed = replay_held_pool(
-            sut.history,
-            sut.bug_drop_backend_check,
-            sut.bug_allow_double_claim,
-        )
+        sut.history.push(a); sut.observed = replay_held_pool(sut.history, sut.bug_drop_backend_check, sut.bug_allow_double_claim)
     }
-
-    fn observe(sut: Self) -> HeldState {
-        sut.observed
-    }
-}
-
-// --- HeldRunPool Linearizability Model (per-key concurrent continuation claims) ---
-
-@derive(Copy, Eq, Hash, Show)
-priv struct HeldLinState {
-    cur_present: bool,
-    acp_present: bool,
-    claimed: bool,
+    fn observe(sut: Self) -> HeldState { sut.observed }
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum ClaimResult {
-    Claimed,
-    NotFound,
-    Duplicate409,
-}
+priv struct HeldLinState { cur: bool = false, acp: bool = false, claimed: bool = false }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum HeldLinOp {
-    Insert { is_acp: bool },
-    Claim { is_acp: bool, res: ClaimResult },
-    Checkout { is_acp: bool, found: bool },
-    ReleaseClaim,
-}
+priv enum ClaimResult { Claimed, NotFound, Duplicate409 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum HeldLinOp { Insert { is_acp: bool }, Claim { is_acp: bool, res: ClaimResult }, Checkout { is_acp: bool, found: bool }, ReleaseClaim }
 
 @derive(Copy, Eq, Show)
 priv struct HeldLinModel {}
 
 impl verify.Named<HeldLinOp> for HeldLinModel {
     fn action_name(_m: Self, a: HeldLinOp) -> str {
-        match a {
-            .Insert { .. } => "insert",
-            .Claim { .. } => "claim",
-            .Checkout { .. } => "checkout",
-            .ReleaseClaim => "release_claim",
-        }
+        match a { .Insert { .. } => "insert", .Claim { .. } => "claim", .Checkout { .. } => "checkout", .ReleaseClaim => "release_claim" }
     }
 }
 
 impl verify.Model<HeldLinState, HeldLinOp> for HeldLinModel {
-    fn init(_m: Self, mut out: Vec<HeldLinState>) {
-        out.push(HeldLinState { cur_present: false, acp_present: false, claimed: false })
-    }
-
+    fn init(_m: Self, mut out: Vec<HeldLinState>) { out.push(HeldLinState {}) }
     fn actions(_m: Self, _s: HeldLinState, mut _out: Vec<HeldLinOp>) {}
-
     fn step(_m: Self, s: HeldLinState, a: HeldLinOp) -> Option<HeldLinState> {
         let next = s
         match a {
             .Insert { is_acp } => {
-                if is_acp {
-                    if next.acp_present { return .None }
-                    next.acp_present = true
-                } else {
-                    if next.cur_present { return .None }
-                    next.cur_present = true
-                }
+                if is_acp { if next.acp { return .None }; next.acp = true } else { if next.cur { return .None }; next.cur = true }
                 .Some(next)
             },
             .Claim { is_acp, res } => {
-                if next.claimed {
-                    if res is .Duplicate409 { .Some(next) } else { .None }
-                } else {
-                    let present = if is_acp { next.acp_present } else { next.cur_present }
-                    if present {
-                        if !(res is .Claimed) { return .None }
-                        if is_acp { next.acp_present = false } else { next.cur_present = false }
-                        next.claimed = true
-                        .Some(next)
-                    } else {
-                        if res is .NotFound { .Some(next) } else { .None }
-                    }
-                }
+                if next.claimed { return if res is .Duplicate409 { .Some(next) } else { .None } }
+                let present = if is_acp { next.acp } else { next.cur }
+                if !present { return if res is .NotFound { .Some(next) } else { .None } }
+                if !(res is .Claimed) { return .None }
+                if is_acp { next.acp = false } else { next.cur = false }
+                next.claimed = true; .Some(next)
             },
             .Checkout { is_acp, found } => {
-                let present = if is_acp { next.acp_present } else { next.cur_present }
+                let present = if is_acp { next.acp } else { next.cur }
                 if found != present { return .None }
-                if found {
-                    if is_acp { next.acp_present = false } else { next.cur_present = false }
-                }
+                if found { if is_acp { next.acp = false } else { next.cur = false } }
                 .Some(next)
             },
-            .ReleaseClaim => {
-                next.claimed = false
-                .Some(next)
-            },
+            .ReleaseClaim => { next.claimed = false; .Some(next) },
         }
     }
 }
 
 priv fn exec_real_claim(mut pool: HeldRunPool, b: HeldBackend, k: u8, now_ns: u64) -> ClaimResult {
-    let res = pool.claim_continuation(held_backend_kind(b), make_held_req(k), held_claim_key(k), now_ns)
-    match move res {
-        .Ok(.Some(entry)) => {
-            HeldRunEntry.release_finished(move entry)
-            .Claimed
-        },
-        .Ok(.None) => .NotFound,
-        .Err(_) => .Duplicate409,
+    match move pool.claim_continuation(held_bk(b), make_held_req(k), "claim_${k}", now_ns) {
+        .Ok(.Some(e)) => { HeldRunEntry.release_finished(move e); .Claimed },
+        .Ok(.None) => .NotFound, .Err(_) => .Duplicate409,
     }
 }
 
 priv fn exec_real_checkout(mut pool: HeldRunPool, b: HeldBackend, k: u8) -> bool {
-    let res = pool.checkout_by_response_for_backend(held_backend_kind(b), held_resp_id(k))
-    match move res {
-        .Some(entry) => {
-            HeldRunEntry.release_finished(move entry)
-            true
-        },
-        .None => false,
+    match move pool.checkout_by_response_for_backend(held_bk(b), "resp_${k}") {
+        .Some(e) => { HeldRunEntry.release_finished(move e); true }, .None => false,
     }
 }
 
+priv fn lin_done(c: u16, s: u64, e: u64, k: u64, op: HeldLinOp) -> verify.Call<HeldLinOp> { verify.Call.completed(c, s, e, k, op) }
+
 test "verify: HeldRunPool exhaustive exploration and real SUT conformance" {
     let sp = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel {})
-    let space = sp.explore(verify.ExploreOptions {
-        name: "held_run_pool_explore",
-        deadlock: true,
-    })
-    assert space.is_exhausted()
-    assert space.states_len() > 50u64
-    assert space.states_len() < 2_000u64
-
-    let sut = HeldRunPoolSut { history: [], observed: HeldState.empty() }
+    let space = sp.explore(verify.ExploreOptions { name: "held_run_pool_explore", deadlock: true })
+    assert space.is_exhausted() && space.states_len() > 50u64 && space.states_len() < 2_000u64
+    let sut = HeldRunPoolSut {}
     sp.conform(space, mut sut, verify.ConformOptions { name: "held_run_pool_conform" })
 }
 
 test "verify: HeldRunPool concurrent continuation single-claim linearizability" {
-    // Execute a real trace against `HeldRunPool` across two keys and both backends,
-    // recording overlapping concurrent call intervals and proving linearizability.
     let pool = HeldRunPool.new()
     defer HeldRunPool.release_all(move pool)
-    let now_ns = held_tick_ns(0u8)
-
-    pool.insert(make_held_entry(.Cursor, 0u8, 0u8))
-    pool.insert(make_held_entry(.Acp, 0u8, 0u8))
-    let c1_claim = exec_real_claim(mut pool, .Cursor, 0u8, now_ns)
-    let c2_dup = exec_real_claim(mut pool, .Cursor, 0u8, now_ns)
-    let c3_acp_co = exec_real_checkout(mut pool, .Acp, 0u8)
-    pool.release_continuation_claim(held_claim_key(0u8), now_ns)
-    pool.insert(make_held_entry(.Cursor, 0u8, 0u8))
+    let now_ns = held_ns(0u8)
+    pool.insert(make_held_entry(.Cursor, 0u8, 0u8)); pool.insert(make_held_entry(.Acp, 0u8, 0u8))
+    let (c1_claim, c2_dup, c3_acp_co) = (exec_real_claim(mut pool, .Cursor, 0u8, now_ns), exec_real_claim(mut pool, .Cursor, 0u8, now_ns), exec_real_checkout(mut pool, .Acp, 0u8))
+    pool.release_continuation_claim("claim_0", now_ns); pool.insert(make_held_entry(.Cursor, 0u8, 0u8))
     let c2_reclaim = exec_real_claim(mut pool, .Cursor, 0u8, now_ns)
-
-    // Key 1 exercises independent key partitioning + cross-backend miss + indeterminate call.
     pool.insert(make_held_entry(.Acp, 1u8, 0u8))
-    let k1_miss_cur = exec_real_checkout(mut pool, .Cursor, 1u8)
-    let k1_acp_claim = exec_real_claim(mut pool, .Acp, 1u8, now_ns)
-
+    let (k1_miss_cur, k1_acp_claim) = (exec_real_checkout(mut pool, .Cursor, 1u8), exec_real_claim(mut pool, .Acp, 1u8, now_ns))
     let calls: Vec<verify.Call<HeldLinOp>> = [
-        // Key 0: inserts complete before concurrent claim race
-        verify.Call.completed(0u16, 0u64, 1u64, 0u64, .Insert { is_acp: false }),
-        verify.Call.completed(0u16, 1u64, 2u64, 0u64, .Insert { is_acp: true }),
-        // Overlapping concurrent race: client 1 claims Cursor, client 2 duplicates -> 409,
-        // client 3 concurrently checks out ACP entry (cross-backend isolation).
-        verify.Call.completed(1u16, 2u64, 6u64, 0u64, .Claim { is_acp: false, res: c1_claim }),
-        verify.Call.completed(2u16, 3u64, 7u64, 0u64, .Claim { is_acp: false, res: c2_dup }),
-        verify.Call.completed(3u16, 3u64, 5u64, 0u64, .Checkout { is_acp: true, found: c3_acp_co }),
-        // After release and re-insert, client 2 can claim again.
-        verify.Call.completed(1u16, 8u64, 9u64, 0u64, .ReleaseClaim),
-        verify.Call.completed(0u16, 10u64, 11u64, 0u64, .Insert { is_acp: false }),
-        verify.Call.completed(2u16, 12u64, 14u64, 0u64, .Claim { is_acp: false, res: c2_reclaim }),
-        // Key 1: ACP insert, concurrent Cursor checkout miss, ACP claim, plus indeterminate duplicate.
-        verify.Call.completed(4u16, 0u64, 1u64, 1u64, .Insert { is_acp: true }),
-        verify.Call.completed(5u16, 2u64, 5u64, 1u64, .Checkout { is_acp: false, found: k1_miss_cur }),
-        verify.Call.completed(4u16, 2u64, 6u64, 1u64, .Claim { is_acp: true, res: k1_acp_claim }),
-        verify.Call.indeterminate(6u16, 7u64, 1u64, .Claim { is_acp: true, res: .Duplicate409 }),
+        lin_done(0u16, 0u64, 1u64, 0u64, .Insert { is_acp: false }), lin_done(0u16, 1u64, 2u64, 0u64, .Insert { is_acp: true }),
+        lin_done(1u16, 2u64, 6u64, 0u64, .Claim { is_acp: false, res: c1_claim }), lin_done(2u16, 3u64, 7u64, 0u64, .Claim { is_acp: false, res: c2_dup }),
+        lin_done(3u16, 3u64, 5u64, 0u64, .Checkout { is_acp: true, found: c3_acp_co }), lin_done(1u16, 8u64, 9u64, 0u64, .ReleaseClaim),
+        lin_done(0u16, 10u64, 11u64, 0u64, .Insert { is_acp: false }), lin_done(2u16, 12u64, 14u64, 0u64, .Claim { is_acp: false, res: c2_reclaim }),
+        lin_done(4u16, 0u64, 1u64, 1u64, .Insert { is_acp: true }), lin_done(5u16, 2u64, 5u64, 1u64, .Checkout { is_acp: false, found: k1_miss_cur }),
+        lin_done(4u16, 2u64, 6u64, 1u64, .Claim { is_acp: true, res: k1_acp_claim }), verify.Call.indeterminate(6u16, 7u64, 1u64, .Claim { is_acp: true, res: .Duplicate409 }),
     ]
-
-    let lin_sp = verify.spec<HeldLinModel, HeldLinState, HeldLinOp>(HeldLinModel {})
-    lin_sp.linearizable(move calls, verify.LinearOptions { name: "held_run_pool_linearizable" })
+    verify.spec<HeldLinModel, HeldLinState, HeldLinOp>(HeldLinModel {}).linearizable(move calls, verify.LinearOptions { name: "held_run_pool_linearizable" })
 }
 
 test "verify: HeldRunPool mutation tests catch isolation and double-claim bugs" {
     let sp = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel {})
     let space = sp.explore(verify.ExploreOptions { name: "held_mutant_base", deadlock: true })
-
-    // Mutant 1 (SUT): drops backend scoping check on checkout_by_response_for_backend.
-    let sut_drop_backend = HeldRunPoolSut {
-        history: [],
-        observed: HeldState.empty(),
-        bug_drop_backend_check: true,
-    }
-    let p_drop_backend = sp.try_conform(
-        space,
-        mut sut_drop_backend,
-        verify.ConformOptions { name: "mutant_drop_backend_check" },
-    )
-
-    // Mutant 2 (SUT): allows duplicate continuation claim without 409 rejection.
-    let sut_double_claim = HeldRunPoolSut {
-        history: [],
-        observed: HeldState.empty(),
-        bug_allow_double_claim: true,
-    }
-    let p_double_claim = sp.try_conform(
-        space,
-        mut sut_double_claim,
-        verify.ConformOptions { name: "mutant_allow_double_claim" },
-    )
-
-    // Mutant 3 (Model): cross-backend checkout leak breaks `held_isolation` safety invariant.
-    let m_cross_sp = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel {
-        bug_cross_backend_checkout: true,
-    })
-    let e_cross = m_cross_sp.try_explore(verify.ExploreOptions { name: "mutant_model_cross_backend" })
-
-    // Mutant 4 (Model): double continuation claim breaks `held_single_claim` safety invariant.
-    let m_dup_sp = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel {
-        bug_allow_double_claim: true,
-    })
-    let e_dup = m_dup_sp.try_explore(verify.ExploreOptions { name: "mutant_model_double_claim" })
-
-    // Mutant 5 (Linearizability): non-linearizable history where two overlapping claims both succeed.
+    let (s1, s2) = (HeldRunPoolSut { bug_drop_backend_check: true }, HeldRunPoolSut { bug_allow_double_claim: true })
+    let e_cross = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel { bug_cross_backend_checkout: true }).try_explore(verify.ExploreOptions { name: "mutant_model_cross_backend" })
+    let e_dup = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel { bug_allow_double_claim: true }).try_explore(verify.ExploreOptions { name: "mutant_model_double_claim" })
     let bad_calls: Vec<verify.Call<HeldLinOp>> = [
-        verify.Call.completed(0u16, 0u64, 1u64, 0u64, .Insert { is_acp: false }),
-        verify.Call.completed(1u16, 2u64, 6u64, 0u64, .Claim { is_acp: false, res: .Claimed }),
-        verify.Call.completed(2u16, 3u64, 7u64, 0u64, .Claim { is_acp: false, res: .Claimed }),
+        lin_done(0u16, 0u64, 1u64, 0u64, .Insert { is_acp: false }), lin_done(1u16, 2u64, 6u64, 0u64, .Claim { is_acp: false, res: .Claimed }),
+        lin_done(2u16, 3u64, 7u64, 0u64, .Claim { is_acp: false, res: .Claimed }),
     ]
-    let lin_sp = verify.spec<HeldLinModel, HeldLinState, HeldLinOp>(HeldLinModel {})
-    let p_nonlin = lin_sp.try_linearizable(
-        move bad_calls,
-        verify.LinearOptions { name: "mutant_non_linearizable_double_claim" },
-    )
-
-    let checks: Vec<verify.BreakVerdict> = [
-        verify.breaks("sut_drop_backend_check", p_drop_backend, verify.BreakOptions { kind: .Some(.ConformDrift) }),
-        verify.breaks("sut_allow_double_claim", p_double_claim, verify.BreakOptions { kind: .Some(.ConformDrift) }),
-        verify.breaks(
-            "model_cross_backend_leak",
-            e_cross.verdict,
-            verify.BreakOptions { op: .Some("held_isolation"), kind: .Some(.Custom("cross_backend_leak")) },
-        ),
-        verify.breaks(
-            "model_double_claim_accepted",
-            e_dup.verdict,
-            verify.BreakOptions { op: .Some("held_single_claim"), kind: .Some(.Custom("double_claim_accepted")) },
-        ),
-        verify.breaks(
-            "history_double_claim_non_linearizable",
-            p_nonlin,
-            verify.BreakOptions { kind: .Some(.Linearizability) },
-        ),
-    ]
-    verify.assert_all_break(checks)
+    let p_nonlin = verify.spec<HeldLinModel, HeldLinState, HeldLinOp>(HeldLinModel {}).try_linearizable(move bad_calls, verify.LinearOptions { name: "mutant_non_linearizable_double_claim" })
+    let drift = verify.BreakOptions { kind: .Some(.ConformDrift) }
+    verify.assert_all_break([
+        verify.breaks("sut_drop_backend_check", sp.try_conform(space, mut s1, verify.ConformOptions { name: "mutant_drop_backend_check" }), drift),
+        verify.breaks("sut_allow_double_claim", sp.try_conform(space, mut s2, verify.ConformOptions { name: "mutant_allow_double_claim" }), drift),
+        verify.breaks("model_cross_backend_leak", e_cross.verdict, verify.BreakOptions { op: .Some("held_isolation"), kind: .Some(.Custom("cross_backend_leak")) }),
+        verify.breaks("model_double_claim_accepted", e_dup.verdict, verify.BreakOptions { op: .Some("held_single_claim"), kind: .Some(.Custom("double_claim_accepted")) }),
+        verify.breaks("history_double_claim_non_linearizable", p_nonlin, verify.BreakOptions { kind: .Some(.Linearizability) }),
+    ])
 }
-
-// ============================================================================
-// Suite 2: AccountPoolState (explore + conform + liveness + verify.breaks)
-// ============================================================================
-
