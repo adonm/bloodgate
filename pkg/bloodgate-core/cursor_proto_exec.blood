@@ -1,0 +1,545 @@
+namespace bloodgate_core
+
+pub fn encode_request_context_result(exec_id: u32, req_ctx: [u8]) -> Vec<u8> {
+    let succ_w = proto.Writer.new()
+    succ_w.message(1u32, req_ctx)
+    let succ = succ_w.finish()
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, succ.view_of())
+    let res = res_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(10u32, res.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_mcp_state_result(exec_id: u32, requested_servers: Vec<str>, tools: Vec<openai_responses.ToolSpec>) -> Vec<u8> {
+    let by_server: std.SecureMap<str, Vec<openai_responses.ToolSpec>> = std.SecureMap.with_key(default_sip_key())
+    for i in 0..tools.len() {
+        let t = tools[i].clone()
+        let srv = if t.server.is_empty() { "proxy" } else { t.server.clone() }
+        if !requested_servers.is_empty() && !requested_servers.contains(srv) { continue }
+        let list = by_server.remove(srv) ?? []
+        list.push(move t)
+        by_server.insert(srv, move list)
+    }
+    let succ_w = proto.Writer.new()
+    let keys = by_server.keys_view()
+    for ki in 0..keys.len {
+        let srv = keys[ki]
+        let sw = proto.Writer.new()
+        sw.string(1u32, srv)
+        sw.string(2u32, srv)
+        if by_server.get_view(srv) is .Some(list) {
+            for ti in 0..list.len() {
+                let dw = proto.Writer.new()
+                dw.string(1u32, "${srv}-${list[ti].name}")
+                dw.string(2u32, list[ti].description)
+                let schema_pb = encode_json_str_as_pb_value(list[ti].parameters_json)
+                dw.bytes(3u32, schema_pb.view_of())
+                dw.string(4u32, srv)
+                dw.string(5u32, list[ti].name)
+                let db = dw.finish()
+                sw.message(5u32, db.view_of())
+            }
+        }
+        let sb = sw.finish()
+        succ_w.message(1u32, sb.view_of())
+    }
+    let succ = succ_w.finish()
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, succ.view_of())
+    let res = res_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(36u32, res.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+pub fn encode_mcp_exec_result(exec_id: u32, exec_id_str: str, output: str, is_error: bool) -> Vec<u8> {
+    let tc_w = proto.Writer.new()
+    tc_w.string(1u32, output)
+    let tc = tc_w.finish()
+    let item_w = proto.Writer.new()
+    item_w.message(1u32, tc.view_of())
+    let item = item_w.finish()
+    let succ_w = proto.Writer.new()
+    succ_w.message(1u32, item.view_of())
+    succ_w.bool(2u32, is_error)
+    let succ = succ_w.finish()
+    let mr_w = proto.Writer.new()
+    mr_w.message(1u32, succ.view_of())
+    let mr = mr_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(11u32, mr.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+pub struct ShellExecReply {
+    pub exec_id: u32,
+    pub exec_id_str: str,
+    pub command: str,
+    pub cwd: str,
+    pub output: str,
+    pub is_error: bool,
+}
+
+pub fn encode_shell_exec_result(r: ShellExecReply) -> Vec<u8> {
+    let exec_id = r.exec_id
+    let exec_id_str = r.exec_id_str
+    let command = r.command
+    let cwd = r.cwd
+    let output = r.output
+    let is_error = r.is_error
+    let sr_w = proto.Writer.new()
+    if is_error {
+        let fw = proto.Writer.new()
+        fw.string(1u32, command)
+        fw.string(2u32, cwd)
+        fw.present_int32(3u32, 1i32)
+        fw.string(6u32, output)
+        let fb = fw.finish()
+        sr_w.message(2u32, fb.view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, command)
+        sw.string(2u32, cwd)
+        sw.present_int32(3u32, 0i32)
+        sw.string(5u32, output)
+        let sb = sw.finish()
+        sr_w.message(1u32, sb.view_of())
+    }
+    let sr = sr_w.finish()
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(2u32, sr.view_of())
+    let ecm = ecm_w.finish()
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm.view_of())
+    acm_w.finish()
+}
+
+/// Encode ShellStream events (start, stdout/stderr, exit) for exec #14 `shell_stream_args`.
+pub fn encode_shell_stream_results(exec_id: u32, exec_id_str: str, cwd: str, output: str, is_error: bool) -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+    // 1. start
+    let s1 = proto.Writer.new()
+    s1.message(4u32, b"")
+    let e1 = proto.Writer.new()
+    e1.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { e1.string(15u32, exec_id_str) }
+    e1.message(14u32, s1.finish().view_of())
+    let a1 = proto.Writer.new()
+    a1.message(2u32, e1.finish().view_of())
+    frames.push(a1.finish())
+
+    // 2. stdout or stderr
+    if !output.is_empty() {
+        let dw = proto.Writer.new()
+        dw.string(1u32, output)
+        let s2 = proto.Writer.new()
+        s2.message(if is_error { 2u32 } else { 1u32 }, dw.finish().view_of())
+        let e2 = proto.Writer.new()
+        e2.uint32(1u32, exec_id)
+        if !exec_id_str.is_empty() { e2.string(15u32, exec_id_str) }
+        e2.message(14u32, s2.finish().view_of())
+        let a2 = proto.Writer.new()
+        a2.message(2u32, e2.finish().view_of())
+        frames.push(a2.finish())
+    }
+
+    // 3. exit
+    let xw = proto.Writer.new()
+    xw.present_uint32(1u32, if is_error { 1u32 } else { 0u32 })
+    xw.string(2u32, cwd)
+    let s3 = proto.Writer.new()
+    s3.message(3u32, xw.finish().view_of())
+    let e3 = proto.Writer.new()
+    e3.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { e3.string(15u32, exec_id_str) }
+    e3.message(14u32, s3.finish().view_of())
+    let a3 = proto.Writer.new()
+    a3.message(2u32, e3.finish().view_of())
+    frames.push(a3.finish())
+
+    // 4. stream_close
+    frames.push(encode_exec_stream_close(exec_id))
+    frames
+}
+
+pub fn encode_read_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let rr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        rr_w.message(2u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, path)
+        sw.string(2u32, output)
+        sw.int64(4u32, output.len().to_i64())
+        rr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(7u32, rr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_write_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let wr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        wr_w.message(5u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, path)
+        sw.string(4u32, output)
+        wr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(3u32, wr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_delete_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let dr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        dr_w.message(7u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(1u32, path)
+        sw.string(2u32, path)
+        dr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(4u32, dr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+priv fn parse_positive_i32(s: str) -> Option<i32> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let v_opt: Option<i32> = try { Option.Some(std.num.parse_i32(s)?) } catch { std.Malformed => .None, std.Overflow => .None }
+    if v_opt is .Some(v) {
+        if v > 0i32 { return .Some(v) }
+    }
+    .None
+}
+
+priv fn slice_tail_or_empty(s: str, start: u64) -> str {
+    if start <= s.len() { s[start..s.len()].clone() } else { "" }
+}
+
+priv fn parse_file_prefixed_grep_line(line: str, c1: u64) -> Option<(str, i32, str)> {
+    let rest_start = c1 + 1u64
+    if rest_start >= line.len() { return .None }
+    let c2_opt: Option<u64> = try { Option.Some(line.find_from(":", rest_start)?) } catch { std.NotFound => .None }
+    let .Some(c2) = c2_opt else { return .None }
+    if c2 <= rest_start { return .None }
+    let .Some(ln) = parse_positive_i32(line[rest_start..c2]) else { return .None }
+    .Some((line[0u64..c1].clone(), ln, slice_tail_or_empty(line, c2 + 1u64)))
+}
+
+priv fn parse_grep_line(line: str, default_file: str, fallback_line: i32) -> (str, i32, str) {
+    let .Some(c1) = str_find_opt(line, ":") else {
+        return (default_file.clone(), fallback_line, line.clone())
+    }
+    if c1 == 0u64 {
+        return (default_file.clone(), fallback_line, line.clone())
+    }
+    if parse_positive_i32(line[0u64..c1]) is .Some(ln) {
+        return (default_file.clone(), ln, slice_tail_or_empty(line, c1 + 1u64))
+    }
+    if parse_file_prefixed_grep_line(line, c1) is .Some(parsed) {
+        return parsed
+    }
+    (default_file.clone(), fallback_line, line.clone())
+}
+
+pub struct GrepExecReply {
+    pub exec_id: u32,
+    pub exec_id_str: str,
+    pub pattern: str,
+    pub path: str,
+    pub output: str,
+    pub files_mode: bool,
+    pub is_error: bool,
+}
+
+pub fn encode_grep_exec_result(r: GrepExecReply) -> Vec<u8> {
+    let exec_id = r.exec_id
+    let exec_id_str = r.exec_id_str
+    let pattern = r.pattern
+    let path = r.path
+    let output = r.output
+    let files_mode = r.files_mode
+    let is_error = r.is_error
+    let gr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, output)
+        gr_w.message(2u32, ew.finish().view_of())
+    } else if files_mode {
+        // Encode file-listing / files_with_matches output as GrepFilesResult (GrepUnionResult field #2).
+        let fr_w = proto.Writer.new()
+        let lines = output.lines()
+        let count: i32 = 0i32
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() { continue }
+            fr_w.string(1u32, line)
+            count += 1i32
+        }
+        fr_w.int32(2u32, count)
+        let ur_w = proto.Writer.new()
+        ur_w.message(2u32, fr_w.finish().view_of())
+        let me_w = proto.Writer.new()
+        me_w.string(1u32, if path.is_empty() { "." } else { path })
+        me_w.message(2u32, ur_w.finish().view_of())
+        let sw = proto.Writer.new()
+        sw.string(1u32, pattern)
+        sw.string(2u32, path)
+        sw.string(3u32, "files_with_matches")
+        sw.message(4u32, me_w.finish().view_of())
+        gr_w.message(1u32, sw.finish().view_of())
+    } else {
+        // Parse multi-line grep output (`file:line:content`, `line:content`, or raw lines)
+        // into per-file `GrepFileMatch` messages with per-line `GrepContentMatch` entries.
+        let default_file = if path.is_empty() { "." } else { path }
+        let file_order: Vec<str> = []
+        let by_file: std.SecureMap<str, Vec<(i32, str)>> = std.SecureMap.with_key(default_sip_key())
+        let lines = output.lines()
+        let total_lines: i32 = 0i32
+        let fallback_line: i32 = 1i32
+        for i in 0..lines.len() {
+            let raw_line = lines[i]
+            if raw_line.is_empty() { continue }
+            let (file, ln, content) = parse_grep_line(raw_line, default_file, fallback_line)
+            fallback_line += 1i32
+            let matches: Vec<(i32, str)> = match by_file.remove(file) {
+                .Some(existing) => existing,
+                .None => {
+                    file_order.push(file.clone())
+                    []
+                },
+            }
+            matches.push((ln, move content))
+            by_file.insert(move file, move matches)
+            total_lines += 1i32
+        }
+        let cr_w = proto.Writer.new()
+        for fi in 0..file_order.len() {
+            let file = file_order[fi]
+            if by_file.get_view(file) is .Some(matches) {
+                let fm_w = proto.Writer.new()
+                fm_w.string(1u32, file)
+                for mi in 0..matches.len() {
+                    let cm_w = proto.Writer.new()
+                    cm_w.int32(1u32, matches[mi].0)
+                    cm_w.string(2u32, matches[mi].1)
+                    fm_w.message(2u32, cm_w.finish().view_of())
+                }
+                cr_w.message(1u32, fm_w.finish().view_of())
+            }
+        }
+        cr_w.int32(2u32, total_lines)
+        cr_w.int32(3u32, file_order.len().to_i32())
+        let ur_w = proto.Writer.new()
+        ur_w.message(3u32, cr_w.finish().view_of())
+        let me_w = proto.Writer.new()
+        me_w.string(1u32, default_file)
+        me_w.message(2u32, ur_w.finish().view_of())
+        let sw = proto.Writer.new()
+        sw.string(1u32, pattern)
+        sw.string(2u32, path)
+        sw.string(3u32, "content")
+        sw.message(4u32, me_w.finish().view_of())
+        gr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(5u32, gr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_ls_exec_result(exec_id: u32, exec_id_str: str, path: str, output: str, is_error: bool) -> Vec<u8> {
+    let lr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(1u32, path)
+        ew.string(2u32, output)
+        lr_w.message(2u32, ew.finish().view_of())
+    } else {
+        let node_w = proto.Writer.new()
+        node_w.string(1u32, path)
+        let lines = output.lines()
+        let count: i32 = 0i32
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() { continue }
+            let fw = proto.Writer.new()
+            fw.string(1u32, line)
+            node_w.message(3u32, fw.finish().view_of())
+            count += 1i32
+        }
+        node_w.int32(6u32, count)
+        let sw = proto.Writer.new()
+        sw.message(1u32, node_w.finish().view_of())
+        lr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(8u32, lr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_subagent_exec_result(exec_id: u32, exec_id_str: str, output: str, is_error: bool) -> Vec<u8> {
+    let sr_w = proto.Writer.new()
+    if is_error {
+        let ew = proto.Writer.new()
+        ew.string(2u32, output)
+        sr_w.message(2u32, ew.finish().view_of())
+    } else {
+        let sw = proto.Writer.new()
+        sw.string(2u32, output)
+        sr_w.message(1u32, sw.finish().view_of())
+    }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    if !exec_id_str.is_empty() { ecm_w.string(15u32, exec_id_str) }
+    ecm_w.message(28u32, sr_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_exec_result_frames(
+    exec_id: u32,
+    exec_id_str: str,
+    reply_kind: ExecReplyKind,
+    output: str,
+    is_error: bool,
+) -> Vec<Vec<u8>> {
+    let result = match reply_kind {
+        .Mcp => encode_mcp_exec_result(exec_id, exec_id_str, output, is_error),
+        .Shell { command, cwd, streaming } => {
+            if streaming {
+                return encode_shell_stream_results(exec_id, exec_id_str, cwd, output, is_error)
+            }
+            encode_shell_exec_result(ShellExecReply { exec_id, exec_id_str: exec_id_str.clone(), command: command.clone(), cwd: cwd.clone(), output: output.clone(), is_error })
+        },
+        .Read { path } => encode_read_exec_result(exec_id, exec_id_str, path, output, is_error),
+        .Write { path } => encode_write_exec_result(exec_id, exec_id_str, path, output, is_error),
+        .Delete { path } => encode_delete_exec_result(exec_id, exec_id_str, path, output, is_error),
+        .Grep { pattern, path, files_mode } => {
+            encode_grep_exec_result(GrepExecReply { exec_id, exec_id_str: exec_id_str.clone(), pattern: pattern.clone(), path: path.clone(), output: output.clone(), files_mode, is_error })
+        },
+        .Ls { path } => encode_ls_exec_result(exec_id, exec_id_str, path, output, is_error),
+        .Subagent => encode_subagent_exec_result(exec_id, exec_id_str, output, is_error),
+    }
+    [result, encode_exec_stream_close(exec_id)]
+}
+
+pub fn encode_list_mcp_resources_fallback(exec_id: u32) -> Vec<u8> {
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, b"") // success: { resources: [] }
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(17u32, res_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+pub fn encode_read_mcp_resource_fallback(exec_id: u32, server: str, uri: str) -> Vec<u8> {
+    let ew = proto.Writer.new()
+    ew.string(1u32, uri)
+    ew.string(2u32, "Server \"$server\" not found")
+    let res_w = proto.Writer.new()
+    res_w.message(2u32, ew.finish().view_of())
+    let ecm_w = proto.Writer.new()
+    ecm_w.uint32(1u32, exec_id)
+    ecm_w.message(18u32, res_w.finish().view_of())
+    let acm_w = proto.Writer.new()
+    acm_w.message(2u32, ecm_w.finish().view_of())
+    acm_w.finish()
+}
+
+/// Conservative rejection reply for an unsolicited InteractionQuery (ASM #7).
+pub fn encode_interaction_query_reject(query_id: u32, variant_field: u32, reason: str) -> Vec<u8> {
+    let rej_w = proto.Writer.new()
+    rej_w.string(1u32, reason)
+    let rej = rej_w.finish()
+    let resp_w = proto.Writer.new()
+    // AskQuestion (#3), CreatePlan (#7), PrManagement (#10) wrap in `result` or `rejected` at field 3.
+    let target_field: u32 = match variant_field {
+        2u32 => 2u32,  // web_search_request_response.rejected
+        3u32 => 3u32,  // ask_question_interaction_response -> result.rejected(3)
+        4u32 => 2u32,  // switch_mode_request_response.rejected
+        7u32 => 2u32,  // create_plan -> result.error(2)
+        9u32 => 2u32,  // web_fetch_request_response.rejected
+        10u32 => 3u32, // pr_management_result.rejected(3)
+        11u32 => 2u32, // mcp_auth_request_response.rejected
+        12u32 => 2u32, // generate_image_request_response.rejected
+        14u32 => 2u32, // connect_scm_request_response.rejected
+        _ => 2u32,
+    }
+    if variant_field == 3u32 || variant_field == 7u32 {
+        let inner_w = proto.Writer.new()
+        inner_w.message(target_field, rej.view_of())
+        resp_w.message(1u32, inner_w.finish().view_of())
+    } else if variant_field == 8u32 || variant_field == 13u32 {
+        resp_w.message(1u32, b"") // setup_vm / replace_env success {}
+    } else {
+        resp_w.message(target_field, rej.view_of())
+    }
+    let ir_w = proto.Writer.new()
+    ir_w.uint32(1u32, query_id)
+    if variant_field >= 2u32 && variant_field <= 14u32 {
+        ir_w.message(variant_field, resp_w.finish().view_of())
+    }
+    let acm_w = proto.Writer.new()
+    acm_w.message(6u32, ir_w.finish().view_of())
+    acm_w.finish()
+}
+
+// ── Server message decoders ──
