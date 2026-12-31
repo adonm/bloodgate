@@ -1,0 +1,208 @@
+namespace bloodgate
+
+test "exec tool mapping remaps empty-pattern grep to glob and respects OpenCode V2 schemas" {
+    let oc2_tools: Vec<openai_responses.ToolSpec> = [
+        openai_responses.ToolSpec { name: "read", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}}"# },
+        openai_responses.ToolSpec { name: "grep", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"}}}"# },
+        openai_responses.ToolSpec { name: "glob", parameters_json: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}}}"# },
+        openai_responses.ToolSpec { name: "shell", parameters_json: r#"{"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"},"timeout":{"type":"integer"}}}"# },
+    ]
+
+    // 1. Empty-pattern Grep with glob -> remaps to `glob` (prevents empty-pattern grep loop!).
+    let g1 = exec_to_pending_tool_call(
+        bloodgate_core.ExecRequest { id: 1u32, exec_id: "e1", kind: .Grep { pattern: "", path: "/repo", glob: "**/*.ts", output_mode: "files_with_matches", case_insensitive: false, tool_call_id: "tc1" } },
+        oc2_tools,
+    )
+    let .Ok(pc1) = g1 else { assert false; return }
+    assert pc1.name == "glob"
+    assert pc1.args_json.contains(r#""pattern":"**/*.ts""#)
+    assert pc1.args_json.contains(r#""path":"/repo""#)
+
+    // 2. Empty-pattern Grep without glob -> defaults to "**/*".
+    let g2 = exec_to_pending_tool_call(
+        bloodgate_core.ExecRequest { id: 2u32, exec_id: "e2", kind: .Grep { pattern: "", path: "/repo", glob: "", output_mode: "", case_insensitive: false, tool_call_id: "tc2" } },
+        oc2_tools,
+    )
+    let .Ok(pc2) = g2 else { assert false; return }
+    assert pc2.name == "glob"
+    assert pc2.args_json.contains(r#""pattern":"**/*""#)
+
+    // 3. Normal Grep with pattern + glob -> stays `grep` with `include`.
+    let g3 = exec_to_pending_tool_call(
+        bloodgate_core.ExecRequest { id: 3u32, exec_id: "e3", kind: .Grep { pattern: "foo", path: "/repo", glob: "*.blood", output_mode: "content", case_insensitive: false, tool_call_id: "tc3" } },
+        oc2_tools,
+    )
+    let .Ok(pc3) = g3 else { assert false; return }
+    assert pc3.name == "grep"
+    assert pc3.args_json.contains(r#""pattern":"foo""#)
+    assert pc3.args_json.contains(r#""include":"*.blood""#)
+
+    // 4. Ls without `ls` tool -> remaps to OpenCode V2 `read` (directory listing), not bare `glob`.
+    let l1 = exec_to_pending_tool_call(
+        bloodgate_core.ExecRequest { id: 4u32, exec_id: "e4", kind: .Ls { path: "/repo/src", tool_call_id: "tc4" } },
+        oc2_tools,
+    )
+    let .Ok(pc4) = l1 else { assert false; return }
+    assert pc4.name == "read"
+    assert pc4.args_json == r#"{"path":"/repo/src"}"#
+
+    // 5. Shell uses `workdir` when declared in OpenCode V2 schema.
+    let s1 = exec_to_pending_tool_call(
+        bloodgate_core.ExecRequest { id: 5u32, exec_id: "e5", kind: .Shell { command: "ls", cwd: "/repo", timeout: 5000u32, tool_call_id: "tc5", streaming: true } },
+        oc2_tools,
+    )
+    let .Ok(pc5) = s1 else { assert false; return }
+    assert pc5.name == "shell"
+    assert pc5.args_json.contains(r#""workdir":"/repo""#)
+    assert pc5.args_json.contains(r#""timeout":5000"#)
+
+    // 6. Delete without `delete` tool -> emulates via `shell` `rm -f --`.
+    let d1 = exec_to_pending_tool_call(
+        bloodgate_core.ExecRequest { id: 6u32, exec_id: "e6", kind: .Delete { path: "/tmp/a b.txt", tool_call_id: "tc6" } },
+        oc2_tools,
+    )
+    let .Ok(pc6) = d1 else { assert false; return }
+    assert pc6.name == "shell"
+    assert pc6.args_json.contains("rm -f -- '/tmp/a b.txt'")
+
+    // 7. Grep with case_insensitive = true forwards `"case_insensitive":true`.
+    let g4 = exec_to_pending_tool_call(
+        bloodgate_core.ExecRequest { id: 7u32, exec_id: "e7", kind: .Grep { pattern: "Foo", path: "/repo", glob: "", output_mode: "content", case_insensitive: true, tool_call_id: "tc7" } },
+        oc2_tools,
+    )
+    let .Ok(pc7) = g4 else { assert false; return }
+    assert pc7.name == "grep"
+    assert pc7.args_json.contains(r#""case_insensitive":true"#)
+}
+
+test "backend isolation, tool error detection, and history fingerprint divergence" {
+    // 1. Backend-scoped HeldRunPool isolation
+    let pool = HeldRunPool.new()
+    let c1 = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
+    let s1 = c1.sink()
+    let e1 = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Antigravity,
+        held_id: "h_ag",
+        response_id: "resp_shared",
+        conversation_id: "conv_1",
+        prompt_cache_key: .Some("pck_shared"),
+        pending_call_ids: ["call_x"],
+        created_ms: 1_000u64,
+        last_active_ms: 1_000u64,
+        cmd_tx: move s1,
+        ev_rx: move e1,
+    })
+    std.sync.Channel.release(move c1)
+    let miss = pool.checkout_by_response_for_backend(.Cursor, "resp_shared")
+    match move miss {
+        .Some(entry) => {
+            HeldRunEntry.release_finished(move entry)
+            assert false
+        },
+        .None => (),
+    }
+    let wrong_backend = pool.take_cache_key_for_backend(.Cursor, "pck_shared")
+    assert wrong_backend.is_empty()
+    abort_held_runs(move wrong_backend, "other backend")
+    let hit = pool.checkout_by_response_for_backend(.Antigravity, "resp_shared")
+    match move hit {
+        .Some(entry) => {
+            assert entry.held_id == "h_ag"
+            HeldRunEntry.release_finished(move entry)
+        },
+        .None => assert false,
+    }
+    HeldRunPool.release_all(move pool)
+
+    // 2. Structured JSON tool error detection
+    assert is_tool_error_output(r#"{"is_error":true,"message":"boom"}"#)
+    assert is_tool_error_output(r#"{"error":"permission denied"}"#)
+    assert !is_tool_error_output(r#"{"error":null,"ok":true}"#)
+    assert !is_tool_error_output("normal text mentioning error: 0")
+
+    // 3. History fingerprint detects same-length in-place edits
+    let h1: Vec<openai_responses.HistoryEntry> = [
+        openai_responses.HistoryEntry { role: "user", content: "hello" },
+        openai_responses.HistoryEntry { role: "assistant", content: "world" },
+    ]
+    let h2: Vec<openai_responses.HistoryEntry> = [
+        openai_responses.HistoryEntry { role: "user", content: "edited" },
+        openai_responses.HistoryEntry { role: "assistant", content: "world" },
+    ]
+    let fp1 = compute_history_fingerprint(h1, 2u64)
+    let fp2 = compute_history_fingerprint(h2, 2u64)
+    assert fp1 != 0u64
+    assert fp1 != fp2
+}
+
+test "response_json byte accounting caps RAM on ACP backends and take_expired reaps outside lock" {
+    let st = ProxyState.new(bloodgate_core.ProxyConfig {}, bloodgate_core.DeviceIds {
+        machine_id: "m",
+        mac_machine_id: .Some("mm"),
+    })
+    let big_chunk = std.bytes.Bytes.with_capacity(2 * 1024 * 1024u64)
+    for _ in 0u64..(2 * 1024u64) {
+        big_chunk.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    }
+    let big_json = bloodgate_core.bytes_into_str_or(move big_chunk, "")
+    assert big_json.len() == 2 * 1024 * 1024u64
+
+    // Insert 20 ACP responses (empty checkpoint, 2 MB response_json each -> 40 MB > 32 MB cap).
+    // pkg/cache enforces max_weight (32 MB) O(1) on insert, evicting oldest LRU entries immediately.
+    for i in 0u64..20u64 {
+        st.insert_response("resp_acp_${i}", bloodgate_core.ResponseRecord {
+            backend: .Antigravity,
+            response_id: "resp_acp_${i}",
+            conversation_id: "conv_acp",
+            checkpoint: [],
+            response_json: big_json.clone(),
+            created_ms: 1_000u64 + i,
+        })
+    }
+    assert st.responses.weight() <= bloodgate_core.MAX_RESPONSE_CHECKPOINT_BYTES
+    assert st.responses.len() <= 16u64
+    // Oldest entries must have been evicted first; newest survives.
+    assert !st.responses.contains("resp_acp_0")
+    assert st.responses.contains("resp_acp_19")
+
+    // Verify prune preserves unexpired entries and remove_response decrements bytes accurately.
+    st.prune(2_000u64, "conv_acp")
+    let before = st.responses.weight()
+    assert st.remove_response("resp_acp_19").is_some()
+    assert st.responses.weight() + (2 * 1024 * 1024u64) == before
+
+    // Verify prune purges TTL-expired responses cleanly.
+    st.prune(2_000u64 + bloodgate_core.RESPONSE_TTL_MS + 1_000u64, "conv_acp")
+    assert st.responses.len() == 0u64
+    assert st.responses.weight() == 0u64
+
+    // Verify HeldRunPool.take_expired + abort_held_runs outside lock.
+    let pool = HeldRunPool.new()
+    let c1 = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
+    let s1 = c1.sink()
+    let e1 = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
+    pool.insert(HeldRunEntry {
+        backend: .Antigravity,
+        held_id: "h_exp",
+        response_id: "resp_exp",
+        conversation_id: "conv_exp",
+        prompt_cache_key: .None,
+        pending_call_ids: ["call_exp"],
+        created_ms: 1_000u64,
+        last_active_ms: 1_000u64,
+        cmd_tx: move s1,
+        ev_rx: move e1,
+    })
+    let expired = pool.take_expired(20_000u64, 5_000u64)
+    assert expired.len() == 1u64
+    assert pool.len() == 0u64
+    abort_held_runs(move expired, "expired outside lock")
+    // Verify Abort command was delivered to worker channel.
+    match c1.try_recv() {
+        .Ok(.Abort { reason }) => assert reason == "expired outside lock",
+        _ => assert false,
+    }
+    std.sync.Channel.release(move c1)
+    HeldRunPool.release_all(move pool)
+}

@@ -1,0 +1,259 @@
+namespace bloodgate
+
+// ── Auth, Agent Origin, and Model Catalog Helpers ──
+
+/// Serialize token resolution & OAuth refresh on a dedicated `auth` mutex so concurrent requests
+/// never clobber `AuthState` and never stall `ProxyState` during network refresh.
+pub fn resolve_proxy_token(
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
+    force_refresh: bool,
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
+    fails { openai_responses.HttpErrorResponse } {
+    std.sync.Shared.with_mutex(auth_shared) { mut auth =>
+        try { auth.resolve_token(force_refresh)? } catch {
+            e => fail classify_auth_error(e),
+        }
+    }
+}
+
+pub fn resolve_proxy_token_for_account(
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
+    account_name: Option<str>,
+    force_refresh: bool,
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
+    fails { openai_responses.HttpErrorResponse } {
+    match account_name {
+        .Some(acct) => std.sync.Shared.with_mutex(auth_shared) { mut auth =>
+            try { auth.resolve_token_for_account(acct, force_refresh)? } catch {
+                e => fail classify_auth_error(e),
+            }
+        },
+        .None => resolve_proxy_token(auth_shared, force_refresh)?,
+    }
+}
+
+/// Select an eligible Cursor pool account when >1 account exists in bloodgate's credential store.
+/// Returns `.None` when using single-account / pinned `--account` / fallback auth (zero overhead).
+pub fn select_cursor_pool_account(
+    handles: view ProxyHandles,
+    session_key: Option<str>,
+    exclude: Vec<str>,
+    now_ms: u64,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let (accounts, active_def) = std.sync.Shared.with_mutex(handles.auth) { mut auth =>
+        auth.list_pool_accounts()
+    }
+    if accounts.len() <= 1u64 { return .None }
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.account_pool.pick_account(accounts, active_def, session_key, exclude, now_ms)
+    }
+}
+
+/// True when the Cursor account pool has at least one non-cooling account distinct from `failed_account`
+/// (or at least one non-cooling account when `failed_account` is empty).
+pub fn has_healthy_cursor_pool_alternative(
+    handles: view ProxyHandles,
+    failed_account: str,
+    now_ms: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let (accounts, _active) = std.sync.Shared.with_mutex(handles.auth) { mut auth =>
+        auth.list_pool_accounts()
+    }
+    if accounts.len() <= 1u64 { return false }
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.account_pool.has_healthy_alternative(accounts, failed_account, now_ms)
+    }
+}
+
+priv fn is_auth_rejection(err: TransportError) -> bool {
+    match err {
+        .Rpc { code, status, detail, .. } => {
+            !bloodgate_core.is_content_refusal_message(detail) && (status == 401u16 || code == "unauthenticated")
+        },
+        _ => false,
+    }
+}
+
+pub fn resolve_proxy_agent_origin(
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
+    token: str,
+) -> str
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
+    fails { openai_responses.HttpErrorResponse } {
+    let now_ms = wall_epoch_ms()
+    let (cached, api_base, ids) = std.sync.Shared.with_mutex(state_shared) { mut st =>
+        let valid: Option<str> = if st.config.agent_origin_override is .Some(ov) {
+            .Some(ov.clone())
+        } else if st.agent_origin is .Some(orig) {
+            let fresh = st.agent_origin_fetched_ms > 0u64
+                && now_ms >= st.agent_origin_fetched_ms
+                && (now_ms - st.agent_origin_fetched_ms) < bloodgate_core.AGENT_ORIGIN_TTL_MS
+            if fresh { .Some(orig.clone()) } else { .None }
+        } else {
+            .None
+        }
+        (valid, st.config.api_base.clone(), st.device_ids.clone())
+    }
+    if cached is .Some(origin) { return origin }
+    let origin = try {
+        Upstream.fetch_agent_url(api_base, token, ids)?
+    } catch {
+        e => {
+            if is_auth_rejection(e) {
+                let refreshed = resolve_proxy_token(auth_shared, true)?
+                try { Upstream.fetch_agent_url(api_base, refreshed, ids)? } catch {
+                    e2 => fail classify_transport_rpc_error(e2),
+                }
+            } else {
+                fail classify_transport_rpc_error(e)
+            }
+        },
+    }
+    let fetched_ms = wall_epoch_ms()
+    std.sync.Shared.with_mutex(state_shared) { mut st =>
+        st.agent_origin = .Some(origin.clone())
+        st.agent_origin_fetched_ms = fetched_ms
+    }
+    origin
+}
+
+priv fn build_model_catalog_cache(models: Vec<bloodgate_core.ModelCatalogEntry>, now_ms: u64) -> bloodgate_core.ModelCatalogCache {
+    let published = bloodgate_core.build_published_models(models)
+    let models_json = bloodgate_core.format_published_models_openai_json(published, now_ms)
+    let model_info_json = bloodgate_core.format_published_models_litellm_json(published)
+    bloodgate_core.ModelCatalogCache {
+        published,
+        models_json,
+        model_info_json,
+        fetched_at_ms: now_ms,
+    }
+}
+
+priv fn peek_fresh_catalog_cache(
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    now_ms: u64,
+) -> Option<bloodgate_core.ModelCatalogCache> {
+    std.sync.Shared.with_mutex(state_shared) { mut st =>
+        if st.catalog.is_fresh(now_ms) && st.catalog_cache.is_fresh(now_ms) {
+            .Some(st.catalog_cache.clone())
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn fetch_cursor_models_with_retry(
+    handles: view ProxyHandles,
+    api_base: str,
+    token: str,
+    ids: bloodgate_core.DeviceIds,
+) -> Vec<bloodgate_core.ModelCatalogEntry>
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
+    fails { openai_responses.HttpErrorResponse } {
+    try {
+        Upstream.fetch_models(api_base, token, ids)?
+    } catch {
+        e => {
+            if !is_auth_rejection(e) {
+                fail classify_transport_rpc_error(e)
+            }
+            let refreshed = resolve_proxy_token(handles.auth, true)?
+            try {
+                Upstream.fetch_models(api_base, refreshed, ids)?
+            } catch {
+                e2 => fail classify_transport_rpc_error(e2),
+            }
+        },
+    }
+}
+
+/// Single-flight Cursor model catalog refresh returning cached pre-serialized `/models` and `/model/info` payloads.
+pub fn resolve_proxy_catalog_cache(
+    handles: view ProxyHandles,
+    token: str,
+) -> bloodgate_core.ModelCatalogCache
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
+    fails { openai_responses.HttpErrorResponse } {
+    if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
+
+    // Single-flight cold-cache refresh using `catalog_lock` (`0` = idle, `1` = leader refreshing)
+    // without holding any mutex across network I/O.
+    let is_leader: bool = false
+    let wait_ticks: u64 = 0u64
+    while !is_leader {
+        let claimed: bool = std.sync.Shared.with_mutex(handles.catalog_lock) { mut flag =>
+            if flag == 0u64 {
+                flag = 1u64
+                true
+            } else {
+                false
+            }
+        }
+        if claimed {
+            is_leader = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+        wait_ticks += 1u64
+        if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
+        if wait_ticks >= 400u64 {
+            break
+        }
+    }
+    defer {
+        if is_leader {
+            std.sync.Shared.with_mutex(handles.catalog_lock) { mut flag => flag = 0u64 }
+        }
+    }
+
+    let now2 = wall_epoch_ms()
+    let (recheck_opt, api_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let f: Option<bloodgate_core.ModelCatalogCache> = if st.catalog.is_fresh(now2) && st.catalog_cache.is_fresh(now2) {
+            .Some(st.catalog_cache.clone())
+        } else {
+            .None
+        }
+        (f, st.config.api_base.clone(), st.device_ids.clone())
+    }
+    if recheck_opt is .Some(c) { return c }
+
+    let models = fetch_cursor_models_with_retry(handles, api_base, token, ids)?
+    let fetched_ms = wall_epoch_ms()
+    let cache = build_model_catalog_cache(models, fetched_ms)
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        st.catalog = bloodgate_core.ModelCatalog { models: models.clone(), fetched_at_ms: fetched_ms }
+        st.catalog_cache = cache.clone()
+    }
+    cache
+}
+
+/// Resolve a model selection using single-flight catalog refresh and executing matching outside `ProxyState` mutex.
+priv fn resolve_proxy_model_selection_with_handles(
+    handles: view ProxyHandles,
+    token: str,
+    requested_model: str,
+    reasoning_effort: Option<str>,
+) -> bloodgate_core.ResolvedModelSelection
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock } {
+    let now_ms = wall_epoch_ms()
+    let cached_models: Option<Vec<bloodgate_core.ModelCatalogEntry>> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        if st.catalog.is_fresh(now_ms) {
+            .Some(st.catalog.models.clone())
+        } else {
+            .None
+        }
+    }
+    let models: Vec<bloodgate_core.ModelCatalogEntry> = match cached_models {
+        .Some(m) => m,
+        .None => {
+            let _ = try { let _ = resolve_proxy_catalog_cache(handles, token)?; true } catch { openai_responses.HttpErrorResponse => false }
+            std.sync.Shared.with_mutex(handles.state) { mut st => st.catalog.models.clone() }
+        },
+    }
+    bloodgate_core.resolve_model_selection(models, requested_model, reasoning_effort)
+}
+
+// ── Live Run Worker ──

@@ -1,0 +1,419 @@
+namespace bloodgate
+
+priv fn send_control_frame(
+    mut client: BidiRunClient,
+    payload: [u8],
+    timeout_ms: u64,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try {
+        client.send_message(payload, timeout_ms)?
+        true
+    } catch {
+        e => {
+            let _ = ev_tx.try_send(.Failed(classify_transport_error(e)))
+            false
+        },
+    }
+}
+
+priv fn remove_pending_exec(mut pending: Vec<bloodgate_core.PendingToolCall>, abort_exec_id: u32) -> bool {
+    let removed: bool = false
+    let kept: Vec<bloodgate_core.PendingToolCall> = []
+    for i in 0..pending.len() {
+        if pending[i].exec_id == abort_exec_id {
+            removed = true
+        } else {
+            kept.push(pending[i].clone())
+        }
+    }
+    if removed { pending = kept }
+    removed
+}
+
+priv fn open_run_stream(
+    origin: str,
+    token: str,
+    device_ids: bloodgate_core.DeviceIds,
+    compress: bool,
+    allow_insecure_local: bool,
+    open_bytes: [u8],
+    cached_roots: Option<tls.TrustStore>,
+    h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
+    allow_pool: bool,
+    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
+) -> Result<BidiRunClient, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let pooled: Option<http.H2Socket> = if allow_pool {
+        let now_ms = wall_epoch_ms()
+        std.sync.Shared.with_mutex(h2_pool) { mut pool => pool.checkout(origin, now_ms) }
+    } else {
+        .None
+    }
+    let upstream_trace: Option<bloodgate_core.TraceContext> = if trace.is_empty() {
+        .None
+    } else {
+        .Some(child_trace_context(trace))
+    }
+    let run_opts = RunClientOptions {
+        compress,
+        allow_insecure_local,
+        connect_timeout_ms: 15_000u64,
+        trace: upstream_trace,
+    }
+    let client = try {
+        BidiRunClient.open_with_cache(
+            origin,
+            token,
+            device_ids,
+            run_opts,
+            cached_roots,
+            move pooled,
+        )?
+    } catch {
+        e => return .Err(e),
+    }
+    let send_err: Option<TransportError> = try {
+        client.send_message(open_bytes, 120_000u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if send_err is .Some(e) {
+        let was_reused = client.reused_conn
+        BidiRunClient.close(move client)
+        if was_reused {
+            // Pooled idle socket went stale before Cursor accepted the request; dial fresh once.
+            let fresh = try {
+                BidiRunClient.open_with_cache(
+                    origin,
+                    token,
+                    device_ids,
+                    run_opts,
+                    cached_roots,
+                    .None,
+                )?
+            } catch {
+                e2 => return .Err(e2),
+            }
+            let send_err2: Option<TransportError> = try {
+                fresh.send_message(open_bytes, 120_000u64)?
+                .None
+            } catch {
+                e2 => .Some(e2),
+            }
+            if send_err2 is .Some(e2) {
+                BidiRunClient.close(move fresh)
+                return .Err(e2)
+            }
+            return .Ok(move fresh)
+        }
+        return .Err(e)
+    }
+    .Ok(move client)
+}
+
+@cold
+priv fn classify_non200_run_error(
+    status: u16,
+    raw_body: str,
+    trailer_error: Option<connect_rpc.EndStreamError>,
+    retry_after_ms: Option<u64>,
+) -> openai_responses.HttpErrorResponse {
+    let trimmed = raw_body.trim()
+    if !trimmed.is_empty() && trimmed.starts_with("{") {
+        let cur = std.json.Cursor.new(trimmed)
+        let err_cur = match bloodgate_core.json_opt_field(cur, "error") {
+            .Some(ec) => ec,
+            .None => cur,
+        }
+        let parsed = connect_rpc.parse_connect_error_json(err_cur)
+        let msg = if parsed.message.is_empty() { trimmed.clone() } else { parsed.message }
+        if !parsed.code.is_empty() || parsed.cursor_error.is_some() || bloodgate_core.is_content_refusal_message(msg) {
+            let out = bloodgate_core.classify_connect_error(parsed.code, msg, parsed.cursor_error)
+            if retry_after_ms is .Some(ms) { out.retry_after_ms = .Some(ms) }
+            return out
+        }
+    }
+    if bloodgate_core.is_content_refusal_message(trimmed) {
+        let out = bloodgate_core.classify_connect_error("invalid_argument", trimmed, .None)
+        if retry_after_ms is .Some(ms) { out.retry_after_ms = .Some(ms) }
+        return out
+    }
+    if trailer_error is .Some(terr) {
+        let out = bloodgate_core.classify_connect_error(terr.code, terr.message, terr.cursor_error)
+        if retry_after_ms is .Some(ms) { out.retry_after_ms = .Some(ms) }
+        return out
+    }
+    let err_type: str = if status == 401u16 {
+        "authentication_error"
+    } else if status == 403u16 {
+        "permission_error"
+    } else if status == 429u16 {
+        "rate_limit_error"
+    } else if status < 500u16 {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    }
+    openai_responses.HttpErrorResponse {
+        status,
+        should_retry: status >= 500u16 || status == 429u16,
+        error_type: err_type,
+        error_code: "http_${status}",
+        message: if !trimmed.is_empty() { trimmed } else { "Cursor Run returned HTTP ${status}" },
+        retry_after_ms,
+    }
+}
+
+priv fn close_worker_channels(
+    move cmd_rx: std.sync.Channel<bloodgate_core.RunCommand>,
+    move ev_tx: std.sync.Sink<bloodgate_core.RunStepEvent>,
+) {
+    std.sync.Channel.close(cmd_rx)
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Sink.close(ev_tx)
+    std.sync.Sink.release(move ev_tx)
+}
+
+priv fn reopen_stale_cursor_stream(
+    move client: BidiRunClient,
+    origin: str,
+    token: str,
+    device_ids: bloodgate_core.DeviceIds,
+    compress: bool,
+    allow_insecure_local: bool,
+    open_bytes: [u8],
+    cached_roots: Option<tls.TrustStore>,
+    h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
+    trace: bloodgate_core.TraceContext = bloodgate_core.TraceContext {},
+) -> Result<BidiRunClient, openai_responses.HttpErrorResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    BidiRunClient.close(move client)
+    match open_run_stream(
+        origin,
+        token,
+        device_ids,
+        compress,
+        allow_insecure_local,
+        open_bytes,
+        cached_roots,
+        h2_pool,
+        false,
+        trace,
+    ) {
+        .Ok(fresh) => .Ok(move fresh),
+        .Err(e2) => .Err(classify_transport_rpc_error(e2)),
+    }
+}
+
+@derive(Copy)
+priv enum WorkerLoopAction {
+    Proceed,
+    ContinueLoop,
+    BreakLoop,
+}
+
+priv struct CursorWorkerState {
+    pub conv_id: str,
+    pub read_only: bool,
+    pub held_run_ttl_ms: u64,
+    pub tools: Vec<openai_responses.ToolSpec>,
+    pub req_ctx: Vec<u8>,
+    pub run_blobs: std.SecureMap<str, Vec<u8>>,
+    pub latest_checkpoint: Vec<u8>,
+    pub prior_used_tokens: u64,
+    pub last_usage: openai_responses.TurnUsage,
+    pub pending_calls: Vec<bloodgate_core.PendingToolCall>,
+    pub late_calls: Vec<bloodgate_core.PendingToolCall>,
+    pub late_events: Vec<bloodgate_core.RunStepEvent>,
+    pub expected_tool_count: u32,
+    pub first_tool_seen_ms: u64,
+    pub is_holding: bool,
+    pub hold_start_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub last_inbound_ms: u64,
+    pub saw_headers: bool,
+    pub clean_eos: bool,
+    pub aborted: bool,
+}
+
+priv fn handle_worker_continue_cmd(
+    outputs: Vec<openai_responses.SubmittedToolOutput>,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> WorkerLoopAction needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if !ws.is_holding { return .Proceed }
+    let failed_send: Option<TransportError> = .None
+    let remaining_pending: Vec<bloodgate_core.PendingToolCall> = []
+    for i in 0..ws.pending_calls.len() {
+        let pc = ws.pending_calls[i].clone()
+        match find_output_for_call_opt(outputs, pc.call_id) {
+            .Some(out_str) => {
+                let is_err = is_tool_error_output(out_str)
+                let err_opt: Option<TransportError> = try {
+                    send_exec_result_frames(mut client, pc, out_str, is_err)?
+                    .None
+                } catch { e => .Some(e) }
+                if err_opt is .Some(e) {
+                    failed_send = .Some(e)
+                    break
+                }
+            },
+            .None => {
+                // Keep unanswered parallel tool calls pending instead of fabricating "".
+                remaining_pending.push(pc)
+            },
+        }
+    }
+    if failed_send is .Some(e) {
+        let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
+        return .BreakLoop
+    }
+    if !remaining_pending.is_empty() {
+        ws.pending_calls = remaining_pending
+        ws.hold_start_ms = wall_epoch_ms()
+        ws.last_heartbeat_ms = ws.hold_start_ms
+        let _ = ev_tx.try_send(.StepPaused {
+            pending: ws.pending_calls.clone(),
+            usage: openai_responses.TurnUsage {},
+            checkpoint: ws.latest_checkpoint.clone(),
+        })
+        return .ContinueLoop
+    }
+    ws.pending_calls.clear()
+    ws.expected_tool_count = 0u32
+    ws.first_tool_seen_ms = 0u64
+    ws.is_holding = false
+    ws.last_inbound_ms = wall_epoch_ms()
+    // Flush any deltas or late parallel tool calls that arrived while holding.
+    for li in 0..ws.late_events.len() {
+        let _ = ev_tx.try_send(ws.late_events[li].clone())
+    }
+    ws.late_events.clear()
+    if !ws.late_calls.is_empty() {
+        ws.first_tool_seen_ms = ws.last_inbound_ms
+        for lc in 0..ws.late_calls.len() {
+            let lpc = ws.late_calls[lc].clone()
+            ws.pending_calls.push(lpc.clone())
+            let _ = ev_tx.try_send(.ToolCall(lpc))
+        }
+        ws.late_calls.clear()
+    }
+    .Proceed
+}
+
+priv fn poll_worker_control_channel(
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> WorkerLoopAction needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match cmd_rx.try_recv() {
+        .Ok(cmd) => match cmd {
+            .Abort { reason } => {
+                let cancel_msg = bloodgate_core.encode_cancel_action(reason)
+                let _ = (try client.send_message(cancel_msg.view_of(), 2_000u64)).is_ok()
+                ws.aborted = true
+                .BreakLoop
+            },
+            .Continue { outputs, .. } => handle_worker_continue_cmd(outputs, mut ws, mut client, ev_tx),
+        },
+        .Err(.Closed) => {
+            ws.aborted = true
+            .BreakLoop
+        },
+        .Err(.Empty) => .Proceed,
+    }
+}
+
+priv fn send_exec_heartbeats_for(
+    calls: Vec<bloodgate_core.PendingToolCall>,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    for i in 0..calls.len() {
+        let hb = bloodgate_core.encode_exec_heartbeat(calls[i].exec_id)
+        if !send_control_frame(mut client, hb.view_of(), 2_000u64, ev_tx) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tick_worker_hold_or_idle(
+    now_ms: u64,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> WorkerLoopAction needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if ws.is_holding {
+        if now_ms >= ws.hold_start_ms && (now_ms - ws.hold_start_ms) > ws.held_run_ttl_ms {
+            let cancel_msg = bloodgate_core.encode_cancel_action("held run timed out waiting for tool output")
+            let _ = (try client.send_message(cancel_msg.view_of(), 1_000u64)).is_ok()
+            let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
+                status: 504u16,
+                should_retry: true,
+                error_type: "server_error",
+                error_code: "held_run_timeout",
+                message: "Held Cursor Run timed out waiting for tool output",
+            }))
+            ws.aborted = true
+            return .BreakLoop
+        }
+        if now_ms >= ws.last_heartbeat_ms && (now_ms - ws.last_heartbeat_ms) >= bloodgate_core.EXEC_HEARTBEAT_INTERVAL_MS {
+            ws.last_heartbeat_ms = now_ms
+            if !send_exec_heartbeats_for(ws.pending_calls, mut client, ev_tx) { return .BreakLoop }
+            if !send_exec_heartbeats_for(ws.late_calls, mut client, ev_tx) { return .BreakLoop }
+        }
+        return .Proceed
+    }
+
+    // If we collected at least one tool call and either reached expected_tool_count or 150ms elapsed,
+    // pause the step so the client can execute the tool(s)!
+    if !ws.pending_calls.is_empty() {
+        let reached = ws.expected_tool_count > 0u32 && ws.pending_calls.len() >= ws.expected_tool_count.to_u64()
+        let coalesced = ws.first_tool_seen_ms > 0u64 && now_ms >= ws.first_tool_seen_ms && (now_ms - ws.first_tool_seen_ms) >= 150u64
+        if reached || coalesced {
+            ws.is_holding = true
+            ws.hold_start_ms = now_ms
+            ws.last_heartbeat_ms = now_ms
+            let cp_details = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
+            let step_usage = bloodgate_core.normalize_turn_usage(openai_responses.TurnUsage {}, cp_details, ws.prior_used_tokens, true)
+            if cp_details is .Some(td) {
+                if td.used_tokens > 0u64 { ws.prior_used_tokens = td.used_tokens }
+            }
+            let _ = ev_tx.try_send(.StepPaused {
+                pending: ws.pending_calls.clone(),
+                usage: step_usage,
+                checkpoint: ws.latest_checkpoint.clone(),
+            })
+            return .ContinueLoop
+        }
+    }
+    if now_ms >= ws.last_inbound_ms && (now_ms - ws.last_inbound_ms) > bloodgate_core.RUN_READ_IDLE_TIMEOUT_MS {
+        let _ = ev_tx.try_send(.Failed(openai_responses.HttpErrorResponse {
+            status: 504u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "read_idle_timeout",
+            message: "Cursor Run stream timed out waiting for response frames",
+        }))
+        ws.aborted = true
+        return .BreakLoop
+    }
+    .Proceed
+}
+
+priv fn compute_worker_poll_ms(ws: CursorWorkerState, now_ms: u64) -> u64 {
+    // Low-latency adaptive poll interval while holding: 10ms fast, 25ms mid-range, 50ms max.
+    if ws.is_holding {
+        let held_for = if now_ms >= ws.hold_start_ms { now_ms - ws.hold_start_ms } else { 0u64 }
+        if held_for < 500u64 { 10u64 } else if held_for < 5_000u64 { 25u64 } else { 50u64 }
+    } else if !ws.pending_calls.is_empty() {
+        40u64
+    } else {
+        250u64
+    }
+}
