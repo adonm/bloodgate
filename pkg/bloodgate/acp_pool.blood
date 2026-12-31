@@ -22,6 +22,7 @@ pub linear struct AcpChild {
     pub child: std.sys.IoChild,
     pub rx: std.bytes.Bytes,
     pub rx_pos: u64,
+    pub framer: acp.LineFramer,
     pub stderr_buf: std.bytes.Bytes,
     pub next_id: u64,
     pub session_id: Option<str>,
@@ -190,60 +191,55 @@ pub fn AcpChild.with_stderr_context(mut acp: AcpChild, base_msg: str) -> str {
     "${base_msg} (stderr: ${tail})"
 }
 
-pub fn AcpChild.send_line(mut acp: AcpChild, json_line: str) -> bool {
+pub fn AcpChild.send_line(mut child_acp: AcpChild, json_line: str) -> bool {
+    let framed = try { acp.encode_ndjson_line(json_line)? } catch { acp.Error => return false }
     try {
-        if !json_line.is_empty() {
-            acp.child.write_all(json_line)?
-        }
-        acp.child.write_all(b"\n")?
+        child_acp.child.write_all(framed.view_of())?
         true
     } catch { std.sys.IoError => false }
 }
 
-priv fn acp_take_buffered_line(mut acp: AcpChild, scan_from: u64) -> Option<str> {
-    let total = acp.rx.len()
-    if acp.rx_pos >= total {
+priv fn acp_pump_framer(mut acp: AcpChild) -> Option<AcpReadLine> {
+    if acp.rx_pos >= acp.rx.len() {
         if acp.rx_pos > 0u64 {
             acp.rx.clear()
             acp.rx_pos = 0u64
         }
         return .None
     }
-    let start = if scan_from < acp.rx_pos { acp.rx_pos } else if scan_from > total { total } else { scan_from }
-    let buf = acp.rx.view_of()
-    let pos = std.bytes.find_byte(buf, start, buf.len, '\n')
-    if pos >= buf.len { return .None }
-    let line = bloodgate_core.utf8_slice_or(acp.rx.view_range(acp.rx_pos, pos), "")
-    acp.rx_pos = pos + 1u64
-    if acp.rx_pos == acp.rx.len() {
-        acp.rx.clear()
-        acp.rx_pos = 0u64
-    } else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD {
-        acp.rx.consume(acp.rx_pos)
-        acp.rx_pos = 0u64
+    let out = std.bytes.Bytes.new()
+    let step = acp.framer.feed(acp.rx.view_range(acp.rx_pos, acp.rx.len()), mut out)
+    match step {
+        .Line { consumed } => {
+            acp.rx_pos += consumed
+            if acp.rx_pos >= acp.rx.len() {
+                acp.rx.clear()
+                acp.rx_pos = 0u64
+            } else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD {
+                acp.rx.consume(acp.rx_pos)
+                acp.rx_pos = 0u64
+            }
+            let line = bloodgate_core.bytes_into_str_or(move out, "")
+            .Some(.Line(line.trim().clone()))
+        },
+        .TooLong { consumed } => {
+            acp.rx_pos += consumed
+            .Some(.Error(acp.with_stderr_context("ACP stdout line exceeded max size")))
+        },
+        .NeedMore => {
+            acp.rx.clear()
+            acp.rx_pos = 0u64
+            .None
+        },
     }
-    .Some(line.trim().clone())
 }
 
 pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine needs { std.sys.Clock } {
-    if acp_take_buffered_line(mut acp, acp.rx_pos) is .Some(line) {
-        return .Line(line)
-    }
-    if acp.rx.len() >= acp.rx_pos && (acp.rx.len() - acp.rx_pos) > ACP_MAX_LINE_BYTES {
-        return .Error(acp.with_stderr_context("ACP stdout line exceeded max size"))
+    if acp_pump_framer(mut acp) is .Some(res) {
+        return res
     }
     let start_ms = acp_monotonic_ms()
-    let scan_from = acp.rx.len()
     loop {
-        if acp.rx_pos > 0u64 && acp.rx_pos == acp.rx.len() {
-            acp.rx.clear()
-            acp.rx_pos = 0u64
-            scan_from = 0u64
-        } else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD {
-            acp.rx.consume(acp.rx_pos)
-            acp.rx_pos = 0u64
-            scan_from = acp.rx.len()
-        }
         let now_ms = acp_monotonic_ms()
         let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
         let rem_ms = if elapsed < timeout_ms { timeout_ms - elapsed } else { 0u64 }
@@ -258,23 +254,22 @@ pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine nee
                 return .Error(acp.with_stderr_context(std.text.show(e)))
             },
         }
-        if acp_take_buffered_line(mut acp, scan_from) is .Some(line) {
-            return .Line(line)
-        }
-        scan_from = acp.rx.len()
-        let unread = if acp.rx.len() >= acp.rx_pos { acp.rx.len() - acp.rx_pos } else { 0u64 }
-        if unread > ACP_MAX_LINE_BYTES {
-            return .Error(acp.with_stderr_context("ACP stdout line exceeded max size"))
+        if acp_pump_framer(mut acp) is .Some(res) {
+            return res
         }
         if n == 0u64 {
-            if unread > 0u64 {
-                let tail = bloodgate_core.utf8_slice_or(acp.rx.view_range(acp.rx_pos, acp.rx.len()), "")
-                acp.rx.clear()
-                acp.rx_pos = 0u64
-                return .Line(tail.trim().clone())
+            let tail_buf = std.bytes.Bytes.new()
+            match acp.framer.finish_into(mut tail_buf) {
+                .Line => {
+                    let tail = bloodgate_core.bytes_into_str_or(move tail_buf, "")
+                    return .Line(tail.trim().clone())
+                },
+                .TooLong => return .Error(acp.with_stderr_context("ACP stdout line exceeded max size")),
+                .Empty => {
+                    acp.drain_stderr(0u64)
+                    return .Eof
+                },
             }
-            acp.drain_stderr(0u64)
-            return .Eof
         }
         let after_ms = acp_monotonic_ms()
         let after_elapsed = if after_ms >= start_ms { after_ms - start_ms } else { 0u64 }
@@ -286,7 +281,7 @@ pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine nee
 
 pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } {
     let AcpChild {
-        backend: _, child, rx: _, rx_pos: _, stderr_buf: _, next_id: _, session_id: _, bridge_id: _, cache_key: _,
+        backend: _, child, rx: _, rx_pos: _, framer: _, stderr_buf: _, next_id: _, session_id: _, bridge_id: _, cache_key: _,
         cwd: _, model: _, thought_level: _, fast_mode: _, has_tools: _, tools_hash: _, instructions_hash: _, history: _, last_used_ms: _,
     } = move acp
     std.sys.IoChild.abort(move child)
@@ -435,6 +430,10 @@ pub fn AcpChild.spawn_and_init(
         own_group: true,
         reset_sigpipe: true,
     }
+    let line_framer = match (try acp.LineFramer.new(ACP_MAX_LINE_BYTES)) {
+        .Ok(f) => move f,
+        .Err(_) => fail .Spawn { detail: "Invalid ACP line framer limit" },
+    }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         e => fail .Spawn { detail: "Failed to spawn ${backend.display_name()} CLI ($bin): ${std.text.show(e)}" },
     }
@@ -443,6 +442,7 @@ pub fn AcpChild.spawn_and_init(
         child,
         rx: std.bytes.Bytes.new(),
         rx_pos: 0u64,
+        framer: move line_framer,
         stderr_buf: std.bytes.Bytes.new(),
         next_id: 2u64,
         session_id: .None,

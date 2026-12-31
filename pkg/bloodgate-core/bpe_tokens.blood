@@ -1,0 +1,126 @@
+namespace bloodgate_core
+
+// Pure zero-capability BPE token counter backed by `incantation.bpe` (`Split.O200k`)
+// for accurate fallback token usage estimation when ACP backends omit token counts.
+
+/// Compact embedded subword merges (common English, whitespace, JSON, and code n-grams)
+/// stacked on top of all 256 raw byte tokens so `incantation.bpe.Encoder` produces realistic
+/// subword counts without shipping a multi-megabyte `.tiktoken` file in the binary.
+priv fn build_builtin_bpe_vocab() -> Vec<Vec<u8>> {
+    let vocab: Vec<Vec<u8>> = []
+    for b in 0u64..256u64 {
+        vocab.push([b.to_u8()])
+    }
+    let merges: Vec<str> = [
+        "  ", "    ", "\n\n", "th", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "ti", "es", "or",
+        "te", "of", "ed", "is", "it", "al", "ar", "st", "to", "nt", "ng", "se", "ha", "as", "ou", "io",
+        "le", "ve", "co", "me", "de", "hi", "ri", "ro", "ic", "ne", "ea", "ra", "ce", "li", "ch", "ll",
+        "be", "ma", "si", "om", "ur", "ca", "el", "ta", "la", "ns", "di", "fo", "ho", "pe", "ec", "pr",
+        "no", "ct", "us", "ac", "ot", "il", "tr", "ly", "nc", "et", "ut", "ss", "so", "rs", "un", "lo",
+        "wa", "ge", "ie", "wh", "ee", "wi", "em", "ad", "ol", "rt", "po", "we", "na", "ul", "ni", "ts",
+        "mo", "ow", "pa", "im", "mi", "ai", "sh", "ir", "su", "id", "os", "iv", "ia", "am", "fi", "ci",
+        "vi", "pl", "ig", "tu", "ev", "ld", "ry", "mp", "fe", "bl", "ab", "gh", "ty", "op", "wo", "sa",
+        "ay", "ex", "ke", "fr", "oo", "av", "ag", "if", "ap", "gr", "od", "bo", "sp", "rd", "do", "uc",
+        "the", "and", "ing", "ion", "tio", "ent", "ati", "for", "her", "ter", "hat", "tha", "ere", "ate",
+        "his", "con", "res", "ver", "all", "ons", "nce", "men", "ith", "ted", "ers", "pro", "thi", "wit",
+        "are", "ess", "not", "ive", "was", "ect", "rea", "com", "eve", "per", "int", "est", "sta", "cti",
+        "ica", "ist", "ear", "ain", "one", "our", "iti", "rat", " the", " and", " to", " of", " in", " for",
+        " is", " on", " that", " with", " as", " be", " by", " at", " from", " or", " an", " are", " this",
+        "\": \"", "\", \"", "\": ", "\":", "\",", "{}", "[]", "()", "->", "=>", "::", "==", "!=", "<=", ">=",
+        "fn ", "let ", "pub ", "return ", "struct ", "enum ", "match ", "if ", "else ", "for ", "while ",
+        "true", "false", "null", "str", "u64", "bool", "Vec", "Option", "Result", "Error",
+        "function", "const", "import", "export", "async", "await", "class", "type", "interface", "string",
+    ]
+    for i in 0u64..merges.len() {
+        vocab.push(std.bytes.of_str(merges[i]))
+    }
+    vocab
+}
+
+pub struct BpeTokenCounter {
+    priv encoder: incantation.bpe.Encoder,
+}
+
+/// Construct the default built-in pure-Blood BPE token counter (`incantation.bpe` + `Split.O200k`).
+pub fn BpeTokenCounter.builtin() -> BpeTokenCounter {
+    match (try incantation.bpe.Encoder.new(build_builtin_bpe_vocab())) {
+        .Ok(enc) => BpeTokenCounter { encoder: move enc },
+        .Err(_) => {
+            // Byte-level 256-token fallback (guaranteed valid by `Encoder.new`).
+            let raw: Vec<Vec<u8>> = []
+            for b in 0u64..256u64 { raw.push([b.to_u8()]) }
+            let enc = match (try incantation.bpe.Encoder.new(move raw)) {
+                .Ok(e) => move e,
+                .Err(_) => { assert false; return BpeTokenCounter.builtin() },
+            }
+            BpeTokenCounter { encoder: move enc }
+        },
+    }
+}
+
+/// Construct a BPE token counter from a standard base64-token/rank `.tiktoken` vocabulary blob.
+pub fn BpeTokenCounter.from_tiktoken(file: [u8]) -> BpeTokenCounter fails { incantation.bpe.Error } {
+    let enc = incantation.bpe.Encoder.from_tiktoken(file)?
+    BpeTokenCounter { encoder: move enc }
+}
+
+/// Count tokens in `text` using O200k pre-tokenization and BPE merges.
+pub fn BpeTokenCounter.count(c: BpeTokenCounter, text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    c.encoder.count(text, .O200k)
+}
+
+/// Estimate token count for `text` using the built-in O200k BPE counter.
+pub fn estimate_bpe_tokens(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let counter = BpeTokenCounter.builtin()
+    counter.count(text)
+}
+
+/// Fill missing ACP turn usage with BPE-estimated prompt/output/reasoning counts
+/// only when the backend reported zero input and output tokens.
+pub fn fallback_acp_usage_with_bpe(
+    reported: openai_responses.TurnUsage,
+    prompt_text: str,
+    output_text: str,
+    reasoning_text: str,
+) -> openai_responses.TurnUsage {
+    if reported.input_tokens > 0u64 || reported.output_tokens > 0u64 || reported.reasoning_tokens > 0u64 {
+        return reported
+    }
+    if prompt_text.is_empty() && output_text.is_empty() && reasoning_text.is_empty() {
+        return reported
+    }
+    let counter = BpeTokenCounter.builtin()
+    let in_toks = counter.count(prompt_text)
+    let reason_toks = counter.count(reasoning_text)
+    let out_toks = counter.count(output_text) + reason_toks
+    openai_responses.TurnUsage {
+        input_tokens: in_toks,
+        output_tokens: out_toks,
+        cache_read: reported.cache_read,
+        cache_write: reported.cache_write,
+        reasoning_tokens: reason_toks,
+    }
+}
+
+test "bpe token counter compresses English/code and supports fallback usage estimation" {
+    let counter = BpeTokenCounter.builtin()
+    assert counter.count("") == 0u64
+    let sample = "pub fn hello_world() -> str { return \"the quick brown fox and the lazy dog\" }"
+    let count = counter.count(sample)
+    assert count > 0u64
+    assert count < sample.len()
+
+    // Fallback preserves upstream-reported usage verbatim
+    let reported = openai_responses.TurnUsage { input_tokens: 120u64, output_tokens: 30u64, cache_read: 40u64, cache_write: 0u64, reasoning_tokens: 5u64 }
+    let kept = fallback_acp_usage_with_bpe(reported, sample, "hello", "thinking")
+    assert kept == reported
+
+    // Fallback estimates non-zero counts when backend omitted usage
+    let est = fallback_acp_usage_with_bpe(openai_responses.TurnUsage {}, sample, "Hello from bloodgate!", "Let me check this.")
+    assert est.input_tokens > 0u64
+    assert est.output_tokens > est.reasoning_tokens
+    assert est.reasoning_tokens > 0u64
+    assert estimate_bpe_tokens("hello world") > 0u64
+}
