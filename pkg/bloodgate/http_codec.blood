@@ -139,6 +139,131 @@ priv fn build_http_conn_limits(max_head: u64, max_headers: u64, max_body: u64) -
     http.ConnLimits { max_head, max_headers, max_body }
 }
 
+priv fn read_http_head_end(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    first_byte_timeout_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<u64, ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let header_scan_pos: u64 = 0u64
+    let is_first_read: bool = rx.is_empty()
+    loop {
+        let found: Option<u64> = try {
+            .Some(http.scan_head(rx.view_of(), mut header_scan_pos)?)
+        } catch { std.NotFound => .None }
+        if found is .Some(end) {
+            return .Ok(end)
+        }
+        if rx.len() >= MAX_HEADER_BYTES {
+            return .Err(.Error {
+                status: 431u16,
+                code: "request_header_fields_too_large",
+                message: "Request headers exceed maximum size",
+            })
+        }
+        let wait_ms = if is_first_read { first_byte_timeout_ms } else { HTTP_READ_TIMEOUT_MS }
+        let started_empty = rx.is_empty()
+        is_first_read = false
+        match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 16_384u64, wait_ms, stop) {
+            .Bytes(_) => (),
+            .Eof => return .Err(if started_empty {
+                .Eof
+            } else {
+                .Error { status: 400u16, code: "truncated_request", message: "Connection closed before HTTP headers completed" }
+            }),
+            .Timeout => return .Err(.Timeout),
+            .Shutdown | .Error => return .Err(.Eof),
+        }
+    }
+}
+
+priv fn feed_chunked_slice(
+    mut dec: http.ChunkedDecoder,
+    slice: [u8],
+    mut out: std.bytes.Bytes,
+) -> Result<u64, ReadHttpResult> {
+    try {
+        .Ok(dec.feed_bounded(slice, mut out, MAX_BODY_BYTES)?)
+    } catch {
+        http.BodyTooLarge { .. } => .Err(.Error {
+            status: 413u16,
+            code: "payload_too_large",
+            message: "Chunked request body exceeds maximum size",
+        }),
+        http.BadReply { .. } => .Err(.Error {
+            status: 400u16,
+            code: "invalid_chunked_encoding",
+            message: "Malformed chunked transfer encoding",
+        }),
+    }
+}
+
+priv fn read_chunked_http_body(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    header_end: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(Vec<u8>, u64), ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dec = http.ChunkedDecoder.new()
+    let out = std.bytes.Bytes.new()
+    let scan_pos: u64 = header_end
+    loop {
+        if scan_pos < rx.len() {
+            let n = match feed_chunked_slice(mut dec, rx.view_range(scan_pos, rx.len()), mut out) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            scan_pos += n
+            if dec.is_done() {
+                return .Ok((std.bytes.Bytes.into_vec(move out), scan_pos))
+            }
+        }
+        if rx.len() >= header_end + MAX_BODY_BYTES + 65_536u64 {
+            return .Err(.Error {
+                status: 413u16,
+                code: "payload_too_large",
+                message: "Chunked request body exceeds maximum size",
+            })
+        }
+        match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, HTTP_READ_TIMEOUT_MS, stop) {
+            .Bytes(_) => (),
+            .Timeout => return .Err(.Timeout),
+            .Shutdown | .Error => return .Err(.Eof),
+            .Eof => return .Err(.Error { status: 400u16, code: "truncated_body", message: "Connection closed before chunked body completed" }),
+        }
+    }
+}
+
+priv fn read_fixed_http_body(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    header_end: u64,
+    content_length: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(Vec<u8>, u64), ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let need_total = header_end + content_length
+    while rx.len() < need_total {
+        let rem = need_total - rx.len()
+        let want = if rem > 65_536u64 { 65_536u64 } else { rem }
+        match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, want, HTTP_READ_TIMEOUT_MS, stop) {
+            .Bytes(_) => (),
+            .Timeout => return .Err(.Timeout),
+            .Shutdown | .Error => return .Err(.Eof),
+            .Eof => return .Err(.Error { status: 400u16, code: "truncated_body", message: "Connection closed before request body completed" }),
+        }
+    }
+    let body_slice = rx.view_range(header_end, need_total)
+    let bb = std.bytes.Bytes.with_capacity(body_slice.len)
+    bb.push_bytes(body_slice)
+    .Ok((std.bytes.Bytes.into_vec(move bb), need_total))
+}
+
 priv fn read_http_request(
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
@@ -149,37 +274,10 @@ priv fn read_http_request(
 ) -> ReadHttpResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     ensures { res => match res { .Ok(req) => req.body.len() <= MAX_BODY_BYTES, _ => true } } {
-    // 1. Read until `\r\n\r\n` with incremental scan offset and bounded read timeout.
-    let header_end: u64 = 0u64
-    let header_scan_pos: u64 = 0u64
-    let is_first_read: bool = rx.is_empty()
-    loop {
-        let found: Option<u64> = try {
-            .Some(http.scan_head(rx.view_of(), mut header_scan_pos)?)
-        } catch { std.NotFound => .None }
-        if found is .Some(end) {
-            header_end = end
-            break
-        }
-        if rx.len() >= MAX_HEADER_BYTES {
-            return .Error {
-                status: 431u16,
-                code: "request_header_fields_too_large",
-                message: "Request headers exceed maximum size",
-            }
-        }
-        let wait_ms = if is_first_read { first_byte_timeout_ms } else { HTTP_READ_TIMEOUT_MS }
-        let started_empty = rx.is_empty()
-        is_first_read = false
-        match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 16_384u64, wait_ms, stop) {
-            .Bytes(_) => (),
-            .Eof => return if started_empty { .Eof } else { .Error { status: 400u16, code: "truncated_request", message: "Connection closed before HTTP headers completed" } },
-            .Timeout => return .Timeout,
-            .Shutdown => return .Eof,
-            .Error => return .Eof,
-        }
+    let header_end = match read_http_head_end(fd, mut poller_opt, mut poll_events, mut rx, first_byte_timeout_ms, stop) {
+        .Ok(end) => end,
+        .Err(early) => return early,
     }
-
     let limits = build_http_conn_limits(MAX_HEADER_BYTES, 64u64, MAX_BODY_BYTES)
     let head = try { http.parse_head(rx.view_of(), header_end, limits)? } catch {
         http.Rejected { status, .. } => {
@@ -216,72 +314,18 @@ priv fn read_http_request(
         if !cont_ok { return .Eof }
     }
 
-    let body: Vec<u8> = []
-    let consumed: u64 = header_end
-    if head.chunked {
-        let dec = http.ChunkedDecoder.new()
-        let out = std.bytes.Bytes.new()
-        let scan_pos: u64 = header_end
-        loop {
-            if scan_pos < rx.len() {
-                let feed_res: Result<u64, u16> = try {
-                    .Ok(dec.feed_bounded(rx.view_range(scan_pos, rx.len()), mut out, MAX_BODY_BYTES)?)
-                } catch {
-                    http.BodyTooLarge { .. } => .Err(413u16),
-                    http.BadReply { .. } => .Err(400u16),
-                }
-                match feed_res {
-                    .Ok(n) => { scan_pos += n },
-                    .Err(413u16) => return .Error {
-                        status: 413u16,
-                        code: "payload_too_large",
-                        message: "Chunked request body exceeds maximum size",
-                    },
-                    .Err(_) => return .Error {
-                        status: 400u16,
-                        code: "invalid_chunked_encoding",
-                        message: "Malformed chunked transfer encoding",
-                    },
-                }
-                if dec.is_done() {
-                    body = std.bytes.Bytes.into_vec(move out)
-                    consumed = scan_pos
-                    break
-                }
-            }
-            if rx.len() >= header_end + MAX_BODY_BYTES + 65_536u64 {
-                return .Error {
-                    status: 413u16,
-                    code: "payload_too_large",
-                    message: "Chunked request body exceeds maximum size",
-                }
-            }
-            match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, HTTP_READ_TIMEOUT_MS, stop) {
-                .Bytes(_) => (),
-                .Timeout => return .Timeout,
-                .Shutdown => return .Eof,
-                .Eof => return .Error { status: 400u16, code: "truncated_body", message: "Connection closed before chunked body completed" },
-                .Error => return .Eof,
-            }
+    let (body, consumed): (Vec<u8>, u64) = if head.chunked {
+        match read_chunked_http_body(fd, mut poller_opt, mut poll_events, mut rx, header_end, stop) {
+            .Ok(pair) => pair,
+            .Err(early) => return early,
         }
     } else if head.content_length > 0u64 {
-        let need_total = header_end + head.content_length
-        while rx.len() < need_total {
-            let rem = need_total - rx.len()
-            let want = if rem > 65_536u64 { 65_536u64 } else { rem }
-            match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, want, HTTP_READ_TIMEOUT_MS, stop) {
-                .Bytes(_) => (),
-                .Timeout => return .Timeout,
-                .Shutdown => return .Eof,
-                .Eof => return .Error { status: 400u16, code: "truncated_body", message: "Connection closed before request body completed" },
-                .Error => return .Eof,
-            }
+        match read_fixed_http_body(fd, mut poller_opt, mut poll_events, mut rx, header_end, head.content_length, stop) {
+            .Ok(pair) => pair,
+            .Err(early) => return early,
         }
-        let body_slice = rx.view_range(header_end, need_total)
-        let bb = std.bytes.Bytes.with_capacity(body_slice.len)
-        bb.push_bytes(body_slice)
-        body = std.bytes.Bytes.into_vec(move bb)
-        consumed = need_total
+    } else {
+        ([], header_end)
     }
 
     .Ok(HttpInboundRequest {

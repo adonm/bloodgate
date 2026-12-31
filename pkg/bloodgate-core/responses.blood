@@ -134,6 +134,103 @@ pub fn extract_pdf_text(data: [u8]) -> Option<str> {
     if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
+priv fn append_text_line(mut text_buf: std.bytes.Bytes, text: str) {
+    if text.is_empty() { return }
+    if !text_buf.is_empty() { text_buf.push_byte('\n') }
+    text_buf.push_str(text)
+}
+
+priv fn image_ext_for_mime(mime: str) -> str {
+    if mime.contains("jpeg") || mime.contains("jpg") { return "jpg" }
+    if mime.contains("webp") { return "webp" }
+    if mime.contains("gif") { return "gif" }
+    "png"
+}
+
+priv fn parse_image_content_part(part: std.json.Cursor, mut images: Vec<ImageAttachment>) {
+    let url_str: str = match json_opt_str(part, "image_url") {
+        .Some(s) => s,
+        .None => match json_opt_field(part, "image_url") {
+            .Some(obj) => json_str(obj, "url", ""),
+            .None => "",
+        },
+    }
+    if decode_data_uri(url_str) is .Some((mime, data)) {
+        let ext = image_ext_for_mime(mime)
+        images.push(ImageAttachment {
+            data,
+            mime_type: mime,
+            filename: "image-${images.len()}.${ext}",
+            uuid: "img-${images.len()}",
+        })
+    }
+}
+
+priv fn decode_input_file_bytes(part: std.json.Cursor) -> Option<(str, Vec<u8>)> {
+    let fdata = json_str(part, "file_data", "")
+    if !fdata.is_empty() {
+        if fdata.starts_with("data:") {
+            return decode_data_uri(fdata)
+        }
+        let raw_opt: Option<Vec<u8>> = try {
+            .Some(std.enc.base64_decode_vec_with(fdata, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
+        } catch { std.Malformed => .None }
+        let .Some(raw) = raw_opt else { return .None }
+        let sniffed = sniff_mime_type(raw.view_of())
+        return .Some((sniffed, raw))
+    }
+    let furl = json_str(part, "file_url", "")
+    if furl.starts_with("data:") {
+        return decode_data_uri(furl)
+    }
+    .None
+}
+
+priv fn parse_file_content_part(
+    part: std.json.Cursor,
+    mut text_buf: std.bytes.Bytes,
+    mut images: Vec<ImageAttachment>,
+) {
+    let fname = json_str(part, "filename", "attachment")
+    let .Some((mime, raw_bytes)) = decode_input_file_bytes(part) else { return }
+    let is_pdf = mime.contains("pdf") || (mime == "application/octet-stream" && fname.ends_with(".pdf"))
+    let extracted: str = if is_pdf {
+        extract_pdf_text(raw_bytes.view_of()) ?? "(PDF file ${fname}, ${raw_bytes.len()} bytes, no extractable text)"
+    } else if mime.starts_with("image/") {
+        images.push(ImageAttachment {
+            data: raw_bytes,
+            mime_type: mime,
+            filename: fname.clone(),
+            uuid: "file-${images.len()}",
+        })
+        ""
+    } else {
+        try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed => "(Binary file ${fname}, ${raw_bytes.len()} bytes)" }
+    }
+    if !extracted.is_empty() {
+        append_text_line(mut text_buf, "[Attached file: ${fname}]\n${extracted}\n[/Attached file]")
+    }
+}
+
+priv fn parse_single_content_part(
+    part: std.json.Cursor,
+    mut text_buf: std.bytes.Bytes,
+    mut images: Vec<ImageAttachment>,
+) {
+    if json_kind(part) is .Str {
+        append_text_line(mut text_buf, json_as_str(part) ?? "")
+        return
+    }
+    let ptype = json_str(part, "type", "")
+    if ptype == "input_text" || ptype == "output_text" || ptype == "text" || ptype.is_empty() {
+        append_text_line(mut text_buf, json_str(part, "text", ""))
+    } else if ptype == "input_image" || ptype == "image_url" {
+        parse_image_content_part(part, mut images)
+    } else if ptype == "input_file" {
+        parse_file_content_part(part, mut text_buf, mut images)
+    }
+}
+
 priv fn parse_content_parts(
     cur: std.json.Cursor,
     mut text_buf: std.bytes.Bytes,
@@ -141,97 +238,13 @@ priv fn parse_content_parts(
 ) {
     let kind = json_kind(cur)
     if kind is .Str {
-        let s = json_as_str(cur) ?? ""
-        if !s.is_empty() {
-            if !text_buf.is_empty() { text_buf.push_byte('\n') }
-            text_buf.push_str(s)
-        }
+        append_text_line(mut text_buf, json_as_str(cur) ?? "")
         return
     }
     if !(kind is .Array) { return }
     let it = cur
     while json_next_elem(mut it) is .Some(part) {
-        let pkind = json_kind(part)
-        if pkind is .Str {
-            let s = json_as_str(part) ?? ""
-            if !s.is_empty() {
-                if !text_buf.is_empty() { text_buf.push_byte('\n') }
-                text_buf.push_str(s)
-            }
-            continue
-        }
-        let ptype = json_str(part, "type", "")
-        if ptype == "input_text" || ptype == "output_text" || ptype == "text" || ptype.is_empty() {
-            let s = json_str(part, "text", "")
-            if !s.is_empty() {
-                if !text_buf.is_empty() { text_buf.push_byte('\n') }
-                text_buf.push_str(s)
-            }
-        } else if ptype == "input_image" || ptype == "image_url" {
-            let url_str: str = match json_opt_str(part, "image_url") {
-                .Some(s) => s,
-                .None => match json_opt_field(part, "image_url") {
-                    .Some(obj) => json_str(obj, "url", ""),
-                    .None => "",
-                },
-            }
-            if decode_data_uri(url_str) is .Some((mime, data)) {
-                let ext = if mime.contains("jpeg") || mime.contains("jpg") { "jpg" }
-                    else if mime.contains("webp") { "webp" }
-                    else if mime.contains("gif") { "gif" }
-                    else { "png" }
-                images.push(ImageAttachment {
-                    data,
-                    mime_type: mime,
-                    filename: "image-${images.len()}.${ext}",
-                    uuid: "img-${images.len()}",
-                })
-            }
-        } else if ptype == "input_file" {
-            let fname = json_str(part, "filename", "attachment")
-            let fdata = json_str(part, "file_data", "")
-            let furl = if fdata.is_empty() { json_str(part, "file_url", "") } else { "" }
-            let decoded_opt: Option<(str, Vec<u8>)> = if !fdata.is_empty() {
-                if fdata.starts_with("data:") {
-                    decode_data_uri(fdata)
-                } else {
-                    let raw_opt: Option<Vec<u8>> = try {
-                        .Some(std.enc.base64_decode_vec_with(fdata, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
-                    } catch { std.Malformed => .None }
-                    match raw_opt {
-                        .Some(raw) => {
-                            let sniffed = sniff_mime_type(raw.view_of())
-                            .Some((sniffed, raw))
-                        },
-                        .None => .None,
-                    }
-                }
-            } else if furl.starts_with("data:") {
-                decode_data_uri(furl)
-            } else {
-                .None
-            }
-            if decoded_opt is .Some((mime, raw_bytes)) {
-                let is_pdf = mime.contains("pdf") || (mime == "application/octet-stream" && fname.ends_with(".pdf"))
-                let extracted: str = if is_pdf {
-                    extract_pdf_text(raw_bytes.view_of()) ?? "(PDF file ${fname}, ${raw_bytes.len()} bytes, no extractable text)"
-                } else if mime.starts_with("image/") {
-                    images.push(ImageAttachment {
-                        data: raw_bytes,
-                        mime_type: mime,
-                        filename: fname.clone(),
-                        uuid: "file-${images.len()}",
-                    })
-                    ""
-                } else {
-                    try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed => "(Binary file ${fname}, ${raw_bytes.len()} bytes)" }
-                }
-                if !extracted.is_empty() {
-                    if !text_buf.is_empty() { text_buf.push_byte('\n') }
-                    text_buf.push_str("[Attached file: ${fname}]\n${extracted}\n[/Attached file]")
-                }
-            }
-        }
+        parse_single_content_part(part, mut text_buf, mut images)
     }
 }
 
@@ -271,24 +284,369 @@ priv fn tool_name_allowed(allowed: Option<Vec<str>>, name: str) -> bool {
     }
 }
 
-priv fn flush_pending_user_turn(
-    mut history: Vec<HistoryEntry>,
-    mut latest_user_text: str,
-    mut latest_user_images: Vec<ImageAttachment>,
-    mut has_latest_user_turn: bool,
-) {
-    if !has_latest_user_turn { return }
-    if !latest_user_text.is_empty() {
-        history.push(HistoryEntry { role: "user", content: latest_user_text.clone() })
-    } else if !latest_user_images.is_empty() {
-        history.push(HistoryEntry {
+priv struct RootRequestFields {
+    pub model: str,
+    pub stream: bool,
+    pub store: bool,
+    pub previous_response_id: Option<str>,
+    pub prompt_cache_key: Option<str>,
+    pub parallel_tool_calls: bool,
+    pub max_output_tokens: Option<u64>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub truncation: Option<str>,
+    pub user: Option<str>,
+    pub metadata_json: Option<str>,
+    pub workspace_dir: str,
+    pub top_instructions: Option<str>,
+    pub reasoning_obj_effort: Option<str>,
+    pub reasoning_flat_effort: Option<str>,
+    pub tool_choice: str,
+    pub allowed_tool_names: Option<Vec<str>>,
+    pub text_format_instr: Option<str>,
+    pub raw_tools: Vec<ToolSpec>,
+    pub raw_strict_tool_names: Vec<str>,
+}
+
+priv struct InputTurnState {
+    pub history: Vec<HistoryEntry>,
+    pub latest_user_images: Vec<ImageAttachment>,
+    pub tool_output_images: Vec<ImageAttachment>,
+    pub tool_outputs: Vec<SubmittedToolOutput>,
+    pub tool_output_tail: bool,
+    pub latest_user_text: str,
+    pub has_latest_user_turn: bool,
+    pub input_instr_buf: std.bytes.Bytes,
+}
+
+priv fn flush_pending_user_turn(mut st: InputTurnState) {
+    if !st.has_latest_user_turn { return }
+    if !st.latest_user_text.is_empty() {
+        st.history.push(HistoryEntry { role: "user", content: st.latest_user_text.clone() })
+    } else if !st.latest_user_images.is_empty() {
+        st.history.push(HistoryEntry {
             role: "user",
-            content: "[User attached ${latest_user_images.len()} image(s)]",
+            content: "[User attached ${st.latest_user_images.len()} image(s)]",
         })
     }
-    latest_user_text = ""
-    latest_user_images.clear()
-    has_latest_user_turn = false
+    st.latest_user_text = ""
+    st.latest_user_images.clear()
+    st.has_latest_user_turn = false
+}
+
+priv fn parse_allowed_tool_names(val: std.json.Cursor) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(at_arr) = json_opt_field(val, "tools") else { return names }
+    let ait = at_arr
+    while json_next_elem(mut ait) is .Some(at_item) {
+        let ak = json_kind(at_item)
+        if ak is .Str {
+            let n = json_as_str(at_item) ?? ""
+            if !n.is_empty() { names.push(move n) }
+        } else if ak is .Object {
+            let n = json_str(at_item, "name", "")
+            if !n.is_empty() { names.push(move n) }
+        }
+    }
+    names
+}
+
+priv fn parse_tool_choice_field(val: std.json.Cursor, mut req: RootRequestFields) {
+    let tck = json_kind(val)
+    if tck is .Str {
+        let s = std.text.ascii_lower_str((json_as_str(val) ?? "auto").trim())
+        if s == "none" || s == "required" || s == "auto" {
+            req.tool_choice = s
+        }
+        return
+    }
+    if !(tck is .Object) { return }
+    let tc_type = std.text.ascii_lower_str(json_str(val, "type", ""))
+    if tc_type == "allowed_tools" {
+        let mode = std.text.ascii_lower_str(json_str(val, "mode", "auto").trim())
+        req.tool_choice = if mode == "required" || mode == "none" || mode == "auto" { mode } else { "auto" }
+        req.allowed_tool_names = .Some(parse_allowed_tool_names(val))
+        return
+    }
+    let tc_name = json_str(val, "name", "")
+    if !tc_name.is_empty() {
+        req.tool_choice = if tc_type == "custom" { "custom:${tc_name}" } else { "function:${tc_name}" }
+        req.allowed_tool_names = .Some([tc_name])
+    }
+}
+
+priv fn parse_text_format_instruction(val: std.json.Cursor) -> Option<str> {
+    let .Some(fmt_cur) = json_opt_field(val, "format") else { return .None }
+    let ftype = std.text.ascii_lower_str(json_str(fmt_cur, "type", ""))
+    if ftype == "json_object" {
+        return .Some("OUTPUT FORMAT REQUIREMENT: Reply with a single valid JSON object and no surrounding prose or markdown fences.")
+    }
+    if ftype != "json_schema" { return .None }
+    let sname = json_str(fmt_cur, "name", "response")
+    let schema_raw: str = match json_opt_field(fmt_cur, "schema") {
+        .Some(sc) => json_raw_str(sc, "{}"),
+        .None => "{}",
+    }
+    let is_strict_fmt = json_opt_bool(fmt_cur, "strict") ?? false
+    if is_strict_fmt {
+        return .Some("OUTPUT FORMAT REQUIREMENT: Reply ONLY with valid JSON strictly conforming to schema '${sname}' (no extra properties, markdown fences, or prose): ${schema_raw}")
+    }
+    .Some("OUTPUT FORMAT REQUIREMENT: Reply ONLY with valid JSON conforming to schema '${sname}' (no markdown fences or prose): ${schema_raw}")
+}
+
+priv fn parse_tools_array(val: std.json.Cursor, mut req: RootRequestFields) {
+    let tit = val
+    while json_next_elem(mut tit) is .Some(t) {
+        let ttype = json_str(t, "type", "function")
+        if ttype == "function" {
+            let name = json_str(t, "name", "")
+            if name.is_empty() { continue }
+            let desc = json_str(t, "description", "")
+            if json_opt_bool(t, "strict") ?? false {
+                req.raw_strict_tool_names.push(name.clone())
+            }
+            let params_json: str = match json_opt_field(t, "parameters") {
+                .Some(pc) => json_raw_str(pc, r#"{"type":"object","properties":{}}"#),
+                .None => r#"{"type":"object","properties":{}}"#,
+            }
+            req.raw_tools.push(ToolSpec {
+                name,
+                description: desc,
+                parameters_json: params_json,
+                server: "proxy",
+                is_custom: false,
+            })
+        } else if ttype == "custom" {
+            let name = json_str(t, "name", "")
+            if name.is_empty() { continue }
+            let desc = json_str(t, "description", "Freeform custom tool")
+            req.raw_tools.push(ToolSpec {
+                name,
+                description: desc,
+                parameters_json: r#"{"type":"object","properties":{"input":{"type":"string","description":"Raw freeform input string"}},"required":["input"]}"#,
+                server: "proxy",
+                is_custom: true,
+            })
+        }
+    }
+}
+
+priv fn parse_tool_call_output_item(item: std.json.Cursor, is_custom: bool, mut st: InputTurnState) {
+    flush_pending_user_turn(mut st)
+    let cid = json_str(item, "call_id", "")
+    let out_text: str = match json_opt_field(item, "output") {
+        .Some(oc) => parse_output_field(oc, mut st.tool_output_images),
+        .None => "",
+    }
+    if !cid.is_empty() {
+        st.tool_output_tail = true
+        st.tool_outputs.push(SubmittedToolOutput { call_id: cid.clone(), output: out_text.clone(), is_custom })
+        st.history.push(HistoryEntry { role: "user", content: "[Tool result for ${cid}]\n${out_text}" })
+    }
+}
+
+priv fn parse_message_input_item(item: std.json.Cursor, mut st: InputTurnState) {
+    let role = json_str(item, "role", "user")
+    let tbuf = std.bytes.Bytes.new()
+    let msg_imgs: Vec<ImageAttachment> = []
+    if json_opt_field(item, "content") is .Some(cc) {
+        parse_content_parts(cc, mut tbuf, mut msg_imgs)
+    } else if json_opt_str(item, "text") is .Some(tx) {
+        tbuf.push_str(tx)
+    }
+    let content_str = bytes_into_str_or(move tbuf, "")
+    if role == "system" || role == "developer" {
+        append_instruction(mut st.input_instr_buf, content_str)
+    } else if role == "assistant" {
+        st.tool_output_tail = false
+        flush_pending_user_turn(mut st)
+        st.tool_output_images.clear()
+        if !content_str.is_empty() {
+            st.history.push(HistoryEntry { role: "assistant", content: content_str })
+        }
+    } else {
+        flush_pending_user_turn(mut st)
+        st.tool_output_images.clear()
+        st.latest_user_text = content_str
+        st.latest_user_images = msg_imgs
+        st.has_latest_user_turn = !st.latest_user_text.is_empty() || !st.latest_user_images.is_empty()
+    }
+}
+
+priv fn parse_input_array_item(item: std.json.Cursor, mut st: InputTurnState) {
+    let item_type = json_str(item, "type", "")
+    if item_type == "reasoning" || item_type == "item_reference" {
+        return
+    }
+    if item_type == "function_call_output" {
+        parse_tool_call_output_item(item, false, mut st)
+    } else if item_type == "custom_tool_call_output" {
+        parse_tool_call_output_item(item, true, mut st)
+    } else if item_type == "function_call" {
+        flush_pending_user_turn(mut st)
+        st.tool_output_images.clear()
+        let name = json_str(item, "name", "")
+        let cid = json_str(item, "call_id", "")
+        let args = json_str(item, "arguments", "{}")
+        st.tool_output_tail = false
+        st.history.push(HistoryEntry { role: "assistant", content: "[Tool call ${name} (${cid})]: ${args}" })
+    } else if item_type == "custom_tool_call" {
+        flush_pending_user_turn(mut st)
+        st.tool_output_images.clear()
+        let name = json_str(item, "name", "")
+        let cid = json_str(item, "call_id", "")
+        let inp_s = json_str(item, "input", "")
+        st.tool_output_tail = false
+        st.history.push(HistoryEntry { role: "assistant", content: "[Custom tool call ${name} (${cid})]: ${inp_s}" })
+    } else if item_type.is_empty() || item_type == "message" {
+        parse_message_input_item(item, mut st)
+    }
+}
+
+priv fn parse_input_field(val: std.json.Cursor, mut st: InputTurnState) {
+    let ikind = json_kind(val)
+    if ikind is .Str {
+        st.latest_user_text = json_as_str(val) ?? ""
+        st.has_latest_user_turn = !st.latest_user_text.is_empty()
+    } else if ikind is .Array {
+        let it = val
+        while json_next_elem(mut it) is .Some(item) {
+            parse_input_array_item(item, mut st)
+        }
+    }
+}
+
+priv fn apply_basic_request_field(key: str, val: std.json.Cursor, mut req: RootRequestFields) -> bool {
+    match key {
+        "model" => {
+            if json_as_str(val) is .Some(s) { req.model = s }
+            true
+        },
+        "stream" => {
+            if json_as_bool(val) is .Some(b) { req.stream = b }
+            true
+        },
+        "store" => {
+            if json_as_bool(val) is .Some(b) { req.store = b }
+            true
+        },
+        "previous_response_id" => {
+            if json_as_str(val) is .Some(s) { req.previous_response_id = .Some(s) }
+            true
+        },
+        "prompt_cache_key" => {
+            if json_as_str(val) is .Some(s) { req.prompt_cache_key = .Some(s) }
+            true
+        },
+        "parallel_tool_calls" => {
+            if json_as_bool(val) is .Some(b) { req.parallel_tool_calls = b }
+            true
+        },
+        "max_output_tokens" => {
+            if json_as_u64(val) is .Some(n) { req.max_output_tokens = .Some(n) }
+            true
+        },
+        "temperature" => {
+            if json_as_f64(val) is .Some(v) { req.temperature = .Some(v) }
+            true
+        },
+        "top_p" => {
+            if json_as_f64(val) is .Some(v) { req.top_p = .Some(v) }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn apply_extra_request_field(
+    key: str,
+    val: std.json.Cursor,
+    mut req: RootRequestFields,
+    mut st: InputTurnState,
+) {
+    match key {
+        "truncation" => {
+            if json_as_str(val) is .Some(s) {
+                let tr = std.text.ascii_lower_str(s.trim())
+                if !tr.is_empty() { req.truncation = .Some(tr) }
+            }
+        },
+        "user" => {
+            if json_as_str(val) is .Some(s) {
+                if !s.is_empty() { req.user = .Some(s) }
+            }
+        },
+        "instructions" => {
+            if json_as_str(val) is .Some(ins) { req.top_instructions = .Some(ins) }
+        },
+        "reasoning" => {
+            if json_kind(val) is .Object {
+                req.reasoning_obj_effort = json_opt_str(val, "effort")
+            }
+        },
+        "reasoning_effort" => {
+            if json_as_str(val) is .Some(s) { req.reasoning_flat_effort = .Some(s) }
+        },
+        "metadata" => {
+            if json_kind(val) is .Object {
+                req.metadata_json = .Some(json_raw_str(val, "{}"))
+                if json_opt_str(val, "workspace_dir") is .Some(wd) {
+                    if !wd.trim().is_empty() { req.workspace_dir = wd }
+                }
+            }
+        },
+        "tool_choice" => parse_tool_choice_field(val, mut req),
+        "text" => {
+            if parse_text_format_instruction(val) is .Some(ins) {
+                req.text_format_instr = .Some(ins)
+            }
+        },
+        "tools" => parse_tools_array(val, mut req),
+        "input" => parse_input_field(val, mut st),
+        _ => (),
+    }
+}
+
+priv fn filter_allowed_tools(
+    tool_choice: str,
+    allowed_tool_names: Option<Vec<str>>,
+    raw_tools: Vec<ToolSpec>,
+    raw_strict_tool_names: Vec<str>,
+) -> (Vec<ToolSpec>, Vec<str>) {
+    let tools: Vec<ToolSpec> = []
+    let strict_tool_names: Vec<str> = []
+    if tool_choice == "none" { return (tools, strict_tool_names) }
+    for ti in 0u64..raw_tools.len() {
+        if tool_name_allowed(allowed_tool_names, raw_tools[ti].name) {
+            tools.push(raw_tools[ti].clone())
+        }
+    }
+    for si in 0u64..raw_strict_tool_names.len() {
+        if tool_name_allowed(allowed_tool_names, raw_strict_tool_names[si]) {
+            strict_tool_names.push(raw_strict_tool_names[si].clone())
+        }
+    }
+    (tools, strict_tool_names)
+}
+
+priv fn append_tool_choice_instructions(
+    mut instr_buf: std.bytes.Bytes,
+    tool_choice: str,
+    parallel_tool_calls: bool,
+    has_tools: bool,
+) {
+    if tool_choice == "required" && has_tools {
+        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke at least one of the provided tools before concluding.")
+    } else if tool_choice.starts_with("function:") && tool_choice.len() > 9u64 {
+        let req_fn = tool_choice[9u64..tool_choice.len()]
+        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke the tool '${req_fn}'.")
+    } else if tool_choice.starts_with("custom:") && tool_choice.len() > 7u64 {
+        let req_fn = tool_choice[7u64..tool_choice.len()]
+        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke the tool '${req_fn}'.")
+    }
+    if !parallel_tool_calls && has_tools {
+        append_instruction(mut instr_buf, "TOOL CALLING CONSTRAINT: Invoke at most one tool per step (do not make parallel tool calls).")
+    }
 }
 
 /// Parse an OpenAI Responses API `POST /<backend>/v1/responses` (or WebSocket `response.create`) JSON body
@@ -298,379 +656,159 @@ pub fn parse_responses_request(raw: str) -> ResponsesRequest fails { ParseReques
         let scratch: [u8] = std.slice.new(raw.len(), 0u8)
         let _ = std.slice.copy_bytes(mut scratch, raw)
         let cur = std.json.Cursor.new(scratch)
-    let root_kind = try { cur.kind()? } catch {
-        std.json.Bad => fail ParseRequestError { message: "invalid JSON request body" },
-    }
-    if !(root_kind is .Object) {
-        fail ParseRequestError { message: "invalid JSON request body" }
-    }
-
-    let model: str = ""
-    let stream: bool = false
-    let store: bool = true
-    let previous_response_id: Option<str> = .None
-    let prompt_cache_key: Option<str> = .None
-    let parallel_tool_calls: bool = true
-    let max_output_tokens: Option<u64> = .None
-    let temperature: Option<f64> = .None
-    let top_p: Option<f64> = .None
-    let truncation: Option<str> = .None
-    let user: Option<str> = .None
-    let metadata_json: Option<str> = .None
-    let workspace_dir: str = "/tmp"
-    let top_instructions: Option<str> = .None
-    let reasoning_obj_effort: Option<str> = .None
-    let reasoning_flat_effort: Option<str> = .None
-    let tool_choice: str = "auto"
-    let allowed_tool_names: Option<Vec<str>> = .None
-    let text_format_instr: Option<str> = .None
-    let raw_tools: Vec<ToolSpec> = []
-    let raw_strict_tool_names: Vec<str> = []
-    let history: Vec<HistoryEntry> = []
-    let latest_user_images: Vec<ImageAttachment> = []
-    let tool_output_images: Vec<ImageAttachment> = []
-    let tool_outputs: Vec<SubmittedToolOutput> = []
-    let tool_output_tail = false
-    let latest_user_text: str = ""
-    let has_latest_user_turn: bool = false
-    let input_instr_buf = std.bytes.Bytes.new()
-
-    let root_it = cur
-    loop {
-        let f_opt = try { root_it.next_field()? } catch {
+        let root_kind = try { cur.kind()? } catch {
             std.json.Bad => fail ParseRequestError { message: "invalid JSON request body" },
         }
-        let .Some(f) = f_opt else { break }
-        let key = utf8_slice_or(f.key_raw, "")
-        match key {
-            "model" => {
-                if json_as_str(f.value) is .Some(s) { model = s }
-            },
-            "stream" => {
-                if json_as_bool(f.value) is .Some(b) { stream = b }
-            },
-            "store" => {
-                if json_as_bool(f.value) is .Some(b) { store = b }
-            },
-            "previous_response_id" => {
-                if json_as_str(f.value) is .Some(s) { previous_response_id = .Some(s) }
-            },
-            "prompt_cache_key" => {
-                if json_as_str(f.value) is .Some(s) { prompt_cache_key = .Some(s) }
-            },
-            "parallel_tool_calls" => {
-                if json_as_bool(f.value) is .Some(b) { parallel_tool_calls = b }
-            },
-            "max_output_tokens" => {
-                if json_as_u64(f.value) is .Some(n) { max_output_tokens = .Some(n) }
-            },
-            "temperature" => {
-                if json_as_f64(f.value) is .Some(v) { temperature = .Some(v) }
-            },
-            "top_p" => {
-                if json_as_f64(f.value) is .Some(v) { top_p = .Some(v) }
-            },
-            "truncation" => {
-                if json_as_str(f.value) is .Some(s) {
-                    let tr = std.text.ascii_lower_str(s.trim())
-                    if !tr.is_empty() { truncation = .Some(tr) }
-                }
-            },
-            "user" => {
-                if json_as_str(f.value) is .Some(s) {
-                    if !s.is_empty() { user = .Some(s) }
-                }
-            },
-            "instructions" => {
-                if json_as_str(f.value) is .Some(ins) { top_instructions = .Some(ins) }
-            },
-            "reasoning" => {
-                if json_kind(f.value) is .Object {
-                    reasoning_obj_effort = json_opt_str(f.value, "effort")
-                }
-            },
-            "reasoning_effort" => {
-                if json_as_str(f.value) is .Some(s) { reasoning_flat_effort = .Some(s) }
-            },
-            "metadata" => {
-                if json_kind(f.value) is .Object {
-                    metadata_json = .Some(json_raw_str(f.value, "{}"))
-                    if json_opt_str(f.value, "workspace_dir") is .Some(wd) {
-                        if !wd.trim().is_empty() { workspace_dir = wd }
-                    }
-                }
-            },
-            "tool_choice" => {
-                let tck = json_kind(f.value)
-                if tck is .Str {
-                    let s = std.text.ascii_lower_str((json_as_str(f.value) ?? "auto").trim())
-                    if s == "none" || s == "required" || s == "auto" {
-                        tool_choice = s
-                    }
-                } else if tck is .Object {
-                    let tc_type = std.text.ascii_lower_str(json_str(f.value, "type", ""))
-                    if tc_type == "allowed_tools" {
-                        let mode = std.text.ascii_lower_str(json_str(f.value, "mode", "auto").trim())
-                        tool_choice = if mode == "required" || mode == "none" || mode == "auto" { mode } else { "auto" }
-                        let names: Vec<str> = []
-                        if json_opt_field(f.value, "tools") is .Some(at_arr) {
-                            let ait = at_arr
-                            while json_next_elem(mut ait) is .Some(at_item) {
-                                let ak = json_kind(at_item)
-                                if ak is .Str {
-                                    let n = json_as_str(at_item) ?? ""
-                                    if !n.is_empty() { names.push(move n) }
-                                } else if ak is .Object {
-                                    let n = json_str(at_item, "name", "")
-                                    if !n.is_empty() { names.push(move n) }
-                                }
-                            }
-                        }
-                        allowed_tool_names = .Some(move names)
-                    } else {
-                        let tc_name = json_str(f.value, "name", "")
-                        if !tc_name.is_empty() {
-                            tool_choice = if tc_type == "custom" { "custom:${tc_name}" } else { "function:${tc_name}" }
-                            allowed_tool_names = .Some([tc_name])
-                        }
-                    }
-                }
-            },
-            "text" => {
-                if json_opt_field(f.value, "format") is .Some(fmt_cur) {
-                    let ftype = std.text.ascii_lower_str(json_str(fmt_cur, "type", ""))
-                    if ftype == "json_object" {
-                        text_format_instr = .Some("OUTPUT FORMAT REQUIREMENT: Reply with a single valid JSON object and no surrounding prose or markdown fences.")
-                    } else if ftype == "json_schema" {
-                        let sname = json_str(fmt_cur, "name", "response")
-                        let schema_raw: str = match json_opt_field(fmt_cur, "schema") {
-                            .Some(sc) => json_raw_str(sc, "{}"),
-                            .None => "{}",
-                        }
-                        let is_strict_fmt = json_opt_bool(fmt_cur, "strict") ?? false
-                        if is_strict_fmt {
-                            text_format_instr = .Some("OUTPUT FORMAT REQUIREMENT: Reply ONLY with valid JSON strictly conforming to schema '${sname}' (no extra properties, markdown fences, or prose): ${schema_raw}")
-                        } else {
-                            text_format_instr = .Some("OUTPUT FORMAT REQUIREMENT: Reply ONLY with valid JSON conforming to schema '${sname}' (no markdown fences or prose): ${schema_raw}")
-                        }
-                    }
-                }
-            },
-            "tools" => {
-                let tit = f.value
-                while json_next_elem(mut tit) is .Some(t) {
-                    let ttype = json_str(t, "type", "function")
-                    if ttype == "function" {
-                        let name = json_str(t, "name", "")
-                        if name.is_empty() { continue }
-                        let desc = json_str(t, "description", "")
-                        let is_strict = json_opt_bool(t, "strict") ?? false
-                        if is_strict {
-                            raw_strict_tool_names.push(name.clone())
-                        }
-                        let params_json: str = match json_opt_field(t, "parameters") {
-                            .Some(pc) => json_raw_str(pc, r#"{"type":"object","properties":{}}"#),
-                            .None => r#"{"type":"object","properties":{}}"#,
-                        }
-                        raw_tools.push(ToolSpec {
-                            name,
-                            description: desc,
-                            parameters_json: params_json,
-                            server: "proxy",
-                            is_custom: false,
-                        })
-                    } else if ttype == "custom" {
-                        let name = json_str(t, "name", "")
-                        if name.is_empty() { continue }
-                        let desc = json_str(t, "description", "Freeform custom tool")
-                        raw_tools.push(ToolSpec {
-                            name,
-                            description: desc,
-                            parameters_json: r#"{"type":"object","properties":{"input":{"type":"string","description":"Raw freeform input string"}},"required":["input"]}"#,
-                            server: "proxy",
-                            is_custom: true,
-                        })
-                    }
-                }
-            },
-            "input" => {
-                let ikind = json_kind(f.value)
-                if ikind is .Str {
-                    latest_user_text = json_as_str(f.value) ?? ""
-                    has_latest_user_turn = !latest_user_text.is_empty()
-                } else if ikind is .Array {
-                    let it = f.value
-                    while json_next_elem(mut it) is .Some(item) {
-                        let item_type = json_str(item, "type", "")
-                        if item_type == "reasoning" || item_type == "item_reference" {
-                            continue
-                        }
-                        if item_type == "function_call_output" {
-                            flush_pending_user_turn(mut history, mut latest_user_text, mut latest_user_images, mut has_latest_user_turn)
-                            let cid = json_str(item, "call_id", "")
-                            let out_text: str = match json_opt_field(item, "output") {
-                                .Some(oc) => parse_output_field(oc, mut tool_output_images),
-                                .None => "",
-                            }
-                            if !cid.is_empty() {
-                                tool_output_tail = true
-                                tool_outputs.push(SubmittedToolOutput { call_id: cid.clone(), output: out_text.clone(), is_custom: false })
-                                history.push(HistoryEntry { role: "user", content: "[Tool result for ${cid}]\n${out_text}" })
-                            }
-                        } else if item_type == "custom_tool_call_output" {
-                            flush_pending_user_turn(mut history, mut latest_user_text, mut latest_user_images, mut has_latest_user_turn)
-                            let cid = json_str(item, "call_id", "")
-                            let out_text: str = match json_opt_field(item, "output") {
-                                .Some(oc) => parse_output_field(oc, mut tool_output_images),
-                                .None => "",
-                            }
-                            if !cid.is_empty() {
-                                tool_output_tail = true
-                                tool_outputs.push(SubmittedToolOutput { call_id: cid.clone(), output: out_text.clone(), is_custom: true })
-                                history.push(HistoryEntry { role: "user", content: "[Tool result for ${cid}]\n${out_text}" })
-                            }
-                        } else if item_type == "function_call" {
-                            flush_pending_user_turn(mut history, mut latest_user_text, mut latest_user_images, mut has_latest_user_turn)
-                            tool_output_images.clear()
-                            let name = json_str(item, "name", "")
-                            let cid = json_str(item, "call_id", "")
-                            let args = json_str(item, "arguments", "{}")
-                            tool_output_tail = false
-                            history.push(HistoryEntry { role: "assistant", content: "[Tool call ${name} (${cid})]: ${args}" })
-                        } else if item_type == "custom_tool_call" {
-                            flush_pending_user_turn(mut history, mut latest_user_text, mut latest_user_images, mut has_latest_user_turn)
-                            tool_output_images.clear()
-                            let name = json_str(item, "name", "")
-                            let cid = json_str(item, "call_id", "")
-                            let inp_s = json_str(item, "input", "")
-                            tool_output_tail = false
-                            history.push(HistoryEntry { role: "assistant", content: "[Custom tool call ${name} (${cid})]: ${inp_s}" })
-                        } else if item_type.is_empty() || item_type == "message" {
-                            let role = json_str(item, "role", "user")
-                            let tbuf = std.bytes.Bytes.new()
-                            let msg_imgs: Vec<ImageAttachment> = []
-                            if json_opt_field(item, "content") is .Some(cc) {
-                                parse_content_parts(cc, mut tbuf, mut msg_imgs)
-                            } else if json_opt_str(item, "text") is .Some(tx) {
-                                tbuf.push_str(tx)
-                            }
-                            let content_str = bytes_into_str_or(move tbuf, "")
-                            if role == "system" || role == "developer" {
-                                append_instruction(mut input_instr_buf, content_str)
-                            } else if role == "assistant" {
-                                tool_output_tail = false
-                                flush_pending_user_turn(mut history, mut latest_user_text, mut latest_user_images, mut has_latest_user_turn)
-                                tool_output_images.clear()
-                                if !content_str.is_empty() {
-                                    history.push(HistoryEntry { role: "assistant", content: content_str })
-                                }
-                            } else {
-                                flush_pending_user_turn(mut history, mut latest_user_text, mut latest_user_images, mut has_latest_user_turn)
-                                tool_output_images.clear()
-                                latest_user_text = content_str
-                                latest_user_images = msg_imgs
-                                has_latest_user_turn = !latest_user_text.is_empty() || !latest_user_images.is_empty()
-                            }
-                        }
-                    }
-                }
-            },
-            _ => (),
+        if !(root_kind is .Object) {
+            fail ParseRequestError { message: "invalid JSON request body" }
         }
-    }
 
-    if model.trim().is_empty() {
-        fail ParseRequestError { message: "missing required field `model`" }
-    }
+        let req = RootRequestFields {
+            model: "",
+            stream: false,
+            store: true,
+            previous_response_id: .None,
+            prompt_cache_key: .None,
+            parallel_tool_calls: true,
+            max_output_tokens: .None,
+            temperature: .None,
+            top_p: .None,
+            truncation: .None,
+            user: .None,
+            metadata_json: .None,
+            workspace_dir: "/tmp",
+            top_instructions: .None,
+            reasoning_obj_effort: .None,
+            reasoning_flat_effort: .None,
+            tool_choice: "auto",
+            allowed_tool_names: .None,
+            text_format_instr: .None,
+            raw_tools: [],
+            raw_strict_tool_names: [],
+        }
+        let st = InputTurnState {
+            history: [],
+            latest_user_images: [],
+            tool_output_images: [],
+            tool_outputs: [],
+            tool_output_tail: false,
+            latest_user_text: "",
+            has_latest_user_turn: false,
+            input_instr_buf: std.bytes.Bytes.new(),
+        }
 
-    let instr_buf = std.bytes.Bytes.new()
-    if top_instructions is .Some(ins) {
-        append_instruction(mut instr_buf, ins)
-    }
-    if text_format_instr is .Some(fmt_ins) {
-        append_instruction(mut instr_buf, fmt_ins)
-    }
-
-    let reasoning_effort: Option<str> = match reasoning_obj_effort {
-        .Some(e) => .Some(e),
-        .None => reasoning_flat_effort,
-    }
-
-    // Filter parsed tools and strict names by `tool_choice` / `allowed_tool_names`.
-    let tools: Vec<ToolSpec> = []
-    let strict_tool_names: Vec<str> = []
-    if tool_choice != "none" {
-        for ti in 0u64..raw_tools.len() {
-            if tool_name_allowed(allowed_tool_names, raw_tools[ti].name) {
-                tools.push(raw_tools[ti].clone())
+        let root_it = cur
+        loop {
+            let f_opt = try { root_it.next_field()? } catch {
+                std.json.Bad => fail ParseRequestError { message: "invalid JSON request body" },
+            }
+            let .Some(f) = f_opt else { break }
+            let key = utf8_slice_or(f.key_raw, "")
+            if !apply_basic_request_field(key, f.value, mut req) {
+                apply_extra_request_field(key, f.value, mut req, mut st)
             }
         }
-        for si in 0u64..raw_strict_tool_names.len() {
-            if tool_name_allowed(allowed_tool_names, raw_strict_tool_names[si]) {
-                strict_tool_names.push(raw_strict_tool_names[si].clone())
-            }
+
+        let RootRequestFields {
+            model,
+            stream,
+            store,
+            previous_response_id,
+            prompt_cache_key,
+            parallel_tool_calls,
+            max_output_tokens,
+            temperature,
+            top_p,
+            truncation,
+            user,
+            metadata_json,
+            workspace_dir,
+            top_instructions,
+            reasoning_obj_effort,
+            reasoning_flat_effort,
+            tool_choice,
+            allowed_tool_names,
+            text_format_instr,
+            raw_tools,
+            raw_strict_tool_names,
+        } = move req
+        let InputTurnState {
+            history,
+            latest_user_images,
+            tool_output_images,
+            tool_outputs,
+            tool_output_tail,
+            latest_user_text,
+            has_latest_user_turn,
+            input_instr_buf,
+        } = move st
+
+        if model.trim().is_empty() {
+            fail ParseRequestError { message: "missing required field `model`" }
         }
-    }
 
-    if tool_choice == "required" && !tools.is_empty() {
-        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke at least one of the provided tools before concluding.")
-    } else if tool_choice.starts_with("function:") && tool_choice.len() > 9u64 {
-        let req_fn = tool_choice[9u64..tool_choice.len()]
-        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke the tool '${req_fn}'.")
-    } else if tool_choice.starts_with("custom:") && tool_choice.len() > 7u64 {
-        let req_fn = tool_choice[7u64..tool_choice.len()]
-        append_instruction(mut instr_buf, "TOOL CHOICE REQUIREMENT: You must invoke the tool '${req_fn}'.")
-    }
-    if !parallel_tool_calls && !tools.is_empty() {
-        append_instruction(mut instr_buf, "TOOL CALLING CONSTRAINT: Invoke at most one tool per step (do not make parallel tool calls).")
-    }
-    if input_instr_buf.len() > 0u64 {
-        let input_ins = bytes_into_str_or(move input_instr_buf, "")
-        append_instruction(mut instr_buf, input_ins)
-    }
+        let instr_buf = std.bytes.Bytes.new()
+        if top_instructions is .Some(ins) {
+            append_instruction(mut instr_buf, ins)
+        }
+        if text_format_instr is .Some(fmt_ins) {
+            append_instruction(mut instr_buf, fmt_ins)
+        }
 
-    let images: Vec<ImageAttachment> = if has_latest_user_turn {
-        latest_user_images
-    } else {
-        tool_output_images
-    }
-    if has_latest_user_turn && latest_user_text.is_empty() && !images.is_empty() {
-        latest_user_text = "[User attached an image]"
-    }
+        let reasoning_effort: Option<str> = match reasoning_obj_effort {
+            .Some(e) => .Some(e),
+            .None => reasoning_flat_effort,
+        }
 
-    let instructions = bytes_into_str_or(move instr_buf, "")
-    let continuation_fingerprint = if !tool_outputs.is_empty() && previous_response_id.is_none() {
-        std.hash.xxh64(raw, 0u64)
-    } else {
-        0u64
-    }
-    ResponsesRequest {
-        model,
-        stream,
-        instructions,
-        previous_response_id,
-        prompt_cache_key,
-        store,
-        reasoning_effort,
-        tool_choice,
-        parallel_tool_calls,
-        max_output_tokens,
-        temperature,
-        top_p,
-        truncation,
-        user,
-        metadata_json,
-        strict_tool_names,
-        tools,
-        history,
-        latest_user_text,
-        has_latest_user_turn,
-        images,
-        tool_outputs,
-        tool_output_tail,
-        continuation_fingerprint,
-        workspace_dir,
-    }
+        let (tools, strict_tool_names) = filter_allowed_tools(tool_choice, allowed_tool_names, raw_tools, raw_strict_tool_names)
+        append_tool_choice_instructions(mut instr_buf, tool_choice, parallel_tool_calls, !tools.is_empty())
+        if input_instr_buf.len() > 0u64 {
+            let input_ins = bytes_into_str_or(move input_instr_buf, "")
+            append_instruction(mut instr_buf, input_ins)
+        }
+
+        let images: Vec<ImageAttachment> = if has_latest_user_turn {
+            latest_user_images
+        } else {
+            tool_output_images
+        }
+        if has_latest_user_turn && latest_user_text.is_empty() && !images.is_empty() {
+            latest_user_text = "[User attached an image]"
+        }
+
+        let instructions = bytes_into_str_or(move instr_buf, "")
+        let continuation_fingerprint = if !tool_outputs.is_empty() && previous_response_id.is_none() {
+            std.hash.xxh64(raw, 0u64)
+        } else {
+            0u64
+        }
+        ResponsesRequest {
+            model,
+            stream,
+            instructions,
+            previous_response_id,
+            prompt_cache_key,
+            store,
+            reasoning_effort,
+            tool_choice,
+            parallel_tool_calls,
+            max_output_tokens,
+            temperature,
+            top_p,
+            truncation,
+            user,
+            metadata_json,
+            strict_tool_names,
+            tools,
+            history,
+            latest_user_text,
+            has_latest_user_turn,
+            images,
+            tool_outputs,
+            tool_output_tail,
+            continuation_fingerprint,
+            workspace_dir,
+        }
     }
 }
 

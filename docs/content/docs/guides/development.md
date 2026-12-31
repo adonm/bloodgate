@@ -21,7 +21,7 @@ blood lint --dead
 # Run all 43 pure core tests on the Blood VM (zero OS caps)
 BLOOD_TEST_VM=1 blood test pkg/bloodgate-core
 
-# Run all 64 native runtime & loopback E2E tests
+# Run all 67 native runtime, service-layer & loopback E2E tests
 blood test pkg/bloodgate
 
 # Fast dev build smoke test
@@ -51,10 +51,12 @@ blood test --failed
 
 ## Static Analysis (`bandage`)
 
-`bandage.toml` enforces security and code-quality gates (`new-access = "error"`, `complexity.max = 35`, `duplication.threshold = 5.0`) against `bandage-baseline.json`:
+`bandage.toml` enforces security, boundary, duplication, and complexity gates (`new-access = "error"`, `complexity.max = 35`, `duplication.threshold = 2.0`) with zero baseline findings in CI:
 
 ```sh
-bandage --baseline bandage-baseline.json
+bandage --fail-on warn
+bandage complexity --fail-on warn
+bandage arch
 ```
 
 ## Benchmarks

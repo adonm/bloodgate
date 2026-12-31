@@ -31,7 +31,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
 
 ---
 
-## Wave 2 — Pure-Core Workspace Split & Complexity Burn-Down (`v0.5.0`)
+## Wave 2 — Pure-Core Workspace Split & Complexity Burn-Down (`v0.5.0` — Complete)
 
 ### Track B2 — 2-Package Blood Workspace (`bloodgate-core` + `bloodgate` — Complete)
 - [x] **Untangle the 5 purity/layering edges:**
@@ -41,9 +41,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation sit
   4. Extracted `run_acp_spike`, CLI lookup, `build_health_json`, `fetch_antigravity_usage`, and `fetch_grok_usage_raw` into `pkg/bloodgate/acp_cli.blood`, and moved `random_sip_key` + the 2 `Fs` helpers + host header/UUID helpers into `pkg/bloodgate/host_helpers.blood`.
 - [x] **Split into a 2-package workspace:** Created root `workspace.blood` (`toolchain: "0.0.28"`) with `pkg/bloodgate-core` (`name: "bloodgate_core"`, `caps: []`, `11,327` LOC across `17` files, `43` pure unit/PBT/`@budget`/`pkg/verify` tests passing on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (`name: "bloodgate"`, explicit OS `caps`, `23,092` LOC across `26` files, `64` native tests) enforced by `bandage.toml` `[[boundary]]` rules (`bandage arch` clean).
 
-### Track B3 — Zero-Finding Bandage Ratchet & App-Level Service Seams
-- [ ] **Burn down `bandage-baseline.json` (`55` → `0`) and gate CI:** Decompose the highest cyclomatic-complexity hotspots (`acp.blood:run_live_acp_attempt` [442], `acp_mux.blood:run_live_acp_mux_attempt` [386], `run_manager.blood:run_live_cursor_worker` [348], `ws_channel.blood:handle_ws_responses` [329], `run_manager.blood:drive_responses_stream` [313], `main.blood:parse_cli` [302], `server.blood:dispatch_http_request` [299], `responses.blood:parse_responses_request` [286], `server.blood:run_proxy_server_on_listener` [218]), remove `bandage-baseline.json`, tighten `duplication.threshold` (`5.0` → `2.0`), and add `bandage audit` to `.github/workflows/ci.yml`.
-- [ ] **App-level `service`/`layer` abstractions:** Introduce `Upstream`, `AcpRuntime`, and `AuthStore` services so unit tests can inject deterministic in-process layers instead of spawning loopback TCP listeners and embedded Python mock scripts.
+### Track B3 — Zero-Finding Bandage Ratchet & App-Level Service Seams (Complete)
+- [x] **Burn down `bandage-baseline.json` (`55` → `0`) and gate CI:** Decomposed all `55` high-complexity functions across `pkg/bloodgate-core` and `pkg/bloodgate` below `[complexity] max = 35` (`0` findings across `46` files), deleted `bandage-baseline.json`, tightened `duplication.threshold` (`5.0` → `2.0`, `0.0%` duplication), and added `bandage --fail-on warn`, `bandage complexity --fail-on warn`, and `bandage arch` to `.github/workflows/ci.yml`.
+- [x] **App-level `service`/`layer` abstractions:** Introduced `AuthStore` (`Live` / `Memory`), `Upstream` (`Live` / `Stub` + `UpstreamStubCtrl`), and `AcpRuntime` (`Live` / `Stub`) services in `pkg/bloodgate/services.blood`, wired them through auth/usage/models/health/setup/doctor/CLI/server/run-manager call sites, and added deterministic in-process tests in `pkg/bloodgate/services_tests.blood`.
 
 ---
 

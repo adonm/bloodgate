@@ -395,6 +395,78 @@ priv fn mux_prune_inactive_sessions(
     }
 }
 
+priv fn mux_handle_rpc_or_prompt_reply(
+    cur: std.json.Cursor,
+    line: str,
+    mut waiters: Vec<MuxRpcWaiter>,
+    mut subs: Vec<MuxPromptSub>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+) {
+    let .Some(rid) = bloodgate_core.json_opt_u64(cur, "id") else { return }
+    if !waiters.is_empty() {
+        let rpc_res: Result<str, bloodgate_core.AcpError> = match extract_jsonrpc_error_msg(cur) {
+            .Some(emsg) => .Err(.Rpc { detail: emsg }),
+            .None => match bloodgate_core.json_opt_field(cur, "result") {
+                .Some(rc) => .Ok(bloodgate_core.json_raw_str(rc, "{}")),
+                .None => .Ok("{}"),
+            },
+        }
+        if mux_resolve_rpc_waiter(mut waiters, rid, rpc_res) {
+            let wc = waiters.len()
+            std.sync.Shared.with_mutex(mux_state) { mut st => st.rpc_waiters = wc }
+            return
+        }
+    }
+    if !subs.is_empty() && mux_deliver_prompt_result(mut subs, rid, line) {
+        let sc = subs.len()
+        std.sync.Shared.with_mutex(mux_state) { mut st => st.active_prompts = sc }
+    }
+}
+
+priv fn mux_should_approve_session_permission(req_sid: str, params_str: str, subs: Vec<MuxPromptSub>) -> bool {
+    if req_sid.is_empty() { return false }
+    for si in 0u64..subs.len() {
+        if subs[si].session_id == req_sid {
+            return should_approve_acp_permission_for_tools(params_str, subs[si].registered_tools)
+        }
+    }
+    false
+}
+
+priv fn mux_handle_permission_request(
+    mut acp: AcpChild,
+    cur: std.json.Cursor,
+    subs: Vec<MuxPromptSub>,
+) needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(ic) = bloodgate_core.json_get_field(cur, "id") else { return }
+    let id_raw = bloodgate_core.json_raw_str(ic, "")
+    let (params_str, req_sid): (str, str) = match bloodgate_core.json_opt_field(cur, "params") {
+        .Some(pc) => (bloodgate_core.json_raw_str(pc, "{}"), bloodgate_core.json_str(pc, "sessionId", "")),
+        .None => ("{}", ""),
+    }
+    let appr = mux_should_approve_session_permission(req_sid, params_str, subs)
+    if !appr {
+        log_event(.Warn, "acp", "denied permission request on antigravity mux (sid=${req_sid}): ${params_str}")
+    } else {
+        log_event(.Debug, "acp", "approved MCP permission request on antigravity mux (sid=${req_sid})")
+    }
+    send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, appr))
+}
+
+priv fn mux_forward_session_update(cur: std.json.Cursor, line: str, subs: Vec<MuxPromptSub>) {
+    let upd_sid: str = match bloodgate_core.json_opt_field(cur, "params") {
+        .Some(pc) => bloodgate_core.json_str(pc, "sessionId", ""),
+        .None => "",
+    }
+    if upd_sid.is_empty() { return }
+    for si in 0u64..subs.len() {
+        if subs[si].session_id == upd_sid {
+            let _ = subs[si].ev_tx.try_send(.Line(line.clone()))
+            return
+        }
+    }
+}
+
 priv fn mux_handle_stdout_line(
     mut acp: AcpChild,
     line: str,
@@ -407,80 +479,136 @@ priv fn mux_handle_stdout_line(
     let method = bloodgate_core.json_str(cur, "method", "")
 
     if method.is_empty() {
-        if bloodgate_core.json_opt_u64(cur, "id") is .Some(rid) {
-            if !waiters.is_empty() {
-                let rpc_res: Result<str, bloodgate_core.AcpError> = match extract_jsonrpc_error_msg(cur) {
-                    .Some(emsg) => .Err(.Rpc { detail: emsg }),
-                    .None => match bloodgate_core.json_opt_field(cur, "result") {
-                        .Some(rc) => .Ok(bloodgate_core.json_raw_str(rc, "{}")),
-                        .None => .Ok("{}"),
-                    },
-                }
-                if mux_resolve_rpc_waiter(mut waiters, rid, rpc_res) {
-                    let wc = waiters.len()
-                    std.sync.Shared.with_mutex(mux_state) { mut st => st.rpc_waiters = wc }
-                    return
-                }
-            }
-            if !subs.is_empty() {
-                if mux_deliver_prompt_result(mut subs, rid, line) {
-                    let sc = subs.len()
-                    std.sync.Shared.with_mutex(mux_state) { mut st => st.active_prompts = sc }
-                    return
-                }
-            }
-        }
+        mux_handle_rpc_or_prompt_reply(cur, line, mut waiters, mut subs, mux_state)
         return
     }
-
     if method == "session/request_permission" {
-        if bloodgate_core.json_get_field(cur, "id") is .Some(ic) {
-            let id_raw = bloodgate_core.json_raw_str(ic, "")
-            let (params_str, req_sid): (str, str) = match bloodgate_core.json_opt_field(cur, "params") {
-                .Some(pc) => (bloodgate_core.json_raw_str(pc, "{}"), bloodgate_core.json_str(pc, "sessionId", "")),
-                .None => ("{}", ""),
-            }
-            let appr: bool = if !req_sid.is_empty() {
-                for si in 0u64..subs.len() {
-                    if subs[si].session_id == req_sid {
-                        break should_approve_acp_permission_for_tools(params_str, subs[si].registered_tools)
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-            if !appr {
-                log_event(.Warn, "acp", "denied permission request on antigravity mux (sid=${req_sid}): ${params_str}")
-            } else {
-                log_event(.Debug, "acp", "approved MCP permission request on antigravity mux (sid=${req_sid})")
-            }
-            send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, appr))
-        }
+        mux_handle_permission_request(mut acp, cur, subs)
         return
     }
-
     if method == "session/update" {
-        let upd_sid: str = match bloodgate_core.json_opt_field(cur, "params") {
-            .Some(pc) => bloodgate_core.json_str(pc, "sessionId", ""),
-            .None => "",
-        }
-        if !upd_sid.is_empty() {
-            for si in 0u64..subs.len() {
-                if subs[si].session_id == upd_sid {
-                    let _ = subs[si].ev_tx.try_send(.Line(line.clone()))
-                    break
-                }
-            }
-        }
+        mux_forward_session_update(cur, line, subs)
         return
     }
-
     if bloodgate_core.json_get_field(cur, "id") is .Some(ic) {
         let id_raw = bloodgate_core.json_raw_str(ic, "")
         send_acp_method_not_found(mut acp, id_raw, method)
     }
+}
+
+priv fn mux_extract_spawn_cmd(
+    move first_cmd: AcpMuxCmd,
+) -> (str, bloodgate_core.ProxyConfig, Option<str>, Option<AcpMuxCmd>) {
+    match move first_cmd {
+        .Rpc { cli_bin, cfg, cached_agy_dir, id, json_line, reply_tx } => (
+            cli_bin.clone(),
+            cfg.clone(),
+            cached_agy_dir.clone(),
+            .Some(.Rpc { cli_bin, cfg, cached_agy_dir, id, json_line, reply_tx }),
+        ),
+        .StartPrompt { cli_bin, cfg, cached_agy_dir, host_epoch, session_id, prompt_id, json_line, registered_tools, ev_tx } => (
+            cli_bin.clone(),
+            cfg.clone(),
+            cached_agy_dir.clone(),
+            .Some(.StartPrompt { cli_bin, cfg, cached_agy_dir, host_epoch, session_id, prompt_id, json_line, registered_tools, ev_tx }),
+        ),
+        .EndPrompt => ("", bloodgate_core.ProxyConfig {}, .None, .None),
+        .CloseSession => ("", bloodgate_core.ProxyConfig {}, .None, .None),
+        .CancelRpc => ("", bloodgate_core.ProxyConfig {}, .None, .None),
+    }
+}
+
+priv fn mux_drain_fail_queued_cmds(
+    cmd_rx: view std.sync.Channel<AcpMuxCmd>,
+    err: bloodgate_core.AcpError,
+) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            .Ok(queued_cmd) => mux_fail_cmd(move queued_cmd, err),
+            .Err(.Closed) => return true,
+            .Err(.Empty) => return false,
+        }
+    }
+}
+
+priv fn mux_drain_inbound_cmds(
+    mut acp: AcpChild,
+    cmd_rx: view std.sync.Channel<AcpMuxCmd>,
+    mut waiters: Vec<MuxRpcWaiter>,
+    mut subs: Vec<MuxPromptSub>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    mut last_activity_ms: u64,
+    mut death_reason: str,
+    mut channel_closed: bool,
+) -> bool needs { std.sys.Clock } {
+    loop {
+        match cmd_rx.try_recv() {
+            .Ok(next_cmd) => {
+                if !mux_dispatch_cmd(mut acp, move next_cmd, mut waiters, mut subs, mux_state, mut last_activity_ms) {
+                    death_reason = acp.with_stderr_context("Shared Antigravity ACP stdin write failed")
+                    return false
+                }
+            },
+            .Err(.Closed) => {
+                channel_closed = true
+                return false
+            },
+            .Err(.Empty) => return true,
+        }
+    }
+}
+
+priv fn mux_handle_poll_timeout(
+    mut acp: AcpChild,
+    mut waiters: Vec<MuxRpcWaiter>,
+    subs: Vec<MuxPromptSub>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    last_activity_ms: u64,
+    eff_idle_ttl: u64,
+    mut last_alive_check_ms: u64,
+    mut last_prune_ms: u64,
+    mut death_reason: str,
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let now_mono = acp_monotonic_ms()
+    if !waiters.is_empty() && mux_expire_rpc_waiters(mut waiters, now_mono) > 0u64 {
+        let wc = waiters.len()
+        std.sync.Shared.with_mutex(mux_state) { mut st => st.rpc_waiters = wc }
+    }
+    if now_mono >= last_alive_check_ms && (now_mono - last_alive_check_ms) >= 2_000u64 {
+        last_alive_check_ms = now_mono
+        if !acp.is_alive() {
+            death_reason = acp.with_stderr_context("Shared Antigravity ACP process exited unexpectedly")
+            log_event(.Warn, "acp-mux", death_reason)
+            return false
+        }
+    }
+    if now_mono >= last_prune_ms && (now_mono - last_prune_ms) >= 30_000u64 {
+        last_prune_ms = now_mono
+        mux_prune_inactive_sessions(mut acp, subs, mux_state, wall_epoch_ms())
+    }
+    if waiters.is_empty() && subs.is_empty() && now_mono >= last_activity_ms && (now_mono - last_activity_ms) >= eff_idle_ttl {
+        log_event(.Info, "acp-mux", "reaping idle shared antigravity ACP host after ${now_mono - last_activity_ms}ms")
+        return false
+    }
+    true
+}
+
+priv fn mux_cleanup_host_exit(
+    move acp: AcpChild,
+    move waiters: Vec<MuxRpcWaiter>,
+    move subs: Vec<MuxPromptSub>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    death_reason: str,
+) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(mux_state) { mut st =>
+        st.child_alive = false
+        st.active_prompts = 0u64
+        st.rpc_waiters = 0u64
+        st.sessions.clear()
+    }
+    Vec.drain_with(move waiters) { move w => MuxRpcWaiter.reply_and_release(move w, .Err(.Closed { detail: death_reason.clone() })) }
+    Vec.drain_with(move subs) { move s => MuxPromptSub.fail_and_release(move s, death_reason.clone()) }
+    AcpChild.abort(move acp)
 }
 
 /// Long-lived lazy actor task owning the single multiplexed Antigravity `agy acp --stdio` child.
@@ -493,46 +621,15 @@ pub fn acp_mux_actor_loop(
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     loop {
         let first_cmd = try { cmd_rx.recv()? } catch { std.sync.ChannelClosed => break }
-        let (spawn_bin, spawn_cfg, spawn_agy_dir, first_cmd_opt): (str, bloodgate_core.ProxyConfig, Option<str>, Option<AcpMuxCmd>) = match move first_cmd {
-            .Rpc { cli_bin, cfg, cached_agy_dir, id, json_line, reply_tx } => (
-                cli_bin.clone(),
-                cfg.clone(),
-                cached_agy_dir.clone(),
-                .Some(.Rpc { cli_bin, cfg, cached_agy_dir, id, json_line, reply_tx }),
-            ),
-            .StartPrompt { cli_bin, cfg, cached_agy_dir, host_epoch, session_id, prompt_id, json_line, registered_tools, ev_tx } => (
-                cli_bin.clone(),
-                cfg.clone(),
-                cached_agy_dir.clone(),
-                .Some(.StartPrompt { cli_bin, cfg, cached_agy_dir, host_epoch, session_id, prompt_id, json_line, registered_tools, ev_tx }),
-            ),
-            .EndPrompt => ("", bloodgate_core.ProxyConfig {}, .None, .None),
-            .CloseSession => ("", bloodgate_core.ProxyConfig {}, .None, .None),
-            .CancelRpc => ("", bloodgate_core.ProxyConfig {}, .None, .None),
-        }
-        let first_cmd_live = match move first_cmd_opt {
-            .Some(c) => move c,
-            .None => continue,
-        }
+        let (spawn_bin, spawn_cfg, spawn_agy_dir, first_cmd_opt) = mux_extract_spawn_cmd(move first_cmd)
+        let .Some(first_cmd_live) = move first_cmd_opt else { continue }
 
         log_event(.Info, "acp-mux", "spawning shared multiplexed antigravity ACP host (${spawn_bin})")
         let acp = try { AcpChild.spawn_and_init(.Antigravity, spawn_bin, spawn_cfg, "/tmp", .None, spawn_agy_dir)? } catch {
             err => {
                 log_event(.Warn, "acp-mux", "failed to spawn shared antigravity host: ${err.detail()}")
                 mux_fail_cmd(move first_cmd_live, err)
-                let closed_on_drain: bool = false
-                loop {
-                    match cmd_rx.try_recv() {
-                        .Ok(queued_cmd) => mux_fail_cmd(move queued_cmd, err),
-                        .Err(e) => {
-                            if e is .Closed {
-                                closed_on_drain = true
-                            }
-                            break
-                        },
-                    }
-                }
-                if closed_on_drain { break }
+                if mux_drain_fail_queued_cmds(cmd_rx, err) { break }
                 continue
             },
         }
@@ -565,28 +662,9 @@ pub fn acp_mux_actor_loop(
         let death_reason: str = "Shared Antigravity ACP host closed"
 
         while host_ok {
-            // 1. Drain all pending inbound commands before reading stdout.
-            loop {
-                match cmd_rx.try_recv() {
-                    .Ok(next_cmd) => {
-                        if !mux_dispatch_cmd(mut acp, move next_cmd, mut waiters, mut subs, mux_state, mut last_activity_ms) {
-                            death_reason = acp.with_stderr_context("Shared Antigravity ACP stdin write failed")
-                            host_ok = false
-                            break
-                        }
-                    },
-                    .Err(e) => {
-                        if e is .Closed {
-                            channel_closed = true
-                            host_ok = false
-                        }
-                        break
-                    },
-                }
+            if !mux_drain_inbound_cmds(mut acp, cmd_rx, mut waiters, mut subs, mux_state, mut last_activity_ms, mut death_reason, mut channel_closed) {
+                break
             }
-            if !host_ok { break }
-
-            // 2. Poll stdout from the single shared `agy` process.
             let poll_ms: u64 = if !waiters.is_empty() || !subs.is_empty() { 5u64 } else { 25u64 }
             match acp.read_line(poll_ms) {
                 .Line(line) => {
@@ -594,61 +672,25 @@ pub fn acp_mux_actor_loop(
                     mux_handle_stdout_line(mut acp, line, mut waiters, mut subs, mux_state)
                 },
                 .Timeout => {
-                    let now_mono = acp_monotonic_ms()
-                    if !waiters.is_empty() {
-                        let expired = mux_expire_rpc_waiters(mut waiters, now_mono)
-                        if expired > 0u64 {
-                            let wc = waiters.len()
-                            std.sync.Shared.with_mutex(mux_state) { mut st => st.rpc_waiters = wc }
-                        }
-                    }
-                    if now_mono >= last_alive_check_ms && (now_mono - last_alive_check_ms) >= 2_000u64 {
-                        last_alive_check_ms = now_mono
-                        if !acp.is_alive() {
-                            death_reason = acp.with_stderr_context("Shared Antigravity ACP process exited unexpectedly")
-                            log_event(.Warn, "acp-mux", death_reason)
-                            host_ok = false
-                            break
-                        }
-                    }
-                    if now_mono >= last_prune_ms && (now_mono - last_prune_ms) >= 30_000u64 {
-                        last_prune_ms = now_mono
-                        mux_prune_inactive_sessions(mut acp, subs, mux_state, wall_epoch_ms())
-                    }
-                    if waiters.is_empty() && subs.is_empty() {
-                        if now_mono >= last_activity_ms && (now_mono - last_activity_ms) >= eff_idle_ttl {
-                            log_event(.Info, "acp-mux", "reaping idle shared antigravity ACP host after ${now_mono - last_activity_ms}ms")
-                            host_ok = false
-                            break
-                        }
-                    }
+                    host_ok = mux_handle_poll_timeout(
+                        mut acp, mut waiters, subs, mux_state, last_activity_ms, eff_idle_ttl,
+                        mut last_alive_check_ms, mut last_prune_ms, mut death_reason,
+                    )
                 },
                 .Eof => {
                     death_reason = acp.with_stderr_context("Shared Antigravity ACP process exited unexpectedly")
                     log_event(.Warn, "acp-mux", death_reason)
                     host_ok = false
-                    break
                 },
                 .Error(err) => {
                     death_reason = err
                     log_event(.Warn, "acp-mux", "shared antigravity ACP read error: ${death_reason}")
                     host_ok = false
-                    break
                 },
             }
         }
 
-        // Clean up the exited/reaped child and fail any in-flight callers so they can retry cleanly.
-        std.sync.Shared.with_mutex(mux_state) { mut st =>
-            st.child_alive = false
-            st.active_prompts = 0u64
-            st.rpc_waiters = 0u64
-            st.sessions.clear()
-        }
-        Vec.drain_with(move waiters) { move w => MuxRpcWaiter.reply_and_release(move w, .Err(.Closed { detail: death_reason.clone() })) }
-        Vec.drain_with(move subs) { move s => MuxPromptSub.fail_and_release(move s, death_reason.clone()) }
-        AcpChild.abort(move acp)
-
+        mux_cleanup_host_exit(move acp, move waiters, move subs, mux_state, death_reason)
         if channel_closed { break }
     }
 }
@@ -750,24 +792,7 @@ priv fn apply_acp_mux_session_config(
 ) -> bool {
     let req_model_trimmed = req.model.trim().clone()
     let (base_model, suffix_eff) = bloodgate_core.split_trailing_effort_suffix(req_model_trimmed)
-    let desired_eff: Option<str> = match req.reasoning_effort {
-        .Some(e) => if !e.trim().is_empty() {
-            let norm = bloodgate_core.normalize_acp_thought_level(e)
-            if norm.is_empty() { .Some("low") } else { .Some(norm) }
-        } else {
-            suffix_eff
-        },
-        .None => suffix_eff,
-    }
-    let effective_eff: Option<str> = match desired_eff {
-        .Some(eff) => .Some(eff),
-        .None => if !cur_thought.is_empty() {
-            let def = resolve_default_effort_from_meta(.Antigravity, base_model, acp_meta) ?? "high"
-            if cur_thought != def { .Some(def) } else { .None }
-        } else {
-            .None
-        },
-    }
+    let effective_eff = resolve_antigravity_effective_effort(req.reasoning_effort, suffix_eff, cur_thought, base_model, acp_meta)
 
     if !base_model.is_empty() && cur_model != base_model {
         let mid = acp_mux_alloc_id(mux_state)
@@ -876,6 +901,584 @@ priv fn mux_take_live_session_record(
     }
 }
 
+priv fn mux_try_reuse_resident_session(
+    req: bloodgate_core.ResponsesRequest,
+    cwd: str,
+    has_tools: bool,
+    cur_tools_hash: u64,
+    cur_instructions_hash: u64,
+    allow_retry: bool,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    mut can_reuse_session: bool,
+    mut session_id: str,
+    mut session_epoch: u64,
+    mut cur_model: str,
+    mut cur_thought: str,
+    mut bridge_id: str,
+    mut history: bloodgate_core.AcpHistoryPrefix,
+    mut replay_from: u64,
+    mut warm_mismatch: bool,
+    mut concurrent_collision: bool,
+) -> Option<AcpSessionLease> {
+    let .Some(pck) = req.prompt_cache_key else { return .None }
+    let .Some(rec) = mux_take_live_session_record(mux_state, pck) else { return .None }
+    let .Some(rec_lease) = try_acquire_acp_session_lease(acp_meta, .Antigravity, rec.session_id) else {
+        concurrent_collision = true
+        return .None
+    }
+    let config_matches = rec.cwd == cwd && rec.has_tools == has_tools
+        && rec.tools_hash == cur_tools_hash
+        && rec.instructions_hash == cur_instructions_hash
+        && (!has_tools || rec.bridge_id.is_some())
+    history.full = rec.history.full
+    let reuse: Option<u64> = if allow_retry && config_matches { rec.history.reuse(req) } else { .None }
+    if reuse is .Some(skip) {
+        can_reuse_session = true
+        session_id = rec.session_id.clone()
+        session_epoch = rec.host_epoch
+        cur_model = rec.model.clone()
+        cur_thought = rec.thought_level.clone()
+        history = rec.history.clone()
+        replay_from = skip
+        if rec.bridge_id is .Some(bid) { bridge_id = bid.clone() }
+        return .Some(move rec_lease)
+    }
+    warm_mismatch = true
+    mux_send_close_session(mux_tx, mux_state, rec.session_id)
+    AcpSessionLease.release(move rec_lease, acp_meta)
+    .None
+}
+
+priv fn mux_try_resume_saved_session(
+    req: bloodgate_core.ResponsesRequest,
+    cfg: bloodgate_core.ProxyConfig,
+    cli_bin: str,
+    cwd: str,
+    mcp_url_opt: Option<str>,
+    cached_agy_dir: Option<str>,
+    has_tools: bool,
+    cur_tools_hash: u64,
+    cur_instructions_hash: u64,
+    allow_retry: bool,
+    warm_mismatch: bool,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    mut session_id: str,
+    mut history: bloodgate_core.AcpHistoryPrefix,
+    mut replay_from: u64,
+    mut is_fresh_session: bool,
+    mut concurrent_collision: bool,
+) -> Option<AcpSessionLease> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !allow_retry || warm_mismatch || concurrent_collision { return .None }
+    let .Some(pck) = req.prompt_cache_key else { return .None }
+    if pck.is_empty() { return .None }
+    let .Some(saved) = load_acp_saved_session(acp_meta, .Antigravity, pck, cfg.cache_dir_override, wall_epoch_ms()) else {
+        return .None
+    }
+    history.full = history.full || saved.history.full
+    let .Some(skip) = saved.reuse(req, cwd, cur_tools_hash, cur_instructions_hash) else { return .None }
+    let .Some(saved_lease) = try_acquire_acp_session_lease(acp_meta, .Antigravity, saved.session_id) else {
+        concurrent_collision = true
+        return .None
+    }
+    forget_acp_saved_session(acp_meta, .Antigravity, pck, cfg.cache_dir_override)
+
+    let res_id = acp_mux_alloc_id(mux_state)
+    let res_json_req = bloodgate_core.encode_acp_session_resume_json(
+        .Antigravity, res_id, saved.session_id, cwd, mcp_url_opt, req.instructions, has_tools,
+    )
+    let res_json = try { acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, res_id, res_json_req, 30_000u64)? } catch {
+        bloodgate_core.AcpError.Spawn { .. } | bloodgate_core.AcpError.Io { .. } | bloodgate_core.AcpError.Auth { .. } | bloodgate_core.AcpError.Timeout { .. } | bloodgate_core.AcpError.Rpc { .. } | bloodgate_core.AcpError.Closed { .. } | bloodgate_core.AcpError.Usage { .. } => {
+            AcpSessionLease.release(move saved_lease, acp_meta)
+            return .None
+        },
+    }
+    let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(.Antigravity, res_json, random_sip_key())
+    update_opportunistic_catalog(.Antigravity, parsed_models, move wire_map, acp_meta)
+    let returned_sid = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
+    let (active_sid, active_lease) = acp_finalize_resumed_lease(
+        .Antigravity, saved.session_id, returned_sid, move saved_lease, acp_meta, mut concurrent_collision,
+    )
+    session_id = active_sid
+    if !session_id.is_empty() {
+        is_fresh_session = false
+        history = saved.history.clone()
+        replay_from = skip
+    }
+    move active_lease
+}
+
+priv fn mux_open_fresh_session(
+    req: bloodgate_core.ResponsesRequest,
+    cfg: bloodgate_core.ProxyConfig,
+    cli_bin: str,
+    cwd: str,
+    mcp_url_opt: Option<str>,
+    cached_agy_dir: Option<str>,
+    has_tools: bool,
+    allow_retry: bool,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    mut session_id: str,
+    mut invoke_close_reason: str,
+) -> (Option<AcpSessionLease>, Option<AcpAttemptOutcome>) needs { std.sys.Clock, std.sys.Random } {
+    let new_id = acp_mux_alloc_id(mux_state)
+    let new_json = bloodgate_core.encode_acp_session_new_json(.Antigravity, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
+    let res_json = try { acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, new_id, new_json, 30_000u64)? } catch {
+        err => {
+            let err_msg = err.detail()
+            invoke_close_reason = err_msg.clone()
+            if allow_retry && bloodgate_core.classify_acp_error(.Antigravity, err_msg).should_retry {
+                return (.None, .Some(.RetryFresh))
+            }
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, err_msg)))
+            return (.None, .Some(.Done))
+        },
+    }
+    let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(.Antigravity, res_json, random_sip_key())
+    update_opportunistic_catalog(.Antigravity, parsed_models, move wire_map, acp_meta)
+    session_id = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
+    if session_id.is_empty() {
+        invoke_close_reason = "empty sessionId"
+        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, "ACP session/new returned empty sessionId")))
+        return (.None, .Some(.Done))
+    }
+    match try_acquire_acp_session_lease(acp_meta, .Antigravity, session_id) {
+        .Some(new_l) => (.Some(move new_l), .None),
+        .None => {
+            invoke_close_reason = "session lease collision"
+            if allow_retry { return (.None, .Some(.RetryFresh)) }
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+                status: 503u16,
+                should_retry: true,
+                error_type: "server_error",
+                error_code: "acp_session_lease_conflict",
+                message: "ACP session/new returned an already-leased sessionId (${session_id})",
+            }))
+            (.None, .Some(.Done))
+        },
+    }
+}
+
+priv fn mux_establish_session(
+    move initial_lease: Option<AcpSessionLease>,
+    req: bloodgate_core.ResponsesRequest,
+    cfg: bloodgate_core.ProxyConfig,
+    cli_bin: str,
+    cwd: str,
+    mcp_url_opt: Option<str>,
+    cached_agy_dir: Option<str>,
+    has_tools: bool,
+    cur_tools_hash: u64,
+    cur_instructions_hash: u64,
+    allow_retry: bool,
+    warm_mismatch: bool,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+    mut session_id: str,
+    mut history: bloodgate_core.AcpHistoryPrefix,
+    mut replay_from: u64,
+    mut is_fresh_session: bool,
+    mut concurrent_collision: bool,
+    mut invoke_close_reason: str,
+) -> (Option<AcpSessionLease>, Option<AcpAttemptOutcome>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if move initial_lease is .Some(l) {
+        return (.Some(move l), .None)
+    }
+    let resumed_opt = mux_try_resume_saved_session(
+        req, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir, has_tools, cur_tools_hash, cur_instructions_hash,
+        allow_retry, warm_mismatch, acp_meta, mux_tx, mux_state,
+        mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision,
+    )
+    if !session_id.is_empty() {
+        return (move resumed_opt, .None)
+    }
+    release_opt_session_lease(move resumed_opt, acp_meta)
+    mux_open_fresh_session(
+        req, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir, has_tools, allow_retry,
+        ev_tx, acp_meta, mux_tx, mux_state, mut session_id, mut invoke_close_reason,
+    )
+}
+
+priv fn mux_coalesce_tool_invocations(
+    prompt_id: u64,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    invoke_ch: view std.sync.Channel<McpToolInvocation>,
+    stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
+    mut batch: Vec<McpToolInvocation>,
+    mut counters: AcpPromptCounters,
+    mut clean_finish: bool,
+    mut host_died: bool,
+) -> bool needs { std.sys.Clock } {
+    let coal_start = acp_monotonic_ms()
+    loop {
+        if acp_remaining_poll_ms(coal_start, 60u64, 5u64).is_none() { return false }
+        if invoke_ch.try_recv() is .Ok(extra) {
+            Vec.push_linear(mut batch, move extra)
+            continue
+        }
+        match stream_ch.try_recv() {
+            .Ok(.Line(cline)) => {
+                let action = process_acp_mux_line(prompt_id, cline, ev_tx, mut counters)
+                if acp_apply_mid_turn_line_action(.Antigravity, action, mut counters, mut clean_finish) {
+                    return true
+                }
+            },
+            .Ok(.HostDied(msg)) => {
+                host_died = true
+                let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, msg)))
+                return true
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 }),
+        }
+    }
+}
+
+priv fn mux_poll_held_stream(
+    prompt_id: u64,
+    held_for: u64,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
+    mut counters: AcpPromptCounters,
+    mut clean_finish: bool,
+    mut host_died: bool,
+) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    match stream_ch.try_recv() {
+        .Ok(.Line(hline)) => {
+            let action = process_acp_mux_line(prompt_id, hline, ev_tx, mut counters)
+            if !acp_apply_mid_turn_line_action(.Antigravity, action, mut counters, mut clean_finish) {
+                return .None
+            }
+            match action {
+                .TurnDone => .Some("prompt finished while held"),
+                .TurnIncomplete => .Some("prompt incomplete while held"),
+                .Failed => .Some("prompt failed while held"),
+                .Continue => .None,
+            }
+        },
+        .Ok(.HostDied(msg)) => {
+            host_died = true
+            log_event(.Warn, "acp-mux", msg)
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, msg)))
+            .Some("shared ACP host exited while held")
+        },
+        .Err(.Closed) => {
+            host_died = true
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, "Shared Antigravity ACP stream closed while waiting for tool output")))
+            .Some("shared ACP stream closed while held")
+        },
+        .Err(.Empty) => {
+            let wait_ms = acp_held_poll_backoff_ms(held_for, 100u64)
+            std.sys.Clock.sleep(std.time.Duration { ns: wait_ms.to_i64() * 1_000_000i64 })
+            .None
+        },
+    }
+}
+
+priv fn mux_wait_held_tool_outputs(
+    prompt_id: u64,
+    hold_ttl: u64,
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
+    move batch: Vec<McpToolInvocation>,
+    mut counters: AcpPromptCounters,
+    mut clean_finish: bool,
+    mut host_died: bool,
+) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let hold_start = acp_monotonic_ms()
+    loop {
+        match cmd_rx.try_recv() {
+            .Ok(.Abort { reason }) => {
+                abort_all_pending_invocations(move batch, reason)
+                return false
+            },
+            .Ok(.Continue { response_id: next_response_id, outputs, replays_history }) => {
+                if !apply_acp_continue_outputs(mut batch, next_response_id, outputs, replays_history, ev_tx, mut counters) {
+                    hold_start = counters.last_activity_ms
+                    continue
+                }
+                abort_all_pending_invocations(move batch, "completed")
+                return true
+            },
+            .Err(.Closed) => {
+                abort_all_pending_invocations(move batch, "client channel closed")
+                return false
+            },
+            .Err(.Empty) => (),
+        }
+        let now_hold = acp_monotonic_ms()
+        let held_for = if now_hold >= hold_start { now_hold - hold_start } else { 0u64 }
+        if held_for >= hold_ttl {
+            abort_all_pending_invocations(move batch, "held run TTL expired")
+            log_event(.Warn, "acp-mux", "antigravity held run timed out after ${held_for}ms waiting for tool output")
+            let _ = ev_tx.try_send(.Failed(acp_held_timeout_error(.Antigravity)))
+            return false
+        }
+        if mux_poll_held_stream(prompt_id, held_for, ev_tx, stream_ch, mut counters, mut clean_finish, mut host_died) is .Some(abort_reason) {
+            abort_all_pending_invocations(move batch, abort_reason)
+            return false
+        }
+    }
+}
+
+priv fn mux_handle_tool_invocation_batch(
+    prompt_id: u64,
+    req: bloodgate_core.ResponsesRequest,
+    cfg: bloodgate_core.ProxyConfig,
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    invoke_ch: view std.sync.Channel<McpToolInvocation>,
+    stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
+    move first_inv: McpToolInvocation,
+    mut counters: AcpPromptCounters,
+    mut clean_finish: bool,
+    mut host_died: bool,
+) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    counters.last_activity_ms = acp_monotonic_ms()
+    let batch: Vec<McpToolInvocation> = Vec.new_linear()
+    Vec.push_linear(mut batch, move first_inv)
+    if req.parallel_tool_calls {
+        if mux_coalesce_tool_invocations(prompt_id, ev_tx, invoke_ch, stream_ch, mut batch, mut counters, mut clean_finish, mut host_died) {
+            abort_all_pending_invocations(move batch, "prompt finished before tool pause")
+            return false
+        }
+    }
+    emit_acp_tool_pause_batch(batch, ev_tx, mut counters)
+    let hold_ttl = if cfg.held_run_ttl_ms == 0u64 { bloodgate_core.HELD_RUN_TTL_MS } else { cfg.held_run_ttl_ms }
+    mux_wait_held_tool_outputs(prompt_id, hold_ttl, cmd_rx, ev_tx, stream_ch, move batch, mut counters, mut clean_finish, mut host_died)
+}
+
+priv fn mux_emit_timeout_error(
+    session_id: str,
+    emitted_output: bool,
+    effective_timeout_ms: u64,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) needs { std.sys.Env, std.sys.Stdio } {
+    let kind_label = if emitted_output { "stream" } else { "TTFT" }
+    let msg = "Antigravity ACP ${kind_label} timed out after ${effective_timeout_ms}ms"
+    log_event(.Warn, "acp-mux", "antigravity ${kind_label} timed out after ${effective_timeout_ms}ms (sid=${session_id})")
+    let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, msg)))
+}
+
+priv fn mux_recv_stream_msg(
+    stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
+    has_tools: bool,
+    now_check: u64,
+    deadline_base_ms: u64,
+    effective_timeout_ms: u64,
+) -> Result<AcpMuxStreamMsg, std.sync.RecvTimeoutError> {
+    if !has_tools {
+        let elapsed_ms = if now_check >= deadline_base_ms { now_check - deadline_base_ms } else { 0u64 }
+        let rem_ms = if effective_timeout_ms > elapsed_ms { effective_timeout_ms - elapsed_ms } else { 0u64 }
+        let wait_ms: u64 = if rem_ms < 25u64 { rem_ms } else { 25u64 }
+        return stream_ch.recv_timeout(wait_ms * 1_000_000u64)
+    }
+    match stream_ch.try_recv() {
+        .Ok(m) => .Ok(m.clone()),
+        .Err(.Closed) => .Err(.Closed),
+        .Err(.Empty) => .Err(.Timeout),
+    }
+}
+
+priv fn mux_poll_stream_step(
+    session_id: str,
+    prompt_id: u64,
+    cfg: bloodgate_core.ProxyConfig,
+    has_tools: bool,
+    allow_retry: bool,
+    turn_start_ms: u64,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
+    mut counters: AcpPromptCounters,
+    mut idle_polls: u64,
+    mut clean_finish: bool,
+    mut should_retry_fresh: bool,
+    mut host_died: bool,
+) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let effective_timeout_ms = acp_effective_prompt_timeout(cfg, counters.emitted_output)
+    let deadline_base_ms = if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms }
+    let now_check = acp_monotonic_ms()
+    if now_check >= deadline_base_ms && (now_check - deadline_base_ms) >= effective_timeout_ms {
+        mux_emit_timeout_error(session_id, counters.emitted_output, effective_timeout_ms, ev_tx)
+        return false
+    }
+
+    let recv_msg = mux_recv_stream_msg(stream_ch, has_tools, now_check, deadline_base_ms, effective_timeout_ms)
+
+    match recv_msg {
+        .Ok(.Line(line)) => {
+            idle_polls = 0u64
+            match process_acp_mux_line(prompt_id, line, ev_tx, mut counters) {
+                .Continue => true,
+                .TurnDone => {
+                    clean_finish = true
+                    false
+                },
+                .TurnIncomplete => {
+                    clean_finish = true
+                    false
+                },
+                .Failed => {
+                    let classified = bloodgate_core.classify_acp_error(.Antigravity, counters.failed_msg)
+                    if allow_retry && !counters.emitted_output && classified.should_retry {
+                        should_retry_fresh = true
+                        return false
+                    }
+                    counters.finish = .Some(.Failed(classified))
+                    false
+                },
+            }
+        },
+        .Ok(.HostDied(msg)) => {
+            host_died = true
+            if allow_retry && !counters.emitted_output && bloodgate_core.classify_acp_error(.Antigravity, msg).should_retry {
+                log_event(.Warn, "acp-mux", "shared antigravity host died before output; retrying fresh")
+                should_retry_fresh = true
+                return false
+            }
+            log_event(.Warn, "acp-mux", "shared antigravity host died during prompt: ${msg}")
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, msg)))
+            false
+        },
+        .Err(.Closed) => {
+            host_died = true
+            if allow_retry && !counters.emitted_output {
+                should_retry_fresh = true
+                return false
+            }
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(.Antigravity, "Shared Antigravity ACP stream closed during prompt")))
+            false
+        },
+        .Err(.Timeout) => {
+            idle_polls += 1u64
+            let now_p = acp_monotonic_ms()
+            if now_p >= deadline_base_ms && (now_p - deadline_base_ms) >= effective_timeout_ms {
+                mux_emit_timeout_error(session_id, counters.emitted_output, effective_timeout_ms, ev_tx)
+                return false
+            }
+            if has_tools {
+                let sleep_ms = acp_stream_idle_poll_ms(true, idle_polls, 25u64)
+                std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms.to_i64() * 1_000_000i64 })
+            }
+            true
+        },
+    }
+}
+
+priv fn mux_run_prompt_loop(
+    session_id: str,
+    prompt_id: u64,
+    req: bloodgate_core.ResponsesRequest,
+    cfg: bloodgate_core.ProxyConfig,
+    has_tools: bool,
+    allow_retry: bool,
+    turn_start_ms: u64,
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+    invoke_ch: view std.sync.Channel<McpToolInvocation>,
+    stream_ch: view std.sync.Channel<AcpMuxStreamMsg>,
+    mut counters: AcpPromptCounters,
+) -> (bool, bool, bool) needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let clean_finish: bool = false
+    let should_retry_fresh: bool = false
+    let host_died: bool = false
+    let idle_polls: u64 = 0u64
+
+    loop {
+        if has_tools {
+            if invoke_ch.try_recv() is .Ok(first_inv) {
+                idle_polls = 0u64
+                let resumed = mux_handle_tool_invocation_batch(
+                    prompt_id, req, cfg, cmd_rx, ev_tx, invoke_ch, stream_ch,
+                    move first_inv, mut counters, mut clean_finish, mut host_died,
+                )
+                if !resumed { break }
+                continue
+            }
+        }
+        if acp_check_cmd_abort(cmd_rx) { break }
+        if !mux_poll_stream_step(
+            session_id, prompt_id, cfg, has_tools, allow_retry, turn_start_ms,
+            ev_tx, stream_ch, mut counters, mut idle_polls, mut clean_finish, mut should_retry_fresh, mut host_died,
+        ) {
+            break
+        }
+    }
+    (clean_finish, should_retry_fresh, host_died)
+}
+
+priv fn mux_finalize_session(
+    req: bloodgate_core.ResponsesRequest,
+    cfg: bloodgate_core.ProxyConfig,
+    session_id: str,
+    session_epoch: u64,
+    prompt_id: u64,
+    bridge_id: str,
+    cwd: str,
+    cur_model: str,
+    cur_thought: str,
+    has_tools: bool,
+    cur_tools_hash: u64,
+    cur_instructions_hash: u64,
+    clean_finish: bool,
+    host_died: bool,
+    concurrent_collision: bool,
+    history: bloodgate_core.AcpHistoryPrefix,
+    acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+    mux_tx: view std.sync.Sink<AcpMuxCmd>,
+    mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if host_died { return }
+    mux_send_end_prompt(mux_tx, session_id, prompt_id, !clean_finish)
+    if !clean_finish || concurrent_collision {
+        mux_send_close_session(mux_tx, mux_state, session_id)
+        return
+    }
+    let .Some(pck) = req.prompt_cache_key else {
+        mux_send_close_session(mux_tx, mux_state, session_id)
+        return
+    }
+    if pck.is_empty() {
+        mux_send_close_session(mux_tx, mux_state, session_id)
+        return
+    }
+    let now_w = wall_epoch_ms()
+    save_acp_saved_session(acp_meta, .Antigravity, pck, AcpSavedSession {
+        session_id: session_id.clone(),
+        cwd: cwd.clone(),
+        updated_ms: now_w,
+        tools_hash: .Some(cur_tools_hash),
+        instructions_hash: .Some(cur_instructions_hash),
+        history: history.clone(),
+    }, cfg.cache_dir_override)
+    std.sync.Shared.with_mutex(mux_state) { mut st =>
+        if st.child_alive && st.host_epoch == session_epoch {
+            st.sessions.insert(pck.clone(), AcpMuxSessionRecord {
+                host_epoch: st.host_epoch,
+                session_id: session_id.clone(),
+                bridge_id: if has_tools { .Some(bridge_id.clone()) } else { .None },
+                cache_key: pck.clone(),
+                cwd: cwd.clone(),
+                model: cur_model.clone(),
+                thought_level: cur_thought.clone(),
+                has_tools,
+                tools_hash: cur_tools_hash,
+                instructions_hash: cur_instructions_hash,
+                history: history.clone(),
+                last_used_ms: now_w,
+            })
+        }
+    }
+}
+
 pub fn run_live_acp_mux_attempt(
     req: bloodgate_core.ResponsesRequest,
     response_id: str,
@@ -909,46 +1512,11 @@ pub fn run_live_acp_mux_attempt(
     let cur_thought: str = ""
     let bridge_id: str = new_uuid_v4()
 
-    // While we own the cache key, take the resident handle out of the idle map so
-    // the host's idle reaper cannot close it during prompt setup.
-    let initial_lease: Option<AcpSessionLease> = if req.prompt_cache_key is .Some(pck) {
-        if mux_take_live_session_record(mux_state, pck) is .Some(rec) {
-            match try_acquire_acp_session_lease(acp_meta, backend, rec.session_id) {
-                .Some(rec_lease) => {
-                    let config_matches = rec.cwd == cwd && rec.has_tools == has_tools
-                        && rec.tools_hash == cur_tools_hash
-                        && rec.instructions_hash == cur_instructions_hash
-                        && (!has_tools || rec.bridge_id.is_some())
-                    history.full = rec.history.full
-                    let reuse: Option<u64> = if allow_retry && config_matches { rec.history.reuse(req) } else { .None }
-                    if reuse is .Some(skip) {
-                        can_reuse_session = true
-                        session_id = rec.session_id.clone()
-                        session_epoch = rec.host_epoch
-                        cur_model = rec.model.clone()
-                        cur_thought = rec.thought_level.clone()
-                        history = rec.history.clone()
-                        replay_from = skip
-                        if rec.bridge_id is .Some(bid) { bridge_id = bid.clone() }
-                        .Some(move rec_lease)
-                    } else {
-                        warm_mismatch = true
-                        mux_send_close_session(mux_tx, mux_state, rec.session_id)
-                        AcpSessionLease.release(move rec_lease, acp_meta)
-                        .None
-                    }
-                },
-                .None => {
-                    concurrent_collision = true
-                    .None
-                },
-            }
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
+    let initial_lease = mux_try_reuse_resident_session(
+        req, cwd, has_tools, cur_tools_hash, cur_instructions_hash, allow_retry, acp_meta, mux_tx, mux_state,
+        mut can_reuse_session, mut session_id, mut session_epoch, mut cur_model, mut cur_thought,
+        mut bridge_id, mut history, mut replay_from, mut warm_mismatch, mut concurrent_collision,
+    )
 
     let invoke_ch = std.sync.Channel.unbounded<McpToolInvocation>()
     let invoke_tx = invoke_ch.sink()
@@ -962,148 +1530,26 @@ pub fn run_live_acp_mux_attempt(
     }
 
     let is_fresh_session: bool = !can_reuse_session
-
-    // 2. If not already resident in the running `agy` process, try `session/resume` (only once after
-    //    daemon restart or process crash) and otherwise open a fresh `session/new`.
-    let session_lease: Option<AcpSessionLease> = match move initial_lease {
-        .Some(l) => .Some(move l),
-        .None => {
-            let resumed_opt: Option<AcpSessionLease> = if allow_retry && !warm_mismatch && !concurrent_collision {
-                if req.prompt_cache_key is .Some(pck) {
-                    if !pck.is_empty() {
-                        let saved_opt = load_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override, wall_epoch_ms())
-                        if saved_opt is .Some(saved) {
-                            history.full = history.full || saved.history.full
-                            if saved.reuse(req, cwd, cur_tools_hash, cur_instructions_hash) is .Some(skip) {
-                                match try_acquire_acp_session_lease(acp_meta, backend, saved.session_id) {
-                                    .None => {
-                                        concurrent_collision = true
-                                        .None
-                                    },
-                                    .Some(saved_lease) => {
-                                        forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
-                                        let res_id = acp_mux_alloc_id(mux_state)
-                                        let res_json_req = bloodgate_core.encode_acp_session_resume_json(
-                                            backend,
-                                            res_id,
-                                            saved.session_id,
-                                            cwd,
-                                            mcp_url_opt,
-                                            req.instructions,
-                                            has_tools,
-                                        )
-                                        match try acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, res_id, res_json_req, 30_000u64) {
-                                            .Ok(res_json) => {
-                                                let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(backend, res_json, random_sip_key())
-                                                update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
-                                                let returned_sid = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
-                                                session_id = if returned_sid.is_empty() { saved.session_id.clone() } else { returned_sid }
-                                                let active_lease: Option<AcpSessionLease> = if session_id != saved.session_id {
-                                                    AcpSessionLease.release(move saved_lease, acp_meta)
-                                                    match try_acquire_acp_session_lease(acp_meta, backend, session_id) {
-                                                        .Some(new_l) => {
-                                                            is_fresh_session = false
-                                                            .Some(move new_l)
-                                                        },
-                                                        .None => {
-                                                            concurrent_collision = true
-                                                            session_id = ""
-                                                            .None
-                                                        },
-                                                    }
-                                                } else {
-                                                    is_fresh_session = false
-                                                    .Some(move saved_lease)
-                                                }
-                                                if !is_fresh_session {
-                                                    history = saved.history.clone()
-                                                    replay_from = skip
-                                                }
-                                                move active_lease
-                                            },
-                                            .Err(_) => {
-                                                AcpSessionLease.release(move saved_lease, acp_meta)
-                                                .None
-                                            },
-                                        }
-                                    },
-                                }
-                            } else {
-                                .None
-                            }
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
-                }
-            } else {
-                .None
-            }
-
-            if session_id.is_empty() {
-                release_opt_session_lease(move resumed_opt, acp_meta)
-                let new_id = acp_mux_alloc_id(mux_state)
-                let new_json = bloodgate_core.encode_acp_session_new_json(backend, new_id, cwd, mcp_url_opt, req.instructions, has_tools)
-                match try acp_mux_call_rpc(mux_tx, mux_state, cli_bin, cfg, cached_agy_dir, new_id, new_json, 30_000u64) {
-                    .Ok(res_json) => {
-                        let (parsed_models, wire_map) = bloodgate_core.parse_acp_models(backend, res_json, random_sip_key())
-                        update_opportunistic_catalog(backend, parsed_models, move wire_map, acp_meta)
-                        session_id = bloodgate_core.json_str(std.json.Cursor.new(res_json), "sessionId", "")
-                        if session_id.is_empty() {
-                            invoke_close_reason = "empty sessionId"
-                            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, "ACP session/new returned empty sessionId")))
-                            return .Done
-                        }
-                        match try_acquire_acp_session_lease(acp_meta, backend, session_id) {
-                            .Some(new_l) => .Some(move new_l),
-                            .None => {
-                                invoke_close_reason = "session lease collision"
-                                if allow_retry {
-                                    return .RetryFresh
-                                }
-                                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
-                                    status: 503u16,
-                                    should_retry: true,
-                                    error_type: "server_error",
-                                    error_code: "acp_session_lease_conflict",
-                                    message: "ACP session/new returned an already-leased sessionId (${session_id})",
-                                }))
-                                return .Done
-                            },
-                        }
-                    },
-                    .Err(err) => {
-                        let err_msg = err.detail()
-                        invoke_close_reason = err_msg.clone()
-                        if allow_retry && bloodgate_core.classify_acp_error(backend, err_msg).should_retry {
-                            return .RetryFresh
-                        }
-                        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err_msg)))
-                        return .Done
-                    },
-                }
-            } else {
-                move resumed_opt
-            }
-        },
+    let (session_lease, est_fail) = mux_establish_session(
+        move initial_lease, req, cfg, cli_bin, cwd, mcp_url_opt, cached_agy_dir,
+        has_tools, cur_tools_hash, cur_instructions_hash, allow_retry, warm_mismatch,
+        ev_tx, acp_meta, mux_tx, mux_state,
+        mut session_id, mut history, mut replay_from, mut is_fresh_session, mut concurrent_collision, mut invoke_close_reason,
+    )
+    if est_fail is .Some(outcome) {
+        release_opt_session_lease(move session_lease, acp_meta)
+        return outcome
     }
 
     if !can_reuse_session {
         session_epoch = std.sync.Shared.with_mutex(mux_state) { mut st => st.host_epoch }
     }
-    let prompt_req = match acp_prompt_request(backend, req, cfg, is_fresh_session) {
-        .Some(r) => r,
-        .None => {
-            mux_send_close_session(mux_tx, mux_state, session_id)
-            release_opt_session_lease(move session_lease, acp_meta)
-            invoke_close_reason = "missing response history"
-            let _ = ev_tx.try_send(.Failed(missing_previous_response()))
-            return .Done
-        },
+    let .Some(prompt_req) = acp_prompt_request(backend, req, cfg, is_fresh_session) else {
+        mux_send_close_session(mux_tx, mux_state, session_id)
+        release_opt_session_lease(move session_lease, acp_meta)
+        invoke_close_reason = "missing response history"
+        let _ = ev_tx.try_send(.Failed(missing_previous_response()))
+        return .Done
     }
     if !concurrent_collision {
         if req.prompt_cache_key is .Some(pck) {
@@ -1111,18 +1557,8 @@ pub fn run_live_acp_mux_attempt(
         }
     }
 
-    // 3. Apply model & thought_level config options on this session if needed.
     if !apply_acp_mux_session_config(
-        session_id,
-        req,
-        mut cur_model,
-        mut cur_thought,
-        cli_bin,
-        cfg,
-        cached_agy_dir,
-        acp_meta,
-        mux_tx,
-        mux_state,
+        session_id, req, mut cur_model, mut cur_thought, cli_bin, cfg, cached_agy_dir, acp_meta, mux_tx, mux_state,
     ) {
         mux_send_close_session(mux_tx, mux_state, session_id)
         release_opt_session_lease(move session_lease, acp_meta)
@@ -1132,7 +1568,6 @@ pub fn run_live_acp_mux_attempt(
         return .Done
     }
 
-    // 4. Register this turn's prompt stream with `AcpMuxHost` and send `session/prompt`.
     let prompt_id = acp_mux_alloc_id(mux_state)
     let prompt_text = bloodgate_core.build_acp_prompt_text(backend, prompt_req, is_fresh_session, .Some(replay_from))
     let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, session_id, prompt_text, req.images)
@@ -1167,336 +1602,16 @@ pub fn run_live_acp_mux_attempt(
     let turn_start_ms = acp_monotonic_ms()
     history.advance(prompt_req, replay_from, response_id)
     let counters = AcpPromptCounters { last_activity_ms: turn_start_ms, history }
-    let clean_finish: bool = false
-    let should_retry_fresh: bool = false
-    let host_died: bool = false
-    let idle_polls: u64 = 0u64
+    let (clean_finish, should_retry_fresh, host_died) = mux_run_prompt_loop(
+        session_id, prompt_id, req, cfg, has_tools, allow_retry, turn_start_ms,
+        cmd_rx, ev_tx, invoke_ch, stream_ch, mut counters,
+    )
 
-    loop {
-        // 4a. Check for client tool invocations arriving from our loopback HTTP MCP endpoint.
-        if has_tools {
-            if invoke_ch.try_recv() is .Ok(first_inv) {
-                idle_polls = 0u64
-                counters.last_activity_ms = acp_monotonic_ms()
-                let batch: Vec<McpToolInvocation> = Vec.new_linear()
-                Vec.push_linear(mut batch, move first_inv)
-                let coal_ended_turn: bool = false
-                if req.parallel_tool_calls {
-                    let coal_start = acp_monotonic_ms()
-                    loop {
-                        let now_c = acp_monotonic_ms()
-                        if now_c >= coal_start && (now_c - coal_start) >= 60u64 { break }
-                        match invoke_ch.try_recv() {
-                            .Ok(extra) => Vec.push_linear(mut batch, move extra),
-                            .Err(_) => {
-                                match stream_ch.try_recv() {
-                                    .Ok(.Line(cline)) => {
-                                        match process_acp_mux_line(prompt_id, cline, ev_tx, mut counters) {
-                                            .Continue => (),
-                                            .TurnDone => {
-                                                clean_finish = true
-                                                coal_ended_turn = true
-                                                break
-                                            },
-                                            .TurnIncomplete => {
-                                                clean_finish = true
-                                                coal_ended_turn = true
-                                                break
-                                            },
-                                            .Failed => {
-                                                counters.finish = .Some(.Failed(bloodgate_core.classify_acp_error(backend, counters.failed_msg)))
-                                                coal_ended_turn = true
-                                                break
-                                            },
-                                        }
-                                    },
-                                    .Ok(.HostDied(msg)) => {
-                                        host_died = true
-                                        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-                                        coal_ended_turn = true
-                                        break
-                                    },
-                                    .Err(_) => {
-                                        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
-                                    },
-                                }
-                            },
-                        }
-                    }
-                }
-                if coal_ended_turn {
-                    abort_all_pending_invocations(move batch, "prompt finished before tool pause")
-                    break
-                }
-
-                emit_acp_tool_pause_batch(batch, ev_tx, mut counters)
-
-                // Park until Turn 2 delivers `RunCommand.Continue` or `Abort`.
-                let hold_start = acp_monotonic_ms()
-                let hold_ttl = if cfg.held_run_ttl_ms == 0u64 { bloodgate_core.HELD_RUN_TTL_MS } else { cfg.held_run_ttl_ms }
-                let resumed: bool = false
-                loop {
-                    match cmd_rx.try_recv() {
-                        .Ok(cmd) => {
-                            match cmd {
-                                .Abort { reason } => {
-                                    abort_all_pending_invocations(move batch, reason)
-                                    resumed = false
-                                    break
-                                },
-                                .Continue { response_id: next_response_id, outputs, replays_history } => {
-                                    if !apply_acp_continue_outputs(mut batch, next_response_id, outputs, replays_history, ev_tx, mut counters) {
-                                        hold_start = counters.last_activity_ms
-                                        continue
-                                    }
-                                    abort_all_pending_invocations(move batch, "completed")
-                                    resumed = true
-                                    break
-                                },
-                            }
-                        },
-                        .Err(e) => {
-                            if e is .Closed {
-                                abort_all_pending_invocations(move batch, "client channel closed")
-                                resumed = false
-                                break
-                            }
-                            let now_hold = acp_monotonic_ms()
-                            let held_for = if now_hold >= hold_start { now_hold - hold_start } else { 0u64 }
-                            if held_for >= hold_ttl {
-                                abort_all_pending_invocations(move batch, "held run TTL expired")
-                                log_event(.Warn, "acp-mux", "antigravity held run timed out after ${held_for}ms waiting for tool output")
-                                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
-                                    status: 504u16,
-                                    should_retry: true,
-                                    error_type: "timeout_error",
-                                    error_code: "held_run_timeout",
-                                    message: "Held Antigravity ACP Run timed out waiting for tool output",
-                                }))
-                                resumed = false
-                                break
-                            }
-                            match stream_ch.try_recv() {
-                                .Ok(.Line(hline)) => {
-                                    match process_acp_mux_line(prompt_id, hline, ev_tx, mut counters) {
-                                        .Continue => (),
-                                        .TurnDone => {
-                                            abort_all_pending_invocations(move batch, "prompt finished while held")
-                                            clean_finish = true
-                                            resumed = false
-                                            break
-                                        },
-                                        .TurnIncomplete => {
-                                            abort_all_pending_invocations(move batch, "prompt incomplete while held")
-                                            clean_finish = true
-                                            resumed = false
-                                            break
-                                        },
-                                        .Failed => {
-                                            abort_all_pending_invocations(move batch, "prompt failed while held")
-                                            counters.finish = .Some(.Failed(bloodgate_core.classify_acp_error(backend, counters.failed_msg)))
-                                            resumed = false
-                                            break
-                                        },
-                                    }
-                                },
-                                .Ok(.HostDied(msg)) => {
-                                    host_died = true
-                                    abort_all_pending_invocations(move batch, "shared ACP host exited while held")
-                                    log_event(.Warn, "acp-mux", msg)
-                                    let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-                                    resumed = false
-                                    break
-                                },
-                                .Err(se) => {
-                                    if se is .Closed {
-                                        host_died = true
-                                        abort_all_pending_invocations(move batch, "shared ACP stream closed while held")
-                                        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, "Shared Antigravity ACP stream closed while waiting for tool output")))
-                                        resumed = false
-                                        break
-                                    }
-                                    let wait_ms: u64 = if held_for < 200u64 {
-                                        5u64
-                                    } else if held_for < 1_000u64 {
-                                        15u64
-                                    } else if held_for < 5_000u64 {
-                                        50u64
-                                    } else {
-                                        100u64
-                                    }
-                                    std.sys.Clock.sleep(std.time.Duration { ns: wait_ms.to_i64() * 1_000_000i64 })
-                                },
-                            }
-                        },
-                    }
-                }
-                if !resumed { break }
-                continue
-            }
-        }
-
-        // 4b. Check for client abort or orphaned command channel while streaming.
-        let aborted_or_closed: bool = match cmd_rx.try_recv() {
-            .Ok(.Abort) => true,
-            .Ok(.Continue) => false,
-            .Err(.Closed) => true,
-            .Err(.Empty) => false,
-        }
-        if aborted_or_closed {
-            break
-        }
-
-        // 4c. Poll routed stream messages from `AcpMuxHost` with split hard TTFT vs stream idle timeout.
-        let prompt_timeout_ms = if cfg.acp_prompt_timeout_ms == 0u64 { bloodgate_core.ACP_PROMPT_IDLE_TIMEOUT_MS } else { cfg.acp_prompt_timeout_ms }
-        let raw_ttft_ms = if cfg.acp_ttft_timeout_ms == 0u64 { bloodgate_core.ACP_TTFT_TIMEOUT_MS } else { cfg.acp_ttft_timeout_ms }
-        let effective_timeout_ms = if !counters.emitted_output {
-            if raw_ttft_ms < prompt_timeout_ms { raw_ttft_ms } else { prompt_timeout_ms }
-        } else {
-            prompt_timeout_ms
-        }
-        let deadline_base_ms = if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms }
-        let now_check = acp_monotonic_ms()
-        if now_check >= deadline_base_ms && (now_check - deadline_base_ms) >= effective_timeout_ms {
-            let kind_label = if counters.emitted_output { "stream" } else { "TTFT" }
-            let msg = "Antigravity ACP ${kind_label} timed out after ${effective_timeout_ms}ms"
-            log_event(.Warn, "acp-mux", "antigravity ${kind_label} timed out after ${effective_timeout_ms}ms (sid=${session_id})")
-            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-            break
-        }
-
-        let recv_msg: Result<AcpMuxStreamMsg, std.sync.RecvTimeoutError> = if !has_tools {
-            let elapsed_ms = if now_check >= deadline_base_ms { now_check - deadline_base_ms } else { 0u64 }
-            let rem_ms = if effective_timeout_ms > elapsed_ms { effective_timeout_ms - elapsed_ms } else { 0u64 }
-            let wait_ms: u64 = if rem_ms < 25u64 { rem_ms } else { 25u64 }
-            stream_ch.recv_timeout(wait_ms * 1_000_000u64)
-        } else {
-            match stream_ch.try_recv() {
-                .Ok(m) => .Ok(m.clone()),
-                .Err(.Closed) => .Err(.Closed),
-                .Err(.Empty) => .Err(.Timeout),
-            }
-        }
-
-        match recv_msg {
-            .Ok(.Line(line)) => {
-                idle_polls = 0u64
-                match process_acp_mux_line(prompt_id, line, ev_tx, mut counters) {
-                    .Continue => (),
-                    .TurnDone => {
-                        clean_finish = true
-                        break
-                    },
-                    .TurnIncomplete => {
-                        clean_finish = true
-                        break
-                    },
-                    .Failed => {
-                        let classified = bloodgate_core.classify_acp_error(backend, counters.failed_msg)
-                        if allow_retry && !counters.emitted_output && classified.should_retry {
-                            should_retry_fresh = true
-                            break
-                        }
-                        counters.finish = .Some(.Failed(classified))
-                        break
-                    },
-                }
-            },
-            .Ok(.HostDied(msg)) => {
-                host_died = true
-                if allow_retry && !counters.emitted_output && bloodgate_core.classify_acp_error(backend, msg).should_retry {
-                    log_event(.Warn, "acp-mux", "shared antigravity host died before output; retrying fresh")
-                    should_retry_fresh = true
-                    break
-                }
-                log_event(.Warn, "acp-mux", "shared antigravity host died during prompt: ${msg}")
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-                break
-            },
-            .Err(.Closed) => {
-                host_died = true
-                let msg = "Shared Antigravity ACP stream closed during prompt"
-                if allow_retry && !counters.emitted_output {
-                    should_retry_fresh = true
-                    break
-                }
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-                break
-            },
-            .Err(.Timeout) => {
-                idle_polls += 1u64
-                let now_p = acp_monotonic_ms()
-                if now_p >= deadline_base_ms && (now_p - deadline_base_ms) >= effective_timeout_ms {
-                    let kind_label = if counters.emitted_output { "stream" } else { "TTFT" }
-                    let msg = "Antigravity ACP ${kind_label} timed out after ${effective_timeout_ms}ms"
-                    log_event(.Warn, "acp-mux", "antigravity ${kind_label} timed out after ${effective_timeout_ms}ms (sid=${session_id})")
-                    let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, msg)))
-                    break
-                }
-                if has_tools {
-                    let sleep_ms: u64 = if idle_polls < 4u64 {
-                        5u64
-                    } else if idle_polls < 16u64 {
-                        10u64
-                    } else {
-                        25u64
-                    }
-                    std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms.to_i64() * 1_000_000i64 })
-                }
-            },
-        }
-    }
-
-    // 5. Unsubscribe this prompt (and send `session/cancel` ONLY for this sessionId if not cleanly finished).
-    if !host_died {
-        mux_send_end_prompt(mux_tx, session_id, prompt_id, !clean_finish)
-    }
-
-
-    // 6. Keep cleanly finished stateful sessions resident in `mux_state.sessions` (zero `session/resume` on next turn!);
-    //    evict & close unclean or temporary stateless/collided sessions cleanly via `session/close`.
-    if !host_died && clean_finish {
-        let is_stateful = !concurrent_collision && match req.prompt_cache_key {
-            .Some(pck) => !pck.is_empty(),
-            .None => false,
-        }
-        if is_stateful {
-            if req.prompt_cache_key is .Some(pck) {
-                let now_w = wall_epoch_ms()
-                save_acp_saved_session(acp_meta, backend, pck, AcpSavedSession {
-                    session_id: session_id.clone(),
-                    cwd: cwd.clone(),
-                    updated_ms: now_w,
-                    tools_hash: .Some(cur_tools_hash),
-                    instructions_hash: .Some(cur_instructions_hash),
-                    history: counters.history.clone(),
-                }, cfg.cache_dir_override)
-                std.sync.Shared.with_mutex(mux_state) { mut st =>
-                    if st.child_alive && st.host_epoch == session_epoch {
-                        st.sessions.insert(pck.clone(), AcpMuxSessionRecord {
-                            host_epoch: st.host_epoch,
-                            session_id: session_id.clone(),
-                            bridge_id: if has_tools { .Some(bridge_id.clone()) } else { .None },
-                            cache_key: pck.clone(),
-                            cwd: cwd.clone(),
-                            model: cur_model.clone(),
-                            thought_level: cur_thought.clone(),
-                            has_tools,
-                            tools_hash: cur_tools_hash,
-                            instructions_hash: cur_instructions_hash,
-                            history: counters.history.clone(),
-                            last_used_ms: now_w,
-                        })
-                    }
-                }
-            }
-        } else {
-            mux_send_close_session(mux_tx, mux_state, session_id)
-        }
-    } else if !host_died {
-        mux_send_close_session(mux_tx, mux_state, session_id)
-    }
-
+    mux_finalize_session(
+        req, cfg, session_id, session_epoch, prompt_id, bridge_id, cwd, cur_model, cur_thought,
+        has_tools, cur_tools_hash, cur_instructions_hash, clean_finish, host_died, concurrent_collision,
+        counters.history, acp_meta, mux_tx, mux_state,
+    )
     finish = counters.finish.clone()
     release_opt_session_lease(move session_lease, acp_meta)
 

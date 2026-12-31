@@ -80,7 +80,7 @@ priv fn execute_turn_for_backend(
     handles: view ProxyHandles,
     on_event: bloodgate_core.ResponsesEvent -> bool,
 ) -> Result<str, bloodgate_core.HttpErrorResponse>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     if backend is .Cursor {
         let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
         if !cfg.cursor_enabled {
@@ -137,7 +137,7 @@ priv fn run_ws_turn_worker(
     handles: view ProxyHandles,
     cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
     tx: view std.sync.Sink<WsTurnMsg>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+) needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let turn_start_ns = std.sys.Clock.now()
     let metric_slug = backend.slug()
     let recorded_ttft: bool = false
@@ -190,23 +190,14 @@ priv fn discard_undelivered_ws_event(ev: bloodgate_core.ResponsesEvent, backend:
     }
 }
 
-priv fn handle_ws_responses(
-    fd: std.os.Fd,
-    req: HttpInboundRequest,
-    leftover: Vec<u8>,
-    mut poller_opt: Option<std.sys.Poller>,
-    mut poll_events: Vec<std.sys.PollEvent>,
-    backend: bloodgate_core.BackendKind,
-    handles: view ProxyHandles,
-    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+priv fn perform_ws_handshake(fd: std.os.Fd, req: HttpInboundRequest) -> bool needs { std.sys.Net } {
     let upgrade_ok: bool = match header_value(req.headers, "upgrade") {
         .Some(u) => std.text.ascii_lower_str(u.trim()).contains("websocket"),
         .None => false,
     }
     if !upgrade_ok {
         let _ = send_error_response(fd, bloodgate_core.bad_request_error("invalid_websocket_upgrade", "Expected Upgrade: websocket header"), false)
-        return
+        return false
     }
     let version_ok: bool = match header_value(req.headers, "sec-websocket-version") {
         .Some(v) => v.trim() == "13",
@@ -214,11 +205,11 @@ priv fn handle_ws_responses(
     }
     if !version_ok {
         let _ = send_error_response(fd, bloodgate_core.bad_request_error("unsupported_websocket_version", "Expected Sec-WebSocket-Version: 13"), false)
-        return
+        return false
     }
     let .Some(ws_key) = header_value(req.headers, "sec-websocket-key") else {
         let _ = send_error_response(fd, bloodgate_core.bad_request_error("missing_websocket_key", "Missing Sec-WebSocket-Key header"), false)
-        return
+        return false
     }
     let extra_headers = "OpenAI-Beta: responses_websockets=2026-02-06\r\n"
     if header_value(req.headers, "sec-websocket-protocol") is .Some(proto_hdr) {
@@ -230,10 +221,518 @@ priv fn handle_ws_responses(
     let hs = std.bytes.Bytes.new()
     if !http.write_websocket_upgrade(mut hs, ws_key, extra_headers, b"") {
         let _ = send_error_response(fd, bloodgate_core.bad_request_error("invalid_websocket_key", "Invalid Sec-WebSocket-Key header"), false)
-        return
+        return false
     }
-    let ok = try { std.sys.Net.send(fd, hs.view_of())?; true } catch { std.sys.IoError => false }
-    if !ok { return }
+    try { std.sys.Net.send(fd, hs.view_of())?; true } catch { std.sys.IoError => false }
+}
+
+priv fn recv_ws_idle_bytes(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut ws_buf: std.bytes.Bytes,
+    mut awaiting_pong: bool,
+    mut last_activity_ms: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 32_768u64, WS_IDLE_PING_MS, stop) {
+        .Bytes(_) => {
+            last_activity_ms = std.sys.Clock.now() / 1_000_000u64
+            awaiting_pong = false
+            true
+        },
+        .Timeout => {
+            let now_mono = std.sys.Clock.now() / 1_000_000u64
+            if awaiting_pong || (now_mono >= last_activity_ms && (now_mono - last_activity_ms) >= WS_IDLE_CLOSE_MS) {
+                let _ = send_ws_close(fd, 1000u16)
+                return false
+            }
+            awaiting_pong = true
+            send_ws_frame(fd, http.WS_OPCODE_PING, b"")
+        },
+        .Shutdown => {
+            let _ = send_ws_close(fd, 1001u16)
+            false
+        },
+        .Eof => false,
+        .Error => false,
+    }
+}
+
+priv fn deliver_ws_turn_msg(
+    fd: std.os.Fd,
+    msg: WsTurnMsg,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    check_failover: bool,
+    mut turn_done: bool,
+    mut ws_closed: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    match msg {
+        .Event(ev) => {
+            let send_ok = if ev.event_type == "keepalive" && ev.json.is_empty() {
+                send_ws_frame(fd, http.WS_OPCODE_PING, b"")
+            } else {
+                send_ws_text(fd, ev.json)
+            }
+            if !send_ok {
+                discard_undelivered_ws_event(ev, backend, handles)
+                cancel_flag.with { a => a.store(true, .Release) }
+                ws_closed = true
+            } else if ws_terminal_event(ev.event_type) {
+                // response.create is valid as soon as the terminal event is on the wire.
+                turn_done = true
+            }
+        },
+        .Done => { turn_done = true },
+        .Failed(err) => {
+            if check_failover && backend is .Cursor && bloodgate_core.is_quota_or_rate_limit_error(err) && has_healthy_cursor_pool_alternative(handles, "", wall_epoch_ms()) {
+                log_event(.Warn, "ws", "mid-session Cursor quota/429 with healthy alternative account; closing WS with 1012 Service Restart for failover reconnect")
+                let _ = send_ws_close(fd, 1012u16)
+                ws_closed = true
+            } else if !send_ws_error(fd, err) {
+                ws_closed = true
+            }
+            turn_done = true
+        },
+    }
+}
+
+priv fn drain_ws_turn_events(
+    fd: std.os.Fd,
+    turn_ev_ch: view std.sync.Channel<WsTurnMsg>,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    mut turn_done: bool,
+    mut ws_closed: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        match turn_ev_ch.try_recv() {
+            .Ok(msg) => {
+                deliver_ws_turn_msg(fd, msg, backend, handles, cancel_flag, true, mut turn_done, mut ws_closed)
+                if turn_done || ws_closed { break }
+            },
+            .Err(.Closed) => {
+                turn_done = true
+                break
+            },
+            .Err(.Empty) => break,
+        }
+    }
+}
+
+priv fn poll_ws_client_during_turn(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut ws_buf: std.bytes.Bytes,
+    mut need_more_ws: bool,
+    turn_ev_ch: view std.sync.Channel<WsTurnMsg>,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    mut turn_done: bool,
+    mut ws_closed: bool,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !ws_buf.is_empty() && !need_more_ws {
+        return true
+    }
+    if poller_opt is .Some(_) {
+        return match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 16_384u64, 5u64, stop) {
+            .Bytes(_) => {
+                need_more_ws = false
+                true
+            },
+            .Timeout => false,
+            .Shutdown => {
+                cancel_flag.with { a => a.store(true, .Release) }
+                let _ = send_ws_close(fd, 1001u16)
+                ws_closed = true
+                false
+            },
+            .Eof => {
+                cancel_flag.with { a => a.store(true, .Release) }
+                ws_closed = true
+                false
+            },
+            .Error => {
+                cancel_flag.with { a => a.store(true, .Release) }
+                ws_closed = true
+                false
+            },
+        }
+    }
+    // No poller available: block briefly on turn_ev_ch instead of blocking on fd.
+    match turn_ev_ch.recv_timeout(20_000_000u64) {
+        .Ok(msg) => deliver_ws_turn_msg(fd, msg, backend, handles, cancel_flag, false, mut turn_done, mut ws_closed),
+        .Err(.Closed) => { turn_done = true },
+        .Err(.Timeout) => (),
+    }
+    false
+}
+
+priv fn handle_ws_active_turn_frame(
+    fd: std.os.Fd,
+    opcode: u8,
+    fin: bool,
+    masked: bool,
+    payload: [u8],
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    mut awaiting_pong: bool,
+    mut ws_closed: bool,
+) -> bool needs { std.sys.Net } {
+    if !masked {
+        cancel_flag.with { a => a.store(true, .Release) }
+        let _ = send_ws_close(fd, 1002u16)
+        ws_closed = true
+        return false
+    }
+    if opcode == http.WS_OPCODE_PING {
+        if !send_ws_frame(fd, http.WS_OPCODE_PONG, payload) {
+            cancel_flag.with { a => a.store(true, .Release) }
+            ws_closed = true
+            return false
+        }
+        return true
+    }
+    if opcode == http.WS_OPCODE_PONG {
+        awaiting_pong = false
+        return true
+    }
+    if opcode == http.WS_OPCODE_CLOSE {
+        cancel_flag.with { a => a.store(true, .Release) }
+        let _ = send_ws_close(fd, 1000u16)
+        ws_closed = true
+        return false
+    }
+    if opcode == http.WS_OPCODE_TEXT && fin {
+        let c_txt = bloodgate_core.utf8_slice_or(payload, "")
+        let c_cur = std.json.Cursor.new(c_txt)
+        let c_ev = bloodgate_core.json_str(c_cur, "type", "")
+        if c_ev == "response.interrupt" || c_ev == "response.cancel" {
+            cancel_flag.with { a => a.store(true, .Release) }
+            if !handle_ws_interrupt_event(fd, c_ev, c_cur, backend, handles) {
+                ws_closed = true
+                return false
+            }
+        } else if !c_ev.is_empty() {
+            let _ = send_ws_error(fd, bloodgate_core.bad_request_error("turn_in_progress", "A response is already streaming on this WebSocket connection"))
+        }
+    }
+    true
+}
+
+priv fn drain_ws_client_frames_during_turn(
+    fd: std.os.Fd,
+    mut ws_buf: std.bytes.Bytes,
+    mut need_more_ws: bool,
+    mut awaiting_pong: bool,
+    mut last_activity_ms: u64,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    mut ws_closed: bool,
+) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        match http.ws_decode_frame(ws_buf.view_of(), MAX_WS_FRAME_BYTES) {
+            .Incomplete => {
+                need_more_ws = true
+                break
+            },
+            .TooLarge => {
+                cancel_flag.with { a => a.store(true, .Release) }
+                let _ = send_ws_close(fd, 1009u16)
+                ws_closed = true
+                break
+            },
+            .Malformed => {
+                cancel_flag.with { a => a.store(true, .Release) }
+                let _ = send_ws_close(fd, 1002u16)
+                ws_closed = true
+                break
+            },
+            .Frame { frame: cf, consumed: c_len } => {
+                ws_buf.consume(c_len)
+                last_activity_ms = std.sys.Clock.now() / 1_000_000u64
+                if !handle_ws_active_turn_frame(
+                    fd,
+                    cf.opcode,
+                    cf.fin,
+                    cf.masked,
+                    cf.payload.view_of(),
+                    backend,
+                    handles,
+                    cancel_flag,
+                    mut awaiting_pong,
+                    mut ws_closed,
+                ) {
+                    break
+                }
+            },
+        }
+    }
+}
+
+priv fn run_ws_response_create_turn(
+    fd: std.os.Fd,
+    req_headers: Vec<(str, str)>,
+    msg_str: str,
+    cur: std.json.Cursor,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut ws_buf: std.bytes.Bytes,
+    mut awaiting_pong: bool,
+    mut last_activity_ms: u64,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    // Support both `{ type: "response.create", model, input, ... }` and nested `{ type: "response.create", response: { ... } }`.
+    let payload_str: str = match bloodgate_core.json_opt_field(cur, "response") {
+        .Some(rc) => bloodgate_core.json_raw_str(rc, msg_str),
+        .None => msg_str.clone(),
+    }
+    let parsed = try { bloodgate_core.parse_responses_request(payload_str)? } catch {
+        e => {
+            return send_ws_error(fd, bloodgate_core.bad_request_error("invalid_request", e.message))
+        },
+    }
+    parsed.prompt_cache_key = resolve_session_cache_key(req_headers, parsed.prompt_cache_key)
+    parsed.stream = true
+
+    // Run the turn on a scoped worker task so the WS loop remains live for
+    // `response.interrupt` / `response.cancel` / `PING` / `CLOSE` mid-stream!
+    let ws_req = parsed.clone()
+    let turn_ev_ch = std.sync.Channel.unbounded<WsTurnMsg>()
+    defer {
+        std.sync.Channel.close(turn_ev_ch)
+        std.sync.Channel.release(move turn_ev_ch)
+    }
+    let turn_ev_tx = turn_ev_ch.sink()
+    defer std.sync.Sink.release(move turn_ev_tx)
+    let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel_flag)
+    let ws_closed: bool = false
+    let h_state = handles.state
+    let h_auth = handles.auth
+    let h_held = handles.held
+    let h_spawn = handles.spawn_tx
+    let h_persist = handles.persist_tx
+    let h_cat = handles.catalog_lock
+    let h_acp_meta = handles.acp_meta
+    let h_acp_idle = handles.acp_idle
+    let h_acp_mcp = handles.acp_mcp
+    let h_acp_spawn = handles.acp_spawn_tx
+    let h_acp_mux_tx = handles.acp_mux_tx
+    let h_acp_mux_state = handles.acp_mux_state
+    let h_metrics = handles.metrics
+    scope {
+        let turn_task = fork {
+            let h_ref = ProxyHandles {
+                state: std.sync.Shared.share(h_state),
+                auth: std.sync.Shared.share(h_auth),
+                held: std.sync.Shared.share(h_held),
+                spawn_tx: std.sync.Sink.share(h_spawn),
+                persist_tx: std.sync.Sink.share(h_persist),
+                catalog_lock: std.sync.Shared.share(h_cat),
+                acp_meta: std.sync.Shared.share(h_acp_meta),
+                acp_idle: std.sync.Shared.share(h_acp_idle),
+                acp_mcp: std.sync.Shared.share(h_acp_mcp),
+                acp_spawn_tx: std.sync.Sink.share(h_acp_spawn),
+                acp_mux_tx: std.sync.Sink.share(h_acp_mux_tx),
+                acp_mux_state: std.sync.Shared.share(h_acp_mux_state),
+                metrics: h_metrics.share(),
+            }
+            defer ProxyHandles.release(move h_ref)
+            let c_ref = std.sync.Shared.share(cancel_flag)
+            defer std.sync.Shared.release_atomic(move c_ref)
+            let tx_ref = std.sync.Sink.share(turn_ev_tx)
+            defer std.sync.Sink.release(move tx_ref)
+            provide { AcpRuntime.Live } { run_ws_turn_worker(backend, ws_req, h_ref, c_ref, tx_ref) }
+        }
+
+        let turn_done: bool = false
+        let need_more_ws: bool = false
+        while !turn_done && !ws_closed {
+            if is_stop_requested(stop) {
+                cancel_flag.with { a => a.store(true, .Release) }
+                let _ = send_ws_close(fd, 1001u16)
+                ws_closed = true
+                break
+            }
+            // 1. Drain all queued outbound turn events first.
+            drain_ws_turn_events(fd, turn_ev_ch, backend, handles, cancel_flag, mut turn_done, mut ws_closed)
+            if turn_done || ws_closed { break }
+
+            // 2. Briefly poll client WS socket (5ms) for live interrupt / ping / close.
+            let has_client_data = poll_ws_client_during_turn(
+                fd,
+                mut poller_opt,
+                mut poll_events,
+                mut ws_buf,
+                mut need_more_ws,
+                turn_ev_ch,
+                backend,
+                handles,
+                cancel_flag,
+                stop,
+                mut turn_done,
+                mut ws_closed,
+            )
+            if has_client_data && !ws_closed {
+                drain_ws_client_frames_during_turn(
+                    fd,
+                    mut ws_buf,
+                    mut need_more_ws,
+                    mut awaiting_pong,
+                    mut last_activity_ms,
+                    backend,
+                    handles,
+                    cancel_flag,
+                    mut ws_closed,
+                )
+            }
+        }
+        std.tasks.Task.join_ok(move turn_task)
+    }
+    if ws_closed {
+        while turn_ev_ch.try_recv() is .Ok(message) {
+            if message is .Event(ev) { discard_undelivered_ws_event(ev, backend, handles) }
+        }
+        return false
+    }
+    true
+}
+
+priv fn dispatch_ws_text_message(
+    fd: std.os.Fd,
+    req_headers: Vec<(str, str)>,
+    msg_str: str,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut ws_buf: std.bytes.Bytes,
+    mut awaiting_pong: bool,
+    mut last_activity_ms: u64,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    let cur = std.json.Cursor.new(msg_str)
+    let ev_type_opt: Option<str> = try { Option.Some(cur.opt_str("type")? ?? "response.create") } catch { std.json.Bad => .None }
+    let ev_type = ev_type_opt ?? ""
+    if ev_type == "response.create" {
+        return run_ws_response_create_turn(
+            fd,
+            req_headers,
+            msg_str,
+            cur,
+            mut poller_opt,
+            mut poll_events,
+            mut ws_buf,
+            mut awaiting_pong,
+            mut last_activity_ms,
+            backend,
+            handles,
+            stop,
+        )
+    }
+    if ev_type == "response.interrupt" || ev_type == "response.cancel" {
+        return handle_ws_interrupt_event(fd, ev_type, cur, backend, handles)
+    }
+    send_ws_error(fd, bloodgate_core.bad_request_error("unsupported_event", "Unsupported WebSocket event type: $ev_type"))
+}
+
+priv fn handle_ws_idle_frame(
+    fd: std.os.Fd,
+    req_headers: Vec<(str, str)>,
+    opcode: u8,
+    fin: bool,
+    masked: bool,
+    payload: [u8],
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    mut ws_buf: std.bytes.Bytes,
+    mut frag_buf: std.bytes.Bytes,
+    mut in_fragment: bool,
+    mut awaiting_pong: bool,
+    mut last_activity_ms: u64,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    // RFC 6455 §5.1: all frames sent from client to server MUST be masked.
+    if !masked {
+        let _ = send_ws_close(fd, 1002u16)
+        return false
+    }
+    if opcode == http.WS_OPCODE_PING {
+        return send_ws_frame(fd, http.WS_OPCODE_PONG, payload)
+    }
+    if opcode == http.WS_OPCODE_PONG {
+        return true
+    }
+    if opcode == http.WS_OPCODE_CLOSE {
+        let _ = send_ws_close(fd, 1000u16)
+        return false
+    }
+    if opcode != http.WS_OPCODE_TEXT && opcode != http.WS_OPCODE_CONTINUATION {
+        let _ = send_ws_close(fd, 1002u16)
+        return false
+    }
+    if opcode == http.WS_OPCODE_TEXT {
+        if in_fragment {
+            let _ = send_ws_close(fd, 1002u16)
+            return false
+        }
+        frag_buf.clear()
+    } else if !in_fragment {
+        let _ = send_ws_close(fd, 1002u16)
+        return false
+    }
+    if payload.len > MAX_WS_FRAME_BYTES || frag_buf.len() > MAX_WS_FRAME_BYTES - payload.len {
+        let _ = send_ws_close(fd, 1009u16)
+        return false
+    }
+    frag_buf.push_bytes(payload)
+    if !fin {
+        in_fragment = true
+        return true
+    }
+    in_fragment = false
+    let msg_str = bloodgate_core.bytes_to_str_or(frag_buf, "")
+    frag_buf.clear()
+    if msg_str.trim().is_empty() { return true }
+    dispatch_ws_text_message(
+        fd,
+        req_headers,
+        msg_str,
+        mut poller_opt,
+        mut poll_events,
+        mut ws_buf,
+        mut awaiting_pong,
+        mut last_activity_ms,
+        backend,
+        handles,
+        stop,
+    )
+}
+
+priv fn handle_ws_responses(
+    fd: std.os.Fd,
+    req: HttpInboundRequest,
+    leftover: Vec<u8>,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut poll_events: Vec<std.sys.PollEvent>,
+    backend: bloodgate_core.BackendKind,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    if !perform_ws_handshake(fd, req) { return }
 
     let ws_buf = std.bytes.Bytes.with_capacity(leftover.len() + 4096u64)
     if !leftover.is_empty() {
@@ -251,26 +750,8 @@ priv fn handle_ws_responses(
         }
         match http.ws_decode_frame(ws_buf.view_of(), MAX_WS_FRAME_BYTES) {
             .Incomplete => {
-                match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 32_768u64, WS_IDLE_PING_MS, stop) {
-                    .Bytes(_) => {
-                        last_activity_ms = std.sys.Clock.now() / 1_000_000u64
-                        awaiting_pong = false
-                    },
-                    .Timeout => {
-                        let now_mono = std.sys.Clock.now() / 1_000_000u64
-                        if awaiting_pong || (now_mono >= last_activity_ms && (now_mono - last_activity_ms) >= WS_IDLE_CLOSE_MS) {
-                            let _ = send_ws_close(fd, 1000u16)
-                            break
-                        }
-                        awaiting_pong = true
-                        if !send_ws_frame(fd, http.WS_OPCODE_PING, b"") { break }
-                    },
-                    .Shutdown => {
-                        let _ = send_ws_close(fd, 1001u16)
-                        break
-                    },
-                    .Eof => break,
-                    .Error => break,
+                if !recv_ws_idle_bytes(fd, mut poller_opt, mut poll_events, mut ws_buf, mut awaiting_pong, mut last_activity_ms, stop) {
+                    break
                 }
             },
             .TooLarge => {
@@ -286,301 +767,24 @@ priv fn handle_ws_responses(
                 ws_buf.consume(consumed)
                 last_activity_ms = std.sys.Clock.now() / 1_000_000u64
                 awaiting_pong = false
-
-                // RFC 6455 §5.1: all frames sent from client to server MUST be masked.
-                if !frame.masked {
-                    let _ = send_ws_close(fd, 1002u16)
-                    break
-                }
-                if frame.opcode == http.WS_OPCODE_PING {
-                    if !send_ws_frame(fd, http.WS_OPCODE_PONG, frame.payload.view_of()) { break }
-                    continue
-                }
-                if frame.opcode == http.WS_OPCODE_PONG { continue }
-                if frame.opcode == http.WS_OPCODE_CLOSE {
-                    let _ = send_ws_close(fd, 1000u16)
-                    break
-                }
-                if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_CONTINUATION {
-                    if frame.opcode == http.WS_OPCODE_TEXT {
-                        if in_fragment {
-                            let _ = send_ws_close(fd, 1002u16)
-                            break
-                        }
-                        frag_buf.clear()
-                    } else if !in_fragment {
-                        let _ = send_ws_close(fd, 1002u16)
-                        break
-                    }
-                    if frame.payload.len() > MAX_WS_FRAME_BYTES || frag_buf.len() > MAX_WS_FRAME_BYTES - frame.payload.len() {
-                        let _ = send_ws_close(fd, 1009u16)
-                        break
-                    }
-                    frag_buf.push_bytes(frame.payload.view_of())
-                    if !frame.fin {
-                        in_fragment = true
-                        continue
-                    }
-                    in_fragment = false
-                    let msg_str = bloodgate_core.bytes_to_str_or(frag_buf, "")
-                    frag_buf.clear()
-                    if msg_str.trim().is_empty() { continue }
-
-                    let cur = std.json.Cursor.new(msg_str)
-                    let ev_type_opt: Option<str> = try { Option.Some(cur.opt_str("type")? ?? "response.create") } catch { std.json.Bad => .None }
-                    let ev_type = ev_type_opt ?? ""
-                    if ev_type == "response.create" {
-                        // Support both `{ type: "response.create", model, input, ... }` and nested `{ type: "response.create", response: { ... } }`.
-                        let payload_str: str = match bloodgate_core.json_opt_field(cur, "response") {
-                            .Some(rc) => bloodgate_core.json_raw_str(rc, msg_str),
-                            .None => msg_str.clone(),
-                        }
-                        let parsed = try { bloodgate_core.parse_responses_request(payload_str)? } catch {
-                            e => {
-                                if !send_ws_error(fd, bloodgate_core.bad_request_error("invalid_request", e.message)) { break }
-                                continue
-                            },
-                        }
-                        parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
-                        parsed.stream = true
-
-                        // Run the turn on a scoped worker task so the WS loop remains live for
-                        // `response.interrupt` / `response.cancel` / `PING` / `CLOSE` mid-stream!
-                        let ws_req = parsed.clone()
-                        let turn_ev_ch = std.sync.Channel.unbounded<WsTurnMsg>()
-                        defer {
-                            std.sync.Channel.close(turn_ev_ch)
-                            std.sync.Channel.release(move turn_ev_ch)
-                        }
-                        let turn_ev_tx = turn_ev_ch.sink()
-                        defer std.sync.Sink.release(move turn_ev_tx)
-                        let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
-                        defer std.sync.Shared.release_atomic(move cancel_flag)
-                        let ws_closed: bool = false
-                        let h_state = handles.state
-                        let h_auth = handles.auth
-                        let h_held = handles.held
-                        let h_spawn = handles.spawn_tx
-                        let h_persist = handles.persist_tx
-                        let h_cat = handles.catalog_lock
-                        let h_acp_meta = handles.acp_meta
-                        let h_acp_idle = handles.acp_idle
-                        let h_acp_mcp = handles.acp_mcp
-                        let h_acp_spawn = handles.acp_spawn_tx
-                        let h_acp_mux_tx = handles.acp_mux_tx
-                        let h_acp_mux_state = handles.acp_mux_state
-                        let h_metrics = handles.metrics
-                        scope {
-                            let turn_task = fork {
-                                let h_ref = ProxyHandles {
-                                    state: std.sync.Shared.share(h_state),
-                                    auth: std.sync.Shared.share(h_auth),
-                                    held: std.sync.Shared.share(h_held),
-                                    spawn_tx: std.sync.Sink.share(h_spawn),
-                                    persist_tx: std.sync.Sink.share(h_persist),
-                                    catalog_lock: std.sync.Shared.share(h_cat),
-                                    acp_meta: std.sync.Shared.share(h_acp_meta),
-                                    acp_idle: std.sync.Shared.share(h_acp_idle),
-                                    acp_mcp: std.sync.Shared.share(h_acp_mcp),
-                                    acp_spawn_tx: std.sync.Sink.share(h_acp_spawn),
-                                    acp_mux_tx: std.sync.Sink.share(h_acp_mux_tx),
-                                    acp_mux_state: std.sync.Shared.share(h_acp_mux_state),
-                                    metrics: h_metrics.share(),
-                                }
-                                defer ProxyHandles.release(move h_ref)
-                                let c_ref = std.sync.Shared.share(cancel_flag)
-                                defer std.sync.Shared.release_atomic(move c_ref)
-                                let tx_ref = std.sync.Sink.share(turn_ev_tx)
-                                defer std.sync.Sink.release(move tx_ref)
-                                run_ws_turn_worker(backend, ws_req, h_ref, c_ref, tx_ref)
-                            }
-
-                            let turn_done: bool = false
-                            let need_more_ws: bool = false
-                            while !turn_done && !ws_closed {
-                                if is_stop_requested(stop) {
-                                    cancel_flag.with { a => a.store(true, .Release) }
-                                    let _ = send_ws_close(fd, 1001u16)
-                                    ws_closed = true
-                                    break
-                                }
-                                // 1. Drain all queued outbound turn events first.
-                                loop {
-                                    match turn_ev_ch.try_recv() {
-                                        .Ok(.Event(ev)) => {
-                                            let send_ok = if ev.event_type == "keepalive" && ev.json.is_empty() {
-                                                send_ws_frame(fd, http.WS_OPCODE_PING, b"")
-                                            } else {
-                                                send_ws_text(fd, ev.json)
-                                            }
-                                            if !send_ok {
-                                                discard_undelivered_ws_event(ev, backend, handles)
-                                                cancel_flag.with { a => a.store(true, .Release) }
-                                                ws_closed = true
-                                                break
-                                            }
-                                            // response.create is valid as soon as the terminal event is on the wire.
-                                            if ws_terminal_event(ev.event_type) {
-                                                turn_done = true
-                                                break
-                                            }
-                                        },
-                                        .Ok(.Done) => {
-                                            turn_done = true
-                                            break
-                                        },
-                                        .Ok(.Failed(err)) => {
-                                            if backend is .Cursor && bloodgate_core.is_quota_or_rate_limit_error(err) && has_healthy_cursor_pool_alternative(handles, "", wall_epoch_ms()) {
-                                                log_event(.Warn, "ws", "mid-session Cursor quota/429 with healthy alternative account; closing WS with 1012 Service Restart for failover reconnect")
-                                                let _ = send_ws_close(fd, 1012u16)
-                                                ws_closed = true
-                                            } else if !send_ws_error(fd, err) {
-                                                ws_closed = true
-                                            }
-                                            turn_done = true
-                                            break
-                                        },
-                                        .Err(.Closed) => {
-                                            turn_done = true
-                                            break
-                                        },
-                                        .Err(.Empty) => break,
-                                    }
-                                }
-                                if turn_done || ws_closed { break }
-
-                                // 2. Briefly poll client WS socket (5ms) for live interrupt / ping / close.
-                                let has_client_data: bool = if !ws_buf.is_empty() && !need_more_ws {
-                                    true
-                                } else if poller_opt is .Some(_) {
-                                    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut ws_buf, 16_384u64, 5u64, stop) {
-                                        .Bytes(_) => {
-                                            need_more_ws = false
-                                            true
-                                        },
-                                        .Timeout => false,
-                                        .Shutdown => {
-                                            cancel_flag.with { a => a.store(true, .Release) }
-                                            let _ = send_ws_close(fd, 1001u16)
-                                            ws_closed = true
-                                            false
-                                        },
-                                        .Eof => {
-                                            cancel_flag.with { a => a.store(true, .Release) }
-                                            ws_closed = true
-                                            false
-                                        },
-                                        .Error => {
-                                            cancel_flag.with { a => a.store(true, .Release) }
-                                            ws_closed = true
-                                            false
-                                        },
-                                    }
-                                } else {
-                                    // No poller available: block briefly on turn_ev_ch instead of blocking on fd.
-                                    match turn_ev_ch.recv_timeout(20_000_000u64) {
-                                        .Ok(.Event(ev)) => {
-                                            let send_ok = if ev.event_type == "keepalive" && ev.json.is_empty() {
-                                                send_ws_frame(fd, http.WS_OPCODE_PING, b"")
-                                            } else {
-                                                send_ws_text(fd, ev.json)
-                                            }
-                                            if !send_ok {
-                                                discard_undelivered_ws_event(ev, backend, handles)
-                                                cancel_flag.with { a => a.store(true, .Release) }
-                                                ws_closed = true
-                                            } else if ws_terminal_event(ev.event_type) {
-                                                turn_done = true
-                                            }
-                                        },
-                                        .Ok(.Done) => { turn_done = true },
-                                        .Ok(.Failed(err)) => {
-                                            if !send_ws_error(fd, err) { ws_closed = true }
-                                            turn_done = true
-                                        },
-                                        .Err(.Closed) => { turn_done = true },
-                                        .Err(.Timeout) => (),
-                                    }
-                                    false
-                                }
-
-                                if has_client_data && !ws_closed {
-                                    loop {
-                                        match http.ws_decode_frame(ws_buf.view_of(), MAX_WS_FRAME_BYTES) {
-                                            .Incomplete => {
-                                                need_more_ws = true
-                                                break
-                                            },
-                                            .TooLarge => {
-                                                cancel_flag.with { a => a.store(true, .Release) }
-                                                let _ = send_ws_close(fd, 1009u16)
-                                                ws_closed = true
-                                                break
-                                            },
-                                            .Malformed => {
-                                                cancel_flag.with { a => a.store(true, .Release) }
-                                                let _ = send_ws_close(fd, 1002u16)
-                                                ws_closed = true
-                                                break
-                                            },
-                                            .Frame { frame: cf, consumed: c_len } => {
-                                                ws_buf.consume(c_len)
-                                                last_activity_ms = std.sys.Clock.now() / 1_000_000u64
-                                                if !cf.masked {
-                                                    cancel_flag.with { a => a.store(true, .Release) }
-                                                    let _ = send_ws_close(fd, 1002u16)
-                                                    ws_closed = true
-                                                    break
-                                                }
-                                                if cf.opcode == http.WS_OPCODE_PING {
-                                                    if !send_ws_frame(fd, http.WS_OPCODE_PONG, cf.payload.view_of()) {
-                                                        cancel_flag.with { a => a.store(true, .Release) }
-                                                        ws_closed = true
-                                                        break
-                                                    }
-                                                } else if cf.opcode == http.WS_OPCODE_PONG {
-                                                    awaiting_pong = false
-                                                } else if cf.opcode == http.WS_OPCODE_CLOSE {
-                                                    cancel_flag.with { a => a.store(true, .Release) }
-                                                    let _ = send_ws_close(fd, 1000u16)
-                                                    ws_closed = true
-                                                    break
-                                                } else if cf.opcode == http.WS_OPCODE_TEXT && cf.fin {
-                                                    let c_txt = bloodgate_core.utf8_slice_or(cf.payload.view_of(), "")
-                                                    let c_cur = std.json.Cursor.new(c_txt)
-                                                    let c_ev = bloodgate_core.json_str(c_cur, "type", "")
-                                                    if c_ev == "response.interrupt" || c_ev == "response.cancel" {
-                                                        cancel_flag.with { a => a.store(true, .Release) }
-                                                        if !handle_ws_interrupt_event(fd, c_ev, c_cur, backend, handles) {
-                                                            ws_closed = true
-                                                            break
-                                                        }
-                                                    } else if !c_ev.is_empty() {
-                                                        let _ = send_ws_error(fd, bloodgate_core.bad_request_error("turn_in_progress", "A response is already streaming on this WebSocket connection"))
-                                                    }
-                                                }
-                                            },
-                                        }
-                                    }
-                                }
-                            }
-                            std.tasks.Task.join_ok(move turn_task)
-                        }
-                        if ws_closed {
-                            while turn_ev_ch.try_recv() is .Ok(message) {
-                                if message is .Event(ev) { discard_undelivered_ws_event(ev, backend, handles) }
-                            }
-                        }
-                        if ws_closed { break }
-                    } else if ev_type == "response.interrupt" || ev_type == "response.cancel" {
-                        if !handle_ws_interrupt_event(fd, ev_type, cur, backend, handles) { break }
-                    } else {
-                        if !send_ws_error(fd, bloodgate_core.bad_request_error("unsupported_event", "Unsupported WebSocket event type: $ev_type")) {
-                            break
-                        }
-                    }
-                } else {
-                    let _ = send_ws_close(fd, 1002u16)
+                if !handle_ws_idle_frame(
+                    fd,
+                    req.headers,
+                    frame.opcode,
+                    frame.fin,
+                    frame.masked,
+                    frame.payload.view_of(),
+                    mut poller_opt,
+                    mut poll_events,
+                    mut ws_buf,
+                    mut frag_buf,
+                    mut in_fragment,
+                    mut awaiting_pong,
+                    mut last_activity_ms,
+                    backend,
+                    handles,
+                    stop,
+                ) {
                     break
                 }
             },

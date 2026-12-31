@@ -156,6 +156,76 @@ pub fn AccountPoolState.record_success(mut pool: AccountPoolState, account: str)
     let _ = pool.cooldowns.remove(account)
 }
 
+priv fn collect_eligible_accounts(
+    pool: AccountPoolState,
+    available_accounts: Vec<str>,
+    exclude: Vec<str>,
+    now_ms: u64,
+) -> Vec<str> {
+    let sorted = available_accounts.clone()
+    sorted.sort()
+    let eligible: Vec<str> = []
+    for i in 0u64..sorted.len() {
+        let name = sorted[i]
+        if exclude.contains(name) || pool.is_cooling(name, now_ms) { continue }
+        eligible.push(name.clone())
+    }
+    eligible
+}
+
+priv fn pick_default_or_first(eligible: Vec<str>, active_default: Option<str>) -> str {
+    if active_default is .Some(def) {
+        if eligible.contains(def) {
+            return def.clone()
+        }
+    }
+    eligible[0].clone()
+}
+
+priv fn AccountPoolState.pick_sticky(
+    mut pool: AccountPoolState,
+    eligible: Vec<str>,
+    active_default: Option<str>,
+    session_key: Option<str>,
+    now_ms: u64,
+) -> str {
+    let now_ns = if now_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { now_ms * 1_000_000u64 }
+    let .Some(sk) = session_key else {
+        return pick_default_or_first(eligible, active_default)
+    }
+    if sk.is_empty() {
+        return pick_default_or_first(eligible, active_default)
+    }
+    if pool.session_bindings.get_at(sk, now_ns) is .Some(bound) {
+        if eligible.contains(bound) {
+            return bound
+        }
+    }
+    let picked = pick_default_or_first(eligible, active_default)
+    let _ = pool.session_bindings.put_at(sk.clone(), picked.clone(), now_ns)
+    picked
+}
+
+priv fn AccountPoolState.pick_round_robin(mut pool: AccountPoolState, eligible: Vec<str>) -> str {
+    // Rotate from identity of previous pick (not numeric index) to prevent starvation when
+    // candidate subsets shrink during transient exclusions or cooldowns.
+    let picked: str = match pool.rr_last_account {
+        .Some(prev) => {
+            let chosen: Option<str> = .None
+            for i in 0u64..eligible.len() {
+                if eligible[i] > prev {
+                    chosen = .Some(eligible[i].clone())
+                    break
+                }
+            }
+            chosen ?? eligible[0].clone()
+        },
+        .None => eligible[0].clone(),
+    }
+    pool.rr_last_account = .Some(picked.clone())
+    picked
+}
+
 /// Select the next eligible account from `available_accounts` according to `pool.strategy`.
 /// Skips accounts in `exclude` and accounts currently in an active quota cooldown window.
 pub fn AccountPoolState.pick_account(
@@ -167,66 +237,13 @@ pub fn AccountPoolState.pick_account(
     now_ms: u64,
 ) -> Option<str> {
     if available_accounts.is_empty() { return .None }
-    let sorted = available_accounts.clone()
-    sorted.sort()
-
-    let eligible: Vec<str> = []
-    for i in 0u64..sorted.len() {
-        let name = sorted[i]
-        if exclude.contains(name) { continue }
-        if pool.is_cooling(name, now_ms) { continue }
-        eligible.push(name.clone())
-    }
+    let eligible = collect_eligible_accounts(pool, available_accounts, exclude, now_ms)
     if eligible.is_empty() { return .None }
 
     match pool.strategy {
-        .Sticky => {
-            let now_ns = if now_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { now_ms * 1_000_000u64 }
-            if session_key is .Some(sk) {
-                if !sk.is_empty() {
-                    if pool.session_bindings.get_at(sk, now_ns) is .Some(bound) {
-                        if eligible.contains(bound) {
-                            return .Some(bound)
-                        }
-                    }
-                }
-            }
-            let picked: str = match active_default {
-                .Some(def) => if eligible.contains(def) { def.clone() } else { eligible[0].clone() },
-                .None => eligible[0].clone(),
-            }
-            if session_key is .Some(sk) {
-                if !sk.is_empty() {
-                    let _ = pool.session_bindings.put_at(sk.clone(), picked.clone(), now_ns)
-                }
-            }
-            .Some(picked)
-        },
-        .FillFirst => {
-            match active_default {
-                .Some(def) => if eligible.contains(def) { .Some(def.clone()) } else { .Some(eligible[0].clone()) },
-                .None => .Some(eligible[0].clone()),
-            }
-        },
-        .RoundRobin => {
-            // Rotate from identity of previous pick (not numeric index) to prevent starvation when
-            // candidate subsets shrink during transient exclusions or cooldowns.
-            let picked: str = match pool.rr_last_account {
-                .Some(prev) => {
-                    let chosen: Option<str> = .None
-                    for i in 0u64..eligible.len() {
-                        if eligible[i] > prev {
-                            chosen = .Some(eligible[i].clone())
-                            break
-                        }
-                    }
-                    chosen ?? eligible[0].clone()
-                },
-                .None => eligible[0].clone(),
-            }
-            pool.rr_last_account = .Some(picked.clone())
-            .Some(picked)
-        },
+        .Sticky => .Some(pool.pick_sticky(eligible, active_default, session_key, now_ms)),
+        .FillFirst => .Some(pick_default_or_first(eligible, active_default)),
+        .RoundRobin => .Some(pool.pick_round_robin(eligible)),
     }
 }
 

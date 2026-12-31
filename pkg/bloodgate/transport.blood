@@ -581,77 +581,96 @@ priv fn pop_pending_event(mut c: BidiRunClient) -> Option<BidiEvent> {
     .Some(ev)
 }
 
+priv fn handle_h2_headers_event(
+    mut c: BidiRunClient,
+    stream: u32,
+    headers: Vec<http.H2Field>,
+    end_stream: bool,
+) {
+    if stream != c.stream_id { return }
+    c.response_status = parse_h2_status(headers)
+    if parse_h2_retry_after_ms(headers) is .Some(ms) {
+        c.retry_after_ms = .Some(ms)
+    }
+    let trailer_err: Option<bloodgate_core.EndStreamError> = if end_stream {
+        let te = parse_grpc_error_trailers(headers)
+        c.trailer_error = te.clone()
+        c.remote_closed = true
+        te
+    } else { .None }
+    c.pending_events.push(.Headers { status: c.response_status })
+    if !end_stream { return }
+    if !is_non200_status(c) && !c.saw_end_stream_frame {
+        if trailer_err is .Some(terr) {
+            c.saw_end_stream_frame = true
+            c.pending_events.push(.Frame(make_synthetic_end_stream_frame(terr)))
+        }
+    }
+    c.pending_events.push(.EndOfStream)
+}
+
+priv fn handle_h2_data_event(
+    mut c: BidiRunClient,
+    stream: u32,
+    bytes: Vec<u8>,
+    end_stream: bool,
+) fails { TransportError } {
+    if stream != c.stream_id { return }
+    let n = bytes.len()
+    if n > 0u64 {
+        if is_non200_status(c) {
+            append_raw_error_body(mut c, bytes.view_of())
+        } else {
+            c.frames.push(bytes.view_of())
+        }
+        if !end_stream {
+            c.unreleased_bytes += n
+            if c.unreleased_bytes >= 32_768u64 {
+                let rel = c.unreleased_bytes
+                c.unreleased_bytes = 0u64
+                let _ = try { c.socket.release_stream_capacity(stream, rel)?; true } catch { http.H2Error => false }
+                c.has_pending_write = true
+            }
+        }
+    }
+    if !is_non200_status(c) {
+        drain_frames_into_pending(mut c)?
+    }
+    if end_stream {
+        c.remote_closed = true
+        c.pending_events.push(.EndOfStream)
+    }
+}
+
+priv fn handle_h2_trailers_event(
+    mut c: BidiRunClient,
+    stream: u32,
+    trailers: Vec<http.H2Field>,
+) fails { TransportError } {
+    if stream != c.stream_id { return }
+    if !is_non200_status(c) {
+        drain_frames_into_pending(mut c)?
+    }
+    if parse_h2_retry_after_ms(trailers) is .Some(ms) {
+        c.retry_after_ms = .Some(ms)
+    }
+    if parse_grpc_error_trailers(trailers) is .Some(terr) {
+        c.trailer_error = .Some(terr.clone())
+        if !c.saw_end_stream_frame {
+            c.saw_end_stream_frame = true
+            c.pending_events.push(.Frame(make_synthetic_end_stream_frame(terr)))
+        }
+    }
+    c.remote_closed = true
+    c.pending_events.push(.EndOfStream)
+}
+
 priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent)
     fails { TransportError } {
     match ev {
-        .Headers { stream, headers, end_stream } => {
-            if stream != c.stream_id { return }
-            c.response_status = parse_h2_status(headers)
-            if parse_h2_retry_after_ms(headers) is .Some(ms) {
-                c.retry_after_ms = .Some(ms)
-            }
-            let trailer_err: Option<bloodgate_core.EndStreamError> = if end_stream {
-                let te = parse_grpc_error_trailers(headers)
-                c.trailer_error = te.clone()
-                c.remote_closed = true
-                te
-            } else { .None }
-            c.pending_events.push(.Headers { status: c.response_status })
-            if end_stream {
-                if !is_non200_status(c) && !c.saw_end_stream_frame {
-                    if trailer_err is .Some(terr) {
-                        c.saw_end_stream_frame = true
-                        c.pending_events.push(.Frame(make_synthetic_end_stream_frame(terr)))
-                    }
-                }
-                c.pending_events.push(.EndOfStream)
-            }
-        },
-        .Data { stream, bytes, end_stream } => {
-            if stream != c.stream_id { return }
-            let n = bytes.len()
-            if n > 0u64 {
-                if is_non200_status(c) {
-                    append_raw_error_body(mut c, bytes.view_of())
-                } else {
-                    c.frames.push(bytes.view_of())
-                }
-                if !end_stream {
-                    c.unreleased_bytes += n
-                    if c.unreleased_bytes >= 32_768u64 {
-                        let rel = c.unreleased_bytes
-                        c.unreleased_bytes = 0u64
-                        let _ = try { c.socket.release_stream_capacity(stream, rel)?; true } catch { http.H2Error => false }
-                        c.has_pending_write = true
-                    }
-                }
-            }
-            if !is_non200_status(c) {
-                drain_frames_into_pending(mut c)?
-            }
-            if end_stream {
-                c.remote_closed = true
-                c.pending_events.push(.EndOfStream)
-            }
-        },
-        .Trailers { stream, trailers } => {
-            if stream != c.stream_id { return }
-            if !is_non200_status(c) {
-                drain_frames_into_pending(mut c)?
-            }
-            if parse_h2_retry_after_ms(trailers) is .Some(ms) {
-                c.retry_after_ms = .Some(ms)
-            }
-            if parse_grpc_error_trailers(trailers) is .Some(terr) {
-                c.trailer_error = .Some(terr.clone())
-                if !c.saw_end_stream_frame {
-                    c.saw_end_stream_frame = true
-                    c.pending_events.push(.Frame(make_synthetic_end_stream_frame(terr)))
-                }
-            }
-            c.remote_closed = true
-            c.pending_events.push(.EndOfStream)
-        },
+        .Headers { stream, headers, end_stream } => handle_h2_headers_event(mut c, stream, headers, end_stream),
+        .Data { stream, bytes, end_stream } => handle_h2_data_event(mut c, stream, bytes, end_stream)?,
+        .Trailers { stream, trailers } => handle_h2_trailers_event(mut c, stream, trailers)?,
         .Reset { stream, code } => {
             if stream != c.stream_id { return }
             if !is_non200_status(c) {
@@ -727,6 +746,41 @@ pub fn BidiRunClient.send_message(mut c: BidiRunClient, payload: [u8], timeout_m
     }
 }
 
+priv fn apply_non200_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) -> bool {
+    match ev {
+        .Data { stream, bytes, end_stream } => {
+            if stream != c.stream_id { return false }
+            append_raw_error_body(mut c, bytes.view_of())
+            if end_stream {
+                c.remote_closed = true
+                return true
+            }
+            false
+        },
+        .Trailers { stream, trailers } => {
+            if stream != c.stream_id { return false }
+            if parse_h2_retry_after_ms(trailers) is .Some(ms) {
+                c.retry_after_ms = .Some(ms)
+            }
+            if parse_grpc_error_trailers(trailers) is .Some(terr) {
+                c.trailer_error = .Some(terr)
+            }
+            c.remote_closed = true
+            true
+        },
+        .Reset { stream, .. } => {
+            if stream != c.stream_id { return false }
+            c.remote_closed = true
+            true
+        },
+        .GoAway => {
+            c.saw_goaway = true
+            false
+        },
+        _ => false,
+    }
+}
+
 /// Drain and return the HTTP/2 DATA body on a non-200 response (up to 64 KiB within `timeout_ms`).
 pub fn read_non200_error_body(mut c: BidiRunClient, timeout_ms: u64) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
@@ -746,40 +800,10 @@ pub fn read_non200_error_body(mut c: BidiRunClient, timeout_ms: u64) -> str
             },
             .Progress => {
                 c.has_pending_write = true
-                continue
             },
             .Event(ev) => {
                 c.has_pending_write = true
-                match ev {
-                    .Data { stream, bytes, end_stream } => {
-                        if stream != c.stream_id { continue }
-                        append_raw_error_body(mut c, bytes.view_of())
-                        if end_stream {
-                            c.remote_closed = true
-                            break
-                        }
-                    },
-                    .Trailers { stream, trailers } => {
-                        if stream != c.stream_id { continue }
-                        if parse_h2_retry_after_ms(trailers) is .Some(ms) {
-                            c.retry_after_ms = .Some(ms)
-                        }
-                        if parse_grpc_error_trailers(trailers) is .Some(terr) {
-                            c.trailer_error = .Some(terr)
-                        }
-                        c.remote_closed = true
-                        break
-                    },
-                    .Reset { stream, .. } => {
-                        if stream != c.stream_id { continue }
-                        c.remote_closed = true
-                        break
-                    },
-                    .GoAway => {
-                        c.saw_goaway = true
-                    },
-                    _ => (),
-                }
+                if apply_non200_stream_event(mut c, ev) { break }
             },
         }
     }

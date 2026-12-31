@@ -1,0 +1,441 @@
+namespace bloodgate
+
+// ---------------------------------------------------------------------------
+// AuthStore service — credential & account-store seam
+// ---------------------------------------------------------------------------
+
+/// App-level credential store service so runtime and doctor/status paths can
+/// run against either on-disk stores (`AuthStore.Live`) or an in-memory store
+/// (`AuthStore.Memory`) in deterministic unit tests.
+pub service AuthStore {
+    fn load_credential(
+        auth_file_override: Option<str>,
+        account_override: Option<str>,
+    ) -> LoadedCredential fails { AuthError }
+    fn load_store(path: str) -> BloodgateAuthStore
+    fn save_account(
+        path: str,
+        name: str,
+        cred: StoredCredential,
+        make_active: bool,
+    ) -> BloodgateAuthStore fails { AuthError }
+    fn switch_account(path: str, name: str) -> BloodgateAuthStore fails { AuthError }
+    fn remove_account(path: str, name: Option<str>) -> (str, BloodgateAuthStore) fails { AuthError }
+}
+
+/// Live on-disk/environment [[AuthStore]] implementation.
+pub layer AuthStore.Live: AuthStore needs { std.sys.Env, std.sys.Fs } {
+    fn load_credential(
+        auth_file_override: Option<str>,
+        account_override: Option<str>,
+    ) -> LoadedCredential fails { AuthError } {
+        load_stored_credential_info(auth_file_override, account_override)?
+    }
+
+    fn load_store(path: str) -> BloodgateAuthStore {
+        load_bloodgate_auth_store(path)
+    }
+
+    fn save_account(
+        path: str,
+        name: str,
+        cred: StoredCredential,
+        make_active: bool,
+    ) -> BloodgateAuthStore fails { AuthError } {
+        save_account_credential(path, name, cred, make_active)?
+    }
+
+    fn switch_account(path: str, name: str) -> BloodgateAuthStore fails { AuthError } {
+        switch_active_account(path, name)?
+    }
+
+    fn remove_account(path: str, name: Option<str>) -> (str, BloodgateAuthStore) fails { AuthError } {
+        remove_account_credential(path, name)?
+    }
+}
+
+priv fn memory_auth_store_release(move cell: std.sync.Shared<std.sync.Mutex<BloodgateAuthStore>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv fn memory_auth_load_credential(
+    cell: view std.sync.Shared<std.sync.Mutex<BloodgateAuthStore>>,
+    auth_file_override: Option<str>,
+    account_override: Option<str>,
+) -> LoadedCredential fails { AuthError } {
+    let source = auth_file_override.clone() ?? "memory://auth.json"
+    let picked: Option<(str, StoredCredential)> = std.sync.Shared.with_mutex(cell) { mut st =>
+        pick_store_account(st, account_override)
+    }
+    let .Some((name, cred)) = picked else {
+        fail .NotFound { detail: "no matching credential in memory auth store" }
+    }
+    LoadedCredential {
+        cred,
+        source: source.clone(),
+        account: .Some(name),
+        store_path: .Some(source),
+        stat_sig: .None,
+        source_stat_sig: .None,
+    }
+}
+
+priv fn memory_auth_save_account(
+    cell: view std.sync.Shared<std.sync.Mutex<BloodgateAuthStore>>,
+    name: str,
+    cred: StoredCredential,
+    make_active: bool,
+) -> BloodgateAuthStore fails { AuthError } {
+    if !is_valid_account_name(name) {
+        fail .NotFound { detail: "invalid account name '$name'" }
+    }
+    std.sync.Shared.with_mutex(cell) { mut st =>
+        st.accounts.insert(name.clone(), cred.clone())
+        if make_active || st.active is .None {
+            st.active = .Some(name.clone())
+        }
+        st.clone()
+    }
+}
+
+priv fn memory_auth_switch_account(
+    cell: view std.sync.Shared<std.sync.Mutex<BloodgateAuthStore>>,
+    name: str,
+) -> BloodgateAuthStore fails { AuthError } {
+    let found: Option<BloodgateAuthStore> = std.sync.Shared.with_mutex(cell) { mut st =>
+        if !st.accounts.contains(name) {
+            return .None
+        }
+        st.active = .Some(name.clone())
+        .Some(st.clone())
+    }
+    let .Some(updated) = found else {
+        fail .NotFound { detail: "account '$name' not found in memory auth store" }
+    }
+    updated
+}
+
+priv fn memory_auth_remove_account(
+    cell: view std.sync.Shared<std.sync.Mutex<BloodgateAuthStore>>,
+    name: Option<str>,
+) -> (str, BloodgateAuthStore) fails { AuthError } {
+    let res: Result<(str, BloodgateAuthStore), AuthError> = std.sync.Shared.with_mutex(cell) { mut st =>
+        let target = match name {
+            .Some(n) => n.clone(),
+            .None => match st.active {
+                .Some(a) => a.clone(),
+                .None => return .Err(AuthError.NotFound { detail: "no active account in memory auth store" }),
+            },
+        }
+        if st.accounts.shift_remove(target) is .None {
+            return .Err(AuthError.NotFound { detail: "account '$target' not found in memory auth store" })
+        }
+        let was_active = match st.active {
+            .Some(a) => a == target,
+            .None => false,
+        }
+        if was_active {
+            let keys = st.accounts.keys_view()
+            st.active = if keys.len > 0u64 { .Some(keys[0].clone()) } else { .None }
+        }
+        .Ok((target, st.clone()))
+    }
+    res?
+}
+
+/// Deterministic in-memory [[AuthStore]] layer for tests (no filesystem or env access).
+pub layer AuthStore.Memory(move initial: BloodgateAuthStore): AuthStore {
+    let cell: std.sync.Shared<std.sync.Mutex<BloodgateAuthStore>> = std.sync.Shared.new_mutex(move initial)
+    defer memory_auth_store_release(move cell)
+
+    fn load_credential(
+        auth_file_override: Option<str>,
+        account_override: Option<str>,
+    ) -> LoadedCredential fails { AuthError } {
+        memory_auth_load_credential(cell, auth_file_override, account_override)?
+    }
+
+    fn load_store(_path: str) -> BloodgateAuthStore {
+        std.sync.Shared.with_mutex(cell) { mut st => st.clone() }
+    }
+
+    fn save_account(
+        _path: str,
+        name: str,
+        cred: StoredCredential,
+        make_active: bool,
+    ) -> BloodgateAuthStore fails { AuthError } {
+        memory_auth_save_account(cell, name, cred, make_active)?
+    }
+
+    fn switch_account(_path: str, name: str) -> BloodgateAuthStore fails { AuthError } {
+        memory_auth_switch_account(cell, name)?
+    }
+
+    fn remove_account(_path: str, name: Option<str>) -> (str, BloodgateAuthStore) fails { AuthError } {
+        memory_auth_remove_account(cell, name)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream service — Cursor Connect-RPC & dashboard HTTP seam
+// ---------------------------------------------------------------------------
+
+/// App-level upstream Cursor RPC/HTTP service so catalog discovery, agent URL
+/// resolution, and usage queries can be tested deterministically without sockets.
+pub shareable service Upstream {
+    fn unary_json(
+        call: UnaryRpcCall,
+        ids: bloodgate_core.DeviceIds,
+        timeout_ms: u64,
+    ) -> str fails { TransportError }
+    fn fetch_agent_url(
+        api_base: str,
+        token: str,
+        ids: bloodgate_core.DeviceIds,
+    ) -> str fails { TransportError }
+    fn fetch_models(
+        api_base: str,
+        token: str,
+        ids: bloodgate_core.DeviceIds,
+    ) -> Vec<bloodgate_core.ModelCatalogEntry> fails { TransportError }
+    fn fetch_dashboard_json(url: str, cookie: str, timeout_ms: u64) -> Option<str>
+}
+
+/// Companion control surface for [[Upstream.Stub]] to inspect recorded calls in tests.
+pub shareable service UpstreamStubCtrl {
+    fn recorded_procedures() -> Vec<str>
+    fn recorded_dashboard_urls() -> Vec<str>
+}
+
+pub struct UpstreamUnaryStub {
+    pub procedure: str,
+    pub reply: Result<str, TransportError>,
+}
+
+pub struct UpstreamStubConfig {
+    pub unary_replies: Vec<UpstreamUnaryStub> = [],
+    pub agent_url: Result<str, TransportError> = .Ok("https://agent.api5.cursor.sh"),
+    pub models: Result<Vec<bloodgate_core.ModelCatalogEntry>, TransportError> = .Ok([]),
+    pub dashboard_json: Option<str> = .None,
+}
+
+priv struct UpstreamStubState {
+    config: UpstreamStubConfig,
+    unary_cursor: Map<str, u64>,
+    procedures: Vec<str>,
+    dashboard_urls: Vec<str>,
+}
+
+priv fn upstream_live_dashboard_json(url: str, cookie: str, timeout_ms: u64) -> Option<str>
+    needs { http.Client } {
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_header("accept", "application/json")?
+            .with_header("cookie", cookie)?
+            .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 { return .None }
+    try { .Some(std.text.from_utf8(resp.body)?) } catch { std.Malformed => .None }
+}
+
+/// Live [[Upstream]] implementation backed by `http.Client`.
+pub layer Upstream.Live: Upstream needs { http.Client, std.sys.Clock, std.sys.Random } {
+    fn unary_json(
+        call: UnaryRpcCall,
+        ids: bloodgate_core.DeviceIds,
+        timeout_ms: u64,
+    ) -> str fails { TransportError } {
+        unary_connect_json(call, ids, timeout_ms)?
+    }
+
+    fn fetch_agent_url(
+        api_base: str,
+        token: str,
+        ids: bloodgate_core.DeviceIds,
+    ) -> str fails { TransportError } {
+        fetch_agent_url(api_base, token, ids)?
+    }
+
+    fn fetch_models(
+        api_base: str,
+        token: str,
+        ids: bloodgate_core.DeviceIds,
+    ) -> Vec<bloodgate_core.ModelCatalogEntry> fails { TransportError } {
+        fetch_cursor_models(api_base, token, ids)?
+    }
+
+    fn fetch_dashboard_json(url: str, cookie: str, timeout_ms: u64) -> Option<str> {
+        upstream_live_dashboard_json(url, cookie, timeout_ms)
+    }
+}
+
+priv fn upstream_stub_release(move cell: std.sync.Shared<std.sync.Mutex<UpstreamStubState>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv fn upstream_stub_next_unary(
+    mut st: UpstreamStubState,
+    procedure: str,
+) -> Result<str, TransportError> {
+    st.procedures.push(procedure.clone())
+    let want_idx = st.unary_cursor.lookup(procedure) ?? 0u64
+    let seen: u64 = 0u64
+    let last_match: Option<Result<str, TransportError>> = .None
+    for i in 0u64..st.config.unary_replies.len() {
+        let entry = st.config.unary_replies[i]
+        if entry.procedure == procedure {
+            if seen == want_idx {
+                st.unary_cursor.insert(procedure.clone(), want_idx + 1u64)
+                return entry.reply.clone()
+            }
+            last_match = .Some(entry.reply.clone())
+            seen += 1u64
+        }
+    }
+    match last_match {
+        .Some(r) => r,
+        .None => .Err(TransportError.Rpc { code: "not_found", status: 404u16, detail: "stub missing procedure ${procedure}" }),
+    }
+}
+
+priv fn upstream_stub_state_new(move config: UpstreamStubConfig) -> std.sync.Shared<std.sync.Mutex<UpstreamStubState>> {
+    std.sync.Shared.new_mutex(UpstreamStubState {
+        config,
+        unary_cursor: Map.new(),
+        procedures: [],
+        dashboard_urls: [],
+    })
+}
+
+/// Deterministic in-memory [[Upstream]] stub layer (no sockets, DNS, or TLS).
+pub layer Upstream.Stub(move config: UpstreamStubConfig): Upstream, UpstreamStubCtrl {
+    let cell: std.sync.Shared<std.sync.Mutex<UpstreamStubState>> = upstream_stub_state_new(move config)
+    defer upstream_stub_release(move cell)
+
+    fn unary_json(
+        call: UnaryRpcCall,
+        _ids: bloodgate_core.DeviceIds,
+        _timeout_ms: u64,
+    ) -> str fails { TransportError } {
+        let reply = std.sync.Shared.with_mutex(cell) { mut st =>
+            upstream_stub_next_unary(mut st, call.procedure)
+        }
+        reply?
+    }
+
+    fn fetch_agent_url(
+        _api_base: str,
+        _token: str,
+        _ids: bloodgate_core.DeviceIds,
+    ) -> str fails { TransportError } {
+        let reply = std.sync.Shared.with_mutex(cell) { mut st =>
+            st.procedures.push("fetch_agent_url")
+            st.config.agent_url.clone()
+        }
+        reply?
+    }
+
+    fn fetch_models(
+        _api_base: str,
+        _token: str,
+        _ids: bloodgate_core.DeviceIds,
+    ) -> Vec<bloodgate_core.ModelCatalogEntry> fails { TransportError } {
+        let reply = std.sync.Shared.with_mutex(cell) { mut st =>
+            st.procedures.push("fetch_models")
+            st.config.models.clone()
+        }
+        reply?
+    }
+
+    fn fetch_dashboard_json(url: str, _cookie: str, _timeout_ms: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            st.dashboard_urls.push(url.clone())
+            st.config.dashboard_json.clone()
+        }
+    }
+
+    fn recorded_procedures() -> Vec<str> {
+        std.sync.Shared.with_mutex(cell) { mut st => st.procedures.clone() }
+    }
+
+    fn recorded_dashboard_urls() -> Vec<str> {
+        std.sync.Shared.with_mutex(cell) { mut st => st.dashboard_urls.clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AcpRuntime service — ACP binary resolution, probing & usage seam
+// ---------------------------------------------------------------------------
+
+/// App-level ACP CLI runtime seam so backend discovery, `/health`, `doctor`,
+/// and ACP usage queries can run deterministically without subprocesses or PATH probes.
+pub service AcpRuntime {
+    fn resolve_bin(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> Option<str>
+    fn probe_version(bin: str) -> str
+    fn fetch_antigravity_usage(
+        bin: str,
+        profile_opt: Option<str>,
+    ) -> bloodgate_core.AntigravityUsageSnapshot fails { bloodgate_core.AcpError }
+    fn fetch_grok_usage_raw(bin: str) -> str fails { bloodgate_core.AcpError }
+}
+
+pub struct AcpRuntimeStubConfig {
+    pub bins: Map<str, str>,
+    pub versions: Map<str, str>,
+    pub agy_usage: Result<bloodgate_core.AntigravityUsageSnapshot, bloodgate_core.AcpError>,
+    pub grok_usage_raw: Result<str, bloodgate_core.AcpError>,
+}
+
+/// Live [[AcpRuntime]] implementation backed by PATH/FS discovery and subprocesses.
+pub layer AcpRuntime.Live: AcpRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn resolve_bin(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> Option<str> {
+        resolve_acp_bin(backend, cfg)
+    }
+
+    fn probe_version(bin: str) -> str {
+        probe_cli_version(bin)
+    }
+
+    fn fetch_antigravity_usage(
+        bin: str,
+        profile_opt: Option<str>,
+    ) -> bloodgate_core.AntigravityUsageSnapshot fails { bloodgate_core.AcpError } {
+        fetch_antigravity_usage(bin, profile_opt)?
+    }
+
+    fn fetch_grok_usage_raw(bin: str) -> str fails { bloodgate_core.AcpError } {
+        fetch_grok_usage_raw(bin)?
+    }
+}
+
+/// Deterministic in-memory [[AcpRuntime]] stub layer (no PATH/FS or subprocesses).
+pub layer AcpRuntime.Stub(move config: AcpRuntimeStubConfig): AcpRuntime {
+    fn resolve_bin(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> Option<str> {
+        let slug = bloodgate_core.backend_slug_for_config(backend, cfg)
+        config.bins.lookup(slug)
+    }
+
+    fn probe_version(bin: str) -> str {
+        config.versions.lookup(bin) ?? "unknown"
+    }
+
+    fn fetch_antigravity_usage(
+        _bin: str,
+        _profile_opt: Option<str>,
+    ) -> bloodgate_core.AntigravityUsageSnapshot fails { bloodgate_core.AcpError } {
+        config.agy_usage.clone()?
+    }
+
+    fn fetch_grok_usage_raw(_bin: str) -> str fails { bloodgate_core.AcpError } {
+        config.grok_usage_raw.clone()?
+    }
+}
+
+/// Live gateway service bundle combining [[AuthStore.Live]], [[Upstream.Live]], and [[AcpRuntime.Live]].
+pub bundle GatewayServices.Live = { AuthStore.Live, Upstream.Live, AcpRuntime.Live }

@@ -99,21 +99,21 @@ pub fn resolve_acp_bin(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.
 
 /// Cheap, zero-spawn availability check used by `/health` and `bloodgate setup opencode`.
 pub fn backend_is_enabled(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> bool
-    needs { std.sys.Env, std.sys.Fs } {
+    needs { AcpRuntime } {
     match backend {
         .Cursor => cfg.cursor_enabled,
-        .Antigravity => cfg.antigravity_enabled && resolve_acp_bin(.Antigravity, cfg).is_some(),
-        .CursorAcp => cfg.cursor_acp_enabled && resolve_acp_bin(.CursorAcp, cfg).is_some(),
-        .Grok => cfg.grok_enabled && resolve_acp_bin(.Grok, cfg).is_some(),
+        .Antigravity => cfg.antigravity_enabled && AcpRuntime.resolve_bin(.Antigravity, cfg).is_some(),
+        .CursorAcp => cfg.cursor_acp_enabled && AcpRuntime.resolve_bin(.CursorAcp, cfg).is_some(),
+        .Grok => cfg.grok_enabled && AcpRuntime.resolve_bin(.Grok, cfg).is_some(),
         .Custom(_) => match bloodgate_core.custom_acp_spec(backend, cfg) {
-            .Some(spec) => spec.enabled && resolve_acp_bin(backend, cfg).is_some(),
+            .Some(spec) => spec.enabled && AcpRuntime.resolve_bin(backend, cfg).is_some(),
             .None => false,
         },
     }
 }
 
 pub fn available_backends(cfg: bloodgate_core.ProxyConfig) -> Vec<bloodgate_core.BackendKind>
-    needs { std.sys.Env, std.sys.Fs } {
+    needs { AcpRuntime } {
     let out: Vec<bloodgate_core.BackendKind> = []
     if backend_is_enabled(.Cursor, cfg) { out.push(.Cursor) }
     if backend_is_enabled(.Antigravity, cfg) { out.push(.Antigravity) }
@@ -133,7 +133,7 @@ pub fn build_health_json(
     bound_port: u16,
     stats: Option<HealthRuntimeStats> = .None,
 ) -> str
-    needs { std.sys.Env, std.sys.Fs } {
+    needs { AcpRuntime } {
     let backends = available_backends(cfg)
     let host = if bind_host == "0.0.0.0" || bind_host.is_empty() { "127.0.0.1" } else { bind_host }
     let out = std.bytes.Bytes.new()
@@ -303,6 +303,113 @@ priv fn spike_set_acp_config(mut acp: AcpChild, backend: bloodgate_core.BackendK
     }
 }
 
+priv fn spike_resolve_cursor_token(
+    backend: bloodgate_core.BackendKind,
+    cfg: bloodgate_core.ProxyConfig,
+    slug: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    if !(backend is .CursorAcp) { return .None }
+    let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
+    if (try { Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?) } catch {
+        e => {
+            std.sys.Stdio.eprintln("spike($slug): stored credentials unavailable: ${std.text.show(e)}")
+            .None
+        },
+    }) is .Some(loaded) {
+        auth.apply_loaded(move loaded)
+    }
+    try { Option.Some(auth.resolve_token(false)?) } catch {
+        e => {
+            std.sys.Stdio.eprintln("spike($slug): cursor token unavailable: ${std.text.show(e)}")
+            .None
+        },
+    }
+}
+
+priv fn spike_append_message_content(cc: std.json.Cursor, mut text_out: std.bytes.Bytes) {
+    if bloodgate_core.json_kind(cc) is .Array {
+        let cit = cc
+        while bloodgate_core.json_next_elem(mut cit) is .Some(el) {
+            text_out.push_str(bloodgate_core.json_str(el, "text", ""))
+        }
+    } else {
+        text_out.push_str(bloodgate_core.json_str(cc, "text", ""))
+    }
+}
+
+priv fn spike_apply_session_update(
+    cur: std.json.Cursor,
+    mut text_out: std.bytes.Bytes,
+    mut tracker: bloodgate_core.AcpUsageTracker,
+) {
+    let .Some(pc) = bloodgate_core.json_opt_field(cur, "params") else { return }
+    let .Some(uc) = bloodgate_core.json_opt_field(pc, "update") else { return }
+    let kind = bloodgate_core.json_str(uc, "sessionUpdate", "")
+    if kind == "agent_message_chunk" {
+        if bloodgate_core.json_opt_field(uc, "content") is .Some(cc) {
+            spike_append_message_content(cc, mut text_out)
+        }
+    } else if kind == "usage_update" {
+        acp_observe_usage_update(uc, mut tracker)
+    }
+}
+
+priv fn spike_handle_prompt_line(
+    mut acp: AcpChild,
+    slug: str,
+    pid: u64,
+    line: str,
+    mut text_out: std.bytes.Bytes,
+    mut tracker: bloodgate_core.AcpUsageTracker,
+) -> Option<bool> needs { std.sys.Stdio } {
+    if line.is_empty() || !line.starts_with("{") { return .None }
+    let cur = std.json.Cursor.new(line)
+    let method = bloodgate_core.json_str(cur, "method", "")
+    if method.is_empty() {
+        let .Some(rid) = bloodgate_core.json_opt_u64(cur, "id") else { return .None }
+        if rid != pid { return .None }
+        if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
+            std.sys.Stdio.eprintln("spike($slug): prompt error: $emsg")
+            return .Some(false)
+        }
+        if bloodgate_core.json_opt_field(cur, "result") is .Some(rc) {
+            if bloodgate_core.json_opt_field(rc, "usage") is .Some(uc) {
+                tracker.observe_cursor(.None, uc)
+            }
+        }
+        return .Some(true)
+    }
+    if method == "session/update" {
+        spike_apply_session_update(cur, mut text_out, mut tracker)
+        return .None
+    }
+    acp_reply_unsolicited_request(mut acp, cur, method)
+    .None
+}
+
+priv fn spike_run_prompt_loop(
+    mut acp: AcpChild,
+    slug: str,
+    pid: u64,
+    mut text_out: std.bytes.Bytes,
+    mut tracker: bloodgate_core.AcpUsageTracker,
+) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let start_ms = acp_monotonic_ms()
+    loop {
+        if acp_remaining_poll_ms(start_ms, 45_000u64, 250u64).is_none() { return false }
+        match acp.read_line(250u64) {
+            .Timeout => continue,
+            .Eof => return false,
+            .Error(_) => return false,
+            .Line(line) => {
+                if spike_handle_prompt_line(mut acp, slug, pid, line, mut text_out, mut tracker) is .Some(done) {
+                    return done
+                }
+            },
+        }
+    }
+}
+
 pub fn run_acp_spike(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.ProxyConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, http.Client } {
     let slug = backend.slug()
@@ -312,26 +419,7 @@ pub fn run_acp_spike(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.Pr
     }
     std.sys.Stdio.eprintln("spike($slug): using $bin")
 
-    let cursor_tok: Option<str> = if backend is .CursorAcp {
-        let auth = AuthState.new(cfg.api_base, cfg.auth_file_override, cfg.account_override)
-        if (try { Option.Some(load_stored_credential_info(cfg.auth_file_override, cfg.account_override)?) } catch {
-            e => {
-                std.sys.Stdio.eprintln("spike($slug): stored credentials unavailable: ${std.text.show(e)}")
-                .None
-            },
-        }) is .Some(loaded) {
-            auth.apply_loaded(move loaded)
-        }
-        try { Option.Some(auth.resolve_token(false)?) } catch {
-            e => {
-                std.sys.Stdio.eprintln("spike($slug): cursor token unavailable: ${std.text.show(e)}")
-                .None
-            },
-        }
-    } else {
-        .None
-    }
-
+    let cursor_tok = spike_resolve_cursor_token(backend, cfg, slug)
     let acp = try { AcpChild.spawn_and_init(backend, bin, cfg, "/tmp", cursor_tok)? } catch {
         err => {
             std.sys.Stdio.eprintln("spike($slug): initialize/auth failed: ${err.detail()}")
@@ -369,94 +457,8 @@ pub fn run_acp_spike(backend: bloodgate_core.BackendKind, cfg: bloodgate_core.Pr
     acp.next_id += 1u64
     let _ = acp.send_line(bloodgate_core.encode_acp_prompt_json(pid, sid, "Reply with the single word: PONG", []))
     let text_out = std.bytes.Bytes.new()
-    let got_done: bool = false
     let tracker = bloodgate_core.AcpUsageTracker {}
-    let start_ms = acp_monotonic_ms()
-    while !got_done {
-        let now_ms = acp_monotonic_ms()
-        if now_ms >= start_ms && (now_ms - start_ms) >= 45_000u64 { break }
-        match acp.read_line(250u64) {
-            .Timeout => continue,
-            .Eof => break,
-            .Error(_) => break,
-            .Line(line) => {
-                if line.is_empty() || !line.starts_with("{") { continue }
-                let cur = std.json.Cursor.new(line)
-                let method = bloodgate_core.json_str(cur, "method", "")
-                if method.is_empty() {
-                    if bloodgate_core.json_opt_u64(cur, "id") is .Some(rid) {
-                        if rid == pid {
-                            if extract_jsonrpc_error_msg(cur) is .Some(emsg) {
-                                std.sys.Stdio.eprintln("spike($slug): prompt error: $emsg")
-                                break
-                            }
-                            if bloodgate_core.json_opt_field(cur, "result") is .Some(rc) {
-                                if bloodgate_core.json_opt_field(rc, "usage") is .Some(uc) {
-                                    tracker.observe_cursor(.None, uc)
-                                }
-                            }
-                            got_done = true
-                            break
-                        }
-                    }
-                    continue
-                }
-                if method == "session/request_permission" {
-                    if bloodgate_core.json_get_field(cur, "id") is .Some(ic) {
-                        let id_raw = bloodgate_core.json_raw_str(ic, "")
-                        let params_str = match bloodgate_core.json_opt_field(cur, "params") {
-                            .Some(pc) => bloodgate_core.json_raw_str(pc, "{}"),
-                            .None => "{}",
-                        }
-                        send_acp_permission_outcome(mut acp, id_raw, pick_permission_option_id(params_str, false))
-                    }
-                    continue
-                }
-                if method == "session/update" {
-                    if bloodgate_core.json_opt_field(cur, "params") is .Some(pc) {
-                        if bloodgate_core.json_opt_field(pc, "update") is .Some(uc) {
-                            let kind = bloodgate_core.json_str(uc, "sessionUpdate", "")
-                            if kind == "agent_message_chunk" {
-                                if bloodgate_core.json_opt_field(uc, "content") is .Some(cc) {
-                                    if bloodgate_core.json_kind(cc) is .Array {
-                                        let cit = cc
-                                        while bloodgate_core.json_next_elem(mut cit) is .Some(el) {
-                                            text_out.push_str(bloodgate_core.json_str(el, "text", ""))
-                                        }
-                                    } else {
-                                        text_out.push_str(bloodgate_core.json_str(cc, "text", ""))
-                                    }
-                                }
-                            } else if kind == "usage_update" {
-                                let used_opt = bloodgate_core.json_opt_u64(uc, "used")
-                                let recorded: bool = false
-                                if bloodgate_core.json_opt_field(uc, "_meta") is .Some(mc) {
-                                    if bloodgate_core.json_opt_field(mc, "antigravity") is .Some(agc) {
-                                        if bloodgate_core.json_opt_field(agc, "turnUsage") is .Some(tuc) {
-                                            tracker.observe_cursor(used_opt, tuc)
-                                            recorded = true
-                                        }
-                                    }
-                                }
-                                if !recorded {
-                                    if bloodgate_core.json_opt_field(uc, "usage") is .Some(tuc) {
-                                        tracker.observe_cursor(used_opt, tuc)
-                                    } else {
-                                        tracker.observe_raw(used_opt, .None, .None, .None, .None)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    continue
-                }
-                if bloodgate_core.json_get_field(cur, "id") is .Some(ic) {
-                    let id_raw = bloodgate_core.json_raw_str(ic, "")
-                    send_acp_method_not_found(mut acp, id_raw, method)
-                }
-            },
-        }
-    }
+    let got_done = spike_run_prompt_loop(mut acp, slug, pid, mut text_out, mut tracker)
     let usage = tracker.take_step_usage()
     let reply = bloodgate_core.bytes_into_str_or(move text_out, "")
     std.sys.Stdio.eprintln("spike($slug): usage in=${usage.input_tokens} out=${usage.output_tokens} cache_read=${usage.cache_read} reasoning=${usage.reasoning_tokens}")

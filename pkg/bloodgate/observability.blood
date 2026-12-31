@@ -340,6 +340,39 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+priv fn drain_health_probe_socket(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut tmp: std.bytes.Bytes,
+) -> bool needs { std.sys.Net } {
+    loop {
+        if buf.len() >= 32_768u64 { return false }
+        tmp.clear()
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut tmp, 4_096u64)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(n) => {
+                if n == 0u64 { return true }
+                buf.push_bytes(tmp.view_of())
+            },
+            .Err(e) => return !(e.kind is .WouldBlock),
+        }
+    }
+}
+
+priv fn extract_http_200_body(move buf: std.bytes.Bytes) -> Option<str> {
+    if buf.is_empty() { return .None }
+    let raw = bloodgate_core.bytes_into_str_or(move buf, "")
+    let sep = try { Option.Some(raw.find("\r\n\r\n")?) } catch { std.NotFound => .None }
+    let .Some(idx) = sep else { return .None }
+    let head = raw[0u64..idx]
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    .Some(raw[(idx + 4u64)..raw.len()].trim().clone())
+}
+
 priv fn probe_daemon_health(host: str, port: u16) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let connect_host = if host == "0.0.0.0" || host == "::" || host.is_empty() { "127.0.0.1" } else { host.clone() }
     let addr = if connect_host.contains(":") && !(connect_host.starts_with("[") && connect_host.ends_with("]")) {
@@ -369,51 +402,16 @@ priv fn probe_daemon_health(host: str, port: u16) -> Option<str> needs { std.sys
     let tmp = std.bytes.Bytes.with_capacity(4_096u64)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 2_000u64
-    loop {
-        if buf.len() >= 32_768u64 { break }
+    while buf.len() < 32_768u64 {
         let now_ms = std.sys.Clock.now() / 1_000_000u64
         if now_ms >= deadline_ms { break }
-        let rem_ms = deadline_ms - now_ms
         let ready = try {
-            std.sys.Poll.wait(mut poller, mut events, .Some(rem_ms * 1_000_000u64))?
+            std.sys.Poll.wait(mut poller, mut events, .Some((deadline_ms - now_ms) * 1_000_000u64))?
         } catch { std.sys.IoError => break }
-        if ready == 0u64 {
-            if (std.sys.Clock.now() / 1_000_000u64) >= deadline_ms { break }
-            continue
-        }
-        let done: bool = false
-        loop {
-            if buf.len() >= 32_768u64 { break }
-            tmp.clear()
-            let r: Result<u64, std.sys.IoError> = try {
-                .Ok(std.sys.Net.recv_upto(fd, mut tmp, 4_096u64)?)
-            } catch { e => .Err(e) }
-            match r {
-                .Ok(n) => {
-                    if n == 0u64 {
-                        done = true
-                        break
-                    }
-                    buf.push_bytes(tmp.view_of())
-                },
-                .Err(e) => {
-                    if e.kind is .WouldBlock { break }
-                    done = true
-                    break
-                },
-            }
-        }
-        if done { break }
+        if ready == 0u64 { continue }
+        if drain_health_probe_socket(fd, mut buf, mut tmp) { break }
     }
-    if buf.is_empty() { return .None }
-    let raw = bloodgate_core.bytes_into_str_or(move buf, "")
-    let sep = try { Option.Some(raw.find("\r\n\r\n")?) } catch { std.NotFound => .None }
-    let .Some(idx) = sep else { return .None }
-    let head = raw[0u64..idx]
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        return .None
-    }
-    .Some(raw[(idx + 4u64)..raw.len()].trim().clone())
+    extract_http_200_body(move buf)
 }
 
 priv fn build_daemon_health_check(daemon_url: str, body: str) -> DoctorCheck {
@@ -463,10 +461,184 @@ priv fn probe_cli_version(bin: str) -> str needs { std.sys.Process } {
     if first.len() > 80u64 { first[0u64..80u64].clone() } else { first.clone() }
 }
 
-pub fn run_doctor_checks(cfg: bloodgate_core.ProxyConfig) -> DoctorReport
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
-    let checks: Vec<DoctorCheck> = []
+priv fn doctor_check_config_file(mut checks: Vec<DoctorCheck>) needs { std.sys.Env, std.sys.Fs } {
+    let cfg_path = bloodgate_config_file_path()
+    if !fs_exists_quiet(cfg_path) { return }
+    try {
+        let raw = read_config_file_text(cfg_path)?
+        bloodgate_core.validate_config_json(raw)?
+        checks.push(DoctorCheck {
+            name: "config.file",
+            status: "ok",
+            detail: "${cfg_path} (valid JSON object)",
+        })
+    } catch {
+        err => checks.push(DoctorCheck {
+            name: "config.file",
+            status: "warn",
+            detail: "${cfg_path} (${err.message()})",
+        }),
+    }
+}
+
+priv fn doctor_cursor_cred_status(loaded: LoadedCredential, now_ms: u64) -> (str, str) {
+    let acct = loaded.account ?? "default"
+    match loaded.cred {
+        .OAuth { access, expires_ms, .. } => {
+            let exp = if expires_ms > 0u64 { expires_ms } else { decode_jwt_expiry_ms(access) ?? 0u64 }
+            if exp > 0u64 && now_ms >= exp {
+                ("warn", "account '${acct}' (${loaded.source}) access token expired; will refresh on next call")
+            } else if exp > 0u64 && (exp - now_ms) < 3_600_000u64 {
+                let mins = (exp - now_ms) / 60_000u64
+                ("ok", "account '${acct}' (${loaded.source}) valid (~${mins}m remaining, auto-refresh enabled)")
+            } else {
+                ("ok", "account '${acct}' (${loaded.source}) ready")
+            }
+        },
+        .ApiKey => ("ok", "account '${acct}' (${loaded.source}) API key configured"),
+        .AccessToken => ("ok", "account '${acct}' (${loaded.source}) access token configured"),
+    }
+}
+
+priv fn doctor_check_cursor_backend(
+    cfg: bloodgate_core.ProxyConfig,
+    mut checks: Vec<DoctorCheck>,
+) -> u64 needs { AuthStore, std.sys.Env, std.sys.Clock } {
+    if !cfg.cursor_enabled {
+        checks.push(DoctorCheck { name: "backend.cursor", status: "info", detail: "disabled (--no-cursor)" })
+        return 0u64
+    }
+    let store_path = cfg.auth_file_override.clone() ?? bloodgate_auth_file_path()
+    let loaded_opt: Option<LoadedCredential> = (try AuthStore.load_credential(cfg.auth_file_override, cfg.account_override)).ok()
+    match loaded_opt {
+        .Some(loaded) => {
+            let (status, detail) = doctor_cursor_cred_status(loaded, wall_epoch_ms())
+            checks.push(DoctorCheck { name: "backend.cursor", status, detail })
+            1u64
+        },
+        .None => {
+            checks.push(DoctorCheck {
+                name: "backend.cursor",
+                status: "warn",
+                detail: "no credentials in ${store_path} (run 'bloodgate login')",
+            })
+            0u64
+        },
+    }
+}
+
+priv fn doctor_check_single_acp(
+    kind: bloodgate_core.BackendKind,
+    cname: str,
+    enabled: bool,
+    disabled_detail: str,
+    missing_detail: str,
+    cfg: bloodgate_core.ProxyConfig,
+    mut checks: Vec<DoctorCheck>,
+) -> u64 needs { AcpRuntime } {
+    if !enabled {
+        checks.push(DoctorCheck { name: cname.clone(), status: "info", detail: disabled_detail.clone() })
+        return 0u64
+    }
+    match AcpRuntime.resolve_bin(kind, cfg) {
+        .Some(bin) => {
+            let ver = AcpRuntime.probe_version(bin)
+            checks.push(DoctorCheck { name: cname.clone(), status: "ok", detail: "${bin} (${ver})" })
+            1u64
+        },
+        .None => {
+            checks.push(DoctorCheck { name: cname.clone(), status: "warn", detail: missing_detail.clone() })
+            0u64
+        },
+    }
+}
+
+priv fn doctor_check_acp_backends(
+    cfg: bloodgate_core.ProxyConfig,
+    mut checks: Vec<DoctorCheck>,
+) -> u64 needs { AcpRuntime } {
     let ready: u64 = 0u64
+    let acp_backends: Vec<bloodgate_core.BackendKind> = [.Antigravity, .CursorAcp, .Grok]
+    for bi in 0u64..acp_backends.len() {
+        let b = acp_backends[bi]
+        ready += doctor_check_single_acp(
+            b,
+            "backend.${b.slug()}",
+            backend_is_enabled(b, cfg),
+            "disabled",
+            "CLI binary not found on PATH",
+            cfg,
+            mut checks,
+        )
+    }
+    for ci in 0u64..cfg.custom_acp_backends.len() {
+        let spec = cfg.custom_acp_backends[ci]
+        ready += doctor_check_single_acp(
+            .Custom(ci.to_u16()),
+            "backend.${spec.slug}",
+            spec.enabled,
+            "disabled (custom ACP)",
+            "custom ACP binary '${spec.binary}' not found on host",
+            cfg,
+            mut checks,
+        )
+    }
+    ready
+}
+
+priv fn doctor_check_agy_isolated_dir(
+    cfg: bloodgate_core.ProxyConfig,
+    mut checks: Vec<DoctorCheck>,
+) needs { std.sys.Env, std.sys.Fs } {
+    if !cfg.antigravity_enabled || !cfg.agy_profile_override.is_none() { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return }
+    let src_tok = "${home}/.gemini/antigravity-cli/antigravity-oauth-token"
+    let rel_dir = match std.sys.Env.var("BLOODGATE_AGY_GEMINI_DIR") {
+        .Some(v) => if v.trim().is_empty() { ".cache/bloodgate/agy-gemini" } else { v.trim().clone() },
+        .None => ".cache/bloodgate/agy-gemini",
+    }
+    let full_gemini = if rel_dir.starts_with("/") { rel_dir } else { std.path.join(home, rel_dir) }
+    let iso_tok = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "antigravity-oauth-token")
+    let iso_settings = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "settings.json")
+    if fs_exists_quiet(iso_tok) && fs_exists_quiet(iso_settings) {
+        checks.push(DoctorCheck { name: "agy.isolated_dir", status: "ok", detail: "${full_gemini} (settings + oauth token linked)" })
+    } else if fs_exists_quiet(src_tok) {
+        checks.push(DoctorCheck { name: "agy.isolated_dir", status: "info", detail: "source oauth token present; isolated dir ${full_gemini} initializes lazily on first request" })
+    } else {
+        checks.push(DoctorCheck { name: "agy.isolated_dir", status: "warn", detail: "no oauth token at ${src_tok} (run 'bloodgate login --backend antigravity')" })
+    }
+}
+
+priv fn doctor_check_session_cache(
+    cfg: bloodgate_core.ProxyConfig,
+    mut checks: Vec<DoctorCheck>,
+) needs { std.sys.Env, std.sys.Fs } {
+    match resolve_session_cache_dir(cfg.cache_dir_override) {
+        .Some(dir) => {
+            if fs_is_dir_quiet(dir) {
+                checks.push(DoctorCheck { name: "cache.sessions", status: "ok", detail: "${dir} (present)" })
+            } else {
+                checks.push(DoctorCheck { name: "cache.sessions", status: "info", detail: "${dir} (created on first persisted session)" })
+            }
+        },
+        .None => {
+            checks.push(DoctorCheck { name: "cache.sessions", status: "info", detail: "disabled (in-memory only)" })
+        },
+    }
+}
+
+pub fn run_doctor_backend_checks(cfg: bloodgate_core.ProxyConfig) -> (u64, Vec<DoctorCheck>)
+    needs { AuthStore, AcpRuntime, std.sys.Env, std.sys.Clock } {
+    let checks: Vec<DoctorCheck> = []
+    let ready = doctor_check_cursor_backend(cfg, mut checks)
+    ready += doctor_check_acp_backends(cfg, mut checks)
+    (ready, checks)
+}
+
+pub fn run_doctor_checks(cfg: bloodgate_core.ProxyConfig) -> DoctorReport
+    needs { AuthStore, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let checks: Vec<DoctorCheck> = []
     let display_host = if cfg.host.contains(":") && !(cfg.host.starts_with("[") && cfg.host.ends_with("]")) {
         "[${cfg.host}]"
     } else {
@@ -474,7 +646,6 @@ pub fn run_doctor_checks(cfg: bloodgate_core.ProxyConfig) -> DoctorReport
     }
     let daemon_url = "http://${display_host}:${cfg.port}"
 
-    // 1. Daemon reachability (/health) + version-drift & runtime/mux telemetry
     let daemon_running: bool = match probe_daemon_health(cfg.host, cfg.port) {
         .Some(body) => {
             checks.push(build_daemon_health_check(daemon_url, body))
@@ -490,144 +661,13 @@ pub fn run_doctor_checks(cfg: bloodgate_core.ProxyConfig) -> DoctorReport
         },
     }
 
-    // 1b. Optional declarative config file (~/.config/bloodgate/config.json or BLOODGATE_CONFIG_FILE)
-    let cfg_path = bloodgate_config_file_path()
-    if fs_exists_quiet(cfg_path) {
-        try {
-            let raw = read_config_file_text(cfg_path)?
-            bloodgate_core.validate_config_json(raw)?
-            checks.push(DoctorCheck {
-                name: "config.file",
-                status: "ok",
-                detail: "${cfg_path} (valid JSON object)",
-            })
-        } catch {
-            err => checks.push(DoctorCheck {
-                name: "config.file",
-                status: "warn",
-                detail: "${cfg_path} (${err.message()})",
-            }),
-        }
+    doctor_check_config_file(mut checks)
+    let (ready, backend_checks) = run_doctor_backend_checks(cfg)
+    for bi in 0u64..backend_checks.len() {
+        checks.push(backend_checks[bi].clone())
     }
-
-    // 2. Cursor native auth store & expiry
-    let store_path = match cfg.auth_file_override {
-        .Some(p) => p.clone(),
-        .None => bloodgate_auth_file_path(),
-    }
-    if !cfg.cursor_enabled {
-        checks.push(DoctorCheck { name: "backend.cursor", status: "info", detail: "disabled (--no-cursor)" })
-    } else {
-        let loaded_opt: Option<LoadedCredential> = (try load_stored_credential_info(cfg.auth_file_override, cfg.account_override)).ok()
-        match loaded_opt {
-            .Some(loaded) => {
-                let acct = loaded.account ?? "default"
-                let now_ms = wall_epoch_ms()
-                let status_detail: (str, str) = match loaded.cred {
-                    .OAuth { access, expires_ms, .. } => {
-                        let exp = if expires_ms > 0u64 { expires_ms } else { decode_jwt_expiry_ms(access) ?? 0u64 }
-                        if exp > 0u64 && now_ms >= exp {
-                            ("warn", "account '${acct}' (${loaded.source}) access token expired; will refresh on next call")
-                        } else if exp > 0u64 && (exp - now_ms) < 3_600_000u64 {
-                            let mins = (exp - now_ms) / 60_000u64
-                            ("ok", "account '${acct}' (${loaded.source}) valid (~${mins}m remaining, auto-refresh enabled)")
-                        } else {
-                            ("ok", "account '${acct}' (${loaded.source}) ready")
-                        }
-                    },
-                    .ApiKey => ("ok", "account '${acct}' (${loaded.source}) API key configured"),
-                    .AccessToken => ("ok", "account '${acct}' (${loaded.source}) access token configured"),
-                }
-                ready += 1u64
-                checks.push(DoctorCheck { name: "backend.cursor", status: status_detail.0, detail: status_detail.1 })
-            },
-            .None => {
-                checks.push(DoctorCheck {
-                    name: "backend.cursor",
-                    status: "warn",
-                    detail: "no credentials in ${store_path} (run 'bloodgate login')",
-                })
-            },
-        }
-    }
-
-    // 3. ACP backends (antigravity, cursor-acp, grok)
-    let acp_backends: Vec<bloodgate_core.BackendKind> = [.Antigravity, .CursorAcp, .Grok]
-    for bi in 0u64..acp_backends.len() {
-        let b = acp_backends[bi]
-        let cname = "backend.${b.slug()}"
-        if !backend_is_enabled(b, cfg) {
-            checks.push(DoctorCheck { name: cname, status: "info", detail: "disabled" })
-            continue
-        }
-        match resolve_acp_bin(b, cfg) {
-            .Some(bin) => {
-                let ver = probe_cli_version(bin)
-                ready += 1u64
-                checks.push(DoctorCheck { name: cname, status: "ok", detail: "${bin} (${ver})" })
-            },
-            .None => {
-                checks.push(DoctorCheck { name: cname, status: "warn", detail: "CLI binary not found on PATH" })
-            },
-        }
-    }
-
-    // 3b. Custom ACP backends configured in config.json
-    for ci in 0u64..cfg.custom_acp_backends.len() {
-        let spec = cfg.custom_acp_backends[ci]
-        let cb = bloodgate_core.BackendKind.Custom(ci.to_u16())
-        let cname = "backend.${spec.slug}"
-        if !spec.enabled {
-            checks.push(DoctorCheck { name: cname, status: "info", detail: "disabled (custom ACP)" })
-            continue
-        }
-        match resolve_acp_bin(cb, cfg) {
-            .Some(bin) => {
-                let ver = probe_cli_version(bin)
-                ready += 1u64
-                checks.push(DoctorCheck { name: cname, status: "ok", detail: "${bin} (${ver})" })
-            },
-            .None => {
-                checks.push(DoctorCheck { name: cname, status: "warn", detail: "custom ACP binary '${spec.binary}' not found on host" })
-            },
-        }
-    }
-
-    // 4. Antigravity isolated --gemini-dir OAuth token & settings check
-    if cfg.antigravity_enabled && cfg.agy_profile_override.is_none() {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if !home.is_empty() {
-            let src_tok = "${home}/.gemini/antigravity-cli/antigravity-oauth-token"
-            let rel_dir = match std.sys.Env.var("BLOODGATE_AGY_GEMINI_DIR") {
-                .Some(v) => if v.trim().is_empty() { ".cache/bloodgate/agy-gemini" } else { v.trim().clone() },
-                .None => ".cache/bloodgate/agy-gemini",
-            }
-            let full_gemini = if rel_dir.starts_with("/") { rel_dir } else { std.path.join(home, rel_dir) }
-            let iso_tok = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "antigravity-oauth-token")
-            let iso_settings = std.path.join(std.path.join(full_gemini, "antigravity-cli"), "settings.json")
-            if fs_exists_quiet(iso_tok) && fs_exists_quiet(iso_settings) {
-                checks.push(DoctorCheck { name: "agy.isolated_dir", status: "ok", detail: "${full_gemini} (settings + oauth token linked)" })
-            } else if fs_exists_quiet(src_tok) {
-                checks.push(DoctorCheck { name: "agy.isolated_dir", status: "info", detail: "source oauth token present; isolated dir ${full_gemini} initializes lazily on first request" })
-            } else {
-                checks.push(DoctorCheck { name: "agy.isolated_dir", status: "warn", detail: "no oauth token at ${src_tok} (run 'bloodgate login --backend antigravity')" })
-            }
-        }
-    }
-
-    // 5. Session cache directory
-    match resolve_session_cache_dir(cfg.cache_dir_override) {
-        .Some(dir) => {
-            if fs_is_dir_quiet(dir) {
-                checks.push(DoctorCheck { name: "cache.sessions", status: "ok", detail: "${dir} (present)" })
-            } else {
-                checks.push(DoctorCheck { name: "cache.sessions", status: "info", detail: "${dir} (created on first persisted session)" })
-            }
-        },
-        .None => {
-            checks.push(DoctorCheck { name: "cache.sessions", status: "info", detail: "disabled (in-memory only)" })
-        },
-    }
+    doctor_check_agy_isolated_dir(cfg, mut checks)
+    doctor_check_session_cache(cfg, mut checks)
 
     DoctorReport {
         version: BLOODGATE_VERSION,
@@ -681,7 +721,7 @@ pub fn format_doctor_json(rep: DoctorReport) -> str {
 }
 
 test "version, log level parsing, and health runtime stats json" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, AuthStore.Live, AcpRuntime.Live } {
         assert BLOODGATE_VERSION == "0.3.4"
         assert parse_log_level("off") == .Off
         assert parse_log_level("ERROR") == .Error

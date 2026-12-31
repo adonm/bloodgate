@@ -105,6 +105,101 @@ priv fn make_json_obj_2(p1: (str, str), p2: (str, str)) -> str {
     bloodgate_core.bytes_into_str_or(move b, "{}")
 }
 
+priv fn encode_shell_exec_args(tool: bloodgate_core.ToolSpec, command: str, cwd: str, timeout: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"command":"#)
+    std.json.push_str(mut b, command)
+    if !cwd.is_empty() {
+        b.push_byte(',')
+        std.json.push_str(mut b, tool_shell_cwd_key(tool))
+        b.push_byte(':')
+        std.json.push_str(mut b, cwd)
+    }
+    if timeout > 0u32 {
+        b.push_str(r#","timeout":"#)
+        b.push_u64(timeout.to_u64())
+    }
+    b.push_byte('}')
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => make_json_obj_1("command", command) }
+}
+
+priv fn encode_read_exec_args(tool: bloodgate_core.ToolSpec, path: str, offset: i32, limit: u32) -> str {
+    let path_key = tool_file_path_key(tool)
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    std.json.push_str(mut b, path_key)
+    b.push_byte(':')
+    std.json.push_str(mut b, path)
+    if offset > 0i32 {
+        b.push_str(r#","offset":"#)
+        b.push_i64(offset.to_i64())
+    }
+    if limit > 0u32 {
+        b.push_str(r#","limit":"#)
+        b.push_u64(limit.to_u64())
+    }
+    b.push_byte('}')
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => make_json_obj_1(path_key, path) }
+}
+
+priv fn encode_delete_exec_args(tool: bloodgate_core.ToolSpec, path: str) -> str {
+    if tool.name == "shell" || tool.name == "bash" || tool.name == "Shell" {
+        let command = if path.is_empty() { "true" } else { "rm -f -- ${shell_single_quote(path)}" }
+        return make_json_obj_1("command", command)
+    }
+    make_json_obj_1(tool_file_path_key(tool), path)
+}
+
+priv fn encode_grep_exec_args(
+    pattern: str,
+    path: str,
+    glob: str,
+    output_mode: str,
+    case_insensitive: bool,
+) -> (str, bool) {
+    if pattern.trim().is_empty() {
+        let glob_pat = if !glob.trim().is_empty() { glob.trim() } else { "**/*" }
+        let args = if path.is_empty() {
+            make_json_obj_1("pattern", glob_pat)
+        } else {
+            make_json_obj_2(("pattern", glob_pat), ("path", path.clone()))
+        }
+        return (args, true)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"pattern":"#)
+    std.json.push_str(mut b, pattern)
+    if !path.is_empty() {
+        b.push_str(r#","path":"#)
+        std.json.push_str(mut b, path)
+    }
+    if !glob.is_empty() {
+        b.push_str(r#","include":"#)
+        std.json.push_str(mut b, glob)
+    }
+    if case_insensitive {
+        b.push_str(r#","case_insensitive":true"#)
+    }
+    b.push_byte('}')
+    let args = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => make_json_obj_1("pattern", pattern) }
+    (args, output_mode == "files_with_matches")
+}
+
+priv fn encode_ls_exec_args(tool: bloodgate_core.ToolSpec, path: str) -> str {
+    // OpenCode read can list directories. Glob needs a pattern as well as a path.
+    if tool.name == "glob" || tool.name == "Glob" {
+        return if path.is_empty() {
+            make_json_obj_1("pattern", "*")
+        } else {
+            make_json_obj_2(("pattern", "*"), ("path", path.clone()))
+        }
+    }
+    if tool.name == "read" || tool.name == "Read" {
+        return make_json_obj_1(tool_file_path_key(tool), path)
+    }
+    make_json_obj_1("path", path)
+}
+
 /// Translate a declared client tool or return frames that resolve the unsupported Cursor exec locally.
 pub fn exec_to_pending_tool_call(move exec: bloodgate_core.ExecRequest, tools: Vec<bloodgate_core.ToolSpec>) -> Result<bloodgate_core.PendingToolCall, Vec<Vec<u8>>> {
     let .Some(tool) = find_exec_tool(exec.kind, tools) else {
@@ -113,100 +208,21 @@ pub fn exec_to_pending_tool_call(move exec: bloodgate_core.ExecRequest, tools: V
     let bloodgate_core.ExecRequest { id, exec_id, kind } = move exec
     let (tool_call_id, args_json, reply_kind): (str, str, bloodgate_core.ExecReplyKind) = match move kind {
         .McpCall { args_json, tool_call_id, .. } => (tool_call_id, args_json, .Mcp),
-        .Shell { command, cwd, timeout, tool_call_id, streaming } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str(r#"{"command":"#)
-            std.json.push_str(mut b, command)
-            if !cwd.is_empty() {
-                b.push_byte(',')
-                std.json.push_str(mut b, tool_shell_cwd_key(tool))
-                b.push_byte(':')
-                std.json.push_str(mut b, cwd)
-            }
-            if timeout > 0u32 {
-                b.push_str(r#","timeout":"#)
-                b.push_u64(timeout.to_u64())
-            }
-            b.push_byte('}')
-            let args = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => make_json_obj_1("command", command) }
-            (tool_call_id, args, .Shell { command, cwd, streaming })
-        },
-        .Read { path, offset, limit, tool_call_id } => {
-            let path_key = tool_file_path_key(tool)
-            let b = std.bytes.Bytes.new()
-            b.push_byte('{')
-            std.json.push_str(mut b, path_key)
-            b.push_byte(':')
-            std.json.push_str(mut b, path)
-            if offset > 0i32 {
-                b.push_str(r#","offset":"#)
-                b.push_i64(offset.to_i64())
-            }
-            if limit > 0u32 {
-                b.push_str(r#","limit":"#)
-                b.push_u64(limit.to_u64())
-            }
-            b.push_byte('}')
-            let args = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => make_json_obj_1(path_key, path) }
-            (tool_call_id, args, .Read { path })
-        },
-        .Write { path, content, tool_call_id } => {
-            let args = make_json_obj_2((tool_file_path_key(tool), path.clone()), ("content", content))
-            (tool_call_id, args, .Write { path })
-        },
-        .Delete { path, tool_call_id } => {
-            let args = if tool.name == "shell" || tool.name == "bash" || tool.name == "Shell" {
-                let command = if path.is_empty() { "true" } else { "rm -f -- ${shell_single_quote(path)}" }
-                make_json_obj_1("command", command)
-            } else {
-                make_json_obj_1(tool_file_path_key(tool), path)
-            }
-            (tool_call_id, args, .Delete { path })
-        },
+        .Shell { command, cwd, timeout, tool_call_id, streaming } =>
+            (tool_call_id, encode_shell_exec_args(tool, command, cwd, timeout), .Shell { command, cwd, streaming }),
+        .Read { path, offset, limit, tool_call_id } =>
+            (tool_call_id, encode_read_exec_args(tool, path, offset, limit), .Read { path }),
+        .Write { path, content, tool_call_id } =>
+            (tool_call_id, make_json_obj_2((tool_file_path_key(tool), path.clone()), ("content", content)), .Write { path }),
+        .Delete { path, tool_call_id } =>
+            (tool_call_id, encode_delete_exec_args(tool, path), .Delete { path }),
         .Grep { pattern, path, glob, output_mode, case_insensitive, tool_call_id } => {
-            if pattern.trim().is_empty() {
-                let glob_pat = if !glob.trim().is_empty() { glob.trim() } else { "**/*" }
-                let args = if path.is_empty() {
-                    make_json_obj_1("pattern", glob_pat)
-                } else {
-                    make_json_obj_2(("pattern", glob_pat), ("path", path.clone()))
-                }
-                (tool_call_id, args, .Grep { pattern, path, files_mode: true })
-            } else {
-                let b = std.bytes.Bytes.new()
-                b.push_str(r#"{"pattern":"#)
-                std.json.push_str(mut b, pattern)
-                if !path.is_empty() {
-                    b.push_str(r#","path":"#)
-                    std.json.push_str(mut b, path)
-                }
-                if !glob.is_empty() {
-                    b.push_str(r#","include":"#)
-                    std.json.push_str(mut b, glob)
-                }
-                if case_insensitive {
-                    b.push_str(r#","case_insensitive":true"#)
-                }
-                b.push_byte('}')
-                let args = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => make_json_obj_1("pattern", pattern) }
-                (tool_call_id, args, .Grep { pattern, path, files_mode: output_mode == "files_with_matches" })
-            }
+            let (args, files_mode) = encode_grep_exec_args(pattern, path, glob, output_mode, case_insensitive)
+            (tool_call_id, args, .Grep { pattern, path, files_mode })
         },
-        .Ls { path, tool_call_id } => {
-            // OpenCode read can list directories. Glob needs a pattern as well as a path.
-            let args = if tool.name == "glob" || tool.name == "Glob" {
-                if path.is_empty() { make_json_obj_1("pattern", "*") } else { make_json_obj_2(("pattern", "*"), ("path", path.clone())) }
-            } else if tool.name == "read" || tool.name == "Read" {
-                make_json_obj_1(tool_file_path_key(tool), path)
-            } else {
-                make_json_obj_1("path", path)
-            }
-            (tool_call_id, args, .Ls { path })
-        },
-        .Subagent { subagent_type, prompt, tool_call_id } => {
-            let args = make_json_obj_2(("subagent_type", subagent_type), ("prompt", prompt))
-            (tool_call_id, args, .Subagent)
-        },
+        .Ls { path, tool_call_id } => (tool_call_id, encode_ls_exec_args(tool, path), .Ls { path }),
+        .Subagent { subagent_type, prompt, tool_call_id } =>
+            (tool_call_id, make_json_obj_2(("subagent_type", subagent_type), ("prompt", prompt)), .Subagent),
         _ => return .Err([bloodgate_core.encode_exec_stream_close(id)]),
     }
     .Ok(bloodgate_core.PendingToolCall {

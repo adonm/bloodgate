@@ -83,16 +83,59 @@ priv fn bench_build_turn_reply_frames() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move combined)
 }
 
+priv fn bench_handle_h2_event(
+    mut h2: http.H2Socket,
+    ev: http.H2StreamEvent,
+    reply_bytes: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match ev {
+        .Headers { stream, .. } => {
+            let resp_hdrs: Vec<http.H2Field> = [
+                http.H2Field.new(":status", "200"),
+                http.H2Field.new("content-type", "application/connect+proto"),
+            ]
+            let _ = try { h2.send_headers(stream, move resp_hdrs, false)?; true } catch { http.H2Error => false }
+            let _ = try { h2.send_data(stream, reply_bytes, true)?; true } catch { http.H2Error => false }
+            let fl_dl = http.read_deadline(std.sys.Clock.now(), 2_000u64)
+            let _ = (try h2.flush(fl_dl)).is_ok()
+        },
+        .Data { stream, bytes, .. } => {
+            if !bytes.is_empty() {
+                let _ = try { h2.release_stream_capacity(stream, bytes.len())?; true } catch { http.H2Error => false }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn bench_serve_h2_conn(
+    move h2: http.H2Socket,
+    reply_bytes: [u8],
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    defer http.H2Socket.close(move h2)
+    while !(stop.with { a => a.load(.Acquire) }) {
+        let dl = http.read_deadline(std.sys.Clock.now(), 200u64)
+        let step_opt: Option<http.H2Poll> = try h2.poll_stream(dl)
+        match step_opt ?? .Eof {
+            .Timeout | .Progress => continue,
+            .Eof => break,
+            .Event(ev) => bench_handle_h2_event(mut h2, ev, reply_bytes),
+        }
+    }
+}
+
 priv fn bench_mock_h2_server(
     move listener: std.os.Fd,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    defer std.sys.Net.close_quiet(move listener)
     let reply_bytes = bench_build_turn_reply_frames()
     let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError => false }
     let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError => .None }
-    let .Some(poller) = poller_opt else {
-        std.sys.Net.close_quiet(move listener)
-        return
+    let .Some(poller) = poller_opt else { return }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError => false }
     }
     let _ = try {
         std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
@@ -108,42 +151,8 @@ priv fn bench_mock_h2_server(
         let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError => false }
         let h2_opt: Option<http.H2Socket> = (try http.H2Socket.accept(move cfd, http.H2Config.streaming())).ok()
         let .Some(h2) = h2_opt else { continue }
-
-        // Serve sequential streams over this pooled H2 connection until EOF or stop.
-        let conn_alive: bool = true
-        while conn_alive && !(stop.with { a => a.load(.Acquire) }) {
-            let dl = http.read_deadline(std.sys.Clock.now(), 200u64)
-            let step_opt: Option<http.H2Poll> = try h2.poll_stream(dl)
-            let step = step_opt ?? .Eof
-            match step {
-                .Timeout => continue,
-                .Progress => continue,
-                .Eof => { conn_alive = false },
-                .Event(ev) => match ev {
-                    .Headers { stream, .. } => {
-                        let resp_hdrs: Vec<http.H2Field> = [
-                            http.H2Field.new(":status", "200"),
-                            http.H2Field.new("content-type", "application/connect+proto"),
-                        ]
-                        let _ = try { h2.send_headers(stream, move resp_hdrs, false)?; true } catch { http.H2Error => false }
-                        let _ = try { h2.send_data(stream, reply_bytes.view_of(), true)?; true } catch { http.H2Error => false }
-                        let fl_dl = http.read_deadline(std.sys.Clock.now(), 2_000u64)
-                        let _ = (try h2.flush(fl_dl)).is_ok()
-                    },
-                    .Data { stream, bytes, .. } => {
-                        if !bytes.is_empty() {
-                            let _ = try { h2.release_stream_capacity(stream, bytes.len())?; true } catch { http.H2Error => false }
-                        }
-                    },
-                    _ => (),
-                },
-            }
-        }
-        http.H2Socket.close(move h2)
+        bench_serve_h2_conn(move h2, reply_bytes.view_of(), stop)
     }
-
-    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError => false }
-    std.sys.Net.close_quiet(move listener)
 }
 
 priv fn bench_read_http_response(fd: std.os.Fd, mut rx: std.bytes.Bytes, mut tmp: std.bytes.Bytes) -> bool
@@ -232,7 +241,7 @@ priv fn bench_run_keepalive_workload(
 
 /// Run the reproducible in-process mock benchmark suite and return structured timings.
 pub fn run_gateway_benchmark(requests: u64) -> BenchSummary
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
+    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
     let eff_reqs = if requests < 1u64 { 100u64 } else if requests > 5_000u64 { 5_000u64 } else { requests }
     let tmp_dir = "/tmp/bloodgate-bench-${new_uuid_v4()}"
     let _ = try { std.sys.Fs.make_dir_all(tmp_dir)?; true } catch { std.sys.IoError => false }
@@ -390,7 +399,7 @@ pub fn format_bench_json(sum: BenchSummary) -> str {
 
 test "P2c: Prometheus /metrics exposition, VmRSS parser, percentiles, and in-process mock benchmark" {
     provide { std.sys.Host } {
-    provide { tls.Unaudited, http.Client.Host } {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live } {
         // Percentile & VmRSS parsing
         assert percentile_u64([100u64, 50u64, 200u64, 150u64, 10u64], 50u64) == 100u64
         assert percentile_u64([100u64, 50u64, 200u64, 150u64, 10u64], 99u64) == 200u64

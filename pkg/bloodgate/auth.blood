@@ -861,47 +861,135 @@ pub fn AuthState.apply_loaded(mut state: AuthState, move loaded: LoadedCredentia
     state.loaded_source_stat = loaded.source_stat_sig
 }
 
+priv fn AuthState.should_check_disk(state: AuthState, force_refresh: bool, mono_now_ms: u64) -> bool {
+    if !(state.credential is .Some(_)) { return false }
+    if force_refresh || !state.has_stat_checked || state.stat_check_interval_ms == 0u64 { return true }
+    if mono_now_ms < state.last_stat_check_ms { return true }
+    (mono_now_ms - state.last_stat_check_ms) >= state.stat_check_interval_ms
+}
+
+priv fn AuthState.invalidate_if_disk_changed(
+    mut state: AuthState,
+    force_refresh: bool,
+    mono_now_ms: u64,
+) needs { std.sys.Env, std.sys.Fs } {
+    if !state.should_check_disk(force_refresh, mono_now_ms) { return }
+    state.last_stat_check_ms = mono_now_ms
+    state.has_stat_checked = true
+    let watch_path = state.auth_file.clone() ?? bloodgate_auth_file_path()
+    let changed: bool = file_stat_sig(watch_path) != state.loaded_stat
+    if !changed
+        && state.loaded_store_path is .None
+        && !state.loaded_source.is_empty()
+        && !state.loaded_source.starts_with("env:")
+    {
+        changed = fallback_stat_sig(state.loaded_source) != state.loaded_source_stat
+    }
+    if !changed { return }
+    state.credential = .None
+    state.cached_access = .None
+    state.cached_access_exp_ms = .None
+    state.loaded_store_path = .None
+    state.loaded_account = .None
+    state.loaded_source = ""
+    state.loaded_source_stat = .None
+}
+
+priv fn AuthState.try_cached_token(state: AuthState, force_refresh: bool, now_ms: u64) -> Option<str> {
+    if force_refresh { return .None }
+    let .Some(tok) = state.cached_access else { return .None }
+    let expiring = match state.cached_access_exp_ms {
+        .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, TOKEN_EXPIRY_THRESHOLD_MS),
+        .None => false,
+    }
+    if expiring { .None } else { .Some(tok.clone()) }
+}
+
+priv fn AuthState.persist_renewed_oauth(
+    mut state: AuthState,
+    renewed_cred: StoredCredential,
+    mono_now_ms: u64,
+) needs { std.sys.Fs } {
+    let .Some(sp) = state.loaded_store_path else { return }
+    let .Some(acct_name) = state.loaded_account else { return }
+    let _ = try {
+        let _ = save_account_credential(sp, acct_name, renewed_cred, false)?
+        state.loaded_stat = file_stat_sig(sp)
+        state.last_stat_check_ms = mono_now_ms
+        state.has_stat_checked = true
+        true
+    } catch {
+        AuthError.NotFound { .. } | AuthError.PolicyBlocked { .. } | AuthError.LoggedOut { .. }
+        | AuthError.Rejected { .. } | AuthError.Transient { .. } => false,
+    }
+}
+
+priv fn AuthState.resolve_oauth_token(
+    mut state: AuthState,
+    access: str,
+    refresh: str,
+    expires_ms: u64,
+    force_refresh: bool,
+    now_ms: u64,
+    mono_now_ms: u64,
+) -> str
+    needs { std.sys.Fs, http.Client }
+    fails { AuthError } {
+    let exp_opt = effective_oauth_expiry_ms(access, expires_ms)
+    let expiring_soon = match exp_opt {
+        .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, TOKEN_EXPIRY_THRESHOLD_MS),
+        .None => false,
+    }
+    if !force_refresh && !access.is_empty() && !expiring_soon {
+        state.cached_access_exp_ms = exp_opt
+        state.cached_access = .Some(access.clone())
+        return access.clone()
+    }
+    if refresh.is_empty() {
+        if !access.is_empty() {
+            state.cached_access_exp_ms = exp_opt
+            state.cached_access = .Some(access.clone())
+            return access.clone()
+        }
+        fail .LoggedOut { detail: "OAuth token expired and no refresh token is available" }
+    }
+    let renewed = try {
+        refresh_cursor_session(refresh, state.api_base)?
+    } catch {
+        e => {
+            let already_expired = match exp_opt {
+                .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, 0u64),
+                .None => false,
+            }
+            if !force_refresh && !access.is_empty() && !already_expired && (e is .Transient) {
+                state.cached_access_exp_ms = exp_opt
+                state.cached_access = .Some(access.clone())
+                return access.clone()
+            }
+            fail e
+        },
+    }
+    // Cursor IDE stores the renewed access token as both access and refresh.
+    let renewed_exp_opt = decode_jwt_expiry_ms(renewed)
+    let renewed_cred = StoredCredential.OAuth {
+        access: renewed.clone(),
+        refresh: renewed.clone(),
+        expires_ms: renewed_exp_opt ?? 0u64,
+    }
+    state.credential = .Some(renewed_cred.clone())
+    state.cached_access_exp_ms = renewed_exp_opt
+    state.cached_access = .Some(renewed.clone())
+    state.persist_renewed_oauth(renewed_cred, mono_now_ms)
+    renewed
+}
+
 /// Resolve a valid Bearer JWT, hot-reloading if bloodgate's auth store or active fallback store
 /// changed on disk (throttled on hot requests) and refreshing/exchanging on demand if expiring soon or forced.
 pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client }
     fails { AuthError } {
     let mono_now_ms = std.sys.Clock.now() / 1_000_000u64
-    let should_stat = state.credential is .Some(_)
-        && (force_refresh
-            || !state.has_stat_checked
-            || state.stat_check_interval_ms == 0u64
-            || mono_now_ms < state.last_stat_check_ms
-            || (mono_now_ms - state.last_stat_check_ms) >= state.stat_check_interval_ms)
-    if should_stat {
-        state.last_stat_check_ms = mono_now_ms
-        state.has_stat_checked = true
-        let watch_path = match state.auth_file {
-            .Some(p) => p.clone(),
-            .None => bloodgate_auth_file_path(),
-        }
-        let cur_sig = file_stat_sig(watch_path)
-        let changed: bool = cur_sig != state.loaded_stat
-        if !changed
-            && state.loaded_store_path is .None
-            && !state.loaded_source.is_empty()
-            && !state.loaded_source.starts_with("env:")
-        {
-            let cur_src_sig = fallback_stat_sig(state.loaded_source)
-            if cur_src_sig != state.loaded_source_stat {
-                changed = true
-            }
-        }
-        if changed {
-            state.credential = .None
-            state.cached_access = .None
-            state.cached_access_exp_ms = .None
-            state.loaded_store_path = .None
-            state.loaded_account = .None
-            state.loaded_source = ""
-            state.loaded_source_stat = .None
-        }
-    }
+    state.invalidate_if_disk_changed(force_refresh, mono_now_ms)
     if state.credential is .None {
         let loaded = load_stored_credential_info(state.auth_file, state.account)?
         state.apply_loaded(move loaded)
@@ -909,16 +997,8 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
         state.has_stat_checked = true
     }
     let now_ms = wall_epoch_ms()
-    if !force_refresh {
-        if state.cached_access is .Some(tok) {
-            let expiring = match state.cached_access_exp_ms {
-                .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, TOKEN_EXPIRY_THRESHOLD_MS),
-                .None => false,
-            }
-            if !expiring {
-                return tok.clone()
-            }
-        }
+    if state.try_cached_token(force_refresh, now_ms) is .Some(tok) {
+        return tok
     }
     let cred = state.credential.clone() ?? fail .NotFound { detail: "missing credential" }
     match cred {
@@ -933,74 +1013,8 @@ pub fn AuthState.resolve_token(mut state: AuthState, force_refresh: bool) -> str
             state.cached_access = .Some(access.clone())
             access
         },
-        .OAuth { access, refresh, expires_ms } => {
-            let exp_opt = effective_oauth_expiry_ms(access, expires_ms)
-            let expiring_soon = match exp_opt {
-                .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, TOKEN_EXPIRY_THRESHOLD_MS),
-                .None => false,
-            }
-            if !force_refresh && !access.is_empty() && !expiring_soon {
-                state.cached_access_exp_ms = exp_opt
-                state.cached_access = .Some(access.clone())
-                return access
-            }
-            if refresh.is_empty() {
-                if !access.is_empty() {
-                    state.cached_access_exp_ms = exp_opt
-                    state.cached_access = .Some(access.clone())
-                    return access
-                }
-                fail .LoggedOut { detail: "OAuth token expired and no refresh token is available" }
-            }
-            let renewed = try {
-                refresh_cursor_session(refresh, state.api_base)?
-            } catch {
-                e => {
-                    // If the existing token is not yet expired and refresh had a transient error, keep using it.
-                    let already_expired = match exp_opt {
-                        .Some(exp_ms) => is_expiry_soon(exp_ms, now_ms, 0u64),
-                        .None => false,
-                    }
-                    if !force_refresh && !access.is_empty() && !already_expired {
-                        if e is .Transient {
-                            state.cached_access_exp_ms = exp_opt
-                            state.cached_access = .Some(access.clone())
-                            return access
-                        }
-                    }
-                    fail e
-                },
-            }
-            // Cursor IDE stores the renewed access token as both access and refresh.
-            let renewed_exp_opt = decode_jwt_expiry_ms(renewed)
-            let exp = renewed_exp_opt ?? 0u64
-            let renewed_cred = StoredCredential.OAuth {
-                access: renewed.clone(),
-                refresh: renewed.clone(),
-                expires_ms: exp,
-            }
-            state.credential = .Some(renewed_cred.clone())
-            state.cached_access_exp_ms = renewed_exp_opt
-            state.cached_access = .Some(renewed.clone())
-            if state.loaded_store_path is .Some(sp) {
-                if state.loaded_account is .Some(acct_name) {
-                    let _ = try {
-                        let _ = save_account_credential(sp, acct_name, renewed_cred, false)?
-                        state.loaded_stat = file_stat_sig(sp)
-                        state.last_stat_check_ms = mono_now_ms
-                        state.has_stat_checked = true
-                        true
-                    } catch {
-                        AuthError.NotFound { .. } => false,
-                        AuthError.PolicyBlocked { .. } => false,
-                        AuthError.LoggedOut { .. } => false,
-                        AuthError.Rejected { .. } => false,
-                        AuthError.Transient { .. } => false,
-                    }
-                }
-            }
-            renewed
-        },
+        .OAuth { access, refresh, expires_ms } =>
+            state.resolve_oauth_token(access, refresh, expires_ms, force_refresh, now_ms, mono_now_ms)?,
     }
 }
 

@@ -15,7 +15,7 @@ priv fn load_cursor_catalog_cache(
     cfg: bloodgate_core.ProxyConfig,
     ka: bool,
 ) -> Result<bloodgate_core.ModelCatalogCache, bool>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
+    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
     if !cfg.cursor_enabled {
         return .Err(send_error_response(fd, bloodgate_core.HttpErrorResponse {
             status: 503u16,
@@ -48,6 +48,615 @@ priv fn find_published_model_json(published: Vec<bloodgate_core.PublishedModelEn
     .None
 }
 
+priv fn handle_public_mcp_route(
+    fd: std.os.Fd,
+    req: HttpInboundRequest,
+    req_id: str,
+    handles: view ProxyHandles,
+    allow_public_mcp: bool,
+) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let ka = req.keep_alive
+    if !allow_public_mcp {
+        log_event(.Warn, "http", "[${req_id}] rejected public request to internal MCP route ${req.path}")
+        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "not_found",
+            message: "Not found",
+        }, ka, req_id) && ka
+    }
+    if req.method is .Post {
+        let bridge_id = req.path[15u64..req.path.len()]
+        let (status, resp_json) = handle_internal_mcp_request(bridge_id, req.body.view_of(), handles.acp_mcp)
+        if status == 202u16 || resp_json.is_empty() {
+            let _ = send_empty_response(fd, status, false)
+            return false
+        }
+        let _ = send_json_response(fd, status, resp_json, [], false)
+        return false
+    }
+    if req.method is .Get {
+        let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false)
+        return false
+    }
+    if req.method is .Delete {
+        let _ = send_empty_response(fd, 204u16, false)
+        return false
+    }
+    send_empty_response(fd, 405u16, false) && false
+}
+
+priv fn collect_health_runtime_stats(
+    handles: view ProxyHandles,
+    now_ms: u64,
+) -> (HealthRuntimeStats, bloodgate_core.ProxyConfig, str, u16, u64, u64) {
+    let (cfg, convs, resps, resps_bytes, blob_convs, blobs_bytes, cooling_accts, started_ms) =
+        std.sync.Shared.with_mutex(handles.state) { mut st =>
+            (
+                st.config.clone(),
+                st.conversations.len(),
+                st.responses.len(),
+                st.responses.weight(),
+                st.blobs.conversation_count(),
+                st.blobs.total_bytes(),
+                st.account_pool.cooling_count(now_ms),
+                st.started_ms,
+            )
+        }
+    let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
+    let (acp_mux_alive, acp_mux_host_epoch, acp_mux_active_prompts, acp_mux_rpc_waiters, acp_mux_resident_sessions) =
+        std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
+            (ms.child_alive, ms.host_epoch, ms.active_prompts, ms.rpc_waiters, ms.sessions.len())
+        }
+    let mux_alive_idle: u64 = if acp_mux_alive && acp_mux_active_prompts == 0u64 && acp_mux_rpc_waiters == 0u64 { 1u64 } else { 0u64 }
+    let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() } + mux_alive_idle
+    let (bind_host, bound_port, acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
+        (m.bind_host.clone(), m.actual_port, m.saved_sessions.len(), m.active_session_ids.len())
+    }
+    let mcp_bridges = std.sync.Shared.with_mutex(handles.acp_mcp) { mut reg => reg.len() }
+    let runtime_stats = HealthRuntimeStats {
+        conversations: convs,
+        responses: resps,
+        responses_bytes: resps_bytes,
+        blob_conversations: blob_convs,
+        blobs_bytes,
+        held_runs,
+        acp_idle_children,
+        acp_saved_sessions,
+        acp_active_sessions,
+        mcp_bridges,
+        acp_mux_alive,
+        acp_mux_host_epoch,
+        acp_mux_active_prompts,
+        acp_mux_rpc_waiters,
+        acp_mux_resident_sessions,
+    }
+    (runtime_stats, cfg, bind_host, bound_port, cooling_accts, started_ms)
+}
+
+priv fn handle_health_get(
+    fd: std.os.Fd,
+    ka: bool,
+    req_id: str,
+    handles: view ProxyHandles,
+) -> bool needs { AcpRuntime, std.sys.Net } {
+    let (runtime_stats, cfg, bind_host, bound_port, _, _) = collect_health_runtime_stats(handles, 0u64)
+    let body = build_health_json(cfg, BLOODGATE_VERSION, bind_host, bound_port, .Some(runtime_stats))
+    send_json_response(fd, 200u16, body, [], ka, req_id) && ka
+}
+
+priv fn handle_metrics_get(
+    fd: std.os.Fd,
+    ka: bool,
+    req_id: str,
+    handles: view ProxyHandles,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let now_ms = wall_epoch_ms()
+    let (runtime_stats, _, _, _, cooling_accts, started_ms) = collect_health_runtime_stats(handles, now_ms)
+    let uptime_s: u64 = if started_ms > 0u64 && now_ms >= started_ms { (now_ms - started_ms) / 1_000u64 } else { 0u64 }
+    let body = format_prometheus_metrics(runtime_stats, handles.metrics, cooling_accts, uptime_s)
+    send_text_response(fd, 200u16, metrics.CONTENT_TYPE_PROMETHEUS, body, ka, req_id) && ka
+}
+
+priv fn send_published_model_lookup(
+    fd: std.os.Fd,
+    published: Vec<bloodgate_core.PublishedModelEntry>,
+    want_id: str,
+    created_s: u64,
+    ka: bool,
+) -> bool needs { std.sys.Net } {
+    match find_published_model_json(published, want_id, created_s) {
+        .Some(body) => send_json_response(fd, 200u16, body, [], ka) && ka,
+        .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "model_not_found",
+            message: "Model '${want_id}' not found",
+        }, ka) && ka,
+    }
+}
+
+priv fn handle_get_models(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    sub: str,
+    ka: bool,
+    handles: view ProxyHandles,
+) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
+    let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+    if backend is .Cursor {
+        let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
+            .Ok(c) => c,
+            .Err(keep) => return keep,
+        }
+        let json = if sub == "/models" { cat_cache.models_json } else { cat_cache.model_info_json }
+        return send_json_response(fd, 200u16, json, [], ka) && ka
+    }
+
+    // Lazy ACP backend catalog discovery (only touches THIS backend's CLI).
+    match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle, handles.acp_mux_tx, handles.acp_mux_state) {
+        .Ok(published) => {
+            let json = if sub == "/models" {
+                bloodgate_core.format_published_models_openai_json(published, wall_epoch_ms())
+            } else {
+                bloodgate_core.format_published_models_litellm_json(published)
+            }
+            send_json_response(fd, 200u16, json, [], ka) && ka
+        },
+        .Err(err) => send_error_response(fd, err, ka) && ka,
+    }
+}
+
+priv fn handle_get_model_by_id(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    want_id: str,
+    ka: bool,
+    handles: view ProxyHandles,
+) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
+    let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
+    let created_s: u64 = wall_epoch_ms() / 1_000u64
+    if backend is .Cursor {
+        let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
+            .Ok(c) => c,
+            .Err(keep) => return keep,
+        }
+        return send_published_model_lookup(fd, cat_cache.published, want_id, created_s, ka)
+    }
+    match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle, handles.acp_mux_tx, handles.acp_mux_state) {
+        .Ok(published) => send_published_model_lookup(fd, published, want_id, created_s, ka),
+        .Err(err) => send_error_response(fd, err, ka) && ka,
+    }
+}
+
+priv fn handle_get_cursor_usage(
+    fd: std.os.Fd,
+    usage_key: str,
+    ka: bool,
+    handles: view ProxyHandles,
+) -> bool needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
+    // `.Cursor` and `.CursorAcp` both share Cursor's account usage RPC.
+    let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
+        e => return send_error_response(fd, e, ka) && ka,
+    }
+    let (api_base, web_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        (st.config.api_base.clone(), st.config.website_base.clone(), st.device_ids.clone())
+    }
+    let snap = try {
+        fetch_cursor_usage(api_base.clone(), web_base.clone(), tok, ids.clone())?
+    } catch {
+        e => {
+            let is_401 = match e.clone() {
+                .Rpc { code, status, detail, .. } => !bloodgate_core.is_content_refusal_message(detail) && (status == 401u16 || code == "unauthenticated"),
+                _ => false,
+            }
+            if is_401 {
+                let tok2 = try { resolve_proxy_token(handles.auth, true)? } catch {
+                    e2 => return send_error_response(fd, e2, ka) && ka,
+                }
+                try { fetch_cursor_usage(api_base, web_base, tok2, ids)? } catch {
+                    e2 => return send_error_response(fd, classify_transport_rpc_error(e2), ka) && ka,
+                }
+            } else {
+                return send_error_response(fd, classify_transport_rpc_error(e), ka) && ka
+            }
+        },
+    }
+    let body = bloodgate_core.encode_usage_snapshot_json(snap)
+    let ts_ns = wall_epoch_ms() * 1_000_000u64
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
+    }
+    send_json_response(fd, 200u16, body, [], ka) && ka
+}
+
+priv fn handle_get_usage(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    ka: bool,
+    handles: view ProxyHandles,
+) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client } {
+    let now_ns = wall_epoch_ms() * 1_000_000u64
+    let usage_key: str = if backend is .Cursor || backend is .CursorAcp { "cursor" } else { backend.slug() }
+    let (cfg, cached_usage) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        (st.config.clone(), st.usage_cache.peek_at(usage_key, now_ns))
+    }
+    if cached_usage is .Some(body) {
+        return send_json_response(fd, 200u16, body, [], ka) && ka
+    }
+    if backend is .Antigravity {
+        let .Some(bin) = AcpRuntime.resolve_bin(.Antigravity, cfg) else {
+            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+                status: 503u16,
+                should_retry: false,
+                error_type: "server_error",
+                error_code: "antigravity_not_installed",
+                message: "Antigravity CLI ('agy') not found on PATH or ~/.local/bin/agy",
+            }, ka) && ka
+        }
+        return try {
+            let snap = AcpRuntime.fetch_antigravity_usage(bin, cfg.agy_profile_override)?
+            let body = bloodgate_core.encode_antigravity_usage_json(snap)
+            let ts_ns = wall_epoch_ms() * 1_000_000u64
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
+            }
+            send_json_response(fd, 200u16, body, [], ka) && ka
+        } catch {
+            err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Antigravity, err), ka) && ka,
+        }
+    }
+    if backend is .Grok {
+        let .Some(bin) = AcpRuntime.resolve_bin(.Grok, cfg) else {
+            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+                status: 503u16,
+                should_retry: false,
+                error_type: "server_error",
+                error_code: "grok_not_installed",
+                message: "Grok Build CLI ('grok') not found on PATH or ~/.local/bin/grok",
+            }, ka) && ka
+        }
+        return try {
+            let raw_json = AcpRuntime.fetch_grok_usage_raw(bin)?
+            let ts_ns = wall_epoch_ms() * 1_000_000u64
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                let _ = st.usage_cache.put_at(usage_key.clone(), raw_json.clone(), ts_ns)
+            }
+            send_json_response(fd, 200u16, raw_json, [], ka) && ka
+        } catch {
+            err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Grok, err), ka) && ka,
+        }
+    }
+    handle_get_cursor_usage(fd, usage_key, ka, handles)
+}
+
+priv fn handle_get_response_input_items(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    rid: str,
+    ka: bool,
+    req_id: str,
+    handles: view ProxyHandles,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let now_ms = wall_epoch_ms()
+    let now_ns = now_ms * 1_000_000u64
+    let (exists_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let ok = if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
+            rec.backend == backend && !rec.response_json.is_empty()
+        } else {
+            false
+        }
+        (ok, st.config.cache_dir_override.clone())
+    }
+    let exists = exists_mem
+        || (backend.is_acp() && load_acp_response_disk(cache_dir_opt, backend.slug(), rid, now_ms, bloodgate_core.RESPONSE_TTL_MS).is_some())
+    if exists {
+        return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka, req_id) && ka
+    }
+    send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        status: 404u16,
+        should_retry: false,
+        error_type: "invalid_request_error",
+        error_code: "not_found",
+        message: "Response '${rid}' not found",
+    }, ka, req_id) && ka
+}
+
+priv fn handle_get_response_by_id(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    rid: str,
+    ka: bool,
+    req_id: str,
+    handles: view ProxyHandles,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let now_ms = wall_epoch_ms()
+    let now_ns = now_ms * 1_000_000u64
+    let (found_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let hit: Option<str> = if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
+            if rec.backend == backend && !rec.response_json.is_empty() {
+                .Some(rec.response_json.clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        (hit, st.config.cache_dir_override.clone())
+    }
+    let found_json: Option<str> = match found_mem {
+        .Some(b) => .Some(b),
+        .None => if backend.is_acp() {
+            match load_acp_response_disk(cache_dir_opt, backend.slug(), rid, now_ms, bloodgate_core.RESPONSE_TTL_MS) {
+                .Some(disk_rec) => if !disk_rec.response_json.is_empty() { .Some(disk_rec.response_json) } else { .None },
+                .None => .None,
+            }
+        } else {
+            .None
+        },
+    }
+    match found_json {
+        .Some(body) => send_json_response(fd, 200u16, body, [], ka, req_id) && ka,
+        .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "not_found",
+            message: "Response '${rid}' not found",
+        }, ka, req_id) && ka,
+    }
+}
+
+priv fn handle_backend_get_route(
+    fd: std.os.Fd,
+    req_path: str,
+    backend: bloodgate_core.BackendKind,
+    sub: str,
+    ka: bool,
+    req_id: str,
+    handles: view ProxyHandles,
+) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, http.Client } {
+    if sub == "/models" || sub == "/model/info" {
+        return handle_get_models(fd, backend, sub, ka, handles)
+    }
+    if sub.starts_with("/models/") && sub.len() > 8u64 {
+        return handle_get_model_by_id(fd, backend, sub[8u64..sub.len()], ka, handles)
+    }
+    if sub == "/usage" {
+        return handle_get_usage(fd, backend, ka, handles)
+    }
+    if sub.starts_with("/responses/") && sub.ends_with("/input_items") && sub.len() > 23u64 {
+        return handle_get_response_input_items(fd, backend, sub[11u64..(sub.len() - 12u64)], ka, req_id, handles)
+    }
+    if sub.starts_with("/responses/") && sub.len() > 11u64 {
+        return handle_get_response_by_id(fd, backend, sub[11u64..sub.len()], ka, req_id, handles)
+    }
+    send_error_response(fd, bloodgate_core.HttpErrorResponse {
+        status: 405u16,
+        should_retry: false,
+        error_type: "invalid_request_error",
+        error_code: "method_not_allowed",
+        message: "Method not allowed for ${req_path}",
+    }, ka) && ka
+}
+
+priv fn handle_delete_response(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    rid: str,
+    ka: bool,
+    handles: view ProxyHandles,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let now_ns = wall_epoch_ms() * 1_000_000u64
+    let (removed_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        let matches_backend: bool = match st.responses.peek_view_at(rid, now_ns) {
+            .Some(rec) => rec.backend == backend,
+            .None => false,
+        }
+        let r = if matches_backend {
+            st.remove_response(rid, now_ns).is_some()
+        } else {
+            false
+        }
+        (r, st.config.cache_dir_override.clone())
+    }
+    let removed_disk: bool = if backend.is_acp() {
+        delete_acp_response_disk(cache_dir_opt, backend.slug(), rid)
+    } else {
+        false
+    }
+    let removed = removed_mem || removed_disk
+    let held_opt = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+        pool.checkout_by_response_for_backend(backend, rid)
+    }
+    let had_held: bool = match move held_opt {
+        .Some(entry) => {
+            HeldRunEntry.abort_and_release(move entry, "deleted via DELETE /responses/:id")
+            true
+        },
+        .None => false,
+    }
+    if !removed && !had_held {
+        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "not_found",
+            message: "Response '${rid}' not found",
+        }, ka) && ka
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"id":"#)
+    std.json.push_str(mut out, rid)
+    out.push_str(r#","object":"response","deleted":true}"#)
+    send_json_response(fd, 200u16, bloodgate_core.bytes_into_str_or(move out, r#"{"object":"response","deleted":true}"#), [], ka) && ka
+}
+
+priv fn handle_cancel_response(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    rid: str,
+    ka: bool,
+    handles: view ProxyHandles,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let held_opt = std.sync.Shared.with_mutex(handles.held) { mut pool =>
+        pool.checkout_by_response_for_backend(backend, rid)
+    }
+    let had_held: bool = match move held_opt {
+        .Some(entry) => {
+            HeldRunEntry.abort_and_release(move entry, "canceled via POST /responses/:id/cancel")
+            true
+        },
+        .None => false,
+    }
+    let now_ns = wall_epoch_ms() * 1_000_000u64
+    let stored_json: Option<str> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+        if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
+            if rec.backend == backend && !rec.response_json.is_empty() {
+                .Some(rec.response_json.clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    }
+    if !had_held && stored_json is .None {
+        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
+            status: 404u16,
+            should_retry: false,
+            error_type: "invalid_request_error",
+            error_code: "not_found",
+            message: "Response '${rid}' not found",
+        }, ka) && ka
+    }
+    let resp_body = match stored_json {
+        .Some(j) => j,
+        .None => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(r#"{"id":"#)
+            std.json.push_str(mut out, rid)
+            out.push_str(r#","object":"response","status":"cancelled"}"#)
+            bloodgate_core.bytes_into_str_or(move out, r#"{"object":"response","status":"cancelled"}"#)
+        },
+    }
+    send_json_response(fd, 200u16, resp_body, [], ka) && ka
+}
+
+priv fn handle_post_responses_stream(
+    fd: std.os.Fd,
+    backend: bloodgate_core.BackendKind,
+    parsed: bloodgate_core.ResponsesRequest,
+    metric_slug: str,
+    turn_start_ns: u64,
+    ka: bool,
+    req_id: str,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let sent_head: bool = false
+    let write_ok: bool = true
+    let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+        if ev.event_type == "poll" {
+            return !is_stop_requested(stop)
+        }
+        if is_stop_requested(stop) {
+            return false
+        }
+        let frame = bloodgate_core.format_sse_event(ev)
+        if !sent_head {
+            sent_head = true
+            let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
+            handles.metrics.record_ttft(metric_slug, ttft_ms)
+            if !send_sse_first_frame(fd, frame, ka, req_id) {
+                write_ok = false
+                return false
+            }
+            return true
+        }
+        if !send_sse_next_frame(fd, frame, ka) {
+            write_ok = false
+            return false
+        }
+        true
+    }
+    match turn_res {
+        .Ok(_) => {
+            handles.metrics.record_request(metric_slug, 200u16)
+            if sent_head && ka && write_ok {
+                return send_sse_chunked_end(fd)
+            }
+            false
+        },
+        .Err(err) => {
+            handles.metrics.record_request(metric_slug, err.status)
+            log_event(.Warn, "http", "[${req_id}] ${metric_slug} stream failed status=${err.status} code=${err.error_code}")
+            if !sent_head {
+                return send_error_response(fd, err, ka, req_id) && ka
+            }
+            if ka && write_ok {
+                let _ = send_sse_chunked_end(fd)
+            }
+            false
+        },
+    }
+}
+
+priv fn handle_post_responses(
+    fd: std.os.Fd,
+    req: HttpInboundRequest,
+    backend: bloodgate_core.BackendKind,
+    route_cfg: bloodgate_core.ProxyConfig,
+    ka: bool,
+    req_id: str,
+    handles: view ProxyHandles,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let body_str = try { std.text.from_utf8(req.body)? } catch {
+        std.Malformed => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_utf8", "Request body is not valid UTF-8"), ka) && ka,
+    }
+    let parsed = try { bloodgate_core.parse_responses_request(body_str)? } catch {
+        e => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_request", e.message), ka) && ka,
+    }
+    // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
+    parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
+    let metric_slug = bloodgate_core.backend_slug_for_config(backend, route_cfg)
+    let turn_start_ns = std.sys.Clock.now()
+
+    if parsed.stream {
+        return handle_post_responses_stream(fd, backend, parsed, metric_slug, turn_start_ns, ka, req_id, handles, stop)
+    }
+
+    let got_first_ev: bool = false
+    let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
+        if ev.event_type == "poll" {
+            return !is_stop_requested(stop)
+        }
+        if is_stop_requested(stop) {
+            return false
+        }
+        if !got_first_ev && ev.event_type != "keepalive" {
+            got_first_ev = true
+            let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
+            handles.metrics.record_ttft(metric_slug, ttft_ms)
+        }
+        true
+    }
+    match turn_res {
+        .Ok(resp_json) => {
+            handles.metrics.record_request(metric_slug, 200u16)
+            send_json_response(fd, 200u16, resp_json, [], ka, req_id) && ka
+        },
+        .Err(err) => {
+            handles.metrics.record_request(metric_slug, err.status)
+            log_event(.Warn, "http", "[${req_id}] ${metric_slug} turn failed status=${err.status} code=${err.error_code}")
+            send_error_response(fd, err, ka, req_id) && ka
+        },
+    }
+}
+
 priv fn dispatch_http_request(
     fd: std.os.Fd,
     req: HttpInboundRequest,
@@ -57,7 +666,7 @@ priv fn dispatch_http_request(
     handles: view ProxyHandles,
     allow_public_mcp: bool,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) -> bool needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     let ka = req.keep_alive
     let req_id = resolve_request_id(req.headers)
     log_event(.Debug, "http", "[${req_id}] ${std.text.show(req.method)} ${req.path}")
@@ -68,127 +677,17 @@ priv fn dispatch_http_request(
     // Security: ONLY serve `/_internal/mcp/` on the public listener when the dedicated loopback MCP
     // listener failed to bind (`allow_public_mcp == true`); otherwise reject with 404.
     if req.path.starts_with("/_internal/mcp/") {
-        if !allow_public_mcp {
-            log_event(.Warn, "http", "[${req_id}] rejected public request to internal MCP route ${req.path}")
-            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                status: 404u16,
-                should_retry: false,
-                error_type: "invalid_request_error",
-                error_code: "not_found",
-                message: "Not found",
-            }, ka, req_id) && ka
-        }
-        if req.method is .Post {
-            let bridge_id = req.path[15u64..req.path.len()]
-            let (status, resp_json) = handle_internal_mcp_request(bridge_id, req.body.view_of(), handles.acp_mcp)
-            if status == 202u16 || resp_json.is_empty() {
-                let _ = send_empty_response(fd, status, false)
-                return false
-            }
-            let _ = send_json_response(fd, status, resp_json, [], false)
-            return false
-        }
-        if req.method is .Get {
-            let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false)
-            return false
-        }
-        if req.method is .Delete {
-            let _ = send_empty_response(fd, 204u16, false)
-            return false
-        }
-        return send_empty_response(fd, 405u16, false) && false
+        return handle_public_mcp_route(fd, req, req_id, handles, allow_public_mcp)
     }
 
     // Health check + per-backend endpoint directory + live runtime stats (zero-spawn, lazy!)
     if req.method is .Get && (req.path == "/health" || req.path == "/") {
-        let (cfg, convs, resps, resps_bytes, blob_convs, blobs_bytes) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-            (
-                st.config.clone(),
-                st.conversations.len(),
-                st.responses.len(),
-                st.responses.weight(),
-                st.blobs.conversation_count(),
-                st.blobs.total_bytes(),
-            )
-        }
-        let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
-        let (acp_mux_alive, acp_mux_host_epoch, acp_mux_active_prompts, acp_mux_rpc_waiters, acp_mux_resident_sessions) =
-            std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
-                (ms.child_alive, ms.host_epoch, ms.active_prompts, ms.rpc_waiters, ms.sessions.len())
-            }
-        let mux_alive_idle: u64 = if acp_mux_alive && acp_mux_active_prompts == 0u64 && acp_mux_rpc_waiters == 0u64 { 1u64 } else { 0u64 }
-        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() } + mux_alive_idle
-        let (bind_host, bound_port, acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
-            (m.bind_host.clone(), m.actual_port, m.saved_sessions.len(), m.active_session_ids.len())
-        }
-        let mcp_bridges = std.sync.Shared.with_mutex(handles.acp_mcp) { mut reg => reg.len() }
-        let runtime_stats = HealthRuntimeStats {
-            conversations: convs,
-            responses: resps,
-            responses_bytes: resps_bytes,
-            blob_conversations: blob_convs,
-            blobs_bytes,
-            held_runs,
-            acp_idle_children,
-            acp_saved_sessions,
-            acp_active_sessions,
-            mcp_bridges,
-            acp_mux_alive,
-            acp_mux_host_epoch,
-            acp_mux_active_prompts,
-            acp_mux_rpc_waiters,
-            acp_mux_resident_sessions,
-        }
-        let body = build_health_json(cfg, BLOODGATE_VERSION, bind_host, bound_port, .Some(runtime_stats))
-        return send_json_response(fd, 200u16, body, [], ka, req_id) && ka
+        return handle_health_get(fd, ka, req_id, handles)
     }
 
     // Prometheus metrics exposition (`GET /metrics`)
     if req.method is .Get && req.path == "/metrics" {
-        let now_ms = wall_epoch_ms()
-        let (convs, resps, resps_bytes, blob_convs, blobs_bytes, cooling_accts, started_ms) =
-            std.sync.Shared.with_mutex(handles.state) { mut st =>
-                (
-                    st.conversations.len(),
-                    st.responses.len(),
-                    st.responses.weight(),
-                    st.blobs.conversation_count(),
-                    st.blobs.total_bytes(),
-                    st.account_pool.cooling_count(now_ms),
-                    st.started_ms,
-                )
-            }
-        let held_runs = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.len() }
-        let (acp_mux_alive, acp_mux_host_epoch, acp_mux_active_prompts, acp_mux_rpc_waiters, acp_mux_resident_sessions) =
-            std.sync.Shared.with_mutex(handles.acp_mux_state) { mut ms =>
-                (ms.child_alive, ms.host_epoch, ms.active_prompts, ms.rpc_waiters, ms.sessions.len())
-            }
-        let mux_alive_idle: u64 = if acp_mux_alive && acp_mux_active_prompts == 0u64 && acp_mux_rpc_waiters == 0u64 { 1u64 } else { 0u64 }
-        let acp_idle_children = std.sync.Shared.with_mutex(handles.acp_idle) { mut pool => pool.len() } + mux_alive_idle
-        let (acp_saved_sessions, acp_active_sessions) = std.sync.Shared.with_mutex(handles.acp_meta) { mut m =>
-            (m.saved_sessions.len(), m.active_session_ids.len())
-        }
-        let mcp_bridges = std.sync.Shared.with_mutex(handles.acp_mcp) { mut reg => reg.len() }
-        let runtime_stats = HealthRuntimeStats {
-            conversations: convs,
-            responses: resps,
-            responses_bytes: resps_bytes,
-            blob_conversations: blob_convs,
-            blobs_bytes,
-            held_runs,
-            acp_idle_children,
-            acp_saved_sessions,
-            acp_active_sessions,
-            mcp_bridges,
-            acp_mux_alive,
-            acp_mux_host_epoch,
-            acp_mux_active_prompts,
-            acp_mux_rpc_waiters,
-            acp_mux_resident_sessions,
-        }
-        let uptime_s: u64 = if started_ms > 0u64 && now_ms >= started_ms { (now_ms - started_ms) / 1_000u64 } else { 0u64 }
-        let body = format_prometheus_metrics(runtime_stats, handles.metrics, cooling_accts, uptime_s)
-        return send_text_response(fd, 200u16, metrics.CONTENT_TYPE_PROMETHEUS, body, ka, req_id) && ka
+        return handle_metrics_get(fd, ka, req_id, handles)
     }
 
     // Strict per-backend routing: `/<backend>/v1/{models,models/:id,model/info,responses,responses/:id,usage}`
@@ -211,407 +710,16 @@ priv fn dispatch_http_request(
     }
 
     if req.method is .Get {
-        if sub == "/models" || sub == "/model/info" {
-            let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
-            if backend is .Cursor {
-                let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
-                    .Ok(c) => c,
-                    .Err(keep) => return keep,
-                }
-                let json = if sub == "/models" { cat_cache.models_json } else { cat_cache.model_info_json }
-                return send_json_response(fd, 200u16, json, [], ka) && ka
-            }
-
-            // Lazy ACP backend catalog discovery (only touches THIS backend's CLI).
-            return match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle, handles.acp_mux_tx, handles.acp_mux_state) {
-                .Ok(published) => {
-                    let json = if sub == "/models" {
-                        bloodgate_core.format_published_models_openai_json(published, wall_epoch_ms())
-                    } else {
-                        bloodgate_core.format_published_models_litellm_json(published)
-                    }
-                    send_json_response(fd, 200u16, json, [], ka) && ka
-                },
-                .Err(err) => send_error_response(fd, err, ka) && ka,
-            }
-        }
-
-        if sub.starts_with("/models/") && sub.len() > 8u64 {
-            let want_id = sub[8u64..sub.len()]
-            let cfg = std.sync.Shared.with_mutex(handles.state) { mut st => st.config.clone() }
-            let created_s: u64 = wall_epoch_ms() / 1_000u64
-            if backend is .Cursor {
-                let cat_cache = match load_cursor_catalog_cache(fd, handles, cfg, ka) {
-                    .Ok(c) => c,
-                    .Err(keep) => return keep,
-                }
-                return match find_published_model_json(cat_cache.published, want_id, created_s) {
-                    .Some(body) => send_json_response(fd, 200u16, body, [], ka) && ka,
-                    .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                        status: 404u16,
-                        should_retry: false,
-                        error_type: "invalid_request_error",
-                        error_code: "model_not_found",
-                        message: "Model '${want_id}' not found",
-                    }, ka) && ka,
-                }
-            }
-            return match resolve_acp_backend_models(backend, cfg, handles.auth, handles.acp_meta, handles.acp_idle, handles.acp_mux_tx, handles.acp_mux_state) {
-                .Ok(published) => match find_published_model_json(published, want_id, created_s) {
-                    .Some(body) => send_json_response(fd, 200u16, body, [], ka) && ka,
-                    .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                        status: 404u16,
-                        should_retry: false,
-                        error_type: "invalid_request_error",
-                        error_code: "model_not_found",
-                        message: "Model '${want_id}' not found",
-                    }, ka) && ka,
-                },
-                .Err(err) => send_error_response(fd, err, ka) && ka,
-            }
-        }
-
-        if sub == "/usage" {
-            let now_ns = wall_epoch_ms() * 1_000_000u64
-            let usage_key: str = if backend is .Cursor || backend is .CursorAcp { "cursor" } else { backend.slug() }
-            let (cfg, cached_usage) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                (st.config.clone(), st.usage_cache.peek_at(usage_key, now_ns))
-            }
-            if cached_usage is .Some(body) {
-                return send_json_response(fd, 200u16, body, [], ka) && ka
-            }
-            if backend is .Antigravity {
-                let .Some(bin) = resolve_acp_bin(.Antigravity, cfg) else {
-                    return send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                        status: 503u16,
-                        should_retry: false,
-                        error_type: "server_error",
-                        error_code: "antigravity_not_installed",
-                        message: "Antigravity CLI ('agy') not found on PATH or ~/.local/bin/agy",
-                    }, ka) && ka
-                }
-                return try {
-                    let snap = fetch_antigravity_usage(bin, cfg.agy_profile_override)?
-                    let body = bloodgate_core.encode_antigravity_usage_json(snap)
-                    let ts_ns = wall_epoch_ms() * 1_000_000u64
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
-                    }
-                    send_json_response(fd, 200u16, body, [], ka) && ka
-                } catch {
-                    err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Antigravity, err), ka) && ka,
-                }
-            }
-            if backend is .Grok {
-                let .Some(bin) = resolve_acp_bin(.Grok, cfg) else {
-                    return send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                        status: 503u16,
-                        should_retry: false,
-                        error_type: "server_error",
-                        error_code: "grok_not_installed",
-                        message: "Grok Build CLI ('grok') not found on PATH or ~/.local/bin/grok",
-                    }, ka) && ka
-                }
-                return try {
-                    let raw_json = fetch_grok_usage_raw(bin)?
-                    let ts_ns = wall_epoch_ms() * 1_000_000u64
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        let _ = st.usage_cache.put_at(usage_key.clone(), raw_json.clone(), ts_ns)
-                    }
-                    send_json_response(fd, 200u16, raw_json, [], ka) && ka
-                } catch {
-                    err => send_error_response(fd, bloodgate_core.classify_acp_error_typed(.Grok, err), ka) && ka,
-                }
-            }
-            // `.Cursor` and `.CursorAcp` both share Cursor's account usage RPC.
-            let tok = try { resolve_proxy_token(handles.auth, false)? } catch {
-                e => return send_error_response(fd, e, ka) && ka,
-            }
-            let (api_base, web_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                (st.config.api_base.clone(), st.config.website_base.clone(), st.device_ids.clone())
-            }
-            let snap = try {
-                fetch_cursor_usage(api_base.clone(), web_base.clone(), tok, ids.clone())?
-            } catch {
-                e => {
-                    let is_401 = match e.clone() {
-                        .Rpc { code, status, detail, .. } => !bloodgate_core.is_content_refusal_message(detail) && (status == 401u16 || code == "unauthenticated"),
-                        _ => false,
-                    }
-                    if is_401 {
-                        let tok2 = try { resolve_proxy_token(handles.auth, true)? } catch {
-                            e2 => return send_error_response(fd, e2, ka) && ka,
-                        }
-                        try { fetch_cursor_usage(api_base, web_base, tok2, ids)? } catch {
-                            e2 => return send_error_response(fd, classify_transport_rpc_error(e2), ka) && ka,
-                        }
-                    } else {
-                        return send_error_response(fd, classify_transport_rpc_error(e), ka) && ka
-                    }
-                },
-            }
-            let body = bloodgate_core.encode_usage_snapshot_json(snap)
-            let ts_ns = wall_epoch_ms() * 1_000_000u64
-            std.sync.Shared.with_mutex(handles.state) { mut st =>
-                let _ = st.usage_cache.put_at(usage_key.clone(), body.clone(), ts_ns)
-            }
-            return send_json_response(fd, 200u16, body, [], ka) && ka
-        }
-
-        if sub.starts_with("/responses/") && sub.ends_with("/input_items") && sub.len() > 23u64 {
-            let rid = sub[11u64..(sub.len() - 12u64)]
-            let now_ms = wall_epoch_ms()
-            let now_ns = now_ms * 1_000_000u64
-            let (exists_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                let ok = if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
-                    rec.backend == backend && !rec.response_json.is_empty()
-                } else {
-                    false
-                }
-                (ok, st.config.cache_dir_override.clone())
-            }
-            let exists = exists_mem
-                || (backend.is_acp() && load_acp_response_disk(cache_dir_opt, backend.slug(), rid, now_ms, bloodgate_core.RESPONSE_TTL_MS).is_some())
-            if exists {
-                return send_json_response(fd, 200u16, r#"{"object":"list","data":[],"has_more":false}"#, [], ka, req_id) && ka
-            }
-            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                status: 404u16,
-                should_retry: false,
-                error_type: "invalid_request_error",
-                error_code: "not_found",
-                message: "Response '${rid}' not found",
-            }, ka, req_id) && ka
-        }
-
-        if sub.starts_with("/responses/") && sub.len() > 11u64 {
-            let rid = sub[11u64..sub.len()]
-            let now_ms = wall_epoch_ms()
-            let now_ns = now_ms * 1_000_000u64
-            let (found_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                let hit: Option<str> = if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
-                    if rec.backend == backend && !rec.response_json.is_empty() {
-                        .Some(rec.response_json.clone())
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
-                }
-                (hit, st.config.cache_dir_override.clone())
-            }
-            let found_json: Option<str> = match found_mem {
-                .Some(b) => .Some(b),
-                .None => if backend.is_acp() {
-                    match load_acp_response_disk(cache_dir_opt, backend.slug(), rid, now_ms, bloodgate_core.RESPONSE_TTL_MS) {
-                        .Some(disk_rec) => if !disk_rec.response_json.is_empty() { .Some(disk_rec.response_json) } else { .None },
-                        .None => .None,
-                    }
-                } else {
-                    .None
-                },
-            }
-            return match found_json {
-                .Some(body) => send_json_response(fd, 200u16, body, [], ka, req_id) && ka,
-                .None => send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                    status: 404u16,
-                    should_retry: false,
-                    error_type: "invalid_request_error",
-                    error_code: "not_found",
-                    message: "Response '${rid}' not found",
-                }, ka, req_id) && ka,
-            }
-        }
-
-        return send_error_response(fd, bloodgate_core.HttpErrorResponse {
-            status: 405u16,
-            should_retry: false,
-            error_type: "invalid_request_error",
-            error_code: "method_not_allowed",
-            message: "Method not allowed for ${req.path}",
-        }, ka) && ka
+        return handle_backend_get_route(fd, req.path, backend, sub, ka, req_id, handles)
     }
-
     if req.method is .Delete && sub.starts_with("/responses/") && sub.len() > 11u64 {
-        let rid = sub[11u64..sub.len()]
-        let now_ns = wall_epoch_ms() * 1_000_000u64
-        let (removed_mem, cache_dir_opt) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-            let matches_backend: bool = match st.responses.peek_view_at(rid, now_ns) {
-                .Some(rec) => rec.backend == backend,
-                .None => false,
-            }
-            let r = if matches_backend {
-                st.remove_response(rid, now_ns).is_some()
-            } else {
-                false
-            }
-            (r, st.config.cache_dir_override.clone())
-        }
-        let removed_disk: bool = if backend.is_acp() {
-            delete_acp_response_disk(cache_dir_opt, backend.slug(), rid)
-        } else {
-            false
-        }
-        let removed = removed_mem || removed_disk
-        let held_opt = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-            pool.checkout_by_response_for_backend(backend, rid)
-        }
-        let had_held: bool = match move held_opt {
-            .Some(entry) => {
-                HeldRunEntry.abort_and_release(move entry, "deleted via DELETE /responses/:id")
-                true
-            },
-            .None => false,
-        }
-        if !removed && !had_held {
-            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                status: 404u16,
-                should_retry: false,
-                error_type: "invalid_request_error",
-                error_code: "not_found",
-                message: "Response '${rid}' not found",
-            }, ka) && ka
-        }
-        let out = std.bytes.Bytes.new()
-        out.push_str(r#"{"id":"#)
-        std.json.push_str(mut out, rid)
-        out.push_str(r#","object":"response","deleted":true}"#)
-        return send_json_response(fd, 200u16, bloodgate_core.bytes_into_str_or(move out, r#"{"object":"response","deleted":true}"#), [], ka) && ka
+        return handle_delete_response(fd, backend, sub[11u64..sub.len()], ka, handles)
     }
-
     if req.method is .Post && sub.starts_with("/responses/") && sub.ends_with("/cancel") && sub.len() > 18u64 {
-        let rid = sub[11u64..(sub.len() - 7u64)]
-        let held_opt = std.sync.Shared.with_mutex(handles.held) { mut pool =>
-            pool.checkout_by_response_for_backend(backend, rid)
-        }
-        let had_held: bool = match move held_opt {
-            .Some(entry) => {
-                HeldRunEntry.abort_and_release(move entry, "canceled via POST /responses/:id/cancel")
-                true
-            },
-            .None => false,
-        }
-        let now_ns = wall_epoch_ms() * 1_000_000u64
-        let stored_json: Option<str> = std.sync.Shared.with_mutex(handles.state) { mut st =>
-            if st.responses.peek_view_at(rid, now_ns) is .Some(rec) {
-                if rec.backend == backend && !rec.response_json.is_empty() {
-                    .Some(rec.response_json.clone())
-                } else {
-                    .None
-                }
-            } else {
-                .None
-            }
-        }
-        if !had_held && stored_json is .None {
-            return send_error_response(fd, bloodgate_core.HttpErrorResponse {
-                status: 404u16,
-                should_retry: false,
-                error_type: "invalid_request_error",
-                error_code: "not_found",
-                message: "Response '${rid}' not found",
-            }, ka) && ka
-        }
-        let resp_body = match stored_json {
-            .Some(j) => j,
-            .None => {
-                let out = std.bytes.Bytes.new()
-                out.push_str(r#"{"id":"#)
-                std.json.push_str(mut out, rid)
-                out.push_str(r#","object":"response","status":"cancelled"}"#)
-                bloodgate_core.bytes_into_str_or(move out, r#"{"object":"response","status":"cancelled"}"#)
-            },
-        }
-        return send_json_response(fd, 200u16, resp_body, [], ka) && ka
+        return handle_cancel_response(fd, backend, sub[11u64..(sub.len() - 7u64)], ka, handles)
     }
-
     if req.method is .Post && sub == "/responses" {
-        let body_str = try { std.text.from_utf8(req.body)? } catch {
-            std.Malformed => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_utf8", "Request body is not valid UTF-8"), ka) && ka,
-        }
-        let parsed = try { bloodgate_core.parse_responses_request(body_str)? } catch {
-            e => return send_error_response(fd, bloodgate_core.bad_request_error("invalid_request", e.message), ka) && ka,
-        }
-        // Prefer OpenCode's per-session/subagent `x-opencode-session-id` header over shared `prompt_cache_key`.
-        parsed.prompt_cache_key = resolve_session_cache_key(req.headers, parsed.prompt_cache_key)
-        let metric_slug = bloodgate_core.backend_slug_for_config(backend, route_cfg)
-        let turn_start_ns = std.sys.Clock.now()
-
-        if parsed.stream {
-            let sent_head: bool = false
-            let write_ok: bool = true
-            let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
-                if ev.event_type == "poll" {
-                    return !is_stop_requested(stop)
-                }
-                if is_stop_requested(stop) {
-                    return false
-                }
-                let frame = bloodgate_core.format_sse_event(ev)
-                if !sent_head {
-                    sent_head = true
-                    let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
-                    handles.metrics.record_ttft(metric_slug, ttft_ms)
-                    if !send_sse_first_frame(fd, frame, ka, req_id) {
-                        write_ok = false
-                        return false
-                    }
-                    return true
-                }
-                if !send_sse_next_frame(fd, frame, ka) {
-                    write_ok = false
-                    return false
-                }
-                true
-            }
-            match turn_res {
-                .Ok(_) => {
-                    handles.metrics.record_request(metric_slug, 200u16)
-                    if sent_head && ka && write_ok {
-                        return send_sse_chunked_end(fd)
-                    }
-                    return false
-                },
-                .Err(err) => {
-                    handles.metrics.record_request(metric_slug, err.status)
-                    log_event(.Warn, "http", "[${req_id}] ${metric_slug} stream failed status=${err.status} code=${err.error_code}")
-                    if !sent_head {
-                        return send_error_response(fd, err, ka, req_id) && ka
-                    }
-                    if ka && write_ok {
-                        let _ = send_sse_chunked_end(fd)
-                    }
-                    return false
-                },
-            }
-        }
-
-        let got_first_ev: bool = false
-        let turn_res = execute_turn_for_backend(backend, parsed, handles) { ev =>
-            if ev.event_type == "poll" {
-                return !is_stop_requested(stop)
-            }
-            if is_stop_requested(stop) {
-                return false
-            }
-            if !got_first_ev && ev.event_type != "keepalive" {
-                got_first_ev = true
-                let ttft_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000u64
-                handles.metrics.record_ttft(metric_slug, ttft_ms)
-            }
-            true
-        }
-        return match turn_res {
-            .Ok(resp_json) => {
-                handles.metrics.record_request(metric_slug, 200u16)
-                send_json_response(fd, 200u16, resp_json, [], ka, req_id) && ka
-            },
-            .Err(err) => {
-                handles.metrics.record_request(metric_slug, err.status)
-                log_event(.Warn, "http", "[${req_id}] ${metric_slug} turn failed status=${err.status} code=${err.error_code}")
-                send_error_response(fd, err, ka, req_id) && ka
-            },
-        }
+        return handle_post_responses(fd, req, backend, route_cfg, ka, req_id, handles, stop)
     }
 
     send_error_response(fd, bloodgate_core.HttpErrorResponse {
@@ -642,7 +750,7 @@ priv fn handle_client_connection(
     handles: view ProxyHandles,
     allow_public_mcp: bool,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
 
     // Open and register ONE poller (if available) and reuse one poll_events Vec for the connection lifetime.
@@ -763,7 +871,7 @@ priv fn conn_worker_loop(
     handles: view ProxyHandles,
     allow_public_mcp: bool,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) needs { Upstream, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
     loop {
         let fd = try { conn_rx.recv()? } catch { std.sync.ChannelClosed => break }
         handle_client_connection(move fd, handles, allow_public_mcp, stop)
@@ -791,13 +899,190 @@ pub fn bind_proxy_listener(host: str, port: u16) -> std.os.Fd
     std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
 }
 
+priv fn bind_optional_mcp_listener(any_acp_enabled: bool) -> Vec<std.os.Fd> needs { std.sys.Net } {
+    let mcp_listeners: Vec<std.os.Fd> = Vec.new_linear()
+    if any_acp_enabled {
+        let mcp_bind_opt: Option<std.os.Fd> = try {
+            .Some(bind_proxy_listener("127.0.0.1", 0u16)?)
+        } catch { std.sys.IoError => .None }
+        match move mcp_bind_opt {
+            .Some(mfd) => Vec.push_linear(mut mcp_listeners, move mfd),
+            .None => (),
+        }
+    }
+    mcp_listeners
+}
+
+priv fn reap_expired_server_pools(
+    mono_now: u64,
+    acp_idle_ttl_ms: u64,
+    held_ttl_ms: u64,
+    acp_idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    held_shared: view std.sync.Shared<std.sync.Mutex<HeldRunPool>>,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let expired_acp = std.sync.Shared.with_mutex(acp_idle_shared) { mut pool =>
+        pool.take_expired(mono_now, acp_idle_ttl_ms)
+    }
+    if !expired_acp.is_empty() {
+        log_event(.Info, "reaper", "reaping ${expired_acp.len()} expired idle ACP child(ren)")
+    }
+    abort_acp_children(move expired_acp)
+    let expired_held = std.sync.Shared.with_mutex(held_shared) { mut pool =>
+        pool.take_expired(wall_epoch_ms(), held_ttl_ms)
+    }
+    if !expired_held.is_empty() {
+        log_event(.Info, "reaper", "reaping ${expired_held.len()} expired held run(s)")
+    }
+    abort_held_runs(move expired_held, "held run expired")
+}
+
+priv fn enqueue_accepted_connection(
+    move cfd: std.os.Fd,
+    reset_nonblock: bool,
+    set_nonblock_on_full: bool,
+    is_mcp: bool,
+    tx: view std.sync.Sink<std.os.Fd>,
+    gateway_metrics: GatewayMetrics,
+) needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    // Reset O_NONBLOCK on accepted sockets (BSD/macOS inherit listener flags).
+    if reset_nonblock {
+        let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError => false }
+    }
+    if tx.try_send(move cfd) is .Err(se) {
+        match move se {
+            .Full { item } => {
+                if set_nonblock_on_full {
+                    let _ = try { std.sys.Net.set_nonblocking(item, true)?; true } catch { std.sys.IoError => false }
+                }
+                if is_mcp {
+                    gateway_metrics.record_mcp_queue_full()
+                    log_event(.Warn, "server", "internal MCP connection queue full; returning 503")
+                } else {
+                    gateway_metrics.record_public_queue_full()
+                    log_event(.Warn, "server", "public connection queue full; returning 503")
+                }
+                send_overloaded_503(item)
+                std.sys.Net.close_quiet(move item)
+            },
+            .Closed { item } => std.sys.Net.close_quiet(move item),
+        }
+    }
+}
+
+priv fn drain_listener_accepts(
+    lfd: std.os.Fd,
+    nonblock: bool,
+    is_mcp: bool,
+    tx: view std.sync.Sink<std.os.Fd>,
+    gateway_metrics: GatewayMetrics,
+) needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let max_a = if nonblock { MAX_ACCEPTS_PER_WAKE } else { 1u64 }
+    for _ in 0u64..max_a {
+        let cfd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept(lfd)?)
+        } catch { e => .Err(e) }
+        match move cfd_res {
+            .Ok(cfd) => enqueue_accepted_connection(move cfd, nonblock, true, is_mcp, tx, gateway_metrics),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn setup_accept_poller(
+    listener: std.os.Fd,
+    mcp_listeners: Vec<std.os.Fd>,
+    mut poller: std.sys.Poller,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Poll } {
+    let pub_nonblock = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError => false }
+    let mcp_nonblock: bool = if !mcp_listeners.is_empty() {
+        try { std.sys.Net.set_nonblocking(mcp_listeners[0], true)?; true } catch { std.sys.IoError => false }
+    } else {
+        false
+    }
+    let _ = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError => false }
+    if !mcp_listeners.is_empty() {
+        let _ = try {
+            std.sys.Poll.register_fd(mut poller, mcp_listeners[0].borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError => false }
+    }
+    (pub_nonblock, mcp_nonblock)
+}
+
+priv fn collect_ready_accept_flags(events: Vec<std.sys.PollEvent>, ready: u64) -> (bool, bool) {
+    let accept_pub: bool = false
+    let accept_mcp: bool = false
+    for ei in 0u64..ready {
+        if ei < events.len() {
+            if events[ei].token.raw == 1u64 { accept_pub = true }
+            if events[ei].token.raw == 2u64 { accept_mcp = true }
+        }
+    }
+    (accept_pub, accept_mcp)
+}
+
+priv fn run_polled_accept_loop(
+    listener: std.os.Fd,
+    mcp_listeners: Vec<std.os.Fd>,
+    mut poller: std.sys.Poller,
+    acp_idle_ttl_ms: u64,
+    held_ttl_ms: u64,
+    acp_idle_shared: view std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
+    held_shared: view std.sync.Shared<std.sync.Mutex<HeldRunPool>>,
+    conn_tx: view std.sync.Sink<std.os.Fd>,
+    mcp_conn_tx: view std.sync.Sink<std.os.Fd>,
+    gateway_metrics: GatewayMetrics,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let last_reap_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let half_ttl = acp_idle_ttl_ms / 2u64
+    let reap_interval_ms: u64 = if half_ttl < 100u64 { 100u64 } else if half_ttl < 15_000u64 { half_ttl } else { 15_000u64 }
+    let (pub_nonblock, mcp_nonblock) = setup_accept_poller(listener, mcp_listeners, mut poller)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    while !(stop.with { a => a.load(.Acquire) }) {
+        let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))? } catch { std.sys.IoError => 0u64 }
+        let mono_now = std.sys.Clock.now() / 1_000_000u64
+        if mono_now >= last_reap_ms + reap_interval_ms {
+            last_reap_ms = mono_now
+            reap_expired_server_pools(mono_now, acp_idle_ttl_ms, held_ttl_ms, acp_idle_shared, held_shared)
+        }
+        if ready == 0u64 { continue }
+        let (accept_pub, accept_mcp) = collect_ready_accept_flags(events, ready)
+        if accept_pub {
+            drain_listener_accepts(listener, pub_nonblock, false, conn_tx, gateway_metrics)
+        }
+        if accept_mcp && !mcp_listeners.is_empty() {
+            drain_listener_accepts(mcp_listeners[0], mcp_nonblock, true, mcp_conn_tx, gateway_metrics)
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError => false }
+}
+
+priv fn run_fallback_accept_loop(
+    listener: std.os.Fd,
+    conn_tx: view std.sync.Sink<std.os.Fd>,
+    gateway_metrics: GatewayMetrics,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    while !(stop.with { a => a.load(.Acquire) }) {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError => .None }
+        match move cfd_opt {
+            .Some(cfd) => enqueue_accepted_connection(move cfd, false, false, false, conn_tx, gateway_metrics),
+            .None => break,
+        }
+    }
+}
+
 /// Run the full proxy server (HTTP/1.1 + Keep-Alive + SSE + WebSocket + Held-Run workers) on an already-bound listener
 /// until `stop` becomes `true`. Cleanly drains and closes all workers, held Runs, pooled H2 sockets, and listeners on exit.
 pub fn run_proxy_server_on_listener(
     move listener: std.os.Fd,
     config: bloodgate_core.ProxyConfig,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
+) needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls } {
     let ids = derive_device_ids()
     let run_workers = if config.run_workers == 0u64 { 4u64 } else { config.run_workers }
     let conn_workers = if config.conn_workers == 0u64 { 64u64 } else { config.conn_workers }
@@ -810,16 +1095,7 @@ pub fn run_proxy_server_on_listener(
 
     // Dedicated loopback listener + worker pool for internal ACP MCP callbacks (`POST /_internal/mcp/<id>`),
     // spawned ONLY when at least one ACP backend is enabled so Cursor-only servers don't waste threads.
-    let mcp_listeners: Vec<std.os.Fd> = Vec.new_linear()
-    if any_acp_enabled {
-        let mcp_bind_opt: Option<std.os.Fd> = try {
-            .Some(bind_proxy_listener("127.0.0.1", 0u16)?)
-        } catch { std.sys.IoError => .None }
-        match move mcp_bind_opt {
-            .Some(mfd) => Vec.push_linear(mut mcp_listeners, move mfd),
-            .None => (),
-        }
-    }
+    let mcp_listeners = bind_optional_mcp_listener(any_acp_enabled)
     let mcp_port: u16 = if !mcp_listeners.is_empty() {
         try { std.sys.Net.local_port(mcp_listeners[0])? } catch { std.sys.IoError => bound_port }
     } else {
@@ -947,7 +1223,7 @@ pub fn run_proxy_server_on_listener(
                     metrics: gateway_metrics.share(),
                 }
                 let stop_ref = std.sync.Shared.share(stop)
-                conn_worker_loop(conn_ch, h_ref, allow_public_mcp, stop_ref)
+                provide { AcpRuntime.Live } { conn_worker_loop(conn_ch, h_ref, allow_public_mcp, stop_ref) }
                 std.sync.Shared.release_atomic(move stop_ref)
                 ProxyHandles.release(move h_ref)
             }
@@ -970,140 +1246,22 @@ pub fn run_proxy_server_on_listener(
         log_event(.Info, "server", "started v${BLOODGATE_VERSION} on ${bind_host}:${bound_port} (mcp_port=${mcp_port}, conn_workers=${conn_workers}, run_workers=${run_workers}, acp_workers=${acp_workers})")
 
         // Accept loop with 100ms poll timeout + non-blocking accept drain + periodic idle reaping.
-        let last_reap_ms: u64 = std.sys.Clock.now() / 1_000_000u64
-        let half_ttl = acp_idle_ttl_ms / 2u64
-        let reap_interval_ms: u64 = if half_ttl < 100u64 { 100u64 } else if half_ttl < 15_000u64 { half_ttl } else { 15_000u64 }
         let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError => .None }
         match poller_opt {
-            .Some(poller) => {
-                let pub_nonblock = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError => false }
-                let mcp_nonblock: bool = if !mcp_listeners.is_empty() {
-                    try { std.sys.Net.set_nonblocking(mcp_listeners[0], true)?; true } catch { std.sys.IoError => false }
-                } else {
-                    false
-                }
-                let _ = try {
-                    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-                    true
-                } catch { std.sys.IoError => false }
-                if !mcp_listeners.is_empty() {
-                    let _ = try {
-                        std.sys.Poll.register_fd(mut poller, mcp_listeners[0].borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
-                        true
-                    } catch { std.sys.IoError => false }
-                }
-                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
-                while !(stop.with { a => a.load(.Acquire) }) {
-                    let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))? } catch { std.sys.IoError => 0u64 }
-                    let mono_now = std.sys.Clock.now() / 1_000_000u64
-                    if mono_now >= last_reap_ms + reap_interval_ms {
-                        last_reap_ms = mono_now
-                        let expired_acp = std.sync.Shared.with_mutex(acp_idle_shared) { mut pool =>
-                            pool.take_expired(mono_now, acp_idle_ttl_ms)
-                        }
-                        if !expired_acp.is_empty() {
-                            log_event(.Info, "reaper", "reaping ${expired_acp.len()} expired idle ACP child(ren)")
-                        }
-                        abort_acp_children(move expired_acp)
-                        let expired_held = std.sync.Shared.with_mutex(held_shared) { mut pool =>
-                            pool.take_expired(wall_epoch_ms(), held_ttl_ms)
-                        }
-                        if !expired_held.is_empty() {
-                            log_event(.Info, "reaper", "reaping ${expired_held.len()} expired held run(s)")
-                        }
-                        abort_held_runs(move expired_held, "held run expired")
-                    }
-                    if ready == 0u64 { continue }
-                    let accept_pub: bool = false
-                    let accept_mcp: bool = false
-                    for ei in 0u64..ready {
-                        if ei < events.len() {
-                            if events[ei].token.raw == 1u64 { accept_pub = true }
-                            if events[ei].token.raw == 2u64 { accept_mcp = true }
-                        }
-                    }
-                    if accept_pub {
-                        let max_a = if pub_nonblock { MAX_ACCEPTS_PER_WAKE } else { 1u64 }
-                        for _ in 0u64..max_a {
-                            let cfd_res: Result<std.os.Fd, std.sys.IoError> = try {
-                                .Ok(std.sys.Net.accept(listener)?)
-                            } catch { e => .Err(e) }
-                            match move cfd_res {
-                                .Ok(cfd) => {
-                                    // Reset O_NONBLOCK on accepted sockets (BSD/macOS inherit listener flags).
-                                    if pub_nonblock {
-                                        let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError => false }
-                                    }
-                                    if conn_tx.try_send(move cfd) is .Err(se) {
-                                        match move se {
-                                            .Full { item } => {
-                                                let _ = try { std.sys.Net.set_nonblocking(item, true)?; true } catch { std.sys.IoError => false }
-                                                gateway_metrics.record_public_queue_full()
-                                                log_event(.Warn, "server", "public connection queue full; returning 503")
-                                                send_overloaded_503(item)
-                                                std.sys.Net.close_quiet(move item)
-                                            },
-                                            .Closed { item } => std.sys.Net.close_quiet(move item),
-                                        }
-                                    }
-                                },
-                                .Err(_) => break,
-                            }
-                        }
-                    }
-                    if accept_mcp && !mcp_listeners.is_empty() {
-                        let max_m = if mcp_nonblock { MAX_ACCEPTS_PER_WAKE } else { 1u64 }
-                        for _ in 0u64..max_m {
-                            let cfd_res: Result<std.os.Fd, std.sys.IoError> = try {
-                                .Ok(std.sys.Net.accept(mcp_listeners[0])?)
-                            } catch { e => .Err(e) }
-                            match move cfd_res {
-                                .Ok(cfd) => {
-                                    // Reset O_NONBLOCK on accepted sockets (BSD/macOS inherit listener flags).
-                                    if mcp_nonblock {
-                                        let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError => false }
-                                    }
-                                    if mcp_conn_tx.try_send(move cfd) is .Err(se) {
-                                        match move se {
-                                            .Full { item } => {
-                                                let _ = try { std.sys.Net.set_nonblocking(item, true)?; true } catch { std.sys.IoError => false }
-                                                gateway_metrics.record_mcp_queue_full()
-                                                log_event(.Warn, "server", "internal MCP connection queue full; returning 503")
-                                                send_overloaded_503(item)
-                                                std.sys.Net.close_quiet(move item)
-                                            },
-                                            .Closed { item } => std.sys.Net.close_quiet(move item),
-                                        }
-                                    }
-                                },
-                                .Err(_) => break,
-                            }
-                        }
-                    }
-                }
-                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError => false }
-            },
-            .None => {
-                while !(stop.with { a => a.load(.Acquire) }) {
-                    let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError => .None }
-                    match move cfd_opt {
-                        .Some(cfd) => {
-                            if conn_tx.try_send(move cfd) is .Err(se) {
-                                match move se {
-                                    .Full { item } => {
-                                        gateway_metrics.record_public_queue_full()
-                                        log_event(.Warn, "server", "public connection queue full; returning 503")
-                                        send_overloaded_503(item)
-                                        std.sys.Net.close_quiet(move item)
-                                    },
-                                    .Closed { item } => std.sys.Net.close_quiet(move item),
-                                }
-                            }
-                        },
-                        .None => break,
-                    }
-                }
-            },
+            .Some(poller) => run_polled_accept_loop(
+                listener,
+                mcp_listeners,
+                mut poller,
+                acp_idle_ttl_ms,
+                held_ttl_ms,
+                acp_idle_shared,
+                held_shared,
+                conn_tx,
+                mcp_conn_tx,
+                gateway_metrics,
+                stop,
+            ),
+            .None => run_fallback_accept_loop(listener, conn_tx, gateway_metrics, stop),
         }
 
         // Clean shutdown: close connection queues, abort all held Runs outside mutex, close Run queues,
@@ -1165,4 +1323,3 @@ pub fn run_proxy_server_on_listener(
     std.sync.Shared.release_mutex(move state_shared)
     gateway_metrics.close()
 }
-

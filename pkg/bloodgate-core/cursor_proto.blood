@@ -805,28 +805,32 @@ priv fn parse_positive_i32(s: str) -> Option<i32> {
     .None
 }
 
+priv fn slice_tail_or_empty(s: str, start: u64) -> str {
+    if start <= s.len() { s[start..s.len()].clone() } else { "" }
+}
+
+priv fn parse_file_prefixed_grep_line(line: str, c1: u64) -> Option<(str, i32, str)> {
+    let rest_start = c1 + 1u64
+    if rest_start >= line.len() { return .None }
+    let c2_opt: Option<u64> = try { Option.Some(line.find_from(":", rest_start)?) } catch { std.NotFound => .None }
+    let .Some(c2) = c2_opt else { return .None }
+    if c2 <= rest_start { return .None }
+    let .Some(ln) = parse_positive_i32(line[rest_start..c2]) else { return .None }
+    .Some((line[0u64..c1].clone(), ln, slice_tail_or_empty(line, c2 + 1u64)))
+}
+
 priv fn parse_grep_line(line: str, default_file: str, fallback_line: i32) -> (str, i32, str) {
-    if str_find_opt(line, ":") is .Some(c1) {
-        if c1 > 0u64 {
-            let first_is_num = parse_positive_i32(line[0u64..c1])
-            let rest_start = c1 + 1u64
-            if first_is_num is .None && rest_start < line.len() {
-                let c2_opt: Option<u64> = try { Option.Some(line.find_from(":", rest_start)?) } catch { std.NotFound => .None }
-                if c2_opt is .Some(c2) {
-                    if c2 > rest_start {
-                        if parse_positive_i32(line[rest_start..c2]) is .Some(ln) {
-                            let file = line[0u64..c1].clone()
-                            let content = if c2 + 1u64 <= line.len() { line[c2 + 1u64..line.len()].clone() } else { "" }
-                            return (file, ln, content)
-                        }
-                    }
-                }
-            }
-            if first_is_num is .Some(ln) {
-                let content = if rest_start <= line.len() { line[rest_start..line.len()].clone() } else { "" }
-                return (default_file.clone(), ln, content)
-            }
-        }
+    let .Some(c1) = str_find_opt(line, ":") else {
+        return (default_file.clone(), fallback_line, line.clone())
+    }
+    if c1 == 0u64 {
+        return (default_file.clone(), fallback_line, line.clone())
+    }
+    if parse_positive_i32(line[0u64..c1]) is .Some(ln) {
+        return (default_file.clone(), ln, slice_tail_or_empty(line, c1 + 1u64))
+    }
+    if parse_file_prefixed_grep_line(line, c1) is .Some(parsed) {
+        return parsed
     }
     (default_file.clone(), fallback_line, line.clone())
 }
@@ -1255,94 +1259,113 @@ pub enum ServerMessage {
     Ignored,
 }
 
+priv fn decode_first_string(mut cr: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let val: str = ""
+    while cr.next(data)? is .Some(cf) {
+        if cf.number() == 1u32 { val = cr.string(data, cf)? }
+    }
+    val
+}
+
+priv fn decode_first_i32(mut cr: proto.Reader, data: [u8]) -> i32 fails { proto.Error } {
+    let val: i32 = 0i32
+    while cr.next(data)? is .Some(cf) {
+        if cf.number() == 1u32 { val = cr.int32(data, cf)? }
+    }
+    val
+}
+
+priv fn decode_first_u32(mut cr: proto.Reader, data: [u8]) -> u32 fails { proto.Error } {
+    let val: u32 = 0u32
+    while cr.next(data)? is .Some(cf) {
+        if cf.number() == 1u32 { val = cr.uint32(data, cf)? }
+    }
+    val
+}
+
+priv fn decode_first_u64(mut cr: proto.Reader, data: [u8]) -> u64 fails { proto.Error } {
+    let val: u64 = 0u64
+    while cr.next(data)? is .Some(cf) {
+        if cf.number() == 1u32 { val = cr.uint64(data, cf)? }
+    }
+    val
+}
+
+priv fn decode_two_strings(
+    mut cr: proto.Reader,
+    data: [u8],
+    first_num: u32,
+    second_num: u32,
+) -> (str, str) fails { proto.Error } {
+    let first: str = ""
+    let second: str = ""
+    while cr.next(data)? is .Some(cf) {
+        let num = cf.number()
+        if num == first_num {
+            first = cr.string(data, cf)?
+        } else if num == second_num {
+            second = cr.string(data, cf)?
+        }
+    }
+    (first, second)
+}
+
+priv fn decode_turn_usage(mut cr: proto.Reader, data: [u8]) -> TurnUsage fails { proto.Error } {
+    let u = TurnUsage {}
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => u.input_tokens = cr.uint64(data, cf)?,
+            2u32 => u.output_tokens = cr.uint64(data, cf)?,
+            3u32 => u.cache_read = cr.uint64(data, cf)?,
+            4u32 => u.cache_write = cr.uint64(data, cf)?,
+            5u32 => u.reasoning_tokens = cr.uint64(data, cf)?,
+            _ => (),
+        }
+    }
+    u
+}
+
 priv fn decode_interaction_update(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
     let result: ServerMessage = .Ignored
     while r.next(data)? is .Some(f) {
         match f.number() {
             1u32 => {
                 let cr = r.child(data, f)?
-                let text: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { text = cr.string(data, cf)? }
-                }
-                result = .TextDelta { text }
+                result = .TextDelta { text: decode_first_string(mut cr, data)? }
             },
             4u32 => {
                 let cr = r.child(data, f)?
-                let text: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { text = cr.string(data, cf)? }
-                }
-                result = .ThinkingDelta { text }
+                result = .ThinkingDelta { text: decode_first_string(mut cr, data)? }
             },
             5u32 => {
                 let cr = r.child(data, f)?
-                let ms: i32 = 0i32
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { ms = cr.int32(data, cf)? }
-                }
-                result = .ThinkingCompleted { duration_ms: ms }
+                result = .ThinkingCompleted { duration_ms: decode_first_i32(mut cr, data)? }
             },
             13u32 => result = .Heartbeat,
             14u32 => {
                 let cr = r.child(data, f)?
-                let u = TurnUsage {}
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => u.input_tokens = cr.uint64(data, cf)?,
-                        2u32 => u.output_tokens = cr.uint64(data, cf)?,
-                        3u32 => u.cache_read = cr.uint64(data, cf)?,
-                        4u32 => u.cache_write = cr.uint64(data, cf)?,
-                        5u32 => u.reasoning_tokens = cr.uint64(data, cf)?,
-                        _ => (),
-                    }
-                }
-                result = .TurnEnded { usage: u }
+                result = .TurnEnded { usage: decode_turn_usage(mut cr, data)? }
             },
             16u32 => {
                 let cr = r.child(data, f)?
-                let sid: u64 = 0u64
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { sid = cr.uint64(data, cf)? }
-                }
-                result = .StepStarted { step_id: sid }
+                result = .StepStarted { step_id: decode_first_u64(mut cr, data)? }
             },
             17u32 => {
                 let cr = r.child(data, f)?
-                let sid: u64 = 0u64
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { sid = cr.uint64(data, cf)? }
-                }
-                result = .StepCompleted { step_id: sid }
+                result = .StepCompleted { step_id: decode_first_u64(mut cr, data)? }
             },
             27u32 => {
                 let cr = r.child(data, f)?
-                let cnt: u32 = 0u32
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { cnt = cr.uint32(data, cf)? }
-                }
-                result = .ToolRequestsListed { call_count: cnt }
+                result = .ToolRequestsListed { call_count: decode_first_u32(mut cr, data)? }
             },
             2u32 => {
                 let cr = r.child(data, f)?
-                let cid: str = ""
-                let mcid: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => cid = cr.string(data, cf)?,
-                        3u32 => mcid = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
+                let (cid, mcid) = decode_two_strings(mut cr, data, 1u32, 3u32)?
                 result = .ToolCallStarted { call_id: cid, model_call_id: mcid }
             },
             3u32 => {
                 let cr = r.child(data, f)?
-                let cid: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { cid = cr.string(data, cf)? }
-                }
-                result = .ToolCallCompleted { call_id: cid }
+                result = .ToolCallCompleted { call_id: decode_first_string(mut cr, data)? }
             },
             _ => (),
         }
@@ -1367,6 +1390,114 @@ priv fn decode_shell_exec_kind(mut cr: proto.Reader, data: [u8], streaming: bool
     .Shell { command: cmd, cwd, timeout: to, tool_call_id: tcid, streaming }
 }
 
+priv fn decode_mcp_state_exec_kind(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let srvs: Vec<str> = []
+    while cr.next(data)? is .Some(cf) {
+        if cf.number() == 1u32 { srvs.push(cr.string(data, cf)?) }
+    }
+    .McpState { server_identifiers: srvs }
+}
+
+priv fn decode_mcp_call_exec_kind(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let name: str = ""
+    let entries: Vec<Vec<u8>> = []
+    let tcid: str = ""
+    let prov: str = ""
+    let tname: str = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => name = cr.string(data, cf)?,
+            2u32 => entries.push(cr.bytes(data, cf)?),
+            3u32 => tcid = cr.string(data, cf)?,
+            4u32 => prov = cr.string(data, cf)?,
+            5u32 => tname = cr.string(data, cf)?,
+            _ => (),
+        }
+    }
+    let resolved_name = if !tname.is_empty() { tname } else { name }
+    .McpCall {
+        tool_name: resolved_name,
+        provider_id: prov,
+        args_json: decode_pb_map_entries_to_json(entries),
+        tool_call_id: tcid,
+    }
+}
+
+priv fn decode_read_exec_kind(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let p: str = ""
+    let tcid: str = ""
+    let off: i32 = 0i32
+    let lim: u32 = 0u32
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => p = cr.string(data, cf)?,
+            2u32 => tcid = cr.string(data, cf)?,
+            4u32 => off = cr.int32(data, cf)?,
+            5u32 => lim = cr.uint32(data, cf)?,
+            _ => (),
+        }
+    }
+    .Read { path: p, offset: off, limit: lim, tool_call_id: tcid }
+}
+
+priv fn decode_write_exec_kind(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let p: str = ""
+    let txt: str = ""
+    let tcid: str = ""
+    let raw_bytes: Vec<u8> = []
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => p = cr.string(data, cf)?,
+            2u32 => txt = cr.string(data, cf)?,
+            3u32 => tcid = cr.string(data, cf)?,
+            5u32 => raw_bytes = cr.bytes(data, cf)?,
+            _ => (),
+        }
+    }
+    let content = if !raw_bytes.is_empty() {
+        try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed => txt }
+    } else {
+        txt
+    }
+    .Write { path: p, content, tool_call_id: tcid }
+}
+
+priv fn decode_grep_exec_kind(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let pat: str = ""
+    let p: str = ""
+    let gl: str = ""
+    let om: str = ""
+    let ci: bool = false
+    let tcid: str = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => pat = cr.string(data, cf)?,
+            2u32 => p = cr.string(data, cf)?,
+            3u32 => gl = cr.string(data, cf)?,
+            4u32 => om = cr.string(data, cf)?,
+            8u32 => ci = cr.bool(data, cf)?,
+            14u32 => tcid = cr.string(data, cf)?,
+            _ => (),
+        }
+    }
+    .Grep { pattern: pat, path: p, glob: gl, output_mode: om, case_insensitive: ci, tool_call_id: tcid }
+}
+
+priv fn decode_subagent_exec_kind(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let tcid: str = ""
+    let stype: str = ""
+    let pr: str = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => tcid = cr.string(data, cf)?,
+            2u32 => stype = cr.string(data, cf)?,
+            4u32 => pr = cr.string(data, cf)?,
+            _ => (),
+        }
+    }
+    .Subagent { subagent_type: stype, prompt: pr, tool_call_id: tcid }
+}
+
 priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
     let id: u32 = 0u32
     let exec_id: str = ""
@@ -1380,36 +1511,11 @@ priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMes
             10u32 => kind = .RequestContext,
             36u32 => {
                 let cr = r.child(data, f)?
-                let srvs: Vec<str> = []
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { srvs.push(cr.string(data, cf)?) }
-                }
-                kind = .McpState { server_identifiers: srvs }
+                kind = decode_mcp_state_exec_kind(mut cr, data)?
             },
             11u32 => {
                 let cr = r.child(data, f)?
-                let name: str = ""
-                let entries: Vec<Vec<u8>> = []
-                let tcid: str = ""
-                let prov: str = ""
-                let tname: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => name = cr.string(data, cf)?,
-                        2u32 => entries.push(cr.bytes(data, cf)?),
-                        3u32 => tcid = cr.string(data, cf)?,
-                        4u32 => prov = cr.string(data, cf)?,
-                        5u32 => tname = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
-                let resolved_name = if !tname.is_empty() { tname } else { name }
-                kind = .McpCall {
-                    tool_name: resolved_name,
-                    provider_id: prov,
-                    args_json: decode_pb_map_entries_to_json(entries),
-                    tool_call_id: tcid,
-                }
+                kind = decode_mcp_call_exec_kind(mut cr, data)?
             },
             2u32 => {
                 let cr = r.child(data, f)?
@@ -1421,122 +1527,37 @@ priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ServerMes
             },
             7u32 => {
                 let cr = r.child(data, f)?
-                let p: str = ""
-                let tcid: str = ""
-                let off: i32 = 0i32
-                let lim: u32 = 0u32
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => p = cr.string(data, cf)?,
-                        2u32 => tcid = cr.string(data, cf)?,
-                        4u32 => off = cr.int32(data, cf)?,
-                        5u32 => lim = cr.uint32(data, cf)?,
-                        _ => (),
-                    }
-                }
-                kind = .Read { path: p, offset: off, limit: lim, tool_call_id: tcid }
+                kind = decode_read_exec_kind(mut cr, data)?
             },
             3u32 => {
                 let cr = r.child(data, f)?
-                let p: str = ""
-                let txt: str = ""
-                let tcid: str = ""
-                let raw_bytes: Vec<u8> = []
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => p = cr.string(data, cf)?,
-                        2u32 => txt = cr.string(data, cf)?,
-                        3u32 => tcid = cr.string(data, cf)?,
-                        5u32 => raw_bytes = cr.bytes(data, cf)?,
-                        _ => (),
-                    }
-                }
-                let content = if !raw_bytes.is_empty() {
-                    try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed => txt }
-                } else { txt }
-                kind = .Write { path: p, content, tool_call_id: tcid }
+                kind = decode_write_exec_kind(mut cr, data)?
             },
             4u32 => {
                 let cr = r.child(data, f)?
-                let p: str = ""
-                let tcid: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => p = cr.string(data, cf)?,
-                        2u32 => tcid = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
+                let (p, tcid) = decode_two_strings(mut cr, data, 1u32, 2u32)?
                 kind = .Delete { path: p, tool_call_id: tcid }
             },
             5u32 => {
                 let cr = r.child(data, f)?
-                let pat: str = ""
-                let p: str = ""
-                let gl: str = ""
-                let om: str = ""
-                let ci: bool = false
-                let tcid: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => pat = cr.string(data, cf)?,
-                        2u32 => p = cr.string(data, cf)?,
-                        3u32 => gl = cr.string(data, cf)?,
-                        4u32 => om = cr.string(data, cf)?,
-                        8u32 => ci = cr.bool(data, cf)?,
-                        14u32 => tcid = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
-                kind = .Grep { pattern: pat, path: p, glob: gl, output_mode: om, case_insensitive: ci, tool_call_id: tcid }
+                kind = decode_grep_exec_kind(mut cr, data)?
             },
             8u32 => {
                 let cr = r.child(data, f)?
-                let p: str = ""
-                let tcid: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => p = cr.string(data, cf)?,
-                        3u32 => tcid = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
+                let (p, tcid) = decode_two_strings(mut cr, data, 1u32, 3u32)?
                 kind = .Ls { path: p, tool_call_id: tcid }
             },
             28u32 => {
                 let cr = r.child(data, f)?
-                let tcid: str = ""
-                let stype: str = ""
-                let pr: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => tcid = cr.string(data, cf)?,
-                        2u32 => stype = cr.string(data, cf)?,
-                        4u32 => pr = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
-                kind = .Subagent { subagent_type: stype, prompt: pr, tool_call_id: tcid }
+                kind = decode_subagent_exec_kind(mut cr, data)?
             },
             17u32 => {
                 let cr = r.child(data, f)?
-                let srv: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    if cf.number() == 1u32 { srv = cr.string(data, cf)? }
-                }
-                kind = .ListMcpResources { server: srv }
+                kind = .ListMcpResources { server: decode_first_string(mut cr, data)? }
             },
             18u32 => {
                 let cr = r.child(data, f)?
-                let srv: str = ""
-                let uri: str = ""
-                while cr.next(data)? is .Some(cf) {
-                    match cf.number() {
-                        1u32 => srv = cr.string(data, cf)?,
-                        2u32 => uri = cr.string(data, cf)?,
-                        _ => (),
-                    }
-                }
+                let (srv, uri) = decode_two_strings(mut cr, data, 1u32, 2u32)?
                 kind = .ReadMcpResource { server: srv, uri }
             },
             other => {

@@ -432,6 +432,122 @@ pub fn rewrite_cursor_acp_effort(wire_id: str, target_effort: str) -> str {
     bytes_into_str_or(move out, wire_id)
 }
 
+priv fn acp_available_models_cursor(cur: std.json.Cursor) -> Option<std.json.Cursor> {
+    let .Some(mcur) = json_opt_field(cur, "models") else { return .None }
+    json_opt_field(mcur, "availableModels")
+}
+
+priv fn sort_acp_efforts(raw_effs: Vec<str>) -> Vec<str> {
+    let ordered_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
+    let sorted: Vec<str> = []
+    for oi in 0u64..ordered_ref.len() {
+        let cand = ordered_ref[oi]
+        if raw_effs.contains(cand) {
+            sorted.push(cand.clone())
+        }
+    }
+    sorted
+}
+
+priv fn acp_max_output_tokens(ctx: u64) -> u64 {
+    if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+}
+
+priv fn collect_agy_available_models(
+    cur: std.json.Cursor,
+    mut avail_order: Vec<str>,
+    mut avail_names: std.SecureMap<str, str>,
+    mut efforts_by_base: std.SecureMap<str, Vec<str>>,
+) {
+    let .Some(acur) = acp_available_models_cursor(cur) else { return }
+    let iter = acur
+    while json_next_elem(mut iter) is .Some(item) {
+        let mid = json_str(item, "modelId", "")
+        if mid.is_empty() { continue }
+        let dname = json_opt_str(item, "name") ?? mid.clone()
+        let (base_id, eff_opt) = split_trailing_effort_suffix(mid)
+        if !avail_names.contains_str(base_id) {
+            avail_names.insert(base_id.clone(), dname)
+            avail_order.push(base_id.clone())
+        }
+        if eff_opt is .Some(eff) {
+            let existing = efforts_by_base.get_cloned_str(base_id) ?? []
+            push_unique_str(mut existing, eff)
+            efforts_by_base.insert(base_id, existing)
+        }
+    }
+}
+
+priv fn collect_agy_thought_option(
+    opt: std.json.Cursor,
+    mut config_thought_efforts: Vec<str>,
+) -> Option<str> {
+    let default_thought: Option<str> = .None
+    if json_opt_str(opt, "currentValue") is .Some(cv) {
+        let norm = normalize_acp_thought_level(cv)
+        if !norm.is_empty() { default_thought = .Some(norm) }
+    }
+    let .Some(ocur) = json_opt_field(opt, "options") else { return default_thought }
+    let oiter = ocur
+    while json_next_elem(mut oiter) is .Some(oitem) {
+        let val = json_str(oitem, "value", "")
+        if val.is_empty() { continue }
+        let norm = normalize_acp_thought_level(val)
+        if !norm.is_empty() {
+            push_unique_str(mut config_thought_efforts, norm)
+        }
+    }
+    default_thought
+}
+
+priv fn collect_agy_model_option(
+    opt: std.json.Cursor,
+    mut base_ids: Vec<str>,
+    mut base_names: std.SecureMap<str, str>,
+) {
+    let .Some(ocur) = json_opt_field(opt, "options") else { return }
+    let oiter = ocur
+    while json_next_elem(mut oiter) is .Some(oitem) {
+        let val = json_str(oitem, "value", "")
+        if val.is_empty() { continue }
+        let name = json_opt_str(oitem, "name") ?? val.clone()
+        base_ids.push(val.clone())
+        base_names.insert(val, name)
+    }
+}
+
+priv fn collect_agy_config_options(
+    cur: std.json.Cursor,
+    mut base_ids: Vec<str>,
+    mut base_names: std.SecureMap<str, str>,
+    mut config_thought_efforts: Vec<str>,
+) -> Option<str> {
+    let default_thought: Option<str> = .None
+    let .Some(ccur) = json_opt_field(cur, "configOptions") else { return default_thought }
+    let iter = ccur
+    while json_next_elem(mut iter) is .Some(opt) {
+        let cat = json_opt_str(opt, "category") ?? json_str(opt, "id", "")
+        if cat == "thought_level" {
+            if collect_agy_thought_option(opt, mut config_thought_efforts) is .Some(dt) {
+                default_thought = .Some(dt)
+            }
+        } else if cat == "model" {
+            collect_agy_model_option(opt, mut base_ids, mut base_names)
+        }
+    }
+    default_thought
+}
+
+priv fn pick_agy_default_effort(sorted_effs: Vec<str>, default_thought: Option<str>) -> Option<str> {
+    if sorted_effs.is_empty() { return .None }
+    if default_thought is .Some(dt) {
+        if sorted_effs.contains(dt) {
+            return .Some(dt.clone())
+        }
+    }
+    .Some(sorted_effs[sorted_effs.len() - 1u64].clone())
+}
+
 /// Parse Antigravity ACP `session/new` result into clean unprefixed `PublishedModelEntry` items (`owned_by: "antigravity"`).
 pub fn parse_antigravity_acp_models(
     result_json: str,
@@ -441,67 +557,12 @@ pub fn parse_antigravity_acp_models(
     let efforts_by_base: std.SecureMap<str, Vec<str>> = std.SecureMap.with_key(key)
     let avail_names: std.SecureMap<str, str> = std.SecureMap.with_key(key)
     let avail_order: Vec<str> = []
-
-    if json_opt_field(cur, "models") is .Some(mcur) {
-        if json_opt_field(mcur, "availableModels") is .Some(acur) {
-            let iter = acur
-            while json_next_elem(mut iter) is .Some(item) {
-                let mid = json_str(item, "modelId", "")
-                if mid.is_empty() { continue }
-                let dname = json_opt_str(item, "name") ?? mid.clone()
-                let (base_id, eff_opt) = split_trailing_effort_suffix(mid)
-                if !avail_names.contains_str(base_id) {
-                    avail_names.insert(base_id.clone(), dname)
-                    avail_order.push(base_id.clone())
-                }
-                if eff_opt is .Some(eff) {
-                    let existing = efforts_by_base.get_cloned_str(base_id) ?? []
-                    push_unique_str(mut existing, eff)
-                    efforts_by_base.insert(base_id, existing)
-                }
-            }
-        }
-    }
+    collect_agy_available_models(cur, mut avail_order, mut avail_names, mut efforts_by_base)
 
     let base_ids: Vec<str> = []
     let base_names: std.SecureMap<str, str> = std.SecureMap.with_key(key)
-    let default_thought: Option<str> = .None
     let config_thought_efforts: Vec<str> = []
-
-    if json_opt_field(cur, "configOptions") is .Some(ccur) {
-        let iter = ccur
-        while json_next_elem(mut iter) is .Some(opt) {
-            let cat = json_opt_str(opt, "category") ?? json_str(opt, "id", "")
-            if cat == "thought_level" {
-                if json_opt_str(opt, "currentValue") is .Some(cv) {
-                    let norm = normalize_acp_thought_level(cv)
-                    if !norm.is_empty() { default_thought = .Some(norm) }
-                }
-                if json_opt_field(opt, "options") is .Some(ocur) {
-                    let oiter = ocur
-                    while json_next_elem(mut oiter) is .Some(oitem) {
-                        let val = json_str(oitem, "value", "")
-                        if val.is_empty() { continue }
-                        let norm = normalize_acp_thought_level(val)
-                        if !norm.is_empty() {
-                            push_unique_str(mut config_thought_efforts, norm)
-                        }
-                    }
-                }
-            } else if cat == "model" {
-                if json_opt_field(opt, "options") is .Some(ocur) {
-                    let oiter = ocur
-                    while json_next_elem(mut oiter) is .Some(oitem) {
-                        let val = json_str(oitem, "value", "")
-                        if val.is_empty() { continue }
-                        let name = json_opt_str(oitem, "name") ?? val.clone()
-                        base_ids.push(val.clone())
-                        base_names.insert(val, name)
-                    }
-                }
-            }
-        }
-    }
+    let default_thought = collect_agy_config_options(cur, mut base_ids, mut base_names, mut config_thought_efforts)
 
     if base_ids.is_empty() {
         for i in 0..avail_order.len() {
@@ -513,42 +574,17 @@ pub fn parse_antigravity_acp_models(
         }
     }
 
-    let ordered_efforts_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
     let out: Vec<PublishedModelEntry> = []
     let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
     for i in 0..base_ids.len() {
         let bid = base_ids[i].clone()
         let raw_name = base_names.get_cloned_str(bid) ?? bid.clone()
-        let raw_effs = match efforts_by_base.get_cloned_str(bid) {
-            .Some(es) => if !es.is_empty() { es } else { config_thought_efforts.clone() },
-            .None => config_thought_efforts.clone(),
-        }
-        let sorted_effs: Vec<str> = []
-        for oi in 0..ordered_efforts_ref.len() {
-            let cand = ordered_efforts_ref[oi]
-            for ri in 0..raw_effs.len() {
-                if raw_effs[ri] == cand {
-                    sorted_effs.push(cand.clone())
-                    break
-                }
-            }
+        let sorted_effs = match efforts_by_base.get_cloned_str(bid) {
+            .Some(es) => if !es.is_empty() { sort_acp_efforts(es) } else { sort_acp_efforts(config_thought_efforts) },
+            .None => sort_acp_efforts(config_thought_efforts),
         }
         let ctx = agy_model_context_length(bid)
-        let def_eff: Option<str> = if sorted_effs.is_empty() {
-            .None
-        } else {
-            match default_thought {
-                .Some(dt) => {
-                    let found = for si in 0..sorted_effs.len() {
-                        if sorted_effs[si] == dt { break true }
-                    } else {
-                        false
-                    }
-                    if found { .Some(dt.clone()) } else { .Some(sorted_effs[sorted_effs.len() - 1u64].clone()) }
-                },
-                .None => .Some(sorted_effs[sorted_effs.len() - 1u64].clone()),
-            }
-        }
+        let def_eff = pick_agy_default_effort(sorted_effs, default_thought)
         wire_map.insert(bid.clone(), bid.clone())
         out.push(PublishedModelEntry {
             id: bid.clone(),
@@ -577,6 +613,78 @@ priv struct CursorAcpTierAccum {
     pub default_effort: Option<str>,
 }
 
+priv fn merge_cursor_acp_tier(
+    mut tiers: Vec<CursorAcpTierAccum>,
+    mut tier_index_by_key: std.SecureMap<str, u64>,
+    mut base_tier_counts: std.SecureMap<str, u64>,
+    item: std.json.Cursor,
+) {
+    let wire_id = json_str(item, "modelId", "")
+    if wire_id.is_empty() { return }
+    let raw_name = strip_zero_width(json_opt_str(item, "name") ?? wire_id)
+    let (base_id, params) = split_bracket_model_id(wire_id)
+    if base_id.is_empty() { return }
+
+    let ctx = parse_context_from_bracket_params(params)
+    let ctx_label = bracket_params_context_label(params)
+    let is_fast = bracket_params_is_fast(params)
+    let has_eff = bracket_params_support_effort(params)
+    let eff_opt = bracket_params_default_effort(params)
+    let fast_tag = if is_fast { "1" } else { "0" }
+    let tier_key = "${base_id}|${ctx}|${fast_tag}"
+
+    if tier_index_by_key.get_cloned_str(tier_key) is .Some(tidx) {
+        if has_eff { tiers[tidx].has_eff_param = true }
+        if eff_opt is .Some(eff) {
+            let cur_effs = tiers[tidx].efforts.clone()
+            push_unique_str(mut cur_effs, eff)
+            tiers[tidx].efforts = cur_effs
+            if tiers[tidx].default_effort.is_none() {
+                tiers[tidx].default_effort = .Some(eff.clone())
+            }
+        }
+        return
+    }
+
+    let effs: Vec<str> = []
+    if eff_opt is .Some(eff) {
+        effs.push(eff.clone())
+    }
+    let tidx = tiers.len()
+    tier_index_by_key.insert(tier_key, tidx)
+    let prev_cnt = base_tier_counts.get_cloned_str(base_id) ?? 0u64
+    base_tier_counts.insert(base_id.clone(), prev_cnt + 1u64)
+    tiers.push(CursorAcpTierAccum {
+        base_id,
+        ctx,
+        ctx_label,
+        is_fast,
+        wire_id: wire_id.clone(),
+        name: raw_name,
+        has_eff_param: has_eff,
+        efforts: effs,
+        default_effort: eff_opt,
+    })
+}
+
+priv fn resolve_cursor_acp_pub_id(
+    t: CursorAcpTierAccum,
+    tier_count: u64,
+    idx: u64,
+    used_ids: std.SecureMap<str, bool>,
+) -> str {
+    if tier_count == 1u64 { return t.base_id.clone() }
+    if !t.is_fast && !used_ids.contains_str(t.base_id) { return t.base_id.clone() }
+    let fast_id = "${t.base_id}-fast"
+    if t.is_fast && !used_ids.contains_str(fast_id) { return fast_id }
+    if !t.ctx_label.is_empty() {
+        let ctx_id = if t.is_fast { "${t.base_id}-${t.ctx_label}-fast" } else { "${t.base_id}-${t.ctx_label}" }
+        if !used_ids.contains_str(ctx_id) { return ctx_id }
+    }
+    if !used_ids.contains_str(t.base_id) { return t.base_id.clone() }
+    "${t.base_id}-${idx}"
+}
+
 /// Parse Cursor ACP (`cursor-agent acp`) `session/new` models into clean unprefixed entries + bracket wire map.
 /// Preserves distinct `(context, fast)` tiers and records only the reasoning efforts actually observed in brackets.
 pub fn parse_cursor_acp_models(
@@ -588,63 +696,13 @@ pub fn parse_cursor_acp_models(
     let tier_index_by_key: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
     let base_tier_counts: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
 
-    if json_opt_field(cur, "models") is .Some(mcur) {
-        if json_opt_field(mcur, "availableModels") is .Some(acur) {
-            let iter = acur
-            while json_next_elem(mut iter) is .Some(item) {
-                let wire_id = json_str(item, "modelId", "")
-                if wire_id.is_empty() { continue }
-                let raw_name = strip_zero_width(json_opt_str(item, "name") ?? wire_id)
-                let (base_id, params) = split_bracket_model_id(wire_id)
-                if base_id.is_empty() { continue }
-
-                let ctx = parse_context_from_bracket_params(params)
-                let ctx_label = bracket_params_context_label(params)
-                let is_fast = bracket_params_is_fast(params)
-                let has_eff = bracket_params_support_effort(params)
-                let eff_opt = bracket_params_default_effort(params)
-                let fast_tag = if is_fast { "1" } else { "0" }
-                let tier_key = "${base_id}|${ctx}|${fast_tag}"
-
-                match tier_index_by_key.get_cloned_str(tier_key) {
-                    .Some(tidx) => {
-                        if has_eff { tiers[tidx].has_eff_param = true }
-                        if eff_opt is .Some(eff) {
-                            let cur_effs = tiers[tidx].efforts.clone()
-                            push_unique_str(mut cur_effs, eff)
-                            tiers[tidx].efforts = cur_effs
-                            if tiers[tidx].default_effort.is_none() {
-                                tiers[tidx].default_effort = .Some(eff.clone())
-                            }
-                        }
-                    },
-                    .None => {
-                        let effs: Vec<str> = []
-                        if eff_opt is .Some(eff) {
-                            effs.push(eff.clone())
-                        }
-                        let tidx = tiers.len()
-                        tier_index_by_key.insert(tier_key, tidx)
-                        let prev_cnt = base_tier_counts.get_cloned_str(base_id) ?? 0u64
-                        base_tier_counts.insert(base_id.clone(), prev_cnt + 1u64)
-                        tiers.push(CursorAcpTierAccum {
-                            base_id,
-                            ctx,
-                            ctx_label,
-                            is_fast,
-                            wire_id: wire_id.clone(),
-                            name: raw_name,
-                            has_eff_param: has_eff,
-                            efforts: effs,
-                            default_effort: eff_opt,
-                        })
-                    },
-                }
-            }
+    if acp_available_models_cursor(cur) is .Some(acur) {
+        let iter = acur
+        while json_next_elem(mut iter) is .Some(item) {
+            merge_cursor_acp_tier(mut tiers, mut tier_index_by_key, mut base_tier_counts, item)
         }
     }
 
-    let ordered_efforts_ref: Vec<str> = ["low", "medium", "high", "xhigh"]
     let out: Vec<PublishedModelEntry> = []
     let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
     let used_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
@@ -652,35 +710,12 @@ pub fn parse_cursor_acp_models(
     for i in 0u64..tiers.len() {
         let t = tiers[i]
         let tier_count = base_tier_counts.get_cloned_str(t.base_id) ?? 1u64
-        let pub_id: str = if tier_count == 1u64 {
-            t.base_id.clone()
-        } else if !t.is_fast && !used_ids.contains_str(t.base_id) {
-            t.base_id.clone()
-        } else if t.is_fast && !used_ids.contains_str("${t.base_id}-fast") {
-            "${t.base_id}-fast"
-        } else if !t.ctx_label.is_empty() && !t.is_fast && !used_ids.contains_str("${t.base_id}-${t.ctx_label}") {
-            "${t.base_id}-${t.ctx_label}"
-        } else if !t.ctx_label.is_empty() && t.is_fast && !used_ids.contains_str("${t.base_id}-${t.ctx_label}-fast") {
-            "${t.base_id}-${t.ctx_label}-fast"
-        } else if !used_ids.contains_str(t.base_id) {
-            t.base_id.clone()
-        } else {
-            "${t.base_id}-${i}"
-        }
+        let pub_id = resolve_cursor_acp_pub_id(t, tier_count, i, used_ids)
         used_ids.insert(pub_id.clone(), true)
         wire_map.insert(pub_id.clone(), t.wire_id.clone())
 
-        let sorted_effs: Vec<str> = []
-        for oi in 0..ordered_efforts_ref.len() {
-            let cand = ordered_efforts_ref[oi]
-            for ri in 0..t.efforts.len() {
-                if t.efforts[ri] == cand {
-                    sorted_effs.push(cand.clone())
-                    break
-                }
-            }
-        }
-        let max_out: u64 = if t.ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
+        let sorted_effs = sort_acp_efforts(t.efforts)
+        let max_out = acp_max_output_tokens(t.ctx)
         let supports_r = !sorted_effs.is_empty() || t.has_eff_param
         out.push(PublishedModelEntry {
             id: pub_id,
@@ -697,6 +732,116 @@ pub fn parse_cursor_acp_models(
     (out, wire_map)
 }
 
+priv struct GrokModelMeta {
+    pub ctx: u64 = 256_000u64,
+    pub supports_reasoning: bool = false,
+    pub efforts: Vec<str>,
+    pub default_effort: Option<str> = .None,
+    pub has_fast: bool = false,
+}
+
+priv fn parse_grok_context_windows(meta: std.json.Cursor, initial_ctx: u64) -> u64 {
+    let ctx = initial_ctx
+    if json_opt_u64(meta, "totalContextTokens") is .Some(t) {
+        if t > 0u64 { ctx = t }
+    }
+    if json_opt_field(meta, "contextWindows") is .Some(cw) {
+        let cw_it = cw
+        while json_next_elem(mut cw_it) is .Some(el) {
+            let v = json_as_u64(el) ?? 0u64
+            if v > ctx { ctx = v }
+        }
+    }
+    ctx
+}
+
+priv fn parse_grok_reasoning_efforts(meta: std.json.Cursor, mut efforts: Vec<str>) -> Option<str> {
+    let def_eff: Option<str> = .None
+    if json_opt_str(meta, "reasoningEffort") is .Some(re) {
+        let norm = normalize_acp_thought_level(re)
+        if !norm.is_empty() { def_eff = .Some(norm) }
+    }
+    let .Some(re_arr) = json_opt_field(meta, "reasoningEfforts") else { return def_eff }
+    let re_it = re_arr
+    while json_next_elem(mut re_it) is .Some(el) {
+        let ev = json_opt_str(el, "value") ?? json_str(el, "id", "")
+        if ev.is_empty() { continue }
+        let norm = normalize_acp_thought_level(ev)
+        if norm.is_empty() { continue }
+        push_unique_str(mut efforts, norm)
+        if json_opt_bool(el, "default") ?? false {
+            def_eff = .Some(norm)
+        }
+    }
+    def_eff
+}
+
+priv fn grok_meta_has_fast_option(meta: std.json.Cursor) -> bool {
+    let .Some(mopts) = json_opt_field(meta, "modelOptions") else { return false }
+    let mo_it = mopts
+    while json_next_elem(mut mo_it) is .Some(el) {
+        if json_str(el, "id", "") == "fast" { return true }
+    }
+    false
+}
+
+priv fn parse_grok_model_meta(item: std.json.Cursor) -> GrokModelMeta {
+    let efforts: Vec<str> = []
+    let .Some(meta) = json_opt_field(item, "_meta") else {
+        return GrokModelMeta { efforts }
+    }
+    let ctx = parse_grok_context_windows(meta, 256_000u64)
+    let supports_reasoning = json_opt_bool(meta, "supportsReasoningEffort") ?? false
+    let default_effort = parse_grok_reasoning_efforts(meta, mut efforts)
+    let has_fast = grok_meta_has_fast_option(meta)
+    GrokModelMeta {
+        ctx,
+        supports_reasoning,
+        efforts,
+        default_effort,
+        has_fast,
+    }
+}
+
+priv fn push_grok_model_entries(
+    mut out: Vec<PublishedModelEntry>,
+    mut wire_map: std.SecureMap<str, str>,
+    mid: str,
+    name: str,
+    move meta: GrokModelMeta,
+) {
+    let GrokModelMeta { ctx, supports_reasoning, efforts, default_effort, has_fast } = move meta
+    let max_out = acp_max_output_tokens(ctx)
+    let supports_r = supports_reasoning || !efforts.is_empty()
+    wire_map.insert(mid.clone(), mid.clone())
+    out.push(PublishedModelEntry {
+        id: mid.clone(),
+        base_id: mid.clone(),
+        name: name.clone(),
+        owned_by: "grok",
+        context_length: ctx,
+        max_output_tokens: max_out,
+        supports_reasoning: supports_r,
+        efforts: efforts.clone(),
+        default_effort: default_effort.clone(),
+    })
+    if has_fast {
+        let fast_id = "${mid}-fast"
+        wire_map.insert(fast_id.clone(), mid.clone())
+        out.push(PublishedModelEntry {
+            id: fast_id,
+            base_id: mid.clone(),
+            name: "${name} Fast",
+            owned_by: "grok",
+            context_length: ctx,
+            max_output_tokens: max_out,
+            supports_reasoning: supports_r,
+            efforts,
+            default_effort,
+        })
+    }
+}
+
 /// Parse Grok Build ACP (`grok agent stdio`) `session/new` models with `_meta.contextWindows`, `reasoningEfforts`, and `fast`.
 pub fn parse_grok_acp_models(
     result_json: str,
@@ -706,89 +851,16 @@ pub fn parse_grok_acp_models(
     let out: Vec<PublishedModelEntry> = []
     let wire_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
 
-    if json_opt_field(cur, "models") is .Some(mcur) {
-        if json_opt_field(mcur, "availableModels") is .Some(acur) {
-            let iter = acur
-            while json_next_elem(mut iter) is .Some(item) {
-                let mid = json_str(item, "modelId", "")
-                if mid.is_empty() { continue }
-                let name = strip_zero_width(json_opt_str(item, "name") ?? mid)
-
-                let ctx: u64 = 256_000u64
-                let supports_reasoning: bool = false
-                let efforts: Vec<str> = []
-                let def_eff: Option<str> = .None
-                let has_fast: bool = false
-
-                if json_opt_field(item, "_meta") is .Some(meta) {
-                    if json_opt_u64(meta, "totalContextTokens") is .Some(t) {
-                        if t > 0u64 { ctx = t }
-                    }
-                    if json_opt_field(meta, "contextWindows") is .Some(cw) {
-                        let cw_it = cw
-                        while json_next_elem(mut cw_it) is .Some(el) {
-                            let v = json_as_u64(el) ?? 0u64
-                            if v > ctx { ctx = v }
-                        }
-                    }
-                    supports_reasoning = json_opt_bool(meta, "supportsReasoningEffort") ?? false
-                    if json_opt_str(meta, "reasoningEffort") is .Some(re) {
-                        let norm = normalize_acp_thought_level(re)
-                        if !norm.is_empty() { def_eff = .Some(norm) }
-                    }
-                    if json_opt_field(meta, "reasoningEfforts") is .Some(re_arr) {
-                        let re_it = re_arr
-                        while json_next_elem(mut re_it) is .Some(el) {
-                            let ev = json_opt_str(el, "value") ?? json_str(el, "id", "")
-                            if !ev.is_empty() {
-                                let norm = normalize_acp_thought_level(ev)
-                                if !norm.is_empty() {
-                                    push_unique_str(mut efforts, norm)
-                                    if json_opt_bool(el, "default") ?? false {
-                                        def_eff = .Some(norm)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if json_opt_field(meta, "modelOptions") is .Some(mopts) {
-                        let mo_it = mopts
-                        while json_next_elem(mut mo_it) is .Some(el) {
-                            if json_str(el, "id", "") == "fast" { has_fast = true }
-                        }
-                    }
-                }
-
-                let max_out: u64 = if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 }
-                wire_map.insert(mid.clone(), mid.clone())
-                out.push(PublishedModelEntry {
-                    id: mid.clone(),
-                    base_id: mid.clone(),
-                    name: name.clone(),
-                    owned_by: "grok",
-                    context_length: ctx,
-                    max_output_tokens: max_out,
-                    supports_reasoning: supports_reasoning || !efforts.is_empty(),
-                    efforts: efforts.clone(),
-                    default_effort: def_eff.clone(),
-                })
-                if has_fast {
-                    let fast_id = "${mid}-fast"
-                    wire_map.insert(fast_id.clone(), mid.clone())
-                    out.push(PublishedModelEntry {
-                        id: fast_id,
-                        base_id: mid,
-                        name: "${name} Fast",
-                        owned_by: "grok",
-                        context_length: ctx,
-                        max_output_tokens: max_out,
-                        supports_reasoning: supports_reasoning || !efforts.is_empty(),
-                        efforts,
-                        default_effort: def_eff,
-                    })
-                }
-            }
-        }
+    let .Some(acur) = acp_available_models_cursor(cur) else {
+        return (out, wire_map)
+    }
+    let iter = acur
+    while json_next_elem(mut iter) is .Some(item) {
+        let mid = json_str(item, "modelId", "")
+        if mid.is_empty() { continue }
+        let name = strip_zero_width(json_opt_str(item, "name") ?? mid)
+        let meta = parse_grok_model_meta(item)
+        push_grok_model_entries(mut out, mut wire_map, mid, name, move meta)
     }
     (out, wire_map)
 }
@@ -930,6 +1002,95 @@ priv fn truncate_history_entry(s: str, max_bytes: u64) -> str
     bytes_into_str_or(move out, s)
 }
 
+priv fn append_acp_system_instructions(
+    mut out: std.bytes.Bytes,
+    backend: BackendKind,
+    req: ResponsesRequest,
+    is_fresh_session: bool,
+) {
+    // For ACP backends without native `_meta.antigravity.systemPrompt.append`, inject instructions on fresh sessions.
+    if !is_fresh_session || (backend is .Antigravity) { return }
+    let inst_trimmed = req.instructions.trim()
+    let has_inst = !inst_trimmed.is_empty()
+    let has_tools = !req.tools.is_empty()
+    if !has_inst && !has_tools { return }
+    out.push_str("<system_instructions>\n")
+    if has_inst {
+        out.push_str(escape_acp_history_text(inst_trimmed))
+        out.push_byte('\n')
+    }
+    if has_tools {
+        out.push_str("IMPORTANT: When tools are needed, call the provided bloodgate MCP tools rather than built-in filesystem or shell tools.\n")
+    }
+    out.push_str("</system_instructions>\n\n")
+}
+
+priv fn format_acp_history_entry(role: str, content: str, max_entry_bytes: u64) -> str {
+    let safe_raw = escape_acp_history_text(truncate_history_entry(content, max_entry_bytes))
+    let safe = if max_entry_bytes > 0u64 && safe_raw.len() > max_entry_bytes {
+        truncate_history_entry(safe_raw, max_entry_bytes)
+    } else {
+        safe_raw
+    }
+    "[${role}]: ${safe}\n\n"
+}
+
+priv fn fit_trimmed_history_entry(h: HistoryEntry, max_history_bytes: u64) -> Option<str> {
+    let overhead = h.role.len() + 6u64
+    if max_history_bytes <= overhead + 16u64 { return .None }
+    let tight_budget = max_history_bytes - overhead
+    let tight_fmt = format_acp_history_entry(h.role, h.content, tight_budget)
+    if tight_fmt.len() <= max_history_bytes { .Some(tight_fmt) } else { .None }
+}
+
+priv fn append_acp_conversation_history(
+    mut out: std.bytes.Bytes,
+    req: ResponsesRequest,
+    history_start: u64,
+    prior_count: u64,
+    max_history_bytes: u64,
+    max_entry_bytes: u64,
+) {
+    if prior_count <= history_start || max_history_bytes == 0u64 { return }
+    let rev_selected: Vec<str> = []
+    let used_bytes: u64 = 0u64
+    let omitted_count: u64 = 0u64
+    let idx = prior_count
+    while idx > history_start {
+        idx -= 1u64
+        let h = req.history[idx]
+        if h.content.is_empty() { continue }
+        let formatted = format_acp_history_entry(h.role, h.content, max_entry_bytes)
+        if used_bytes + formatted.len() > max_history_bytes {
+            // If nothing has been kept yet, fit a trimmed version of the most recent prior entry.
+            if rev_selected.is_empty() {
+                if fit_trimmed_history_entry(h, max_history_bytes) is .Some(tight_fmt) {
+                    rev_selected.push(tight_fmt)
+                } else {
+                    omitted_count += 1u64
+                }
+            } else {
+                omitted_count += 1u64
+            }
+            omitted_count += idx - history_start
+            break
+        }
+        used_bytes += formatted.len()
+        rev_selected.push(formatted)
+    }
+    if rev_selected.is_empty() && omitted_count == 0u64 { return }
+    out.push_str("<conversation_history>\n")
+    if omitted_count > 0u64 {
+        out.push_str("[... ${omitted_count} earlier conversation entries omitted to stay within context budget ...]\n\n")
+    }
+    let r = rev_selected.len()
+    while r > 0u64 {
+        r -= 1u64
+        out.push_str(rev_selected[r])
+    }
+    out.push_str("</conversation_history>\n\n")
+}
+
 /// Build an ACP prompt while bounding replayed history newest-first so `latest_user_text` is never truncated.
 pub fn build_acp_prompt_text_with_budget(
     backend: BackendKind,
@@ -941,84 +1102,13 @@ pub fn build_acp_prompt_text_with_budget(
 ) -> str
     requires max_history_bytes <= ACP_MAX_HISTORY_BYTES && max_entry_bytes <= ACP_MAX_HISTORY_ENTRY_BYTES {
     let out = std.bytes.Bytes.new()
-    // For ACP backends without native `_meta.antigravity.systemPrompt.append`, inject instructions on fresh sessions.
-    if is_fresh_session && !(backend is .Antigravity) {
-        let inst_trimmed = req.instructions.trim()
-        let has_inst = !inst_trimmed.is_empty()
-        let has_tools = !req.tools.is_empty()
-        if has_inst || has_tools {
-            out.push_str("<system_instructions>\n")
-            if has_inst {
-                out.push_str(escape_acp_history_text(inst_trimmed))
-                out.push_byte('\n')
-            }
-            if has_tools {
-                out.push_str("IMPORTANT: When tools are needed, call the provided bloodgate MCP tools rather than built-in filesystem or shell tools.\n")
-            }
-            out.push_str("</system_instructions>\n\n")
-        }
-    }
+    append_acp_system_instructions(mut out, backend, req, is_fresh_session)
 
     // Separate prior conversation history from the active final turn without popping assistant turns
     // or misclassifying image-only user turns.
     let (active_turn, prior_count) = acp_active_turn(req)
     let history_start = replay_from ?? (if is_fresh_session { 0u64 } else { prior_count })
-
-    if prior_count > history_start && max_history_bytes > 0u64 {
-        let rev_selected: Vec<str> = []
-        let used_bytes: u64 = 0u64
-        let omitted_count: u64 = 0u64
-        let idx = prior_count
-        while idx > history_start {
-            idx -= 1u64
-            let h = req.history[idx]
-            if h.content.is_empty() { continue }
-            let safe_raw = escape_acp_history_text(truncate_history_entry(h.content, max_entry_bytes))
-            let safe = if max_entry_bytes > 0u64 && safe_raw.len() > max_entry_bytes {
-                truncate_history_entry(safe_raw, max_entry_bytes)
-            } else {
-                safe_raw
-            }
-            let formatted = "[${h.role}]: ${safe}\n\n"
-            if used_bytes + formatted.len() > max_history_bytes {
-                // If nothing has been kept yet, fit a trimmed version of the most recent prior entry.
-                let overhead = h.role.len() + 6u64
-                if rev_selected.is_empty() && max_history_bytes > overhead + 16u64 {
-                    let tight_budget = max_history_bytes - overhead
-                    let tight_raw = escape_acp_history_text(truncate_history_entry(h.content, tight_budget))
-                    let tight = if tight_raw.len() > tight_budget {
-                        truncate_history_entry(tight_raw, tight_budget)
-                    } else {
-                        tight_raw
-                    }
-                    let tight_fmt = "[${h.role}]: ${tight}\n\n"
-                    if tight_fmt.len() <= max_history_bytes {
-                        rev_selected.push(tight_fmt)
-                    } else {
-                        omitted_count += 1u64
-                    }
-                } else {
-                    omitted_count += 1u64
-                }
-                omitted_count += idx - history_start
-                break
-            }
-            used_bytes += formatted.len()
-            rev_selected.push(formatted)
-        }
-        if !rev_selected.is_empty() || omitted_count > 0u64 {
-            out.push_str("<conversation_history>\n")
-            if omitted_count > 0u64 {
-                out.push_str("[... ${omitted_count} earlier conversation entries omitted to stay within context budget ...]\n\n")
-            }
-            let r = rev_selected.len()
-            while r > 0u64 {
-                r -= 1u64
-                out.push_str(rev_selected[r])
-            }
-            out.push_str("</conversation_history>\n\n")
-        }
-    }
+    append_acp_conversation_history(mut out, req, history_start, prior_count, max_history_bytes, max_entry_bytes)
 
     if !active_turn.is_empty() {
         out.push_str(active_turn)

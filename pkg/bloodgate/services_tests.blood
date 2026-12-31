@@ -1,0 +1,158 @@
+namespace bloodgate
+
+test "AuthStore.Memory manages accounts and resolves credentials in-process" {
+    let initial = BloodgateAuthStore.new()
+    provide { AuthStore.Memory(move initial) } {
+        assert (try AuthStore.load_credential(.None, .None)).is_err()
+
+        let _ = AuthStore.save_account(
+            "/mem/auth.json",
+            "work",
+            .ApiKey { key: "crsr_work_123" },
+            true,
+        )?
+        let _ = AuthStore.save_account(
+            "/mem/auth.json",
+            "personal",
+            .AccessToken { access: "tok.personal.sig" },
+            false,
+        )?
+
+        let active = AuthStore.load_credential(.None, .None)?
+        assert active.account == .Some("work")
+        assert active.cred == .ApiKey { key: "crsr_work_123" }
+
+        let named = AuthStore.load_credential(.Some("/mem/custom.json"), .Some("personal"))?
+        assert named.account == .Some("personal")
+        assert named.source == "/mem/custom.json"
+        assert named.cred == .AccessToken { access: "tok.personal.sig" }
+
+        let switched = AuthStore.switch_account("/mem/auth.json", "personal")?
+        assert switched.active == .Some("personal")
+        let after_switch = AuthStore.load_credential(.None, .None)?
+        assert after_switch.account == .Some("personal")
+
+        let (removed, remaining) = AuthStore.remove_account("/mem/auth.json", .None)?
+        assert removed == "personal"
+        assert remaining.active == .Some("work")
+        assert AuthStore.load_store("/mem/auth.json").accounts.len() == 1u64
+    }
+}
+
+test "Upstream.Stub drives fetch_cursor_usage and spend pagination without sockets" {
+    provide { std.sys.Clock.Test } {
+        let now_ms = wall_epoch_ms()
+        let ev_ts = if now_ms > 1_000u64 { now_ms - 1_000u64 } else { now_ms }
+        let usage_json = r#"{"billingCycleStart":"1700000000000","billingCycleEnd":"1702592000000","planUsage":{"includedSpend":1250,"limit":5000,"remaining":3750,"totalPercentUsed":25.0}}"#
+        let plan_json = r#"{"planInfo":{"planName":"Pro","includedAmountCents":5000}}"#
+        let events_json = "{\"usageEventsDisplay\":[{\"usageEventId\":\"ev1\",\"timestamp\":\"${ev_ts}\",\"chargedCents\":42.5,\"tokenUsage\":{\"inputTokens\":100,\"outputTokens\":50,\"totalCents\":42.5}},{\"usageEventId\":\"ev1\",\"timestamp\":\"${ev_ts}\",\"chargedCents\":42.5,\"tokenUsage\":{\"inputTokens\":100,\"outputTokens\":50,\"totalCents\":42.5}}]}"
+        let stub_cfg = UpstreamStubConfig {
+            unary_replies: [
+                UpstreamUnaryStub { procedure: bloodgate_core.DASHBOARD_GET_USAGE_PROC, reply: .Ok(usage_json) },
+                UpstreamUnaryStub { procedure: bloodgate_core.DASHBOARD_GET_PLAN_PROC, reply: .Ok(plan_json) },
+                UpstreamUnaryStub { procedure: bloodgate_core.DASHBOARD_GET_EVENTS_PROC, reply: .Ok(events_json) },
+            ],
+            agent_url: .Ok("https://agent.stub.cursor.sh"),
+            models: .Ok([
+                bloodgate_core.ModelCatalogEntry {
+                    id: "claude-4-sonnet",
+                    display_name: "Claude 4 Sonnet",
+                    supports_thinking: true,
+                    supports_agent: true,
+                    context_limit: 200_000u64,
+                },
+            ]),
+            dashboard_json: .None,
+        }
+        let ids = bloodgate_core.DeviceIds {
+            machine_id: "m1",
+            mac_machine_id: .Some("mm1"),
+        }
+        provide { Upstream.Stub(move stub_cfg) } {
+            let snap = fetch_cursor_usage("https://api2.cursor.sh", "https://cursor.com", "a.b.c", ids)?
+            let .Some(plan) = snap.plan else { assert false; return }
+            assert plan.name == "Pro"
+        assert !snap.lanes.is_empty()
+        let .Some(spend) = snap.spend else { assert false; return }
+        assert spend.tokens == 150u64
+        assert spend.requests == 1u64
+
+        let agent = Upstream.fetch_agent_url("https://api2.cursor.sh", "a.b.c", ids)?
+        assert agent == "https://agent.stub.cursor.sh"
+        let models = Upstream.fetch_models("https://api2.cursor.sh", "a.b.c", ids)?
+        assert models.len() == 1u64
+
+        let procs = UpstreamStubCtrl.recorded_procedures()
+        assert procs.len() == 5u64
+        assert procs[0] == bloodgate_core.DASHBOARD_GET_USAGE_PROC
+        assert procs[1] == bloodgate_core.DASHBOARD_GET_PLAN_PROC
+        assert procs[2] == bloodgate_core.DASHBOARD_GET_EVENTS_PROC
+        }
+    }
+}
+
+test "AcpRuntime.Stub and AuthStore.Memory drive health, setup CSV, and doctor without subprocesses" {
+    let bins: Map<str, str> = Map.new()
+    bins.insert("antigravity", "/stub/bin/agy")
+    bins.insert("grok", "/stub/bin/grok")
+    let versions: Map<str, str> = Map.new()
+    versions.insert("/stub/bin/agy", "agy 1.2.3-stub")
+    versions.insert("/stub/bin/grok", "grok 0.9.0-stub")
+    let acp_stub = AcpRuntimeStubConfig {
+        bins,
+        versions,
+        agy_usage: .Ok(bloodgate_core.AntigravityUsageSnapshot {
+            status: "OK",
+            groups: [],
+        }),
+        grok_usage_raw: .Ok(r#"{"plan":"stub"}"#),
+    }
+
+    let auth_store = BloodgateAuthStore.new()
+    auth_store.accounts.insert("default", .ApiKey { key: "crsr_stub_key" })
+    auth_store.active = .Some("default")
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/mem-home")])?),
+        std.sys.Clock.Test,
+        AuthStore.Memory(move auth_store),
+        AcpRuntime.Stub(move acp_stub),
+    } {
+        let cfg = bloodgate_core.ProxyConfig {}
+        let avail = available_backends(cfg)
+        assert avail.len() == 3u64
+        assert avail[0] == .Cursor
+        assert avail[1] == .Antigravity
+        assert avail[2] == .Grok
+
+        let auto_csv = parse_backends_csv("auto", cfg)?
+        assert auto_csv.len() == 3u64
+
+        let health = build_health_json(cfg, "0.5.0-test", "127.0.0.1", 8787u16)
+        assert health.contains("\"antigravity\"")
+        assert health.contains("\"grok\"")
+        assert !health.contains("\"cursor-acp\"")
+
+        let agy_snap = AcpRuntime.fetch_antigravity_usage("/stub/bin/agy", .None)?
+        assert agy_snap.status == "OK"
+        let grok_raw = AcpRuntime.fetch_grok_usage_raw("/stub/bin/grok")?
+        assert grok_raw == r#"{"plan":"stub"}"#
+
+        let (ready, checks) = run_doctor_backend_checks(cfg)
+        assert ready == 3u64
+        let saw_agy: bool = false
+        let saw_cursor: bool = false
+        for i in 0u64..checks.len() {
+            let c = checks[i]
+            if c.name == "backend.antigravity" && c.status == "ok" && c.detail.contains("agy 1.2.3-stub") {
+                saw_agy = true
+            }
+            if c.name == "backend.cursor" && c.status == "ok" {
+                saw_cursor = true
+            }
+        }
+        assert saw_agy
+        assert saw_cursor
+    }
+}

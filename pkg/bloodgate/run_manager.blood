@@ -81,7 +81,7 @@ pub fn resolve_proxy_agent_origin(
     auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>,
     token: str,
 ) -> str
-    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random }
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
     fails { bloodgate_core.HttpErrorResponse } {
     let now_ms = wall_epoch_ms()
     let (cached, api_base, ids) = std.sync.Shared.with_mutex(state_shared) { mut st =>
@@ -99,12 +99,12 @@ pub fn resolve_proxy_agent_origin(
     }
     if cached is .Some(origin) { return origin }
     let origin = try {
-        fetch_agent_url(api_base.clone(), token, ids.clone())?
+        Upstream.fetch_agent_url(api_base, token, ids)?
     } catch {
         e => {
-            if is_auth_rejection(e.clone()) {
+            if is_auth_rejection(e) {
                 let refreshed = resolve_proxy_token(auth_shared, true)?
-                try { fetch_agent_url(api_base, refreshed, ids)? } catch {
+                try { Upstream.fetch_agent_url(api_base, refreshed, ids)? } catch {
                     e2 => fail classify_transport_rpc_error(e2),
                 }
             } else {
@@ -132,22 +132,52 @@ priv fn build_model_catalog_cache(models: Vec<bloodgate_core.ModelCatalogEntry>,
     }
 }
 
-/// Single-flight Cursor model catalog refresh returning cached pre-serialized `/models` and `/model/info` payloads.
-pub fn resolve_proxy_catalog_cache(
-    handles: view ProxyHandles,
-    token: str,
-) -> bloodgate_core.ModelCatalogCache
-    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random }
-    fails { bloodgate_core.HttpErrorResponse } {
-    let now_ms = wall_epoch_ms()
-    let fast_opt: Option<bloodgate_core.ModelCatalogCache> = std.sync.Shared.with_mutex(handles.state) { mut st =>
+priv fn peek_fresh_catalog_cache(
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    now_ms: u64,
+) -> Option<bloodgate_core.ModelCatalogCache> {
+    std.sync.Shared.with_mutex(state_shared) { mut st =>
         if st.catalog.is_fresh(now_ms) && st.catalog_cache.is_fresh(now_ms) {
             .Some(st.catalog_cache.clone())
         } else {
             .None
         }
     }
-    if fast_opt is .Some(c) { return c }
+}
+
+priv fn fetch_cursor_models_with_retry(
+    handles: view ProxyHandles,
+    api_base: str,
+    token: str,
+    ids: bloodgate_core.DeviceIds,
+) -> Vec<bloodgate_core.ModelCatalogEntry>
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
+    fails { bloodgate_core.HttpErrorResponse } {
+    try {
+        Upstream.fetch_models(api_base, token, ids)?
+    } catch {
+        e => {
+            if !is_auth_rejection(e) {
+                fail classify_transport_rpc_error(e)
+            }
+            let refreshed = resolve_proxy_token(handles.auth, true)?
+            try {
+                Upstream.fetch_models(api_base, refreshed, ids)?
+            } catch {
+                e2 => fail classify_transport_rpc_error(e2),
+            }
+        },
+    }
+}
+
+/// Single-flight Cursor model catalog refresh returning cached pre-serialized `/models` and `/model/info` payloads.
+pub fn resolve_proxy_catalog_cache(
+    handles: view ProxyHandles,
+    token: str,
+) -> bloodgate_core.ModelCatalogCache
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock }
+    fails { bloodgate_core.HttpErrorResponse } {
+    if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
 
     // Single-flight cold-cache refresh using `catalog_lock` (`0` = idle, `1` = leader refreshing)
     // without holding any mutex across network I/O.
@@ -168,15 +198,7 @@ pub fn resolve_proxy_catalog_cache(
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
         wait_ticks += 1u64
-        let now_w = wall_epoch_ms()
-        let hit_opt: Option<bloodgate_core.ModelCatalogCache> = std.sync.Shared.with_mutex(handles.state) { mut st =>
-            if st.catalog.is_fresh(now_w) && st.catalog_cache.is_fresh(now_w) {
-                .Some(st.catalog_cache.clone())
-            } else {
-                .None
-            }
-        }
-        if hit_opt is .Some(c) { return c }
+        if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
         if wait_ticks >= 400u64 {
             break
         }
@@ -198,31 +220,9 @@ pub fn resolve_proxy_catalog_cache(
     }
     if recheck_opt is .Some(c) { return c }
 
-    let models_res: Result<Vec<bloodgate_core.ModelCatalogEntry>, bloodgate_core.HttpErrorResponse> = try {
-        .Ok(fetch_cursor_models(api_base.clone(), token, ids.clone())?)
-    } catch {
-        e => {
-            if is_auth_rejection(e.clone()) {
-                let tok_res: Result<str, bloodgate_core.HttpErrorResponse> = try { Result.Ok(resolve_proxy_token(handles.auth, true)?) } catch { e_auth => Result.Err(e_auth) }
-                match tok_res {
-                    .Ok(refreshed) => try {
-                        .Ok(fetch_cursor_models(api_base, refreshed, ids)?)
-                    } catch {
-                        e2 => .Err(classify_transport_rpc_error(e2)),
-                    },
-                    .Err(e_auth) => .Err(e_auth),
-                }
-            } else {
-                .Err(classify_transport_rpc_error(e))
-            }
-        },
-    }
-    let models = match models_res {
-        .Ok(m) => m,
-        .Err(err) => fail err,
-    }
+    let models = fetch_cursor_models_with_retry(handles, api_base, token, ids)?
     let fetched_ms = wall_epoch_ms()
-    let cache = build_model_catalog_cache(models.clone(), fetched_ms)
+    let cache = build_model_catalog_cache(models, fetched_ms)
     std.sync.Shared.with_mutex(handles.state) { mut st =>
         st.catalog = bloodgate_core.ModelCatalog { models: models.clone(), fetched_at_ms: fetched_ms }
         st.catalog_cache = cache.clone()
@@ -237,7 +237,7 @@ priv fn resolve_proxy_model_selection_with_handles(
     requested_model: str,
     reasoning_effort: Option<str>,
 ) -> bloodgate_core.ResolvedModelSelection
-    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock } {
     let now_ms = wall_epoch_ms()
     let cached_models: Option<Vec<bloodgate_core.ModelCatalogEntry>> = std.sync.Shared.with_mutex(handles.state) { mut st =>
         if st.catalog.is_fresh(now_ms) {
@@ -452,6 +452,451 @@ priv fn reopen_stale_cursor_stream(
     }
 }
 
+@derive(Copy)
+priv enum WorkerLoopAction {
+    Proceed,
+    ContinueLoop,
+    BreakLoop,
+}
+
+priv struct CursorWorkerState {
+    pub conv_id: str,
+    pub read_only: bool,
+    pub held_run_ttl_ms: u64,
+    pub tools: Vec<bloodgate_core.ToolSpec>,
+    pub req_ctx: Vec<u8>,
+    pub run_blobs: std.SecureMap<str, Vec<u8>>,
+    pub latest_checkpoint: Vec<u8>,
+    pub prior_used_tokens: u64,
+    pub last_usage: bloodgate_core.TurnUsage,
+    pub pending_calls: Vec<bloodgate_core.PendingToolCall>,
+    pub late_calls: Vec<bloodgate_core.PendingToolCall>,
+    pub late_events: Vec<bloodgate_core.RunStepEvent>,
+    pub expected_tool_count: u32,
+    pub first_tool_seen_ms: u64,
+    pub is_holding: bool,
+    pub hold_start_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub last_inbound_ms: u64,
+    pub saw_headers: bool,
+    pub clean_eos: bool,
+    pub aborted: bool,
+}
+
+priv fn handle_worker_continue_cmd(
+    outputs: Vec<bloodgate_core.SubmittedToolOutput>,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> WorkerLoopAction needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if !ws.is_holding { return .Proceed }
+    let failed_send: Option<TransportError> = .None
+    let remaining_pending: Vec<bloodgate_core.PendingToolCall> = []
+    for i in 0..ws.pending_calls.len() {
+        let pc = ws.pending_calls[i].clone()
+        match find_output_for_call_opt(outputs, pc.call_id) {
+            .Some(out_str) => {
+                let is_err = is_tool_error_output(out_str)
+                let err_opt: Option<TransportError> = try {
+                    send_exec_result_frames(mut client, pc, out_str, is_err)?
+                    .None
+                } catch { e => .Some(e) }
+                if err_opt is .Some(e) {
+                    failed_send = .Some(e)
+                    break
+                }
+            },
+            .None => {
+                // Keep unanswered parallel tool calls pending instead of fabricating "".
+                remaining_pending.push(pc)
+            },
+        }
+    }
+    if failed_send is .Some(e) {
+        let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
+        return .BreakLoop
+    }
+    if !remaining_pending.is_empty() {
+        ws.pending_calls = remaining_pending
+        ws.hold_start_ms = wall_epoch_ms()
+        ws.last_heartbeat_ms = ws.hold_start_ms
+        let _ = ev_tx.try_send(.StepPaused {
+            pending: ws.pending_calls.clone(),
+            usage: bloodgate_core.TurnUsage {},
+            checkpoint: ws.latest_checkpoint.clone(),
+        })
+        return .ContinueLoop
+    }
+    ws.pending_calls.clear()
+    ws.expected_tool_count = 0u32
+    ws.first_tool_seen_ms = 0u64
+    ws.is_holding = false
+    ws.last_inbound_ms = wall_epoch_ms()
+    // Flush any deltas or late parallel tool calls that arrived while holding.
+    for li in 0..ws.late_events.len() {
+        let _ = ev_tx.try_send(ws.late_events[li].clone())
+    }
+    ws.late_events.clear()
+    if !ws.late_calls.is_empty() {
+        ws.first_tool_seen_ms = ws.last_inbound_ms
+        for lc in 0..ws.late_calls.len() {
+            let lpc = ws.late_calls[lc].clone()
+            ws.pending_calls.push(lpc.clone())
+            let _ = ev_tx.try_send(.ToolCall(lpc))
+        }
+        ws.late_calls.clear()
+    }
+    .Proceed
+}
+
+priv fn poll_worker_control_channel(
+    cmd_rx: view std.sync.Channel<bloodgate_core.RunCommand>,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> WorkerLoopAction needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match cmd_rx.try_recv() {
+        .Ok(cmd) => match cmd {
+            .Abort { reason } => {
+                let cancel_msg = bloodgate_core.encode_cancel_action(reason)
+                let _ = (try client.send_message(cancel_msg.view_of(), 2_000u64)).is_ok()
+                ws.aborted = true
+                .BreakLoop
+            },
+            .Continue { outputs, .. } => handle_worker_continue_cmd(outputs, mut ws, mut client, ev_tx),
+        },
+        .Err(.Closed) => {
+            ws.aborted = true
+            .BreakLoop
+        },
+        .Err(.Empty) => .Proceed,
+    }
+}
+
+priv fn send_exec_heartbeats_for(
+    calls: Vec<bloodgate_core.PendingToolCall>,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    for i in 0..calls.len() {
+        let hb = bloodgate_core.encode_exec_heartbeat(calls[i].exec_id)
+        if !send_control_frame(mut client, hb.view_of(), 2_000u64, ev_tx) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tick_worker_hold_or_idle(
+    now_ms: u64,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> WorkerLoopAction needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if ws.is_holding {
+        if now_ms >= ws.hold_start_ms && (now_ms - ws.hold_start_ms) > ws.held_run_ttl_ms {
+            let cancel_msg = bloodgate_core.encode_cancel_action("held run timed out waiting for tool output")
+            let _ = (try client.send_message(cancel_msg.view_of(), 1_000u64)).is_ok()
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+                status: 504u16,
+                should_retry: true,
+                error_type: "server_error",
+                error_code: "held_run_timeout",
+                message: "Held Cursor Run timed out waiting for tool output",
+            }))
+            ws.aborted = true
+            return .BreakLoop
+        }
+        if now_ms >= ws.last_heartbeat_ms && (now_ms - ws.last_heartbeat_ms) >= bloodgate_core.EXEC_HEARTBEAT_INTERVAL_MS {
+            ws.last_heartbeat_ms = now_ms
+            if !send_exec_heartbeats_for(ws.pending_calls, mut client, ev_tx) { return .BreakLoop }
+            if !send_exec_heartbeats_for(ws.late_calls, mut client, ev_tx) { return .BreakLoop }
+        }
+        return .Proceed
+    }
+
+    // If we collected at least one tool call and either reached expected_tool_count or 150ms elapsed,
+    // pause the step so the client can execute the tool(s)!
+    if !ws.pending_calls.is_empty() {
+        let reached = ws.expected_tool_count > 0u32 && ws.pending_calls.len() >= ws.expected_tool_count.to_u64()
+        let coalesced = ws.first_tool_seen_ms > 0u64 && now_ms >= ws.first_tool_seen_ms && (now_ms - ws.first_tool_seen_ms) >= 150u64
+        if reached || coalesced {
+            ws.is_holding = true
+            ws.hold_start_ms = now_ms
+            ws.last_heartbeat_ms = now_ms
+            let cp_details = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
+            let step_usage = bloodgate_core.normalize_turn_usage(bloodgate_core.TurnUsage {}, cp_details, ws.prior_used_tokens, true)
+            if cp_details is .Some(td) {
+                if td.used_tokens > 0u64 { ws.prior_used_tokens = td.used_tokens }
+            }
+            let _ = ev_tx.try_send(.StepPaused {
+                pending: ws.pending_calls.clone(),
+                usage: step_usage,
+                checkpoint: ws.latest_checkpoint.clone(),
+            })
+            return .ContinueLoop
+        }
+    }
+    if now_ms >= ws.last_inbound_ms && (now_ms - ws.last_inbound_ms) > bloodgate_core.RUN_READ_IDLE_TIMEOUT_MS {
+        let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+            status: 504u16,
+            should_retry: true,
+            error_type: "server_error",
+            error_code: "read_idle_timeout",
+            message: "Cursor Run stream timed out waiting for response frames",
+        }))
+        ws.aborted = true
+        return .BreakLoop
+    }
+    .Proceed
+}
+
+priv fn compute_worker_poll_ms(ws: CursorWorkerState, now_ms: u64) -> u64 {
+    // Low-latency adaptive poll interval while holding: 10ms fast, 25ms mid-range, 50ms max.
+    if ws.is_holding {
+        let held_for = if now_ms >= ws.hold_start_ms { now_ms - ws.hold_start_ms } else { 0u64 }
+        if held_for < 500u64 { 10u64 } else if held_for < 5_000u64 { 25u64 } else { 50u64 }
+    } else if !ws.pending_calls.is_empty() {
+        40u64
+    } else {
+        250u64
+    }
+}
+
+priv fn maybe_reopen_or_fail_worker(
+    move client: BidiRunClient,
+    can_reopen: bool,
+    fallback_err: bloodgate_core.HttpErrorResponse,
+    origin: str,
+    token: str,
+    device_ids: bloodgate_core.DeviceIds,
+    compress: bool,
+    allow_insecure_local: bool,
+    open_bytes: [u8],
+    cached_roots: Option<tls.TrustStore>,
+    h2_pool: view std.sync.Shared<std.sync.Mutex<H2ConnPool>>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> Option<BidiRunClient>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if can_reopen {
+        return match reopen_stale_cursor_stream(
+            move client,
+            origin,
+            token,
+            device_ids,
+            compress,
+            allow_insecure_local,
+            open_bytes,
+            cached_roots,
+            h2_pool,
+        ) {
+            .Ok(fresh) => .Some(move fresh),
+            .Err(err) => {
+                let _ = ev_tx.try_send(.Failed(err))
+                .None
+            },
+        }
+    }
+    BidiRunClient.close(move client)
+    let _ = ev_tx.try_send(.Failed(fallback_err.clone()))
+    .None
+}
+
+priv fn drain_turn_ended_tail(
+    usage: bloodgate_core.TurnUsage,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    ws.last_usage = usage
+    // Briefly drain up to 3 short polls to catch trailing Checkpoint and EndStream frames
+    // so checkpoints aren't lost and clean H2 sockets return to H2ConnPool reliably.
+    for _ in 0u64..3u64 {
+        if client.remote_closed { break }
+        let tail = (try client.poll_event(25u64)).unwrap_or_else { move _ => .Timeout }
+        match tail {
+            .Timeout => break,
+            .EndOfStream => break,
+            .Reset => break,
+            .Headers => (),
+            .Frame(tf) => {
+                if tf.is_end_stream() {
+                    break
+                }
+                let .Ok(t_payload) = try bloodgate_core.decode_connect_payload_owned(move tf) else { continue }
+                let t_msg = try { bloodgate_core.decode_server_message(t_payload.view_of())? } catch { proto.Error => continue }
+                if t_msg is .Checkpoint { bytes } {
+                    ws.latest_checkpoint = bytes.clone()
+                    save_conversation_checkpoint(state_shared, ws.conv_id, ws.read_only, move bytes)
+                }
+            },
+        }
+    }
+    let cp_details = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
+    let norm = bloodgate_core.normalize_turn_usage(usage, cp_details, ws.prior_used_tokens, false)
+    let _ = ev_tx.try_send(.TurnDone { usage: norm, checkpoint: ws.latest_checkpoint.clone() })
+    ws.clean_eos = client.remote_closed
+}
+
+priv fn send_exec_reply_and_close(
+    exec_id: u32,
+    reply: [u8],
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if !send_control_frame(mut client, reply, 5_000u64, ev_tx) { return false }
+    let sc = bloodgate_core.encode_exec_stream_close(exec_id)
+    send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx)
+}
+
+priv fn handle_worker_exec_request(
+    move exec_req: bloodgate_core.ExecRequest,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match exec_req.kind {
+        .RequestContext => {
+            let reply = bloodgate_core.encode_request_context_result(exec_req.id, ws.req_ctx.view_of())
+            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
+        },
+        .McpState { server_identifiers } => {
+            let reply = bloodgate_core.encode_mcp_state_result(exec_req.id, server_identifiers, ws.tools)
+            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
+        },
+        .ListMcpResources => {
+            let reply = bloodgate_core.encode_list_mcp_resources_fallback(exec_req.id)
+            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
+        },
+        .ReadMcpResource { server, uri } => {
+            let reply = bloodgate_core.encode_read_mcp_resource_fallback(exec_req.id, server, uri)
+            send_exec_reply_and_close(exec_req.id, reply.view_of(), mut client, ev_tx)
+        },
+        _ => match exec_to_pending_tool_call(move exec_req, ws.tools) {
+            .Ok(pc) => {
+                if ws.is_holding {
+                    ws.late_calls.push(pc)
+                } else {
+                    if ws.first_tool_seen_ms == 0u64 { ws.first_tool_seen_ms = wall_epoch_ms() }
+                    ws.pending_calls.push(pc.clone())
+                    let _ = ev_tx.try_send(.ToolCall(pc))
+                }
+                true
+            },
+            .Err(frames) => {
+                for i in 0..frames.len() {
+                    if !send_control_frame(mut client, frames[i].view_of(), 5_000u64, ev_tx) {
+                        return false
+                    }
+                }
+                true
+            },
+        },
+    }
+}
+
+priv fn handle_worker_server_message(
+    move msg: bloodgate_core.ServerMessage,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move msg {
+        .TextDelta { text } => {
+            if ws.is_holding {
+                ws.late_events.push(.TextDelta { text })
+            } else {
+                let _ = ev_tx.try_send(.TextDelta { text })
+            }
+            true
+        },
+        .ThinkingDelta { text } => {
+            if ws.is_holding {
+                ws.late_events.push(.ThinkingDelta { text })
+            } else {
+                let _ = ev_tx.try_send(.ThinkingDelta { text })
+            }
+            true
+        },
+        .TurnEnded { usage } => {
+            drain_turn_ended_tail(usage, mut ws, mut client, state_shared, ev_tx)
+            false
+        },
+        .Checkpoint { bytes } => {
+            ws.latest_checkpoint = bytes.clone()
+            save_conversation_checkpoint(state_shared, ws.conv_id, ws.read_only, move bytes)
+            true
+        },
+        .Kv(kv_req) => {
+            let kv_ts = wall_epoch_ms()
+            let reply = std.sync.Shared.with_mutex(state_shared) { mut st =>
+                bloodgate_core.handle_kv_request(kv_req, ws.conv_id, ws.read_only, mut ws.run_blobs, mut st.blobs, kv_ts)
+            }
+            send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx)
+        },
+        .ToolRequestsListed { call_count } => {
+            ws.expected_tool_count = call_count
+            true
+        },
+        .ExecAbort { id } => {
+            let _ = remove_pending_exec(mut ws.pending_calls, id)
+            let _ = remove_pending_exec(mut ws.late_calls, id)
+            if ws.is_holding && ws.pending_calls.is_empty() && ws.late_calls.is_empty() {
+                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+                    status: 499u16,
+                    should_retry: true,
+                    error_type: "server_error",
+                    error_code: "exec_aborted",
+                    message: "Cursor aborted the pending tool execution",
+                }))
+                ws.aborted = true
+                return false
+            }
+            true
+        },
+        .Exec(exec_req) => handle_worker_exec_request(move exec_req, mut ws, mut client, ev_tx),
+        .InteractionQuery { id, variant_field } => {
+            let reply = bloodgate_core.encode_interaction_query_reject(id, variant_field, "Unsupported interaction query")
+            send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx)
+        },
+        _ => true,
+    }
+}
+
+priv fn handle_worker_frame(
+    move frame: bloodgate_core.ConnectFrame,
+    mut ws: CursorWorkerState,
+    mut client: BidiRunClient,
+    state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    ws.saw_headers = true
+    ws.last_inbound_ms = wall_epoch_ms()
+    if frame.is_end_stream() {
+        if bloodgate_core.parse_end_stream_error(frame) is .Some(err) {
+            let http_err = bloodgate_core.classify_connect_error(err.code, err.message, err.cursor_error)
+            if client.retry_after_ms is .Some(ms) { http_err.retry_after_ms = .Some(ms) }
+            let _ = ev_tx.try_send(.Failed(http_err))
+        } else {
+            ws.clean_eos = true
+            let cp_details = bloodgate_core.decode_checkpoint_token_details(ws.latest_checkpoint.view_of())
+            let norm = bloodgate_core.normalize_turn_usage(ws.last_usage, cp_details, ws.prior_used_tokens, false)
+            let _ = ev_tx.try_send(.TurnDone { usage: norm, checkpoint: ws.latest_checkpoint.clone() })
+        }
+        return false
+    }
+    let payload = try { bloodgate_core.decode_connect_payload_owned(move frame)? } catch {
+        e => {
+            let _ = ev_tx.try_send(.Failed(classify_transport_error(.Framing { detail: std.text.show(e) })))
+            return false
+        },
+    }
+    let msg = try { bloodgate_core.decode_server_message(payload.view_of())? } catch { proto.Error => return true }
+    handle_worker_server_message(move msg, mut ws, mut client, state_shared, ev_tx)
+}
+
 /// Execute a single live Cursor Run from open through zero or more held tool-execution pauses
 /// until TurnEnded, error, abort, or hold timeout.
 pub fn run_live_cursor_worker(
@@ -491,236 +936,69 @@ pub fn run_live_cursor_worker(
         .Ok(c) => move c,
         .Err(e) => {
             let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
-            std.sync.Channel.close(cmd_rx)
-            std.sync.Channel.release(move cmd_rx)
-            std.sync.Sink.close(ev_tx)
-            std.sync.Sink.release(move ev_tx)
+            close_worker_channels(move cmd_rx, move ev_tx)
             return
         },
     }
 
-    let conv_id = req_spec.conversation_id.clone()
-    let tools = req_spec.tools.clone()
-    let run_blobs: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(random_sip_key())
     let latest_checkpoint: Vec<u8> = req_spec.conversation_state.clone()
     let prior_used_tokens: u64 = match bloodgate_core.decode_checkpoint_token_details(latest_checkpoint.view_of()) {
         .Some(td) => td.used_tokens,
         .None => 0u64,
     }
-    let last_usage = bloodgate_core.TurnUsage {}
-    let pending_calls: Vec<bloodgate_core.PendingToolCall> = []
-    let late_calls: Vec<bloodgate_core.PendingToolCall> = []
-    let late_events: Vec<bloodgate_core.RunStepEvent> = []
-    let expected_tool_count: u32 = 0u32
-    let first_tool_seen_ms: u64 = 0u64
-    let is_holding: bool = false
-    let hold_start_ms: u64 = 0u64
-    let last_heartbeat_ms: u64 = wall_epoch_ms()
-    let last_inbound_ms: u64 = wall_epoch_ms()
-    let saw_headers: bool = false
-    let clean_eos: bool = false
-    let aborted: bool = false
+    let start_ms = wall_epoch_ms()
+    let ws = CursorWorkerState {
+        conv_id: req_spec.conversation_id.clone(),
+        read_only,
+        held_run_ttl_ms,
+        tools: req_spec.tools.clone(),
+        req_ctx,
+        run_blobs: std.SecureMap.with_key(random_sip_key()),
+        latest_checkpoint,
+        prior_used_tokens,
+        last_usage: bloodgate_core.TurnUsage {},
+        pending_calls: [],
+        late_calls: [],
+        late_events: [],
+        expected_tool_count: 0u32,
+        first_tool_seen_ms: 0u64,
+        is_holding: false,
+        hold_start_ms: 0u64,
+        last_heartbeat_ms: start_ms,
+        last_inbound_ms: start_ms,
+        saw_headers: false,
+        clean_eos: false,
+        aborted: false,
+    }
 
     loop {
         let now_ms = wall_epoch_ms()
 
         // Check control channel (Abort or Continue while holding)
-        match cmd_rx.try_recv() {
-            .Ok(cmd) => {
-                match cmd {
-                    .Abort { reason } => {
-                        let cancel_msg = bloodgate_core.encode_cancel_action(reason)
-                        let _ = (try client.send_message(cancel_msg.view_of(), 2_000u64)).is_ok()
-                        aborted = true
-                        break
-                    },
-                    .Continue { outputs, .. } => {
-                        if is_holding {
-                            let failed_send: Option<TransportError> = .None
-                            let remaining_pending: Vec<bloodgate_core.PendingToolCall> = []
-                            for i in 0..pending_calls.len() {
-                                let pc = pending_calls[i].clone()
-                                match find_output_for_call_opt(outputs, pc.call_id) {
-                                    .Some(out_str) => {
-                                        let is_err = is_tool_error_output(out_str)
-                                        let err_opt: Option<TransportError> = try {
-                                            send_exec_result_frames(mut client, pc, out_str, is_err)?
-                                            .None
-                                        } catch { e => .Some(e) }
-                                        if err_opt is .Some(e) {
-                                            failed_send = .Some(e)
-                                            break
-                                        }
-                                    },
-                                    .None => {
-                                        // Keep unanswered parallel tool calls pending instead of fabricating "".
-                                        remaining_pending.push(pc)
-                                    },
-                                }
-                            }
-                            if failed_send is .Some(e) {
-                                let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
-                                break
-                            }
-                            if !remaining_pending.is_empty() {
-                                pending_calls = remaining_pending
-                                hold_start_ms = wall_epoch_ms()
-                                last_heartbeat_ms = hold_start_ms
-                                let _ = ev_tx.try_send(.StepPaused {
-                                    pending: pending_calls.clone(),
-                                    usage: bloodgate_core.TurnUsage {},
-                                    checkpoint: latest_checkpoint.clone(),
-                                })
-                                continue
-                            }
-                            pending_calls.clear()
-                            expected_tool_count = 0u32
-                            first_tool_seen_ms = 0u64
-                            is_holding = false
-                            last_inbound_ms = wall_epoch_ms()
-                            // Flush any deltas or late parallel tool calls that arrived while holding.
-                            for li in 0..late_events.len() {
-                                let _ = ev_tx.try_send(late_events[li].clone())
-                            }
-                            late_events.clear()
-                            if !late_calls.is_empty() {
-                                first_tool_seen_ms = last_inbound_ms
-                                for lc in 0..late_calls.len() {
-                                    let lpc = late_calls[lc].clone()
-                                    pending_calls.push(lpc.clone())
-                                    let _ = ev_tx.try_send(.ToolCall(lpc))
-                                }
-                                late_calls.clear()
-                            }
-                        }
-                    },
-                }
-            },
-            .Err(.Closed) => {
-                aborted = true
-                break
-            },
-            .Err(.Empty) => (),
+        match poll_worker_control_channel(cmd_rx, mut ws, mut client, ev_tx) {
+            .Proceed => (),
+            .ContinueLoop => continue,
+            .BreakLoop => break,
         }
 
-        // While holding for client tool execution: send 3s exec heartbeats and enforce hold TTL.
-        if is_holding {
-            if now_ms >= hold_start_ms && (now_ms - hold_start_ms) > held_run_ttl_ms {
-                let cancel_msg = bloodgate_core.encode_cancel_action("held run timed out waiting for tool output")
-                let _ = (try client.send_message(cancel_msg.view_of(), 1_000u64)).is_ok()
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
-                    status: 504u16,
-                    should_retry: true,
-                    error_type: "server_error",
-                    error_code: "held_run_timeout",
-                    message: "Held Cursor Run timed out waiting for tool output",
-                }))
-                aborted = true
-                break
-            }
-            if now_ms >= last_heartbeat_ms && (now_ms - last_heartbeat_ms) >= bloodgate_core.EXEC_HEARTBEAT_INTERVAL_MS {
-                last_heartbeat_ms = now_ms
-                let hb_ok = for i in 0..pending_calls.len() {
-                    let hb = bloodgate_core.encode_exec_heartbeat(pending_calls[i].exec_id)
-                    if !send_control_frame(mut client, hb.view_of(), 2_000u64, ev_tx) {
-                        break false
-                    }
-                } else {
-                    true
-                }
-                if !hb_ok { break }
-                let late_hb_ok = for i in 0..late_calls.len() {
-                    let hb = bloodgate_core.encode_exec_heartbeat(late_calls[i].exec_id)
-                    if !send_control_frame(mut client, hb.view_of(), 2_000u64, ev_tx) {
-                        break false
-                    }
-                } else {
-                    true
-                }
-                if !late_hb_ok { break }
-            }
-        } else {
-            // If we collected at least one tool call and either reached expected_tool_count or 150ms elapsed,
-            // pause the step so the client can execute the tool(s)!
-            if !pending_calls.is_empty() {
-                let reached = expected_tool_count > 0u32 && pending_calls.len() >= expected_tool_count.to_u64()
-                let coalesced = first_tool_seen_ms > 0u64 && now_ms >= first_tool_seen_ms && (now_ms - first_tool_seen_ms) >= 150u64
-                if reached || coalesced {
-                    is_holding = true
-                    hold_start_ms = now_ms
-                    last_heartbeat_ms = now_ms
-                    let cp_details = bloodgate_core.decode_checkpoint_token_details(latest_checkpoint.view_of())
-                    let step_usage = bloodgate_core.normalize_turn_usage(bloodgate_core.TurnUsage {}, cp_details, prior_used_tokens, true)
-                    if cp_details is .Some(td) {
-                        if td.used_tokens > 0u64 { prior_used_tokens = td.used_tokens }
-                    }
-                    let _ = ev_tx.try_send(.StepPaused {
-                        pending: pending_calls.clone(),
-                        usage: step_usage,
-                        checkpoint: latest_checkpoint.clone(),
-                    })
-                    continue
-                }
-            }
-            if now_ms >= last_inbound_ms && (now_ms - last_inbound_ms) > bloodgate_core.RUN_READ_IDLE_TIMEOUT_MS {
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
-                    status: 504u16,
-                    should_retry: true,
-                    error_type: "server_error",
-                    error_code: "read_idle_timeout",
-                    message: "Cursor Run stream timed out waiting for response frames",
-                }))
-                aborted = true
-                break
-            }
+        // Enforce hold TTL / exec heartbeats / step pause / idle read timeout
+        match tick_worker_hold_or_idle(now_ms, mut ws, mut client, ev_tx) {
+            .Proceed => (),
+            .ContinueLoop => continue,
+            .BreakLoop => break,
         }
 
-        // Low-latency adaptive poll interval while holding: 10ms fast, 25ms mid-range, 50ms max.
-        let poll_ms: u64 = if is_holding {
-            let held_for = if now_ms >= hold_start_ms { now_ms - hold_start_ms } else { 0u64 }
-            if held_for < 500u64 { 10u64 } else if held_for < 5_000u64 { 25u64 } else { 50u64 }
-        } else if !pending_calls.is_empty() {
-            40u64
-        } else {
-            250u64
-        }
-
-        let ev = try { client.poll_event(poll_ms)? } catch {
-            e => {
-                // If a reused pooled H2 connection died before response headers, transparently reopen once!
-                if client.reused_conn && !saw_headers && !is_holding {
-                    match reopen_stale_cursor_stream(
-                        move client,
-                        origin,
-                        token,
-                        device_ids,
-                        compress,
-                        allow_insecure_local,
-                        open_bytes.view_of(),
-                        cached_roots,
-                        h2_pool,
-                    ) {
-                        .Ok(fresh) => {
-                            client = move fresh
-                            last_inbound_ms = wall_epoch_ms()
-                            continue
-                        },
-                        .Err(err) => {
-                            let _ = ev_tx.try_send(.Failed(err))
-                            close_worker_channels(move cmd_rx, move ev_tx)
-                            return
-                        },
-                    }
-                }
-                let _ = ev_tx.try_send(.Failed(classify_transport_rpc_error(e)))
-                break
+        let poll_ms = compute_worker_poll_ms(ws, now_ms)
+        let reopen_err: Option<bloodgate_core.HttpErrorResponse> = .None
+        let ev_res: Result<BidiEvent, TransportError> = try { .Ok(client.poll_event(poll_ms)?) } catch { e => .Err(e) }
+        match ev_res {
+            .Err(e) => {
+                reopen_err = .Some(classify_transport_rpc_error(e))
             },
-        }
-        match ev {
-            .Timeout => continue,
-            .Headers { status } => {
-                saw_headers = true
-                last_inbound_ms = wall_epoch_ms()
+            .Ok(.Timeout) => continue,
+            .Ok(.Headers { status }) => {
+                ws.saw_headers = true
+                ws.last_inbound_ms = wall_epoch_ms()
                 if status != 0u16 && status != 200u16 {
                     let raw_body = read_non200_error_body(mut client, 3_000u64)
                     let http_err = classify_non200_run_error(
@@ -733,236 +1011,63 @@ pub fn run_live_cursor_worker(
                     break
                 }
             },
-            .Reset { code } => {
-                if client.reused_conn && !saw_headers && !is_holding {
-                    match reopen_stale_cursor_stream(
-                        move client,
-                        origin,
-                        token,
-                        device_ids,
-                        compress,
-                        allow_insecure_local,
-                        open_bytes.view_of(),
-                        cached_roots,
-                        h2_pool,
-                    ) {
-                        .Ok(fresh) => {
-                            client = move fresh
-                            last_inbound_ms = wall_epoch_ms()
-                            continue
-                        },
-                        .Err(err) => {
-                            let _ = ev_tx.try_send(.Failed(err))
-                            close_worker_channels(move cmd_rx, move ev_tx)
-                            return
-                        },
-                    }
-                }
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+            .Ok(.Reset { code }) => {
+                reopen_err = .Some(bloodgate_core.HttpErrorResponse {
                     status: 502u16,
                     should_retry: true,
                     error_type: "server_error",
                     error_code: "h2_reset_${code}",
                     message: "Cursor HTTP/2 stream reset (code=${code})",
-                }))
-                break
+                })
             },
-            .EndOfStream => {
-                if client.reused_conn && !saw_headers && !is_holding {
-                    match reopen_stale_cursor_stream(
-                        move client,
-                        origin,
-                        token,
-                        device_ids,
-                        compress,
-                        allow_insecure_local,
-                        open_bytes.view_of(),
-                        cached_roots,
-                        h2_pool,
-                    ) {
-                        .Ok(fresh) => {
-                            client = move fresh
-                            last_inbound_ms = wall_epoch_ms()
-                            continue
-                        },
-                        .Err(err) => {
-                            let _ = ev_tx.try_send(.Failed(err))
-                            close_worker_channels(move cmd_rx, move ev_tx)
-                            return
-                        },
-                    }
-                }
-                let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
+            .Ok(.EndOfStream) => {
+                reopen_err = .Some(bloodgate_core.HttpErrorResponse {
                     status: 502u16,
                     should_retry: true,
                     error_type: "server_error",
                     error_code: "unexpected_eof",
                     message: "Cursor Run stream ended before TurnEnded",
-                }))
-                break
+                })
             },
-            .Frame(frame) => {
-                saw_headers = true
-                last_inbound_ms = wall_epoch_ms()
-                if frame.is_end_stream() {
-                    if bloodgate_core.parse_end_stream_error(frame) is .Some(err) {
-                        let http_err = bloodgate_core.classify_connect_error(err.code, err.message, err.cursor_error)
-                        if client.retry_after_ms is .Some(ms) { http_err.retry_after_ms = .Some(ms) }
-                        let _ = ev_tx.try_send(.Failed(http_err))
-                    } else {
-                        clean_eos = true
-                        let cp_details = bloodgate_core.decode_checkpoint_token_details(latest_checkpoint.view_of())
-                        let norm = bloodgate_core.normalize_turn_usage(last_usage, cp_details, prior_used_tokens, false)
-                        let _ = ev_tx.try_send(.TurnDone { usage: norm, checkpoint: latest_checkpoint.clone() })
-                    }
+            .Ok(.Frame(frame)) => {
+                if !handle_worker_frame(move frame, mut ws, mut client, state_shared, ev_tx) {
                     break
-                }
-                let payload = try { bloodgate_core.decode_connect_payload_owned(move frame)? } catch {
-                    e => {
-                        let _ = ev_tx.try_send(.Failed(classify_transport_error(.Framing { detail: std.text.show(e) })))
-                        break
-                    },
-                }
-                let msg = try { bloodgate_core.decode_server_message(payload.view_of())? } catch { proto.Error => continue }
-                match msg {
-                    .TextDelta { text } => {
-                        if is_holding {
-                            late_events.push(.TextDelta { text })
-                        } else {
-                            let _ = ev_tx.try_send(.TextDelta { text })
-                        }
-                    },
-                    .ThinkingDelta { text } => {
-                        if is_holding {
-                            late_events.push(.ThinkingDelta { text })
-                        } else {
-                            let _ = ev_tx.try_send(.ThinkingDelta { text })
-                        }
-                    },
-                    .TurnEnded { usage } => {
-                        last_usage = usage
-                        // Briefly drain up to 3 short polls to catch trailing Checkpoint and EndStream frames
-                        // so checkpoints aren't lost and clean H2 sockets return to H2ConnPool reliably.
-                        for _ in 0u64..3u64 {
-                            if client.remote_closed { break }
-                            let tail = (try client.poll_event(25u64)).unwrap_or_else { move _ => .Timeout }
-                            match tail {
-                                .Timeout => break,
-                                .EndOfStream => break,
-                                .Reset => break,
-                                .Headers => (),
-                                .Frame(tf) => {
-                                    if tf.is_end_stream() {
-                                        break
-                                    }
-                                    let .Ok(t_payload) = try bloodgate_core.decode_connect_payload_owned(move tf) else { continue }
-                                    let t_msg = try { bloodgate_core.decode_server_message(t_payload.view_of())? } catch { proto.Error => continue }
-                                    if t_msg is .Checkpoint { bytes } {
-                                        latest_checkpoint = bytes.clone()
-                                        save_conversation_checkpoint(state_shared, conv_id, read_only, move bytes)
-                                    }
-                                },
-                            }
-                        }
-                        let cp_details = bloodgate_core.decode_checkpoint_token_details(latest_checkpoint.view_of())
-                        let norm = bloodgate_core.normalize_turn_usage(usage, cp_details, prior_used_tokens, false)
-                        let _ = ev_tx.try_send(.TurnDone { usage: norm, checkpoint: latest_checkpoint.clone() })
-                        clean_eos = client.remote_closed
-                        break
-                    },
-                    .Checkpoint { bytes } => {
-                        latest_checkpoint = bytes.clone()
-                        save_conversation_checkpoint(state_shared, conv_id, read_only, move bytes)
-                    },
-                    .Kv(kv_req) => {
-                        let kv_ts = wall_epoch_ms()
-                        let reply = std.sync.Shared.with_mutex(state_shared) { mut st =>
-                            bloodgate_core.handle_kv_request(kv_req, conv_id, read_only, mut run_blobs, mut st.blobs, kv_ts)
-                        }
-                        if !send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx) { break }
-                    },
-                    .ToolRequestsListed { call_count } => {
-                        expected_tool_count = call_count
-                    },
-                    .ExecAbort { id } => {
-                        let _ = remove_pending_exec(mut pending_calls, id)
-                        let _ = remove_pending_exec(mut late_calls, id)
-                        if is_holding && pending_calls.is_empty() && late_calls.is_empty() {
-                            let _ = ev_tx.try_send(.Failed(bloodgate_core.HttpErrorResponse {
-                                status: 499u16,
-                                should_retry: true,
-                                error_type: "server_error",
-                                error_code: "exec_aborted",
-                                message: "Cursor aborted the pending tool execution",
-                            }))
-                            aborted = true
-                            break
-                        }
-                    },
-                    .Exec(exec_req) => {
-                        match exec_req.kind {
-                            .RequestContext => {
-                                let reply = bloodgate_core.encode_request_context_result(exec_req.id, req_ctx.view_of())
-                                if !send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx) { break }
-                                let sc = bloodgate_core.encode_exec_stream_close(exec_req.id)
-                                if !send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx) { break }
-                            },
-                            .McpState { server_identifiers } => {
-                                let reply = bloodgate_core.encode_mcp_state_result(exec_req.id, server_identifiers, tools)
-                                if !send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx) { break }
-                                let sc = bloodgate_core.encode_exec_stream_close(exec_req.id)
-                                if !send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx) { break }
-                            },
-                            .ListMcpResources => {
-                                let reply = bloodgate_core.encode_list_mcp_resources_fallback(exec_req.id)
-                                if !send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx) { break }
-                                let sc = bloodgate_core.encode_exec_stream_close(exec_req.id)
-                                if !send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx) { break }
-                            },
-                            .ReadMcpResource { server, uri } => {
-                                let reply = bloodgate_core.encode_read_mcp_resource_fallback(exec_req.id, server, uri)
-                                if !send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx) { break }
-                                let sc = bloodgate_core.encode_exec_stream_close(exec_req.id)
-                                if !send_control_frame(mut client, sc.view_of(), 5_000u64, ev_tx) { break }
-                            },
-                            _ => {
-                                match exec_to_pending_tool_call(move exec_req, tools) {
-                                    .Ok(pc) => {
-                                        if is_holding {
-                                            late_calls.push(pc)
-                                        } else {
-                                            if first_tool_seen_ms == 0u64 { first_tool_seen_ms = wall_epoch_ms() }
-                                            pending_calls.push(pc.clone())
-                                            let _ = ev_tx.try_send(.ToolCall(pc))
-                                        }
-                                    },
-                                    .Err(frames) => {
-                                        let sent = for i in 0..frames.len() {
-                                            if !send_control_frame(mut client, frames[i].view_of(), 5_000u64, ev_tx) {
-                                                break false
-                                            }
-                                        } else {
-                                            true
-                                        }
-                                        if !sent { break }
-                                    },
-                                }
-                            },
-                        }
-                    },
-                    .InteractionQuery { id, variant_field } => {
-                        let reply = bloodgate_core.encode_interaction_query_reject(id, variant_field, "Unsupported interaction query")
-                        if !send_control_frame(mut client, reply.view_of(), 5_000u64, ev_tx) { break }
-                    },
-                    _ => (),
                 }
             },
         }
+        if reopen_err is .Some(fallback_err) {
+            // If a reused pooled H2 connection died before response headers, transparently reopen once!
+            let can_reopen = client.reused_conn && !ws.saw_headers && !ws.is_holding
+            match maybe_reopen_or_fail_worker(
+                move client,
+                can_reopen,
+                fallback_err,
+                origin,
+                token,
+                device_ids,
+                compress,
+                allow_insecure_local,
+                open_bytes.view_of(),
+                cached_roots,
+                h2_pool,
+                ev_tx,
+            ) {
+                .Some(fresh) => {
+                    client = move fresh
+                    ws.last_inbound_ms = wall_epoch_ms()
+                    continue
+                },
+                .None => {
+                    close_worker_channels(move cmd_rx, move ev_tx)
+                    return
+                },
+            }
+        }
     }
 
-    if aborted {
+    if ws.aborted {
         BidiRunClient.cancel_and_close(move client)
-    } else if clean_eos {
+    } else if ws.clean_eos {
         match BidiRunClient.into_reusable_socket(move client) {
             .Some((orig, sock)) => {
                 let idle_ms = wall_epoch_ms()
@@ -975,10 +1080,7 @@ pub fn run_live_cursor_worker(
     } else {
         BidiRunClient.close(move client)
     }
-    std.sync.Channel.close(cmd_rx)
-    std.sync.Channel.release(move cmd_rx)
-    std.sync.Sink.close(ev_tx)
-    std.sync.Sink.release(move ev_tx)
+    close_worker_channels(move cmd_rx, move ev_tx)
 }
 
 /// Worker loop executed inside the server's top-level `scope`.
@@ -1243,6 +1345,128 @@ priv fn persist_conversation_snapshot(
     }
 }
 
+priv fn resolve_cursor_prev_response_conv(
+    st: ProxyState,
+    req: bloodgate_core.ResponsesRequest,
+    now_ms: u64,
+    read_only: bool,
+) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
+    let .Some(prev_id) = req.previous_response_id else { return ("", [], .None) }
+    let .Some(prev_rec) = st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) else { return ("", [], .None) }
+    let cache_key_ok = req.prompt_cache_key.is_none() || prev_rec.prompt_cache_key.is_none() || req.prompt_cache_key == prev_rec.prompt_cache_key
+    if !(prev_rec.backend == .Cursor && cache_key_ok) { return ("", [], .None) }
+    let prev_cid = prev_rec.conversation_id.clone()
+    let cid = prev_cid.clone()
+    let cp: Vec<u8> = []
+    if req.tool_outputs.is_empty() && !prev_rec.checkpoint.is_empty() {
+        cp = prev_rec.checkpoint.clone()
+    } else if !prev_rec.checkpoint.is_empty() {
+        cid = new_uuid_v4()
+        cp = []
+    }
+    let abort_cid: Option<str> = if !read_only { .Some(prev_cid) } else { .None }
+    (cid, cp, abort_cid)
+}
+
+priv fn resolve_cursor_sticky_conv(
+    mut st: ProxyState,
+    req: bloodgate_core.ResponsesRequest,
+    read_only: bool,
+) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
+    let .Some(pck) = req.prompt_cache_key else { return ("", [], .None) }
+    if pck.is_empty() { return ("", [], .None) }
+    let .Some(existing_cid) = st.cache_key_to_conv.get_cloned_str(pck) else {
+        let fresh_cid = new_uuid_v4()
+        if !read_only {
+            st.cache_key_to_conv.insert(pck.clone(), fresh_cid.clone())
+        }
+        return (fresh_cid, [], .None)
+    }
+    let has_user_turn = req.has_latest_user_turn || !req.latest_user_text.is_empty() || !req.images.is_empty()
+    let abort_cid: Option<str> = if !read_only { .Some(existing_cid.clone()) } else { .None }
+    if st.conversations.get_view_str(existing_cid) is .Some(crec) {
+        let fp_matches = crec.last_history_len == 0u64
+            || crec.history_fingerprint == 0u64
+            || compute_history_fingerprint(req.history, crec.last_history_len) == crec.history_fingerprint
+        let explicit_previous = req.previous_response_id == .Some(crec.last_response_id.clone()) && req.tool_outputs.is_empty()
+        let matching_history = has_user_turn && req.history.len() >= crec.last_history_len && fp_matches
+            && all_outputs_already_delivered(crec.delivered_call_ids, req.tool_outputs)
+        if !crec.checkpoint.is_empty() && (explicit_previous || matching_history) {
+            return (existing_cid.clone(), crec.checkpoint.clone(), abort_cid)
+        }
+    }
+    // Re-seeding from full history (compaction, edit/rewind, expired held Run, etc.):
+    // mint a fresh conversation_id and prune the replaced conversation's blobs.
+    let cid = new_uuid_v4()
+    if !read_only {
+        st.cache_key_to_conv.insert(pck.clone(), cid.clone())
+        if !conv_referenced_by_other_cache_key(st, existing_cid, pck) {
+            let _ = st.conversations.remove(existing_cid)
+            st.blobs.clear_conversation(existing_cid)
+        }
+    }
+    (cid, [], abort_cid)
+}
+
+priv fn resolve_or_create_cursor_conv(
+    mut st: ProxyState,
+    req: bloodgate_core.ResponsesRequest,
+    wire_model_id: str,
+    now_ms: u64,
+    read_only: bool,
+) -> (str, Vec<u8>, Option<str>) needs { std.sys.Random } {
+    // Case A: previous_response_id points to a known Cursor response snapshot -> resume its checkpoint (or branch cleanly).
+    let (cid, cp, abort_cid) = resolve_cursor_prev_response_conv(st, req, now_ms, read_only)
+    // Case B: prompt_cache_key maps to a sticky conversation.
+    if cid.is_empty() {
+        let (scid, scp, sabort) = resolve_cursor_sticky_conv(mut st, req, read_only)
+        cid = scid
+        cp = scp
+        abort_cid = sabort
+    }
+    if cid.is_empty() {
+        cid = new_uuid_v4()
+    }
+    if !read_only {
+        let rec = st.conversations.remove(cid) ?? bloodgate_core.ConversationRecord.new(cid, st.sip_key)
+        rec.model_id = wire_model_id.clone()
+        rec.updated_ms = now_ms
+        if req.store { rec.explicitly_stored = true }
+        st.conversations.insert(cid.clone(), move rec)
+        st.blobs.touch(cid, now_ms)
+        st.prune(now_ms, cid)
+    }
+    (cid, cp, abort_cid)
+}
+
+priv fn enqueue_spawn_run_request(
+    handles: view ProxyHandles,
+    move spawn_req: SpawnRunRequest,
+) -> Result<(), bloodgate_core.HttpErrorResponse> {
+    match handles.spawn_tx.try_send(move spawn_req) {
+        .Ok(()) => .Ok(()),
+        .Err(se) => {
+            let (code, retry, msg) = match move se {
+                .Full { item } => {
+                    SpawnRunRequest.drop_unused(move item)
+                    ("worker_queue_full", true, "Run worker pool saturated")
+                },
+                .Closed { item } => {
+                    SpawnRunRequest.drop_unused(move item)
+                    ("proxy_shutting_down", false, "Proxy is shutting down")
+                },
+            }
+            .Err(bloodgate_core.HttpErrorResponse {
+                status: 503u16,
+                should_retry: retry,
+                error_type: "server_error",
+                error_code: code,
+                message: msg,
+            })
+        },
+    }
+}
+
 priv fn spawn_fresh_run_entry(
     req: bloodgate_core.ResponsesRequest,
     handles: view ProxyHandles,
@@ -1254,7 +1478,7 @@ priv fn spawn_fresh_run_entry(
     force_refresh_token: bool,
     exclude_accounts: Vec<str> = [],
 ) -> Result<HeldRunEntry, bloodgate_core.HttpErrorResponse>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let selected_account = select_cursor_pool_account(handles, req.prompt_cache_key, exclude_accounts, now_ms)
     let token = try { resolve_proxy_token_for_account(handles.auth, selected_account, force_refresh_token)? } catch { e => return .Err(e) }
     let origin = try { resolve_proxy_agent_origin(handles.state, handles.auth, token)? } catch { e => return .Err(e) }
@@ -1263,84 +1487,7 @@ priv fn spawn_fresh_run_entry(
     // Resolve sticky conversation_id and optional checkpoint snapshot.
     let (conv_id, checkpoint, abort_conv_id, ids, compress, allow_local) =
         std.sync.Shared.with_mutex(handles.state) { mut st =>
-            let cid: str = ""
-            let cp: Vec<u8> = []
-            let abort_cid: Option<str> = .None
-
-            // Case A: previous_response_id points to a known Cursor response snapshot -> resume its checkpoint (or branch cleanly).
-            if req.previous_response_id is .Some(prev_id) {
-                if st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) is .Some(prev_rec) {
-                    if prev_rec.backend == .Cursor
-                        && (req.prompt_cache_key.is_none() || prev_rec.prompt_cache_key.is_none() || req.prompt_cache_key == prev_rec.prompt_cache_key) {
-                        let prev_cid = prev_rec.conversation_id.clone()
-                        cid = prev_cid.clone()
-                        if req.tool_outputs.is_empty() && !prev_rec.checkpoint.is_empty() {
-                            cp = prev_rec.checkpoint.clone()
-                        } else if !prev_rec.checkpoint.is_empty() {
-                            cid = new_uuid_v4()
-                            cp = []
-                        }
-                        if !read_only { abort_cid = .Some(prev_cid) }
-                    }
-                }
-            }
-
-            // Case B: prompt_cache_key maps to a sticky conversation.
-            if cid.is_empty() {
-                if req.prompt_cache_key is .Some(pck) {
-                    if !pck.is_empty() {
-                        if st.cache_key_to_conv.get_cloned_str(pck) is .Some(existing_cid) {
-                            let can_resume: bool = false
-                            let has_user_turn = req.has_latest_user_turn || !req.latest_user_text.is_empty() || !req.images.is_empty()
-                            if st.conversations.get_view_str(existing_cid) is .Some(crec) {
-                                let fp_matches = crec.last_history_len == 0u64
-                                    || crec.history_fingerprint == 0u64
-                                    || compute_history_fingerprint(req.history, crec.last_history_len) == crec.history_fingerprint
-                                let explicit_previous = req.previous_response_id == .Some(crec.last_response_id.clone()) && req.tool_outputs.is_empty()
-                                let matching_history = has_user_turn && req.history.len() >= crec.last_history_len && fp_matches
-                                    && all_outputs_already_delivered(crec.delivered_call_ids, req.tool_outputs)
-                                if !crec.checkpoint.is_empty() && (explicit_previous || matching_history) {
-                                    cid = existing_cid.clone()
-                                    cp = crec.checkpoint.clone()
-                                    can_resume = true
-                                }
-                            }
-                            if !can_resume {
-                                // Re-seeding from full history (compaction, edit/rewind, expired held Run, etc.):
-                                // mint a fresh conversation_id and prune the replaced conversation's blobs.
-                                cid = new_uuid_v4()
-                                cp = []
-                                if !read_only {
-                                    st.cache_key_to_conv.insert(pck.clone(), cid.clone())
-                                    if !conv_referenced_by_other_cache_key(st, existing_cid, pck) {
-                                        let _ = st.conversations.remove(existing_cid)
-                                        st.blobs.clear_conversation(existing_cid)
-                                    }
-                                }
-                            }
-                            if !read_only { abort_cid = .Some(existing_cid) }
-                        } else {
-                            cid = new_uuid_v4()
-                            if !read_only {
-                                st.cache_key_to_conv.insert(pck.clone(), cid.clone())
-                            }
-                        }
-                    }
-                }
-            }
-
-            if cid.is_empty() {
-                cid = new_uuid_v4()
-            }
-            if !read_only {
-                let rec = st.conversations.remove(cid) ?? bloodgate_core.ConversationRecord.new(cid, st.sip_key)
-                rec.model_id = sel.wire_model_id.clone()
-                rec.updated_ms = now_ms
-                if req.store { rec.explicitly_stored = true }
-                st.conversations.insert(cid.clone(), move rec)
-                st.blobs.touch(cid, now_ms)
-                st.prune(now_ms, cid)
-            }
+            let (cid, cp, abort_cid) = resolve_or_create_cursor_conv(mut st, req, sel.wire_model_id, now_ms, read_only)
             (
                 cid,
                 cp,
@@ -1403,30 +1550,10 @@ priv fn spawn_fresh_run_entry(
         cmd_rx: move cmd_ch,
         ev_tx: move ev_tx,
     }
-    let send_spawn = handles.spawn_tx.try_send(move spawn_req)
-    match move send_spawn {
-        .Ok(()) => (),
-        .Err(se) => {
-            let (code, retry, msg) = match move se {
-                .Full { item } => {
-                    SpawnRunRequest.drop_unused(move item)
-                    ("worker_queue_full", true, "Run worker pool saturated")
-                },
-                .Closed { item } => {
-                    SpawnRunRequest.drop_unused(move item)
-                    ("proxy_shutting_down", false, "Proxy is shutting down")
-                },
-            }
-            std.sync.Sink.release(move cmd_tx)
-            std.sync.Channel.release(move ev_ch)
-            return .Err(bloodgate_core.HttpErrorResponse {
-                status: 503u16,
-                should_retry: retry,
-                error_type: "server_error",
-                error_code: code,
-                message: msg,
-            })
-        },
+    if enqueue_spawn_run_request(handles, move spawn_req) is .Err(err) {
+        std.sync.Sink.release(move cmd_tx)
+        std.sync.Channel.release(move ev_ch)
+        return .Err(err)
     }
 
     .Ok(HeldRunEntry {
@@ -1512,6 +1639,294 @@ priv fn persist_acp_terminal_response(
     })
 }
 
+@derive(Copy)
+priv enum PreOutputRetryKind {
+    None,
+    QuotaFailover { now_ms: u64 },
+    AuthRefresh,
+    TransportReset,
+}
+
+priv fn emit_responses_events(
+    evs: Vec<bloodgate_core.ResponsesEvent>,
+    on_event: bloodgate_core.ResponsesEvent -> bool,
+) -> bool {
+    for i in 0..evs.len() {
+        if !on_event(evs[i]) { return false }
+    }
+    true
+}
+
+priv fn ensure_stream_started(
+    mut builder: bloodgate_core.ResponseStreamBuilder,
+    mut emitted_start: bool,
+    on_event: bloodgate_core.ResponsesEvent -> bool,
+) -> bool {
+    if !emitted_start {
+        emitted_start = true
+        return emit_responses_events(builder.start_events(), on_event)
+    }
+    true
+}
+
+priv fn finish_stream_failed(
+    mut builder: bloodgate_core.ResponseStreamBuilder,
+    emitted_start: bool,
+    backend_slug: str,
+    err: bloodgate_core.HttpErrorResponse,
+    handles: view ProxyHandles,
+    on_event: bloodgate_core.ResponsesEvent -> bool,
+) -> Result<str, bloodgate_core.HttpErrorResponse> {
+    if !emitted_start {
+        return .Err(err.clone())
+    }
+    handles.metrics.record_turn_event(backend_slug, "stream_failed")
+    let fevs = builder.finish_failed(err)
+    for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
+    .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
+}
+
+priv fn plan_pre_output_cursor_retry(
+    err: bloodgate_core.HttpErrorResponse,
+    failed_acct_opt: Option<str>,
+    emitted_start: bool,
+    opts: StreamDriverOptions,
+    req: bloodgate_core.ResponsesRequest,
+    handles: view ProxyHandles,
+    mut tried_accounts: Vec<str>,
+    mut quota_failovers: u64,
+    mut retried_auth: bool,
+    mut retried_transport: bool,
+) -> PreOutputRetryKind needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if bloodgate_core.is_quota_or_rate_limit_error(err) {
+        if failed_acct_opt is .Some(failed_acct) {
+            let fail_now = wall_epoch_ms()
+            let cd = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                st.account_pool.record_quota_failure(failed_acct, fail_now, err.retry_after_ms, err.error_code)
+            }
+            let wait_s = if cd.next_recover_ms > fail_now { (cd.next_recover_ms - fail_now) / 1_000u64 } else { 0u64 }
+            log_event(.Warn, "account_pool", "account '${failed_acct}' hit quota/429 (cooldown ${wait_s}s, level=${cd.backoff_level})")
+            if !tried_accounts.contains(failed_acct) {
+                tried_accounts.push(failed_acct.clone())
+            }
+            if !emitted_start && opts.is_fresh_cursor_run && quota_failovers < 4u64 {
+                if select_cursor_pool_account(handles, req.prompt_cache_key, tried_accounts, fail_now) is .Some(next_acct) {
+                    quota_failovers += 1u64
+                    handles.metrics.record_failover()
+                    log_event(.Info, "account_pool", "failing over pre-output from '${failed_acct}' to '${next_acct}'")
+                    return .QuotaFailover { now_ms: fail_now }
+                }
+            }
+        }
+    }
+    if !emitted_start && opts.is_fresh_cursor_run {
+        if !retried_auth && is_pre_output_retryable_auth(err) {
+            retried_auth = true
+            log_event(.Warn, "cursor", "pre-output auth failure (${err.error_code}); forcing token refresh and retrying")
+            return .AuthRefresh
+        }
+        if !retried_transport && is_pre_output_retryable_transport(err) {
+            retried_transport = true
+            log_event(.Warn, "cursor", "pre-output transport failure (${err.error_code}); invalidating agent_origin and retrying")
+            // Invalidate cached agent_origin before retrying in case the regional backend rotated.
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                if st.config.agent_origin_override is .None {
+                    st.agent_origin = .None
+                    st.agent_origin_fetched_ms = 0u64
+                }
+            }
+            return .TransportReset
+        }
+    }
+    .None
+}
+
+priv fn handle_stream_step_paused(
+    move active_entry: HeldRunEntry,
+    pending: Vec<bloodgate_core.PendingToolCall>,
+    usage: bloodgate_core.TurnUsage,
+    checkpoint: Vec<u8>,
+    mut builder: bloodgate_core.ResponseStreamBuilder,
+    mut emitted_start: bool,
+    req: bloodgate_core.ResponsesRequest,
+    handles: view ProxyHandles,
+    response_id: str,
+    opts: StreamDriverOptions,
+    on_event: bloodgate_core.ResponsesEvent -> bool,
+) -> str needs { std.sys.Clock } {
+    let client_alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
+    let call_ids: Vec<str> = []
+    for i in 0..pending.len() { call_ids.push(pending[i].call_id.clone()) }
+    let (done_evs, final_json) = builder.finish_completed_with_json(usage)
+    if !client_alive {
+        HeldRunEntry.abort_and_release(move active_entry, "client disconnected during step pause")
+        return final_json
+    }
+
+    if !opts.read_only {
+        let pause_ms = wall_epoch_ms()
+        let conv_id = active_entry.conversation_id.clone()
+        active_entry.backend = opts.backend
+        active_entry.response_id = response_id.clone()
+        active_entry.pending_call_ids = call_ids.clone()
+        active_entry.last_active_ms = pause_ms
+        active_entry.parked_ns = std.sys.Clock.now()
+        if req.store {
+            let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
+            std.sync.Shared.with_mutex(handles.state) { mut st =>
+                st.insert_response(response_id.clone(), bloodgate_core.ResponseRecord {
+                    backend: opts.backend,
+                    response_id: response_id.clone(),
+                    conversation_id: conv_id.clone(),
+                    prompt_cache_key: req.prompt_cache_key.clone(),
+                    checkpoint: checkpoint.clone(),
+                    pending_call_ids: call_ids,
+                    response_json: stored_json,
+                    read_only: false,
+                    created_ms: pause_ms,
+                })
+                st.prune(pause_ms, conv_id)
+            }
+        }
+        // A client can submit results as soon as it sees response.completed.
+        std.sync.Shared.with_mutex(handles.held) { mut pool => pool.insert(move active_entry) }
+    } else {
+        HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run")
+    }
+    handles.metrics.record_turn_event(opts.backend.slug(), "stream_paused")
+    if !emit_responses_events(done_evs, on_event) && !opts.read_only {
+        discard_undelivered_pause(opts.backend, response_id, handles)
+    }
+    final_json
+}
+
+priv fn persist_terminal_turn_state(
+    conv_id: str,
+    ok_acct: Option<str>,
+    checkpoint: Vec<u8>,
+    final_json: str,
+    is_completed: bool,
+    req: bloodgate_core.ResponsesRequest,
+    handles: view ProxyHandles,
+    response_id: str,
+    opts: StreamDriverOptions,
+    cache_dir: Option<str>,
+    builder: bloodgate_core.ResponseStreamBuilder,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if ok_acct is .Some(acct) {
+        std.sync.Shared.with_mutex(handles.state) { mut st =>
+            st.account_pool.record_success(acct)
+        }
+    }
+    if opts.read_only { return }
+
+    let finish_ms = wall_epoch_ms()
+    let hist_fp = compute_history_fingerprint(req.history, req.history.len())
+    let should_update_conv = opts.persist_cursor_conv && (is_completed || !checkpoint.is_empty())
+    std.sync.Shared.with_mutex(handles.state) { mut st =>
+        if should_update_conv {
+            let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id.clone(), st.sip_key)
+            if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
+            rec.last_response_id = response_id.clone()
+            rec.last_history_len = req.history.len()
+            rec.history_fingerprint = hist_fp
+            if req.store { rec.explicitly_stored = true }
+            if is_completed {
+                for i in 0..req.tool_outputs.len() {
+                    rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone(), true)
+                }
+            }
+            rec.updated_ms = finish_ms
+            st.conversations.insert(conv_id.clone(), move rec)
+            st.blobs.touch(conv_id, finish_ms)
+        }
+        store_terminal_response_record(mut st, opts, req, response_id, conv_id, checkpoint, final_json, finish_ms)
+    }
+    if should_update_conv {
+        if req.prompt_cache_key is .Some(pck) {
+            persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
+        }
+    } else if !opts.persist_cursor_conv && req.store {
+        persist_acp_terminal_response(cache_dir, opts, req, builder, response_id, final_json, finish_ms)
+    }
+}
+
+priv fn handle_stream_poll_timeout(
+    emitted_start: bool,
+    mut last_keepalive_ns: u64,
+    on_event: bloodgate_core.ResponsesEvent -> bool,
+) -> Option<str> needs { std.sys.Clock } {
+    if !on_event(bloodgate_core.ResponsesEvent { event_type: "poll", json: "" }) {
+        return .Some("client disconnected or shutdown")
+    }
+    let now_ka = std.sys.Clock.now()
+    if now_ka >= last_keepalive_ns && (now_ka - last_keepalive_ns) >= SSE_KEEPALIVE_INTERVAL_NS {
+        last_keepalive_ns = now_ka
+        if emitted_start && !on_event(bloodgate_core.ResponsesEvent { event_type: "keepalive", json: "" }) {
+            return .Some("client disconnected")
+        }
+    }
+    .None
+}
+
+priv fn spawn_retry_entry_for_plan(
+    retry_plan: PreOutputRetryKind,
+    req: bloodgate_core.ResponsesRequest,
+    handles: view ProxyHandles,
+    response_id: str,
+    opts: StreamDriverOptions,
+    tried_accounts: Vec<str>,
+) -> Result<Option<HeldRunEntry>, bloodgate_core.HttpErrorResponse>
+    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let res = match retry_plan {
+        .QuotaFailover { now_ms } => spawn_fresh_run_entry(req, handles, response_id, now_ms, opts.ttl_ms, opts.max_held, opts.read_only, false, tried_accounts),
+        .AuthRefresh => spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, true),
+        .TransportReset => spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, false),
+        .None => return .Ok(.None),
+    }
+    match move res {
+        .Ok(entry) => .Ok(.Some(move entry)),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn finish_stream_terminal(
+    move active_entry: HeldRunEntry,
+    is_completed: bool,
+    incomplete_reason: str,
+    usage: bloodgate_core.TurnUsage,
+    checkpoint: Vec<u8>,
+    mut builder: bloodgate_core.ResponseStreamBuilder,
+    mut emitted_start: bool,
+    req: bloodgate_core.ResponsesRequest,
+    handles: view ProxyHandles,
+    response_id: str,
+    opts: StreamDriverOptions,
+    cache_dir: Option<str>,
+    on_event: bloodgate_core.ResponsesEvent -> bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let client_alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
+    let (term_evs, final_json) = if is_completed {
+        builder.finish_completed_with_json(usage)
+    } else {
+        builder.usage = usage
+        let inc_evs = builder.finish_incomplete(incomplete_reason)
+        (inc_evs, builder.build_response_object_json("incomplete", .None))
+    }
+    let conv_id = active_entry.conversation_id.clone()
+    let ok_acct = active_entry.account_name.clone()
+    HeldRunEntry.release_finished(move active_entry)
+    persist_terminal_turn_state(conv_id, ok_acct, checkpoint, final_json, is_completed, req, handles, response_id, opts, cache_dir, builder)
+    if is_completed {
+        handles.metrics.record_turn_event(opts.backend.slug(), "stream_completed")
+        for i in 0..term_evs.len() { let _ = on_event(term_evs[i]) }
+    } else if client_alive {
+        handles.metrics.record_turn_event(opts.backend.slug(), "stream_incomplete")
+        for i in 0..term_evs.len() { let _ = on_event(term_evs[i]) }
+    }
+    final_json
+}
+
 /// Unified OpenAI Responses API event-stream driver shared by Cursor and all ACP backends.
 /// Handles SSE/WS event emission, client-disconnect abort, held-run parking, and `ResponseRecord` persistence.
 pub fn drive_responses_stream(
@@ -1524,34 +1939,22 @@ pub fn drive_responses_stream(
     cache_dir: Option<str>,
     on_event: bloodgate_core.ResponsesEvent -> bool,
 ) -> Result<str, bloodgate_core.HttpErrorResponse>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let builder = bloodgate_core.ResponseStreamBuilder.from_request(response_id, req, created_s)
     let emitted_start: bool = false
-    let client_alive: bool = true
     let retried_auth: bool = false
     let retried_transport: bool = false
     let tried_accounts: Vec<str> = []
     let quota_failovers: u64 = 0u64
-
     let last_keepalive_ns: u64 = std.sys.Clock.now()
 
     loop {
         let step_ev: bloodgate_core.RunStepEvent = match active_entry.ev_rx.recv_timeout(250_000_000u64) {
             .Ok(ev) => ev.clone(),
             .Err(.Timeout) => {
-                if !on_event(bloodgate_core.ResponsesEvent { event_type: "poll", json: "" }) {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected or shutdown")
+                if handle_stream_poll_timeout(emitted_start, mut last_keepalive_ns, on_event) is .Some(abort_reason) {
+                    HeldRunEntry.abort_and_release(move active_entry, abort_reason)
                     return .Ok(builder.build_response_object_json("incomplete", .None))
-                }
-                let now_ka = std.sys.Clock.now()
-                if now_ka >= last_keepalive_ns && (now_ka - last_keepalive_ns) >= SSE_KEEPALIVE_INTERVAL_NS {
-                    last_keepalive_ns = now_ka
-                    if emitted_start {
-                        if !on_event(bloodgate_core.ResponsesEvent { event_type: "keepalive", json: "" }) {
-                            HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-                            return .Ok(builder.build_response_object_json("incomplete", .None))
-                        }
-                    }
                 }
                 continue
             },
@@ -1564,299 +1967,135 @@ pub fn drive_responses_stream(
                     message: "Backend Run worker terminated unexpectedly",
                 }
                 HeldRunEntry.release_finished(move active_entry)
-                if !emitted_start { return .Err(err) }
-                handles.metrics.record_turn_event(opts.backend.slug(), "stream_failed")
-                let fevs = builder.finish_failed(err)
-                for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
-                return .Ok(builder.build_response_object_json("failed", .Some(err)))
+                return finish_stream_failed(mut builder, emitted_start, opts.backend.slug(), err, handles, on_event)
             },
         }
         match step_ev {
             .Failed(err) => {
-                if bloodgate_core.is_quota_or_rate_limit_error(err) {
-                    if active_entry.account_name is .Some(failed_acct) {
-                        let fail_now = wall_epoch_ms()
-                        let cd = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                            st.account_pool.record_quota_failure(failed_acct, fail_now, err.retry_after_ms, err.error_code)
-                        }
-                        let wait_s = if cd.next_recover_ms > fail_now { (cd.next_recover_ms - fail_now) / 1_000u64 } else { 0u64 }
-                        log_event(.Warn, "account_pool", "account '${failed_acct}' hit quota/429 (cooldown ${wait_s}s, level=${cd.backoff_level})")
-                        if !tried_accounts.contains(failed_acct) {
-                            tried_accounts.push(failed_acct.clone())
-                        }
-                        if !emitted_start && opts.is_fresh_cursor_run && quota_failovers < 4u64 {
-                            if select_cursor_pool_account(handles, req.prompt_cache_key, tried_accounts, fail_now) is .Some(next_acct) {
-                                quota_failovers += 1u64
-                                handles.metrics.record_failover()
-                                log_event(.Info, "account_pool", "failing over pre-output from '${failed_acct}' to '${next_acct}'")
-                                HeldRunEntry.release_finished(move active_entry)
-                                match spawn_fresh_run_entry(req, handles, response_id, fail_now, opts.ttl_ms, opts.max_held, opts.read_only, false, tried_accounts) {
-                                    .Ok(next_entry) => {
-                                        active_entry = move next_entry
-                                        continue
-                                    },
-                                    .Err(err2) => return .Err(err2),
-                                }
-                            }
-                        }
-                    }
-                }
-                if !emitted_start && opts.is_fresh_cursor_run {
-                    if !retried_auth && is_pre_output_retryable_auth(err) {
-                        retried_auth = true
-                        log_event(.Warn, "cursor", "pre-output auth failure (${err.error_code}); forcing token refresh and retrying")
-                        HeldRunEntry.release_finished(move active_entry)
-                        match spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, true) {
-                            .Ok(next_entry) => {
-                                active_entry = move next_entry
-                                continue
-                            },
-                            .Err(err2) => return .Err(err2),
-                        }
-                    }
-                    if !retried_transport && is_pre_output_retryable_transport(err) {
-                        retried_transport = true
-                        log_event(.Warn, "cursor", "pre-output transport failure (${err.error_code}); invalidating agent_origin and retrying")
-                        // Invalidate cached agent_origin before retrying in case the regional backend rotated.
-                        std.sync.Shared.with_mutex(handles.state) { mut st =>
-                            if st.config.agent_origin_override is .None {
-                                st.agent_origin = .None
-                                st.agent_origin_fetched_ms = 0u64
-                            }
-                        }
-                        HeldRunEntry.release_finished(move active_entry)
-                        match spawn_fresh_run_entry(req, handles, response_id, wall_epoch_ms(), opts.ttl_ms, opts.max_held, opts.read_only, false) {
-                            .Ok(next_entry) => {
-                                active_entry = move next_entry
-                                continue
-                            },
-                            .Err(err2) => return .Err(err2),
-                        }
-                    }
-                }
+                let retry_plan = plan_pre_output_cursor_retry(
+                    err,
+                    active_entry.account_name,
+                    emitted_start,
+                    opts,
+                    req,
+                    handles,
+                    mut tried_accounts,
+                    mut quota_failovers,
+                    mut retried_auth,
+                    mut retried_transport,
+                )
                 HeldRunEntry.release_finished(move active_entry)
-                if !emitted_start {
-                    return .Err(err.clone())
+                let next_opt = match spawn_retry_entry_for_plan(retry_plan, req, handles, response_id, opts, tried_accounts) {
+                    .Ok(opt) => move opt,
+                    .Err(err2) => return .Err(err2),
                 }
-                handles.metrics.record_turn_event(opts.backend.slug(), "stream_failed")
-                let fevs = builder.finish_failed(err)
-                for i in 0..fevs.len() { let _ = on_event(fevs[i]) }
-                return .Ok(builder.build_response_object_json("failed", .Some(err.clone())))
+                match move next_opt {
+                    .Some(next_entry) => {
+                        active_entry = move next_entry
+                        continue
+                    },
+                    .None => return finish_stream_failed(mut builder, emitted_start, opts.backend.slug(), err, handles, on_event),
+                }
             },
             .ThinkingDelta { text } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i]) { client_alive = false; break }
-                    }
-                }
-                if client_alive {
-                    let evs = builder.push_thinking_delta(text)
-                    for i in 0..evs.len() {
-                        if !on_event(evs[i]) { client_alive = false; break }
-                    }
-                }
-                if !client_alive {
+                let alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
+                    && emit_responses_events(builder.push_thinking_delta(text), on_event)
+                if !alive {
                     HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
                     return .Ok(builder.build_response_object_json("incomplete", .None))
                 }
             },
             .TextDelta { text } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i]) { client_alive = false; break }
-                    }
-                }
-                if client_alive {
-                    let evs = builder.push_text_delta(text)
-                    for i in 0..evs.len() {
-                        if !on_event(evs[i]) { client_alive = false; break }
-                    }
-                }
-                if !client_alive {
+                let alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
+                    && emit_responses_events(builder.push_text_delta(text), on_event)
+                if !alive {
                     HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
                     return .Ok(builder.build_response_object_json("incomplete", .None))
                 }
             },
             .ToolCall(pc) => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i]) { client_alive = false; break }
-                    }
-                }
-                if client_alive {
-                    let evs = builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom)
-                    for i in 0..evs.len() {
-                        if !on_event(evs[i]) { client_alive = false; break }
-                    }
-                }
-                if !client_alive {
+                let alive = ensure_stream_started(mut builder, mut emitted_start, on_event)
+                    && emit_responses_events(builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom), on_event)
+                if !alive {
                     HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
                     return .Ok(builder.build_response_object_json("incomplete", .None))
                 }
             },
             .StepPaused { pending, usage, checkpoint } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i]) { client_alive = false; break }
-                    }
-                }
-                let call_ids: Vec<str> = []
-                for i in 0..pending.len() { call_ids.push(pending[i].call_id.clone()) }
-                let (done_evs, final_json) = builder.finish_completed_with_json(usage)
-                if !client_alive {
-                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected during step pause")
-                    return .Ok(final_json)
-                }
-
-                if !opts.read_only {
-                    let pause_ms = wall_epoch_ms()
-                    let conv_id = active_entry.conversation_id.clone()
-                    active_entry.backend = opts.backend
-                    active_entry.response_id = response_id.clone()
-                    active_entry.pending_call_ids = call_ids.clone()
-                    active_entry.last_active_ms = pause_ms
-                    active_entry.parked_ns = std.sys.Clock.now()
-                    if req.store {
-                        let stored_json = if final_json.len() <= MAX_STORED_RESPONSE_JSON_BYTES { final_json.clone() } else { "" }
-                        std.sync.Shared.with_mutex(handles.state) { mut st =>
-                            st.insert_response(response_id.clone(), bloodgate_core.ResponseRecord {
-                                backend: opts.backend,
-                                response_id: response_id.clone(),
-                                conversation_id: conv_id.clone(),
-                                prompt_cache_key: req.prompt_cache_key.clone(),
-                                checkpoint: checkpoint.clone(),
-                                pending_call_ids: call_ids,
-                                response_json: stored_json,
-                                read_only: false,
-                                created_ms: pause_ms,
-                            })
-                            st.prune(pause_ms, conv_id)
-                        }
-                    }
-                    // A client can submit results as soon as it sees response.completed.
-                    std.sync.Shared.with_mutex(handles.held) { mut pool => pool.insert(move active_entry) }
-                } else {
-                    HeldRunEntry.abort_and_release(move active_entry, "store=false cannot hold run")
-                }
-                handles.metrics.record_turn_event(opts.backend.slug(), "stream_paused")
-                for i in 0..done_evs.len() {
-                    if !on_event(done_evs[i]) { client_alive = false; break }
-                }
-                if !client_alive && !opts.read_only {
-                    discard_undelivered_pause(opts.backend, response_id, handles)
-                }
-                return .Ok(final_json)
+                return .Ok(handle_stream_step_paused(
+                    move active_entry,
+                    pending,
+                    usage,
+                    checkpoint,
+                    mut builder,
+                    mut emitted_start,
+                    req,
+                    handles,
+                    response_id,
+                    opts,
+                    on_event,
+                ))
             },
             .TurnIncomplete { reason, usage, checkpoint } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() {
-                        if !on_event(sevs[i]) { client_alive = false; break }
-                    }
-                }
-                builder.usage = usage
-                let inc_evs = builder.finish_incomplete(reason)
-                let final_json = builder.build_response_object_json("incomplete", .None)
-                let conv_id = active_entry.conversation_id.clone()
-                let ok_acct = active_entry.account_name.clone()
-                if ok_acct is .Some(acct) {
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        st.account_pool.record_success(acct)
-                    }
-                }
-                HeldRunEntry.release_finished(move active_entry)
-
-                if !opts.read_only {
-                    let finish_ms = wall_epoch_ms()
-                    let hist_fp = compute_history_fingerprint(req.history, req.history.len())
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        if opts.persist_cursor_conv && !checkpoint.is_empty() {
-                            let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id.clone(), st.sip_key)
-                            rec.checkpoint = checkpoint.clone()
-                            rec.last_response_id = response_id.clone()
-                            rec.last_history_len = req.history.len()
-                            rec.history_fingerprint = hist_fp
-                            if req.store { rec.explicitly_stored = true }
-                            rec.updated_ms = finish_ms
-                            st.conversations.insert(conv_id.clone(), move rec)
-                            st.blobs.touch(conv_id, finish_ms)
-                        }
-                        store_terminal_response_record(mut st, opts, req, response_id, conv_id, checkpoint, final_json, finish_ms)
-                    }
-                    if opts.persist_cursor_conv && !checkpoint.is_empty() {
-                        if req.prompt_cache_key is .Some(pck) {
-                            persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
-                        }
-                    } else if !opts.persist_cursor_conv && req.store {
-                        persist_acp_terminal_response(cache_dir, opts, req, builder, response_id, final_json, finish_ms)
-                    }
-                }
-                if client_alive {
-                    handles.metrics.record_turn_event(opts.backend.slug(), "stream_incomplete")
-                    for i in 0..inc_evs.len() { let _ = on_event(inc_evs[i]) }
-                }
-                return .Ok(final_json)
+                return .Ok(finish_stream_terminal(
+                    move active_entry,
+                    false,
+                    reason,
+                    usage,
+                    checkpoint,
+                    mut builder,
+                    mut emitted_start,
+                    req,
+                    handles,
+                    response_id,
+                    opts,
+                    cache_dir,
+                    on_event,
+                ))
             },
             .TurnDone { usage, checkpoint } => {
-                if !emitted_start {
-                    emitted_start = true
-                    let sevs = builder.start_events()
-                    for i in 0..sevs.len() { let _ = on_event(sevs[i]) }
-                }
-                let (done_evs, final_json) = builder.finish_completed_with_json(usage)
-
-                let conv_id = active_entry.conversation_id.clone()
-                let ok_acct = active_entry.account_name.clone()
-                if ok_acct is .Some(acct) {
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        st.account_pool.record_success(acct)
-                    }
-                }
-                HeldRunEntry.release_finished(move active_entry)
-
-                if !opts.read_only {
-                    let finish_ms = wall_epoch_ms()
-                    let hist_fp = compute_history_fingerprint(req.history, req.history.len())
-                    std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        if opts.persist_cursor_conv {
-                            let rec = st.conversations.remove(conv_id) ?? bloodgate_core.ConversationRecord.new(conv_id.clone(), st.sip_key)
-                            if !checkpoint.is_empty() { rec.checkpoint = checkpoint.clone() }
-                            rec.last_response_id = response_id.clone()
-                            rec.last_history_len = req.history.len()
-                            rec.history_fingerprint = hist_fp
-                            if req.store { rec.explicitly_stored = true }
-                            for i in 0..req.tool_outputs.len() {
-                                rec.delivered_call_ids.insert(req.tool_outputs[i].call_id.clone(), true)
-                            }
-                            rec.updated_ms = finish_ms
-                            st.conversations.insert(conv_id.clone(), move rec)
-                            st.blobs.touch(conv_id, finish_ms)
-                        }
-                        store_terminal_response_record(mut st, opts, req, response_id, conv_id, checkpoint, final_json, finish_ms)
-                    }
-                    if opts.persist_cursor_conv {
-                        if req.prompt_cache_key is .Some(pck) {
-                            persist_conversation_snapshot(handles.state, handles.persist_tx, pck, conv_id, cache_dir, finish_ms)
-                        }
-                    } else if req.store {
-                        persist_acp_terminal_response(cache_dir, opts, req, builder, response_id, final_json, finish_ms)
-                    }
-                }
-                handles.metrics.record_turn_event(opts.backend.slug(), "stream_completed")
-                for i in 0..done_evs.len() { let _ = on_event(done_evs[i]) }
-                return .Ok(final_json)
+                return .Ok(finish_stream_terminal(
+                    move active_entry,
+                    true,
+                    "",
+                    usage,
+                    checkpoint,
+                    mut builder,
+                    mut emitted_start,
+                    req,
+                    handles,
+                    response_id,
+                    opts,
+                    cache_dir,
+                    on_event,
+                ))
             },
         }
     }
+}
+
+priv fn is_existing_session_explicitly_stored(st: ProxyState, prompt_cache_key: Option<str>) -> bool {
+    let .Some(pck) = prompt_cache_key else { return false }
+    if pck.is_empty() { return false }
+    let .Some(ecid) = st.cache_key_to_conv.get_view_str(pck) else { return false }
+    let .Some(crec) = st.conversations.get_view_str(ecid) else { return false }
+    crec.explicitly_stored
+}
+
+priv fn is_known_cursor_previous_response(
+    st: ProxyState,
+    req: bloodgate_core.ResponsesRequest,
+    prev_id: str,
+    now_ms: u64,
+) -> bool {
+    if st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) is .Some(rec) {
+        return rec.backend is .Cursor && rec.pending_call_ids.is_empty() && !rec.checkpoint.is_empty()
+            && (req.prompt_cache_key.is_none() || rec.prompt_cache_key.is_none() || req.prompt_cache_key == rec.prompt_cache_key)
+    }
+    let .Some(pck) = req.prompt_cache_key else { return false }
+    let .Some(cid) = st.cache_key_to_conv.get_view(pck) else { return false }
+    let .Some(rec) = st.conversations.get_view(cid) else { return false }
+    rec.last_response_id == prev_id && !rec.checkpoint.is_empty()
 }
 
 /// Execute one OpenAI Responses API turn (either continuing a held live Cursor Run or opening a fresh
@@ -1866,7 +2105,7 @@ pub fn execute_responses_turn(
     handles: view ProxyHandles,
     on_event: bloodgate_core.ResponsesEvent -> bool,
 ) -> Result<str, bloodgate_core.HttpErrorResponse>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
     let now_ms = wall_epoch_ms()
     let created_s: u64 = now_ms / 1_000u64
     let response_id = "resp_${new_uuid_v4()}"
@@ -1877,17 +2116,11 @@ pub fn execute_responses_turn(
     }
 
     let (ttl_ms, run_workers, existing_explicitly_stored) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        let exp_stored: bool = false
-        if req.prompt_cache_key is .Some(pck) {
-            if !pck.is_empty() {
-                if st.cache_key_to_conv.get_view_str(pck) is .Some(ecid) {
-                    if st.conversations.get_view_str(ecid) is .Some(crec) {
-                        exp_stored = crec.explicitly_stored
-                    }
-                }
-            }
-        }
-        (st.config.held_run_ttl_ms, st.config.run_workers, exp_stored)
+        (
+            st.config.held_run_ttl_ms,
+            st.config.run_workers,
+            is_existing_session_explicitly_stored(st, req.prompt_cache_key),
+        )
     }
     let max_held: u64 = if run_workers > 4u64 { run_workers - 4u64 } else if run_workers > 1u64 { run_workers - 1u64 } else { 1u64 }
     let expired_held = std.sync.Shared.with_mutex(handles.held) { mut pool => pool.take_expired(now_ms, ttl_ms) }
@@ -1907,15 +2140,7 @@ pub fn execute_responses_turn(
                 if !req.tool_outputs.is_empty() { return .Err(missing_previous_response()) }
                 if req.previous_response_id is .Some(prev_id) {
                     let known = std.sync.Shared.with_mutex(handles.state) { mut st =>
-                        if st.responses.peek_view_at(prev_id, now_ms * 1_000_000u64) is .Some(rec) {
-                            rec.backend is .Cursor && rec.pending_call_ids.is_empty() && !rec.checkpoint.is_empty()
-                                && (req.prompt_cache_key.is_none() || rec.prompt_cache_key.is_none() || req.prompt_cache_key == rec.prompt_cache_key)
-                        } else {
-                            let .Some(pck) = req.prompt_cache_key else { return false }
-                            let .Some(cid) = st.cache_key_to_conv.get_view(pck) else { return false }
-                            let .Some(rec) = st.conversations.get_view(cid) else { return false }
-                            rec.last_response_id == prev_id && !rec.checkpoint.is_empty()
-                        }
+                        is_known_cursor_previous_response(st, req, prev_id, now_ms)
                     }
                     if !known { return .Err(missing_previous_response()) }
                 }

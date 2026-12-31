@@ -76,121 +76,100 @@ pub fn is_cursor_limit_error(code_num: u64) -> bool {
     }
 }
 
+priv fn non_empty_message(message: str, fallback: str) -> str {
+    if message.is_empty() { fallback.clone() } else { message.clone() }
+}
+
+priv fn http_error(
+    status: u16,
+    should_retry: bool,
+    error_type: str,
+    error_code: str,
+    message: str,
+    fallback: str,
+) -> HttpErrorResponse {
+    HttpErrorResponse {
+        status,
+        should_retry,
+        error_type: error_type.clone(),
+        error_code: error_code.clone(),
+        message: non_empty_message(message, fallback),
+    }
+}
+
+priv fn is_client_request_connect_code(code: str) -> bool {
+    code == "invalid_argument"
+        || code == "failed_precondition"
+        || code == "out_of_range"
+        || code == "not_found"
+        || code == "already_exists"
+}
+
+priv fn is_retryable_server_connect_code(code: str) -> bool {
+    code == "unavailable" || code == "deadline_exceeded" || code == "aborted" || code == "internal"
+}
+
+priv fn classify_resource_exhausted(message: str, cursor_error: Option<u64>) -> HttpErrorResponse {
+    let is_non_limit_server = match cursor_error {
+        .Some(n) => !is_cursor_limit_error(n) && n != 29u64 && n != 52u64,
+        .None => false,
+    }
+    if is_non_limit_server {
+        return http_error(400u16, false, "server_error", "resource_exhausted", message, "Cursor server rejected request")
+    }
+    http_error(429u16, true, "rate_limit_error", "rate_limit_exceeded", message, "Cursor rate or plan limit reached")
+}
+
 /// Classify a Connect-RPC end-of-stream or unary error into an OpenAI-shaped HTTP error with `x-should-retry`.
 pub fn classify_connect_error(code: str, message: str, cursor_error: Option<u64>) -> HttpErrorResponse {
     if is_content_refusal_message(message) {
-        return HttpErrorResponse {
-            status: 400u16,
-            should_retry: false,
-            error_type: "invalid_request_error",
-            error_code: "content_filter",
-            message: if message.is_empty() { "Cursor refused the request based on its content" } else { message.clone() },
-        }
+        return http_error(400u16, false, "invalid_request_error", "content_filter", message, "Cursor refused the request based on its content")
     }
     if code == "unauthenticated" {
-        return HttpErrorResponse {
-            status: 401u16,
-            should_retry: false,
-            error_type: "authentication_error",
-            error_code: "invalid_api_key",
-            message: if message.is_empty() { "Cursor authentication failed" } else { message.clone() },
-        }
+        return http_error(401u16, false, "authentication_error", "invalid_api_key", message, "Cursor authentication failed")
     }
     if code == "permission_denied" {
-        return HttpErrorResponse {
-            status: 403u16,
-            should_retry: false,
-            error_type: "permission_error",
-            error_code: "permission_denied",
-            message: if message.is_empty() { "Cursor permission denied" } else { message.clone() },
-        }
+        return http_error(403u16, false, "permission_error", "permission_denied", message, "Cursor permission denied")
     }
     if (code == "invalid_argument" || code == "resource_exhausted")
         && is_context_overflow(std.text.ascii_lower_str(message)) {
         return bad_request_error("context_length_exceeded", message)
     }
-    if code == "invalid_argument"
-        || code == "failed_precondition"
-        || code == "out_of_range"
-        || code == "not_found"
-        || code == "already_exists"
-    {
-        let st = connect_code_to_http_status(code)
-        return HttpErrorResponse {
-            status: st,
-            should_retry: false,
-            error_type: "invalid_request_error",
-            error_code: code.clone(),
-            message: if message.is_empty() { "Cursor rejected the request ($code)" } else { message.clone() },
-        }
+    if is_client_request_connect_code(code) {
+        return http_error(
+            connect_code_to_http_status(code),
+            false,
+            "invalid_request_error",
+            code,
+            message,
+            "Cursor rejected the request ($code)",
+        )
     }
     if code == "canceled" {
-        return HttpErrorResponse {
-            status: connect_code_to_http_status(code),
-            should_retry: false,
-            error_type: "invalid_request_error",
-            error_code: "canceled",
-            message: if message.is_empty() { "Cursor request canceled" } else { message.clone() },
-        }
+        return http_error(connect_code_to_http_status(code), false, "invalid_request_error", "canceled", message, "Cursor request canceled")
     }
     if code == "unimplemented" {
-        return HttpErrorResponse {
-            status: connect_code_to_http_status(code),
-            should_retry: false,
-            error_type: "server_error",
-            error_code: "unimplemented",
-            message: if message.is_empty() { "Cursor upstream method unimplemented" } else { message.clone() },
-        }
+        return http_error(connect_code_to_http_status(code), false, "server_error", "unimplemented", message, "Cursor upstream method unimplemented")
     }
     if code == "resource_exhausted" {
-        let is_non_limit_server = match cursor_error {
-            .Some(n) => !is_cursor_limit_error(n) && n != 29u64 && n != 52u64,
-            .None => false,
-        }
-        if is_non_limit_server {
-            return HttpErrorResponse {
-                status: 400u16,
-                should_retry: false,
-                error_type: "server_error",
-                error_code: "resource_exhausted",
-                message: if message.is_empty() { "Cursor server rejected request" } else { message.clone() },
-            }
-        }
-        return HttpErrorResponse {
-            status: 429u16,
-            should_retry: true,
-            error_type: "rate_limit_error",
-            error_code: "rate_limit_exceeded",
-            message: if message.is_empty() { "Cursor rate or plan limit reached" } else { message.clone() },
-        }
+        return classify_resource_exhausted(message, cursor_error)
     }
-    if code == "unavailable" || code == "deadline_exceeded" || code == "aborted" || code == "internal" {
-        let st = connect_code_to_http_status(code)
-        return HttpErrorResponse {
-            status: st,
-            should_retry: true,
-            error_type: "server_error",
-            error_code: code.clone(),
-            message: if message.is_empty() { "Cursor upstream temporarily unavailable ($code)" } else { message.clone() },
-        }
+    if is_retryable_server_connect_code(code) {
+        return http_error(
+            connect_code_to_http_status(code),
+            true,
+            "server_error",
+            code,
+            message,
+            "Cursor upstream temporarily unavailable ($code)",
+        )
     }
     if code == "data_loss" {
-        return HttpErrorResponse {
-            status: connect_code_to_http_status(code),
-            should_retry: false,
-            error_type: "server_error",
-            error_code: "data_loss",
-            message: if message.is_empty() { "Cursor upstream data loss error" } else { message.clone() },
-        }
+        return http_error(connect_code_to_http_status(code), false, "server_error", "data_loss", message, "Cursor upstream data loss error")
     }
     // Unknown or transport-level Connect error -> 502 with retry=true.
-    HttpErrorResponse {
-        status: 502u16,
-        should_retry: true,
-        error_type: "server_error",
-        error_code: if code.is_empty() { "upstream_error" } else { code.clone() },
-        message: if message.is_empty() { "Cursor upstream error" } else { message.clone() },
-    }
+    let err_code = if code.is_empty() { "upstream_error" } else { code.clone() }
+    http_error(502u16, true, "server_error", err_code, message, "Cursor upstream error")
 }
 
 pub fn bad_request_error(code: str, message: str) -> HttpErrorResponse {
