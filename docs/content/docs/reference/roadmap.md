@@ -1,0 +1,50 @@
+---
+title: Roadmap
+description: Completed v0.1.0–v0.3.4 milestones and Waves 1–4 toward a pure-core Blood workspace and v1.0.0.
+icon: check
+---
+
+`0.x` tracks backend reliability, OpenCode V2 parity, and deep **Blood `0.0.28`** architectural alignment. **`1.0.0`** is reserved for a pure-core workspace split, zero Bandage baseline findings, full ACP/H2 formal verification, and audited TLS/crypto.
+
+## Completed Milestones (`v0.1.0` – `v0.3.4+`)
+
+- **v0.1.0 – v0.2.2:** Native pure-Blood HTTP/2 Connect-RPC Cursor backend, official ACP backends (`antigravity`, `cursor-acp`, `grok`) with loopback HTTP MCP bridge and isolated `agy --gemini-dir`, held-run tool continuation, standalone Cursor OAuth PKCE & multi-account CLI, `bloodgate setup opencode`, and bundled `SKILL.md`.
+- **v0.2.3 – v0.2.4:** Security/conformance pass, structured `log_event`, `x-request-id` correlation, `SIGINT`/`SIGTERM` graceful shutdown draining, and Blood `0.0.23` upgrade.
+- **v0.3.0:** Sticky/round-robin/fill-first Cursor account pool with windowed cooldown failover & WS `1012`, `--import-cursor` native `state.vscdb` import, `config.json` `custom_acp_backends` registry, cross-restart `acp-resp-*.json` persistence, TTFT vs idle stream timeouts, Prometheus `/metrics`, `bloodgate doctor`, and `bloodgate bench`.
+- **v0.3.1 – v0.3.2:** Persistent shared `AcpMuxHost` (up to `64` resident sessions, `session/resume`, `--no-acp-multiplex`), dedicated loopback MCP listener/worker pool eliminating HTTP 503 starvation, raised default ACP timeouts (`--acp-idle-secs 3600`), and Blood `0.0.24`.
+- **v0.3.3:** OpenCode Code Mode continuations & ACP history reuse (`scripts/test_opencode_code_mode.py`); Blood `0.0.25` adoption of `pkg/http`, `pkg/cache`, `pkg/metrics`, and `pkg/jsonrpc`.
+- **v0.3.4:** Upgraded to Blood `0.0.26`, eliminated all `blood-lint.json` suppressions (`{}`), added `17` `linear` types, and added `protocol_pbt_tests.blood` (`14` PBT + `2` `@budget`) & `state_machine_verify_tests.blood` (`3` stateful specs, `14` `verify.breaks` mutation gates).
+- **Blood `0.0.28` & Bloody Docs:** Upgraded toolchain and official `.Blood` packages to `0.0.28` (explicit `tls.Tls` / `tls.Unaudited` capability wiring, `bsqlite` `.Random`, root `Grant` `source: .Blood`) and added this in-repo Bloody documentation site.
+
+## Wave 1 — Security, Capability Pinning & Resource Hygiene (`v0.4.0`)
+
+- **Pin explicit `caps` and `test_caps` in `package.blood`:** Replace the omitted root capability ceiling with explicit `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (dropping unused `.Db` and `.Tty`).
+- **HashDoS hardening with `std.SecureMap`:** Migrate client/upstream-keyed maps across `held_runs.blood`, `blobs.blood`, `acp_mcp.blood`, `acp_mux.blood`, `acp_pool.blood`, `cursor_proto.blood`, and `acp_proto.blood` from unseeded `std.Map` to `std.SecureMap`.
+- **`defer` / `errdefer` cleanup sweep & typed ACP errors:** Replace manual teardown branches across `acp*.blood`, `transport.blood`, and `ws_channel.blood` with `defer`/`errdefer`, and migrate `acp*.blood`, `config.blood`, and `setup.blood` from `Result<T, str>` to typed `fails { ... }` error enums.
+- **Scoped scratch arenas (`provide { std.mem.Arena }`) & contracts (`requires`/`ensures`):** Wrap hot parse/serialize/framing paths in scoped arenas and add contracts on framing, blob budget, HTTP limits, cooldown bounds, and ACP history budgets.
+
+## Wave 2 — Pure-Core Workspace Split & Complexity Burn-Down (`v0.5.0`)
+
+- **Untangle 5 purity edges & split into 2 packages:** Create `workspace.blood` with `pkg/bloodgate-core` (`caps: []`, ~10k+ LOC pure protocol/codec/catalog/JSONC/state-machine core runnable on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (capability-gated transport, process, and CLI shell) enforced by `bandage.toml` `[[boundary]]` rules.
+- **Burn down `bandage-baseline.json` (`55` → `0`) and gate CI:** Decompose the highest cyclomatic-complexity hotspots (`acp.blood`, `acp_mux.blood`, `run_manager.blood`, `ws_channel.blood`, `main.blood`, `server.blood`, `responses.blood`), remove `bandage-baseline.json`, tighten `duplication.threshold` (`5.0` → `2.0`), and add `bandage audit` to CI.
+- **App-level `service`/`layer` seams:** Introduce `Upstream`, `AcpRuntime`, and `AuthStore` services for deterministic in-process testing without loopback sockets or Python mocks.
+
+## Wave 3 — Verification Expansion, Performance & `.Blood` Convergence (`v0.6.0`)
+
+- **Expand `pkg/verify` to ACP & H2 pools:** Add stateful `Model`/`Sut` exploration, conformance, `verify.refine`, and `verify.breaks` mutation gates for `AcpIdlePool`, `AcpMuxHost`, `AcpUsageTracker`, `McpBridgeRegistry`, and `H2ConnPool`.
+- **CLI tests with `std.sys.Stdio.Capture`:** Deterministic captured-stdio unit tests for `doctor`, `usage`, `auth status`, `setup opencode --print`, and `--help`.
+- **Concurrency & microbenchmarks:** Switch read-heavy `ProxyState` and `AcpMetaState` locks to `RwLock`, pad hot atomics with `std.sync.CachePadded`, annotate slow paths with `@cold`, and add native `blood bench` + `blood profile` regression checks.
+- **Evaluate additional `.Blood` packages:** `pkg/pool`, `pkg/schedule`, `pkg/log`, `pkg/otel`, and `pkg/watch`.
+
+## Wave 4 — Observability, Documentation & Ecosystem Polish (`v0.7` → `v1.0`)
+
+- Refresh `docs/assets/architecture.svg` to show `AcpMuxHost`, `AccountPoolState`, `custom_acp_backends`, and `/metrics`, and add `CHANGELOG.md`.
+- Propagate `traceparent` / `x-request-id` end-to-end across HTTP → loopback MCP → ACP/H2 turns and add custom backend diagnostics in `bloodgate doctor` and `/health`.
+- Add an automated test verifying `--help` stays in sync with `CliAction`.
+
+## Upstream Blood Platform Tracking
+
+- **Audited TLS & Crypto:** Security audit of Blood `pkg/tls` and `std.crypto` (currently pre-alpha/unaudited, restricting `bloodgate` to `127.0.0.1`).
+- **HTTP Server Streaming & WebSockets:** First-class raw-fd SSE streaming, WebSocket upgrade, and dual-listener ergonomics in `pkg/http`.
+- **Streamable HTTP MCP:** Upstream `pkg/mcp` support for Streamable HTTP transport and suspended tool calls.
+- **CLI Argument Parsing:** Native first-party Blood CLI parser package.

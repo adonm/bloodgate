@@ -66,7 +66,8 @@ bloodgate usage --backend grok --json
 ### Run, diagnose, benchmark, or smoke-test the local gateway
 
 ```sh
-bloodgate --host 127.0.0.1 --port 8787
+bloodgate --host 127.0.0.1 --port 8787               # optional: --account-routing sticky|round-robin|fill-first, --config-file PATH, --no-acp-multiplex
+bloodgate skill install                            # install/update this SKILL.md
 bloodgate doctor                                   # check daemon, CLIs, auth, isolated profile, cache
 bloodgate bench --requests 100                     # in-process mock benchmark (p50/p99, req/s, RSS)
 curl -sf http://127.0.0.1:8787/health
