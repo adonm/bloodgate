@@ -1,0 +1,433 @@
+/// Schema inspection, attribute parsing, validation, and planning for `@derive(proto_derive.Message)`.
+namespace proto_derive
+
+priv const MAX_PROTO_TAG: i64 = 536_870_911i64
+
+/// Parsed `@proto_derive.Message(...)` attribute flags on a field or variant.
+@derive(Copy)
+priv struct ParsedAttrs {
+    priv tag_raw: i64,
+    priv has_tag: bool,
+    priv present: bool,
+    priv raw: bool,
+    priv enum_i32: bool,
+    priv oneof: bool,
+    priv unknown: bool,
+    priv fallback: bool,
+    priv skip: bool,
+}
+
+/// Supported scalar wire types.
+@derive(Copy, Eq)
+priv enum ScalarKind {
+    Str,
+    Bytes,
+    RawBytes,
+    Bool,
+    U32,
+    U64,
+    I32,
+    EnumI32,
+    I64,
+    F32,
+    F64,
+}
+
+/// Wire codec for a single non-container value (scalar or nested `Message`).
+@derive(Copy)
+priv enum AtomCodec {
+    Scalar { kind: ScalarKind },
+    Nested { ty: std.meta.Ty },
+}
+
+/// Field-level encoding/decoding strategy.
+priv enum FieldKind {
+    Direct { tag: u32, atom: AtomCodec, present: bool },
+    Opt { tag: u32, atom: AtomCodec, inner_ty: std.meta.Ty },
+    Rep { tag: u32, atom: AtomCodec, elem_ty: std.meta.Ty },
+    Oneof { enum_def: std.meta.Def, optional: bool, plan: EnumPlan },
+    Unknown,
+    Skip,
+}
+
+/// Planned wire specification for one struct field or inline-submessage variant field.
+priv struct FieldPlan {
+    priv name: str,
+    priv ty: std.meta.Ty,
+    priv default: std.meta.Default,
+    priv kind: FieldKind,
+}
+
+/// Planned wire specification for one enum variant.
+priv enum VariantKind {
+    Unit { tag: u32 },
+    Single { tag: u32, field_name: str, positional: bool, atom: AtomCodec, present: bool },
+    InlineSub { tag: u32, fields: Vec<FieldPlan>, unknown_idx: Option<u64> },
+    FallbackUnit,
+    FallbackFieldNum,
+}
+
+/// Planned enum variant entry.
+priv struct VariantPlan {
+    priv name: str,
+    priv kind: VariantKind,
+}
+
+/// Planned specification for an enum target or flattened `oneof: true` enum.
+priv struct EnumPlan {
+    priv variants: Vec<VariantPlan>,
+    priv fallback_idx: Option<u64>,
+}
+
+/// Planned specification for a struct target.
+priv struct StructPlan {
+    priv fields: Vec<FieldPlan>,
+    priv unknown_idx: Option<u64>,
+}
+
+priv fn pd_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn parse_attrs(attrs: Vec<std.meta.AttrArg>) -> ParsedAttrs fails { std.meta.Refused } {
+    let has_tag: bool = std.meta.has_attr(attrs, "tag")?
+    let tag_raw: i64 = std.meta.attr_int(attrs, "tag", 0i64)?
+    let present: bool = std.meta.attr_bool(attrs, "present")?
+    let raw: bool = std.meta.attr_bool(attrs, "raw")?
+    let enum_i32: bool = std.meta.attr_bool(attrs, "enum_i32")?
+    let oneof: bool = std.meta.attr_bool(attrs, "oneof")?
+    let unknown: bool = std.meta.attr_bool(attrs, "unknown")?
+    let fallback: bool = std.meta.attr_bool(attrs, "fallback")?
+    let skip: bool = std.meta.attr_bool(attrs, "skip")?
+    ParsedAttrs { tag_raw, has_tag, present, raw, enum_i32, oneof, unknown, fallback, skip }
+}
+
+priv fn validate_tag(field: str, attrs: ParsedAttrs) -> u32 fails { std.meta.Refused } {
+    if !attrs.has_tag || attrs.tag_raw < 1i64 || attrs.tag_raw > MAX_PROTO_TAG {
+        fail pd_refuse(field, "`proto_derive.Message` requires `tag` in `1..=536_870_911`")
+    }
+    attrs.tag_raw.to_u32()
+}
+
+priv fn claim_tag(mut seen: Set<u32>, tag: u32, where_name: str) fails { std.meta.Refused } {
+    if seen.contains(tag) {
+        fail pd_refuse(where_name, "duplicate protobuf tag `${tag}`")
+    }
+    let _ = seen.insert(tag)
+}
+
+priv fn check_non_linear_ty(s: std.meta.Schema, field: str, ty: std.meta.Ty) fails { std.meta.Refused } {
+    if ty.id >= s.types.len() {
+        fail pd_refuse(field, "unknown field type in `proto_derive.Message`")
+    }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            match info.shape {
+                std.meta.DefShape.Struct { linear: true, .. }
+                    | std.meta.DefShape.Enum { linear: true, .. } => {
+                    fail pd_refuse(field, "`proto_derive.Message` does not support linear type `${info.name}`")
+                },
+                std.meta.DefShape.Service { .. }
+                    | std.meta.DefShape.Trait { .. }
+                    | std.meta.DefShape.Fn { .. } => {
+                    fail pd_refuse(field, "`proto_derive.Message` does not support non-value type `${info.name}`")
+                },
+                _ => (),
+            }
+        },
+        std.meta.TyNode.Str | std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. } => (),
+        _ => fail pd_refuse(field, "unsupported field type in `proto_derive.Message`"),
+    }
+}
+
+priv fn is_vec_u8(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.instance_item(s, ty, "std.Vec") {
+        .Some(elem) => std.meta.ty_node(s, elem) is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 },
+        .None => false,
+    }
+}
+
+priv fn is_unknown_fields_ty(s: std.meta.Schema, ty: std.meta.Ty, unknown_def: std.meta.Def) -> bool {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Named { def, args } => def.id == unknown_def.id && args.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn classify_scalar_node(node: std.meta.TyNode, field: str, enum_i32: bool) -> Option<ScalarKind> fails { std.meta.Refused } {
+    match node {
+        std.meta.TyNode.Str => .Some(.Str),
+        std.meta.TyNode.Bool => .Some(.Bool),
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.U32 => .Some(.U32),
+            std.meta.Scalar.U64 => .Some(.U64),
+            std.meta.Scalar.I32 => .Some(if enum_i32 { .EnumI32 } else { .I32 }),
+            std.meta.Scalar.I64 => .Some(.I64),
+            std.meta.Scalar.F32 => .Some(.F32),
+            std.meta.Scalar.F64 => .Some(.F64),
+            _ => fail pd_refuse(field, "unsupported scalar type in `proto_derive.Message`"),
+        },
+        _ => .None,
+    }
+}
+
+priv fn classify_atom(
+    s: std.meta.Schema,
+    field: str,
+    ty: std.meta.Ty,
+    raw: bool,
+    enum_i32: bool,
+) -> AtomCodec fails { std.meta.Refused } {
+    if raw && enum_i32 {
+        fail pd_refuse(field, "`raw` and `enum_i32` cannot both be set")
+    }
+    check_non_linear_ty(s, field, ty)?
+    if is_vec_u8(s, ty) {
+        if enum_i32 {
+            fail pd_refuse(field, "`enum_i32` requires an `i32` field")
+        }
+        return .Scalar { kind: if raw { .RawBytes } else { .Bytes } }
+    }
+    if raw {
+        fail pd_refuse(field, "`raw` requires a `Vec<u8>` field")
+    }
+    if classify_scalar_node(std.meta.ty_node(s, ty), field, enum_i32)? is .Some(sk) {
+        if enum_i32 && !(sk is .EnumI32) {
+            fail pd_refuse(field, "`enum_i32` requires an `i32` field")
+        }
+        return .Scalar { kind: sk }
+    }
+    if enum_i32 {
+        fail pd_refuse(field, "`enum_i32` requires an `i32` field")
+    }
+    if std.meta.has_impl(s, ty) || std.meta.is_target_ty(s, ty) {
+        return .Nested { ty }
+    }
+    fail pd_refuse(field, "unsupported field type in `proto_derive.Message` (expected scalar, `Option<T>`, `Vec<T>`, or `proto_derive.Message`)")
+}
+
+priv fn check_no_extra_field_flags(field: str, a: ParsedAttrs, mode: str) fails { std.meta.Refused } {
+    if a.has_tag || a.present || a.raw || a.enum_i32 {
+        fail pd_refuse(field, "`${mode}` cannot be combined with `tag`, `present`, `raw`, or `enum_i32`")
+    }
+}
+
+priv fn plan_oneof_field(
+    s: std.meta.Schema,
+    f: std.meta.Field,
+    a: ParsedAttrs,
+    unknown_def: std.meta.Def,
+    mut seen: Set<u32>,
+) -> FieldPlan fails { std.meta.Refused } {
+    check_no_extra_field_flags(f.name, a, "oneof")?
+    if a.unknown || a.skip {
+        fail pd_refuse(f.name, "`oneof` cannot be combined with `unknown` or `skip`")
+    }
+    let (target_ty, optional): (std.meta.Ty, bool) = match std.meta.instance_item(s, f.ty, "std.Option") {
+        .Some(inner) => (inner, true),
+        .None => (f.ty, false),
+    }
+    check_non_linear_ty(s, f.name, target_ty)?
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, target_ty) else {
+        fail pd_refuse(f.name, "`oneof` requires an enum type (or `Option<Enum>`)")
+    }
+    if args.len() != 0u64 {
+        fail pd_refuse(f.name, "`oneof` does not support generic enums")
+    }
+    let einfo = std.meta.def_info(s, def)
+    let std.meta.DefShape.Enum { linear, variants } = einfo.shape else {
+        fail pd_refuse(f.name, "`oneof` requires an enum type (or `Option<Enum>`)")
+    }
+    if linear {
+        fail pd_refuse(f.name, "`proto_derive.Message` does not support linear enum `${einfo.name}`")
+    }
+    let eplan: EnumPlan = plan_enum_variants(s, variants, unknown_def)?
+    for v in eplan.variants {
+        match v.kind {
+            .Unit { tag } | .Single { tag, .. } | .InlineSub { tag, .. } => {
+                claim_tag(mut seen, tag, "${f.name}.${v.name}")?
+            },
+            .FallbackUnit | .FallbackFieldNum => (),
+        }
+    }
+    FieldPlan {
+        name: f.name.clone(),
+        ty: f.ty,
+        default: f.default.clone(),
+        kind: .Oneof { enum_def: def, optional, plan: eplan },
+    }
+}
+
+priv fn plan_one_field(
+    s: std.meta.Schema,
+    f: std.meta.Field,
+    unknown_def: std.meta.Def,
+    mut seen: Set<u32>,
+    mut unknown_idx: Option<u64>,
+    idx: u64,
+) -> FieldPlan fails { std.meta.Refused } {
+    if f.refined is .Some(_) {
+        fail pd_refuse(f.name, "`proto_derive.Message` does not support refined fields")
+    }
+    let a: ParsedAttrs = parse_attrs(f.attrs)?
+    if a.fallback {
+        fail pd_refuse(f.name, "`fallback` is only valid on enum variants")
+    }
+    if a.skip {
+        check_no_extra_field_flags(f.name, a, "skip")?
+        if a.oneof || a.unknown {
+            fail pd_refuse(f.name, "`skip` cannot be combined with `oneof` or `unknown`")
+        }
+        check_non_linear_ty(s, f.name, f.ty)?
+        return FieldPlan { name: f.name.clone(), ty: f.ty, default: f.default.clone(), kind: .Skip }
+    }
+    if a.unknown {
+        check_no_extra_field_flags(f.name, a, "unknown")?
+        if a.oneof {
+            fail pd_refuse(f.name, "`unknown` cannot be combined with `oneof`")
+        }
+        if !is_unknown_fields_ty(s, f.ty, unknown_def) {
+            fail pd_refuse(f.name, "`unknown` field must have type `proto.UnknownFields`")
+        }
+        if unknown_idx is .Some(_) {
+            fail pd_refuse(f.name, "at most one `unknown` field is allowed per message")
+        }
+        unknown_idx = .Some(idx)
+        return FieldPlan { name: f.name.clone(), ty: f.ty, default: f.default.clone(), kind: .Unknown }
+    }
+    if a.oneof {
+        return plan_oneof_field(s, f, a, unknown_def, mut seen)?
+    }
+    let tag: u32 = validate_tag(f.name, a)?
+    claim_tag(mut seen, tag, f.name)?
+    if std.meta.instance_item(s, f.ty, "std.Option") is .Some(inner) {
+        let atom: AtomCodec = classify_atom(s, f.name, inner, a.raw, a.enum_i32)?
+        return FieldPlan {
+            name: f.name.clone(),
+            ty: f.ty,
+            default: f.default.clone(),
+            kind: .Opt { tag, atom, inner_ty: inner },
+        }
+    }
+    if !is_vec_u8(s, f.ty) {
+        if std.meta.instance_item(s, f.ty, "std.Vec") is .Some(elem) {
+            let atom: AtomCodec = classify_atom(s, f.name, elem, a.raw, a.enum_i32)?
+            return FieldPlan {
+                name: f.name.clone(),
+                ty: f.ty,
+                default: f.default.clone(),
+                kind: .Rep { tag, atom, elem_ty: elem },
+            }
+        }
+    }
+    let atom: AtomCodec = classify_atom(s, f.name, f.ty, a.raw, a.enum_i32)?
+    FieldPlan {
+        name: f.name.clone(),
+        ty: f.ty,
+        default: f.default.clone(),
+        kind: .Direct { tag, atom, present: a.present },
+    }
+}
+
+priv fn plan_field_list(
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    unknown_def: std.meta.Def,
+) -> (Vec<FieldPlan>, Option<u64>) fails { std.meta.Refused } {
+    let plans: Vec<FieldPlan> = Vec.with_capacity(fields.len())
+    let seen: Set<u32> = Set.new<u32>()
+    let unknown_idx: Option<u64> = .None
+    for i in 0u64..fields.len() {
+        let fp: FieldPlan = plan_one_field(s, fields[i], unknown_def, mut seen, mut unknown_idx, i)?
+        plans.push(fp)
+    }
+    (plans, unknown_idx)
+}
+
+priv fn plan_fallback_variant(s: std.meta.Schema, v: std.meta.Variant, a: ParsedAttrs) -> VariantKind fails { std.meta.Refused } {
+    check_no_extra_field_flags(v.name, a, "fallback")?
+    if v.fields.len() == 0u64 {
+        return .FallbackUnit
+    }
+    if !v.positional && v.fields.len() == 1u64 {
+        let f: std.meta.Field = v.fields[0]
+        let is_u32: bool = std.meta.ty_node(s, f.ty) is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U32 }
+        if f.name == "field_num" && is_u32 {
+            return .FallbackFieldNum
+        }
+    }
+    fail pd_refuse(v.name, "`fallback` variant must be a unit variant or `{ field_num: u32 }`")
+}
+
+priv fn field_has_wire_attr(f: std.meta.Field) -> bool fails { std.meta.Refused } {
+    let fa: ParsedAttrs = parse_attrs(f.attrs)?
+    fa.has_tag || fa.oneof || fa.unknown || fa.skip
+}
+
+priv fn plan_single_variant(
+    s: std.meta.Schema,
+    v: std.meta.Variant,
+    tag: u32,
+    va: ParsedAttrs,
+) -> VariantKind fails { std.meta.Refused } {
+    let f: std.meta.Field = v.fields[0]
+    if f.refined is .Some(_) {
+        fail pd_refuse(v.name, "`proto_derive.Message` does not support refined variant fields")
+    }
+    let fa: ParsedAttrs = parse_attrs(f.attrs)?
+    let raw: bool = va.raw || fa.raw
+    let present: bool = va.present || fa.present
+    let enum_i32: bool = va.enum_i32 || fa.enum_i32
+    let atom: AtomCodec = classify_atom(s, v.name, f.ty, raw, enum_i32)?
+    .Single { tag, field_name: f.name.clone(), positional: v.positional, atom, present }
+}
+
+priv fn plan_enum_variants(
+    s: std.meta.Schema,
+    variants: Vec<std.meta.Variant>,
+    unknown_def: std.meta.Def,
+) -> EnumPlan fails { std.meta.Refused } {
+    if variants.len() == 0u64 {
+        fail pd_refuse("", "`proto_derive.Message` requires an enum with at least one variant")
+    }
+    let plans: Vec<VariantPlan> = Vec.with_capacity(variants.len())
+    let seen: Set<u32> = Set.new<u32>()
+    let fallback_idx: Option<u64> = .None
+    for i in 0u64..variants.len() {
+        let v: std.meta.Variant = variants[i]
+        let va: ParsedAttrs = parse_attrs(v.attrs)?
+        if va.skip || va.unknown || va.oneof {
+            fail pd_refuse(v.name, "`skip`, `unknown`, and `oneof` are only valid on fields, not enum variants")
+        }
+        let kind: VariantKind = if va.fallback {
+            if fallback_idx is .Some(_) {
+                fail pd_refuse(v.name, "at most one `fallback` variant is allowed per enum")
+            }
+            fallback_idx = .Some(i)
+            plan_fallback_variant(s, v, va)?
+        } else {
+            let tag: u32 = validate_tag(v.name, va)?
+            claim_tag(mut seen, tag, v.name)?
+            if v.fields.len() == 0u64 {
+                if va.raw || va.enum_i32 {
+                    fail pd_refuse(v.name, "`raw` and `enum_i32` are not valid on unit variants")
+                }
+                .Unit { tag }
+            } else if v.fields.len() == 1u64 && (v.positional || !field_has_wire_attr(v.fields[0])?) {
+                plan_single_variant(s, v, tag, va)?
+            } else {
+                if v.positional {
+                    fail pd_refuse(v.name, "multi-field tuple variants are not supported; use named fields with `@proto_derive.Message(tag: ...)`")
+                }
+                if va.raw || va.enum_i32 {
+                    fail pd_refuse(v.name, "`raw` and `enum_i32` are not valid on multi-field inline submessage variants")
+                }
+                let (sub_fields, sub_unknown) = plan_field_list(s, v.fields, unknown_def)?
+                .InlineSub { tag, fields: sub_fields, unknown_idx: sub_unknown }
+            }
+        }
+        plans.push(VariantPlan { name: v.name.clone(), kind })
+    }
+    EnumPlan { variants: plans, fallback_idx }
+}

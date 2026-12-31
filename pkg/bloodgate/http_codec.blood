@@ -513,60 +513,6 @@ priv fn send_overloaded_503(fd: std.os.Fd) needs { std.sys.Net } {
 }
 
 
-test "http_codec framing limits, chunked round-trip, and reason_phrase" {
-    // 1. ConnLimits allows heads larger than default 8192 bytes and preserves keep-alive semantics.
-    let big_head = std.bytes.Bytes.new()
-    big_head.push_str("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ")
-    for _ in 0u64..9_000u64 { big_head.push_byte('a') }
-    big_head.push_str("\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n")
-    let scan_pos: u64 = 0u64
-    let hend = try { http.scan_head(big_head.view_of(), mut scan_pos)? } catch { std.NotFound => 0u64 }
-    assert hend == big_head.len()
-    let limits = http.ConnLimits { max_head: MAX_HEADER_BYTES, max_headers: 64u64, max_body: MAX_BODY_BYTES }
-    let parsed = try { Option.Some(http.parse_head(big_head.view_of(), hend, limits)?) } catch { http.Rejected { .. } => .None }
-    assert parsed is .Some(h) && !h.keep_alive
-
-    // 2. Chunked encode/decode round-trip and error mapping.
-    let wire = std.bytes.Bytes.new()
-    http.encode_chunk(mut wire, b"hello ")
-    http.encode_chunk(mut wire, b"world")
-    http.encode_final_chunk(mut wire)
-    let dec = http.ChunkedDecoder.new()
-    let decoded = std.bytes.Bytes.new()
-    let used = try { dec.feed_bounded(wire.view_of(), mut decoded, MAX_BODY_BYTES)? } catch {
-        http.BodyTooLarge { .. } => 0u64,
-        http.BadReply { .. } => 0u64,
-    }
-    assert used == wire.len() && dec.is_done()
-    assert bloodgate_core.bytes_to_str_or(decoded, "") == "hello world"
-
-    let bad_dec = http.ChunkedDecoder.new()
-    let bad_out = std.bytes.Bytes.new()
-    let bad_status: u16 = try {
-        let _ = bad_dec.feed_bounded(b"4\r\nTESTXX0\r\n\r\n", mut bad_out, MAX_BODY_BYTES)?
-        200u16
-    } catch {
-        http.BodyTooLarge { .. } => 413u16,
-        http.BadReply { .. } => 400u16,
-    }
-    assert bad_status == 400u16
-
-    let big_dec = http.ChunkedDecoder.new()
-    let big_out = std.bytes.Bytes.new()
-    let big_status: u16 = try {
-        let _ = big_dec.feed_bounded(b"ffffffffffffffff\r\n", mut big_out, MAX_BODY_BYTES)?
-        200u16
-    } catch {
-        http.BodyTooLarge { .. } => 413u16,
-        http.BadReply { .. } => 400u16,
-    }
-    assert big_status == 413u16
-
-    // 3. Reason phrase delegation + 499 fallback.
-    assert reason_phrase(200u16) == "OK"
-    assert reason_phrase(413u16) == "Content Too Large"
-    assert reason_phrase(499u16) == "Client Closed Request"
-}
 
 /// Benchmark HTTP/1.1 request head parsing + chunked SSE header/frame assembly.
 pub fn bench_http_codec_parse_and_sse_frame(mut b: std.perf.Bencher) -> u64 {

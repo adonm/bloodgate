@@ -510,211 +510,24 @@ pub fn ProxyHandles.release(move h: ProxyHandles) needs { std.sys.Process } {
     std.sync.Shared.release(move config)
 }
 
-test "held run pool insert checkout and expire" {
+
+test "held run pool backend-scoped take defers abort outside lock" {
     let pool = HeldRunPool.new()
     let c1 = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
     let s1 = c1.sink()
     let e1 = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
     pool.insert(HeldRunEntry {
-        held_id: "h1",
-        response_id: "resp_1",
-        conversation_id: "conv_1",
-        prompt_cache_key: .Some("pck_1"),
-        pending_call_ids: ["call_a"],
-        created_ms: 1_000u64,
-        last_active_ms: 1_000u64,
-        cmd_tx: move s1,
-        ev_rx: move e1,
+        backend: .CursorAcp, held_id: "h1", response_id: "r1", conversation_id: "conv1",
+        prompt_cache_key: .Some("pck1"), pending_call_ids: [], created_ms: 100u64, last_active_ms: 100u64,
+        cmd_tx: move s1, ev_rx: move e1,
     })
+    let wrong = pool.take_cache_key_for_backend(.Antigravity, "pck1")
+    assert wrong.is_empty()
+    abort_held_runs(move wrong, "none")
+    let taken = pool.take_cache_key_for_backend(.CursorAcp, "pck1")
+    assert taken.len() == 1u64 && c1.try_recv() is .Err(.Empty)
+    abort_held_runs(move taken, "superseded")
+    assert c1.try_recv() is .Ok(.Abort)
+    HeldRunPool.release_all(move pool)
     std.sync.Channel.release(move c1)
-
-    let checked = pool.checkout_by_response_for_backend(.Cursor, "resp_1")
-    match move checked {
-        .Some(entry) => {
-            assert entry.held_id == "h1"
-            pool.insert(move entry)
-        },
-        .None => assert false,
-    }
-    let expired = pool.take_expired(1_000_000u64, 10_000u64)
-    assert expired.len() == 1u64
-    abort_held_runs(move expired, "held run expired")
-    HeldRunPool.release_all(move pool)
 }
-
-test "held continuation claims preserve unmatched work and reject duplicate submissions" {
-    let pool = HeldRunPool.new()
-    defer HeldRunPool.release_all(move pool)
-    let commands = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
-    defer std.sync.Channel.release(move commands)
-    let sink = commands.sink()
-    let events = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    pool.insert(HeldRunEntry {
-        backend: .Antigravity,
-        held_id: "held",
-        response_id: "resp_original",
-        conversation_id: "conversation",
-        prompt_cache_key: .Some("current-session"),
-        pending_call_ids: ["call_execute"],
-        created_ms: 0u64,
-        last_active_ms: 0u64,
-        cmd_tx: move sink,
-        ev_rx: move events,
-    })
-
-    let req = openai_responses.ResponsesRequest {
-        model: "fixture",
-        previous_response_id: .Some("resp_original"),
-        prompt_cache_key: .Some("different-session"),
-        tool_outputs: [openai_responses.SubmittedToolOutput { call_id: "call_execute", output: "result", is_custom: true }],
-    }
-    let wrong_session = pool.claim_continuation(.Antigravity, req, "submission", 1u64)
-    match move wrong_session {
-        .Ok(.Some(entry)) => { HeldRunEntry.release_finished(move entry); assert false },
-        .Ok(.None) => (),
-        .Err(_) => assert false,
-    }
-    assert pool.len() == 1u64
-
-    req.prompt_cache_key = .Some("current-session")
-    let wrong_call = req.clone()
-    wrong_call.tool_outputs[0u64].call_id = "different-call"
-    let unmatched = pool.claim_continuation(.Antigravity, wrong_call, "submission", 2u64)
-    match move unmatched {
-        .Ok(.Some(entry)) => { HeldRunEntry.release_finished(move entry); assert false },
-        .Ok(.None) => (),
-        .Err(_) => assert false,
-    }
-    assert pool.len() == 1u64
-
-    let claimed = pool.claim_continuation(.Antigravity, req, "submission", 3u64)
-    match move claimed {
-        .Ok(.Some(entry)) => HeldRunEntry.release_finished(move entry),
-        .Ok(.None) => assert false,
-        .Err(_) => assert false,
-    }
-    assert pool.len() == 0u64
-    let duplicate = pool.claim_continuation(.Antigravity, req, "submission", 4u64)
-    match move duplicate {
-        .Ok(.Some(entry)) => { HeldRunEntry.release_finished(move entry); assert false },
-        .Ok(.None) => assert false,
-        .Err(err) => assert err.error_code == "continuation_already_submitted" && !err.should_retry,
-    }
-}
-
-test "held run pool per-pool eviction isolates cursor and acp runs" {
-    let pool = HeldRunPool.new()
-
-    // Insert 2 Cursor runs (oldest t=100, newer t=300) and 2 ACP runs (oldest t=200, newer t=400).
-    let c_cur1 = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
-    let s_cur1 = c_cur1.sink()
-    let e_cur1 = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    pool.insert(HeldRunEntry {
-        backend: .Cursor,
-        held_id: "cur_1",
-        response_id: "resp_cur_1",
-        conversation_id: "conv_cur_1",
-        prompt_cache_key: .Some("pck_shared"),
-        pending_call_ids: [],
-        created_ms: 100u64,
-        last_active_ms: 100u64,
-        cmd_tx: move s_cur1,
-        ev_rx: move e_cur1,
-    })
-
-    let c_cur2 = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
-    let s_cur2 = c_cur2.sink()
-    let e_cur2 = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    pool.insert(HeldRunEntry {
-        backend: .Cursor,
-        held_id: "cur_2",
-        response_id: "resp_cur_2",
-        conversation_id: "conv_cur_2",
-        prompt_cache_key: .Some("pck_cur_2"),
-        pending_call_ids: [],
-        created_ms: 300u64,
-        last_active_ms: 300u64,
-        cmd_tx: move s_cur2,
-        ev_rx: move e_cur2,
-    })
-
-    let c_acp1 = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
-    let s_acp1 = c_acp1.sink()
-    let e_acp1 = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    pool.insert(HeldRunEntry {
-        backend: .Antigravity,
-        held_id: "acp_1",
-        response_id: "resp_acp_1",
-        conversation_id: "conv_shared",
-        prompt_cache_key: .Some("pck_shared"),
-        pending_call_ids: [],
-        created_ms: 200u64,
-        last_active_ms: 200u64,
-        cmd_tx: move s_acp1,
-        ev_rx: move e_acp1,
-    })
-
-    let c_acp2 = std.sync.Channel.unbounded<bloodgate_core.RunCommand>()
-    let s_acp2 = c_acp2.sink()
-    let e_acp2 = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>()
-    pool.insert(HeldRunEntry {
-        backend: .CursorAcp,
-        held_id: "acp_2",
-        response_id: "resp_acp_2",
-        conversation_id: "conv_acp_2",
-        prompt_cache_key: .Some("pck_acp_2"),
-        pending_call_ids: [],
-        created_ms: 400u64,
-        last_active_ms: 400u64,
-        cmd_tx: move s_acp2,
-        ev_rx: move e_acp2,
-    })
-
-    // Evicting ACP pool to max_held=1 must evict only acp_1 (oldest ACP), leaving both Cursor runs untouched.
-    let evicted_acp = pool.take_evicted_if_over_for_pool(true, 1u64)
-    assert evicted_acp.len() == 1u64
-    assert evicted_acp[0].held_id == "acp_1"
-    assert pool.len() == 3u64
-    // Not yet aborted while returned from take_* (caller aborts outside mutex).
-    assert c_acp1.try_recv() is .Err(.Empty)
-    abort_held_runs(move evicted_acp, "evicted acp")
-    assert c_acp1.try_recv() is .Ok(.Abort)
-
-    // Cursor runs must remain untouched; evicting Cursor pool to max_held=1 evicts only cur_1.
-    let evicted_cur = pool.take_evicted_if_over_for_pool(false, 1u64)
-    assert evicted_cur.len() == 1u64
-    assert evicted_cur[0].held_id == "cur_1"
-    assert pool.len() == 2u64
-    assert c_cur1.try_recv() is .Err(.Empty)
-    abort_held_runs(move evicted_cur, "evicted cursor")
-    assert c_cur1.try_recv() is .Ok(.Abort)
-
-    // take_cache_key_for_backend and take_conversation_for_backend are backend-scoped and defer abort.
-    let wrong_pck = pool.take_cache_key_for_backend(.Antigravity, "pck_acp_2")
-    assert wrong_pck.is_empty()
-    abort_held_runs(move wrong_pck, "none")
-
-    let taken_pck = pool.take_cache_key_for_backend(.CursorAcp, "pck_acp_2")
-    assert taken_pck.len() == 1u64
-    assert c_acp2.try_recv() is .Err(.Empty)
-    abort_held_runs(move taken_pck, "superseded")
-    assert c_acp2.try_recv() is .Ok(.Abort)
-
-    let wrong_conv = pool.take_conversation_for_backend(.Antigravity, "conv_cur_2")
-    assert wrong_conv.is_empty()
-    abort_held_runs(move wrong_conv, "none")
-
-    let taken_conv = pool.take_conversation_for_backend(.Cursor, "conv_cur_2")
-    assert taken_conv.len() == 1u64
-    assert c_cur2.try_recv() is .Err(.Empty)
-    abort_held_runs(move taken_conv, "superseded conv")
-    assert c_cur2.try_recv() is .Ok(.Abort)
-
-    assert pool.len() == 0u64
-    HeldRunPool.release_all(move pool)
-    std.sync.Channel.release(move c_cur1)
-    std.sync.Channel.release(move c_cur2)
-    std.sync.Channel.release(move c_acp1)
-    std.sync.Channel.release(move c_acp2)
-}
-

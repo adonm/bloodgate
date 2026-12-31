@@ -388,7 +388,76 @@ test "pbt: usage snapshot std.Json roundtrip and event token sums" {
     assert text.contains("Extra:   $3.00 / $100.00")
 }
 
-// ── 9. WebSocket Upgrade & Subprotocol PBT (replaces ws_channel.blood inline test) ──
+// ── 9. BlobStore, W3C Tracing, and Derived JSON DTO Roundtrip PBTs ──
+
+test "pbt: BlobStore read-only isolation, UTF-8 non-hash handling, and protected LRU/TTL eviction" {
+    verify.property(name: "blob_store_isolation_and_eviction", seed: 115u64, trials: 60u64) { mut t =>
+        let shared = BlobStore.new()
+        let run_blobs: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(default_sip_key())
+        let blob_id = t.bytes(32u64)
+        let data = t.bytes(48u64)
+        let set_ro = handle_kv_request(.SetBlob { id: 1u32, blob_id: blob_id.clone(), blob_data: data.clone() }, "c1", true, mut run_blobs, mut shared, 1_000u64)
+        if set_ro != encode_kv_set_result(1u32) || !shared.export_conversation("c1").is_empty() { return false }
+        let got_ro = handle_kv_request(.GetBlob { id: 2u32, blob_id: blob_id.clone() }, "c1", true, mut run_blobs, mut shared, 1_000u64)
+        if got_ro != encode_kv_get_result(2u32, data.view_of()) { return false }
+        let _ = handle_kv_request(.SetBlob { id: 3u32, blob_id: blob_id.clone(), blob_data: data.clone() }, "c1", false, mut run_blobs, mut shared, 1_000u64)
+        let empty_run: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(default_sip_key())
+        let got_rw = handle_kv_request(.GetBlob { id: 4u32, blob_id: move blob_id }, "c1", false, mut empty_run, mut shared, 1_000u64)
+        got_rw == encode_kv_get_result(4u32, data.view_of())
+    }
+    // 32-byte valid non-ASCII UTF-8 must not be misclassified as SHA-256 hash; protected conv survives LRU, expires by TTL.
+    let utf8_32 = "😀😀😀😀😀😀😀😀"
+    assert utf8_32.len() == 32u64 && !is_blob_id_hash(utf8_32)
+    let sh = BlobStore.new()
+    sh.put_hex("c-old", std.enc.hex_str(b"k1"), std.bytes.of_str("1234567890"), 1_000u64)
+    sh.put_hex("c-mid", std.enc.hex_str(b"k2"), std.bytes.of_str("1234567890"), 5_000u64)
+    sh.put_hex("c-new", std.enc.hex_str(b"k3"), std.bytes.of_str("1234567890"), 9_000u64)
+    let ev = sh.evict(10_000u64, 50_000u64, 20u64, 64u64, "c-old")
+    assert ev.len() == 1u64 && ev[0] == "c-mid" && sh.total_bytes() == 20u64
+    let exp = sh.evict(100_000u64, 10_000u64, 1_000u64, 64u64, "c-new")
+    assert exp.len() == 1u64 && exp[0] == "c-old" && sh.conversation_count() == 1u64
+}
+
+test "pbt: W3C traceparent parsing, header correlation, ACP propagation, and Antigravity usage JSON roundtrip" {
+    verify.property(name: "tracing_and_agy_json", seed: 116u64, trials: 60u64) { mut t =>
+        let req_id = gen_ident_ascii(mut t, 2u64, 16u64)
+        if sanitize_request_id(req_id) != .Some(req_id.clone()) { return false }
+        if sanitize_request_id("${req_id}\r\nX-Bad: 1").is_some() { return false }
+        let seed_t = t.bytes(16u64)
+        let seed_s = t.bytes(8u64)
+        let ctx = resolve_trace_context_from_headers([("x-request-id", req_id.clone())], "fb", seed_t.view_of(), seed_s.view_of())
+        let .Some(tp) = ctx.traceparent() else { return false }
+        let .Some(parsed) = parse_traceparent(tp) else { return false }
+        if parsed.to_traceparent() != tp || ctx.request_id != req_id { return false }
+        let child = ctx.child_from_seed(b"child-span")
+        if child.trace_id_hex() != ctx.trace_id_hex() || child.request_id != req_id { return false }
+        let agy = AntigravityUsageSnapshot {
+            status: "SUCCESS",
+            groups: [AntigravityQuotaGroup {
+                name: req_id.clone(),
+                description: "desc",
+                buckets: [AntigravityQuotaBucket { id: "b1", name: "5h", window: "5h", remaining_pct: t.uint_span(0u64, 100u64), reset_time: if t.bool() { .Some("2026-12-31T00:00:00Z") } else { .None } }],
+            }],
+        }
+        let enc_agy = std.json.encode<AntigravityUsageSnapshot>(agy)
+        match (try std.json.decode<AntigravityUsageSnapshot>(enc_agy)) {
+            .Ok(back) => back == agy,
+            .Err(_) => false,
+        }
+    }
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-extra") is .Some(_)
+    let ctx = resolve_trace_context_from_headers([("x-request-id", "req-acp-99"), ("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")], "fb", b"t", b"s")
+    let .Some(tp) = ctx.traceparent() else { assert false; return }
+    let open_traced = encode_acp_session_new_json(.Antigravity, 1u64, "/tmp", .Some("http://127.0.0.1:9999/_internal/mcp/b1"), "", true, ctx)
+    assert open_traced.contains(r#"{"name":"x-request-id","value":"req-acp-99"}"#) && open_traced.contains(tp)
+    assert encode_acp_session_new_json(.Antigravity, 1u64, "/tmp", .Some("http://127.0.0.1:9999/_internal/mcp/b1"), "", true).contains(r#""headers":[]"#)
+    let prompt_traced = encode_acp_prompt_json(2u64, "sess_1", "hi", [], ctx)
+    assert prompt_traced.contains(r#""_meta":{"#) && prompt_traced.contains(tp)
+    assert !encode_acp_prompt_json(2u64, "sess_1", "hi", []).contains("_meta")
+}
 
 // ── Hot-path @budget allocation & buffer-copy guards ──
 
