@@ -1,63 +1,47 @@
 namespace bloodgate_core
 
 pub fn cursor_proto_opts() -> proto.Options {
-    proto.Options {
-        max_message_bytes: 67_108_864u64,
-        max_unknown_bytes: 67_108_864u64,
-        discard_unknown: true,
-    }
+    proto.Options { max_message_bytes: 67_108_864u64, max_unknown_bytes: 67_108_864u64, discard_unknown: true }
+}
+
+@inline
+priv fn pb_sub(mut w: proto.Writer, field: proto.FieldNumber, body: (mut proto.Writer) -> ()) {
+    let pos = w.begin_message(field)
+    body(mut w)
+    w.end_message(field, pos)
 }
 
 // ── google.protobuf.Value / Struct JSON <-> Protobuf ──
 
-/// Encode a JSON cursor value as a `google.protobuf.Value` protobuf message.
-pub fn encode_json_cursor_as_pb_value(cur: std.json.Cursor, depth: u64) -> Vec<u8> {
-    let w = proto.Writer.new()
-    if depth > 48u64 {
-        w.present_enum_i32(1u32, 0i32)
-        return w.finish()
-    }
-    let kind = json_kind(cur)
-    match kind {
+priv fn encode_pb_value_into(mut w: proto.Writer, cur: std.json.Cursor, depth: u64) {
+    if depth > 48u64 { w.present_enum_i32(1u32, 0i32); return }
+    match json_kind(cur) {
         .Null => w.present_enum_i32(1u32, 0i32),
-        .Number => {
-            let v: f64 = try { cur.as_f64()? } catch { std.json.Bad => 0.0 }
-            w.present_double(2u32, v)
-        },
-        .Str => {
-            let s: str = json_as_str(cur) ?? ""
-            w.present_string(3u32, s)
-        },
-        .Bool => {
-            let b: bool = try { cur.as_bool()? } catch { std.json.Bad => false }
-            w.present_bool(4u32, b)
-        },
-        .Object => {
-            let sw = proto.Writer.new()
+        .Number => w.present_double(2u32, (try cur.as_f64()).ok() ?? 0.0),
+        .Str => w.present_string(3u32, json_as_str(cur) ?? ""),
+        .Bool => w.present_bool(4u32, (try cur.as_bool()).ok() ?? false),
+        .Object => pb_sub(mut w, 5u32) { mut sw =>
             let it = cur
             while json_next_field(mut it) is .Some(f) {
                 let .Some(key) = json_field_key_str(f) else { continue }
-                let val_bytes = encode_json_cursor_as_pb_value(f.value, depth + 1u64)
-                let ew = proto.Writer.new()
-                ew.present_string(1u32, key)
-                ew.message(2u32, val_bytes.view_of())
-                let entry = ew.finish()
-                sw.message(1u32, entry.view_of())
+                pb_sub(mut sw, 1u32) { mut ew =>
+                    ew.present_string(1u32, key)
+                    pb_sub(mut ew, 2u32) { mut vw => encode_pb_value_into(mut vw, f.value, depth + 1u64) }
+                }
             }
-            let st = sw.finish()
-            w.message(5u32, st.view_of())
         },
-        .Array => {
-            let lw = proto.Writer.new()
+        .Array => pb_sub(mut w, 6u32) { mut lw =>
             let it = cur
             while json_next_elem(mut it) is .Some(elem) {
-                let val_bytes = encode_json_cursor_as_pb_value(elem, depth + 1u64)
-                lw.message(1u32, val_bytes.view_of())
+                pb_sub(mut lw, 1u32) { mut vw => encode_pb_value_into(mut vw, elem, depth + 1u64) }
             }
-            let lv = lw.finish()
-            w.message(6u32, lv.view_of())
         },
     }
+}
+
+pub fn encode_json_cursor_as_pb_value(cur: std.json.Cursor, depth: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    encode_pb_value_into(mut w, cur, depth)
     w.finish()
 }
 
@@ -72,10 +56,7 @@ pub fn encode_json_str_as_pb_value(json_text: str) -> Vec<u8> {
 }
 
 priv fn push_f64_json(mut out: std.bytes.Bytes, v: f64) {
-    if !std.f64.is_finite(v) {
-        out.push_str("null")
-        return
-    }
+    if !std.f64.is_finite(v) { out.push_str("null"); return }
     let i: i64 = v.to_i64()
     if i.to_f64() == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
         out.push_i64(i)
@@ -84,46 +65,57 @@ priv fn push_f64_json(mut out: std.bytes.Bytes, v: f64) {
     }
 }
 
-priv fn decode_pb_struct_into_json(mut r: proto.Reader, data: [u8], mut out: std.bytes.Bytes, depth: u64)
-    fails { proto.Error } {
-    let fields: std.SecureMap<str, str> = std.SecureMap.with_key(default_sip_key())
-    while r.next(data)? is .Some(f) {
-        if f.number() != 1u32 { continue }
-        let er = r.child(data, f)?
-        let key: str = ""
-        let has_key: bool = false
-        let val_slice: [u8] = b""
-        let has_val: bool = false
-        while er.next(data)? is .Some(ef) {
-            match ef.number() {
-                1u32 => { key = er.string(data, ef)?; has_key = true },
-                2u32 => { val_slice = er.bytes_view(data, ef)?; has_val = true },
-                _ => (),
-            }
-        }
-        if !has_key && !has_val { continue }
-        let val_buf = std.bytes.Bytes.new()
-        if has_val {
-            decode_pb_value_bytes_into_json(val_slice, mut val_buf, depth + 1u64)?
-        } else {
-            val_buf.push_str("null")
-        }
-        let val_json = bytes_to_str_or(val_buf, "null")
-        fields.insert(move key, move val_json)
-    }
+priv fn emit_json_object_map(fields: std.SecureMap<str, str>, mut out: std.bytes.Bytes) {
     out.push_byte('{')
     let keys = fields.keys_view()
     for i in 0..keys.len {
         if i > 0u64 { out.push_byte(',') }
         std.json.push_str(mut out, keys[i])
         out.push_byte(':')
-        if fields.get_view(keys[i]) is .Some(v) {
-            out.push_str(v)
-        } else {
-            out.push_str("null")
-        }
+        out.push_str(fields.get_view(keys[i]) ?? "null")
     }
     out.push_byte('}')
+}
+
+priv fn insert_pb_map_entry(mut r: proto.Reader, data: [u8], mut fields: std.SecureMap<str, str>, depth: u64, strict: bool)
+    fails { proto.Error } {
+    let key: str = ""
+    let has_key: bool = false
+    let val_slice: [u8] = b""
+    let has_val: bool = false
+    while r.next(data)? is .Some(ef) {
+        match ef.number() {
+            1u32 => { key = r.string(data, ef)?; has_key = true },
+            2u32 => { val_slice = r.bytes_view(data, ef)?; has_val = true },
+            _ => (),
+        }
+    }
+    if !has_key && !has_val { return }
+    let val_buf = std.bytes.Bytes.new()
+    if has_val {
+        if strict {
+            decode_pb_value_bytes_into_json(val_slice, mut val_buf, depth)?
+        } else {
+            try { decode_pb_value_bytes_into_json(val_slice, mut val_buf, depth)? } catch {
+                proto.Error => { val_buf.clear(); val_buf.push_str("null") },
+            }
+        }
+    } else {
+        val_buf.push_str("null")
+    }
+    let val_json = bytes_into_str_or(move val_buf, "null")
+    fields.insert(move key, move val_json)
+}
+
+priv fn decode_pb_struct_into_json(mut r: proto.Reader, data: [u8], mut out: std.bytes.Bytes, depth: u64)
+    fails { proto.Error } {
+    let fields: std.SecureMap<str, str> = std.SecureMap.with_key(default_sip_key())
+    while r.next(data)? is .Some(f) {
+        if f.number() != 1u32 { continue }
+        let er = r.child(data, f)?
+        insert_pb_map_entry(mut er, data, mut fields, depth + 1u64, true)?
+    }
+    emit_json_object_map(fields, mut out)
 }
 
 priv fn decode_pb_list_into_json(mut r: proto.Reader, data: [u8], mut out: std.bytes.Bytes, depth: u64)
@@ -134,20 +126,15 @@ priv fn decode_pb_list_into_json(mut r: proto.Reader, data: [u8], mut out: std.b
         if f.number() != 1u32 { continue }
         if !first { out.push_byte(',') }
         first = false
-        let vbytes = r.bytes_view(data, f)?
-        decode_pb_value_bytes_into_json(vbytes, mut out, depth + 1u64)?
+        decode_pb_value_bytes_into_json(r.bytes_view(data, f)?, mut out, depth + 1u64)?
     }
     out.push_byte(']')
 }
 
 pub fn decode_pb_value_bytes_into_json(bytes: [u8], mut out: std.bytes.Bytes, depth: u64)
     fails { proto.Error } {
-    if depth > 48u64 || bytes.len == 0 {
-        out.push_str("null")
-        return
-    }
+    if depth > 48u64 || bytes.len == 0u64 { out.push_str("null"); return }
     let r = proto.Reader.new(bytes, cursor_proto_opts())?
-    // Follow proto3 last-field-wins semantics across all oneof fields in `google.protobuf.Value`.
     let last_kind: u8 = 0u8
     let last_num: f64 = 0.0
     let last_str: str = ""
@@ -165,7 +152,6 @@ pub fn decode_pb_value_bytes_into_json(bytes: [u8], mut out: std.bytes.Bytes, de
         }
     }
     match last_kind {
-        1u8 => out.push_str("null"),
         2u8 => push_f64_json(mut out, last_num),
         3u8 => std.json.push_str(mut out, last_str),
         4u8 => out.push_str(if last_bool { "true" } else { "false" }),
@@ -181,66 +167,22 @@ pub fn decode_pb_value_bytes_into_json(bytes: [u8], mut out: std.bytes.Bytes, de
     }
 }
 
-/// Decode repeated map<string, google.protobuf.Value> entries into a JSON object string,
-/// allowing empty string keys (`""`) and deduplicating repeated keys with proto3 last-write-wins.
 pub fn decode_pb_map_entries_to_json(entries: Vec<Vec<u8>>) -> str {
     let fields: std.SecureMap<str, str> = std.SecureMap.with_key(default_sip_key())
     for i in 0..entries.len() {
         let entry = entries[i].view_of()
         let .Some(r) = proto_reader_opt(entry, cursor_proto_opts()) else { continue }
-        let key: str = ""
-        let has_key: bool = false
-        let val_slice: [u8] = b""
-        let has_val: bool = false
-        while proto_next_opt(mut r, entry) is .Some(ef) {
-            match ef.number() {
-                1u32 => {
-                    if proto_str_opt(r, entry, ef) is .Some(k) {
-                        key = k
-                        has_key = true
-                    }
-                },
-                2u32 => {
-                    val_slice = try { r.bytes_view(entry, ef)? } catch { proto.Error => b"" }
-                    has_val = true
-                },
-                _ => (),
-            }
-        }
-        if !has_key && !has_val { continue }
-        let val_buf = std.bytes.Bytes.new()
-        if has_val {
-            try { decode_pb_value_bytes_into_json(val_slice, mut val_buf, 0u64)? } catch { proto.Error => { val_buf.clear(); val_buf.push_str("null") } }
-        } else {
-            val_buf.push_str("null")
-        }
-        let val_json = bytes_to_str_or(val_buf, "null")
-        fields.insert(move key, move val_json)
+        match (try insert_pb_map_entry(mut r, entry, mut fields, 0u64, false)) { .Ok(_) => (), .Err(_) => continue }
     }
     let out = std.bytes.Bytes.new()
-    out.push_byte('{')
-    let keys = fields.keys_view()
-    for i in 0..keys.len {
-        if i > 0u64 { out.push_byte(',') }
-        std.json.push_str(mut out, keys[i])
-        out.push_byte(':')
-        if fields.get_view(keys[i]) is .Some(v) {
-            out.push_str(v)
-        } else {
-            out.push_str("null")
-        }
-    }
-    out.push_byte('}')
-    bytes_to_str_or(out, "{}")
+    emit_json_object_map(fields, mut out)
+    bytes_into_str_or(move out, "{}")
 }
 
 // ── Client request builders ──
 
 @derive(Eq, Show)
-pub struct ModelParam {
-    pub id: str,
-    pub value: str,
-}
+pub struct ModelParam { pub id: str, pub value: str }
 
 @derive(Eq, Show)
 pub struct RunRequestSpec {
@@ -260,229 +202,80 @@ pub struct RunRequestSpec {
     pub resume: bool = false,
 }
 
-@derive(Copy, Eq, Show, proto_derive.Message)
-pub struct PbEmpty {}
-
-@derive(Copy, Eq, Show, proto_derive.Message)
-priv struct PbCursorRuleType {
-    @proto_derive.Message(tag: 1, present: true) global: PbEmpty = PbEmpty {},
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbCursorRule {
-    @proto_derive.Message(tag: 1) name: str = "",
-    @proto_derive.Message(tag: 2) content: str = "",
-    @proto_derive.Message(tag: 3, present: true) rule_type: PbCursorRuleType = PbCursorRuleType {},
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbRequestContextEnv {
-    @proto_derive.Message(tag: 1) os: str = "linux",
-    @proto_derive.Message(tag: 2) workspace: str = "",
-    @proto_derive.Message(tag: 3) shell: str = "/bin/bash",
-    @proto_derive.Message(tag: 10) tz: str = "UTC",
-    @proto_derive.Message(tag: 21) cwd: str = "",
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbToolName {
-    @proto_derive.Message(tag: 1) name: str = "",
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbMcpServerNames {
-    @proto_derive.Message(tag: 1) id: str = "",
-    @proto_derive.Message(tag: 2) name: str = "",
-    @proto_derive.Message(tag: 5) tools: Vec<PbToolName> = [],
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbMcpMetaToolOptions {
-    @proto_derive.Message(tag: 1) enabled: bool = true,
-    @proto_derive.Message(tag: 2) servers: Vec<PbMcpServerNames> = [],
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbRequestContext {
-    @proto_derive.Message(tag: 2) rules: Vec<PbCursorRule> = [],
-    @proto_derive.Message(tag: 4, present: true) env: PbRequestContextEnv = PbRequestContextEnv {},
-    @proto_derive.Message(tag: 33) git_repo_info_complete: bool = true,
-    @proto_derive.Message(tag: 34) mcp_meta_tool_options: Option<PbMcpMetaToolOptions> = .None,
-    @proto_derive.Message(tag: 36) mcp_info_complete: bool = true,
-    @proto_derive.Message(tag: 39) rules_info_complete: bool = true,
-    @proto_derive.Message(tag: 40) env_info_complete: bool = true,
-    @proto_derive.Message(tag: 41) repository_info_complete: bool = true,
-    @proto_derive.Message(tag: 42) custom_subagents_info_complete: bool = true,
-    @proto_derive.Message(tag: 43) agent_skills_info_complete: bool = true,
-    @proto_derive.Message(tag: 44) mcp_file_system_info_complete: bool = true,
-    @proto_derive.Message(tag: 45) git_status_info_complete: bool = true,
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbSelectedImage {
-    @proto_derive.Message(tag: 2) uuid: str = "",
-    @proto_derive.Message(tag: 3) filename: str = "",
-    @proto_derive.Message(tag: 7) mime_type: str = "",
-    @proto_derive.Message(tag: 8) data: Vec<u8> = [],
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbSelectedContext {
-    @proto_derive.Message(tag: 1) images: Vec<PbSelectedImage> = [],
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbUserMessage {
-    @proto_derive.Message(tag: 1) text: str = "",
-    @proto_derive.Message(tag: 2) run_id: str = "",
-    @proto_derive.Message(tag: 3) selected_context: Option<PbSelectedContext> = .None,
-    @proto_derive.Message(tag: 4, enum_i32: true) mode: i32 = 1i32,
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbHistoryPart {
-    @proto_derive.Message(tag: 1) text: str = "",
-    @proto_derive.Message(tag: 2) id: str = "",
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv enum PbConversationAction {
-    @proto_derive.Message(tag: 1)
-    UserMessage {
-        @proto_derive.Message(tag: 1, present: true) msg: PbUserMessage,
-        @proto_derive.Message(tag: 2, raw: true) req_ctx: Vec<u8>,
-        @proto_derive.Message(tag: 4) history: Vec<PbHistoryPart>,
-    },
-    @proto_derive.Message(tag: 2)
-    Resume {
-        @proto_derive.Message(tag: 2, raw: true) req_ctx: Vec<u8>,
-    },
-    @proto_derive.Message(tag: 3)
-    Cancel {
-        @proto_derive.Message(tag: 1) reason: str,
-    },
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbModelParam {
-    @proto_derive.Message(tag: 1) id: str = "",
-    @proto_derive.Message(tag: 2) value: str = "",
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbRequestedModel {
-    @proto_derive.Message(tag: 1) model_id: str = "",
-    @proto_derive.Message(tag: 2) max_mode: bool = false,
-    @proto_derive.Message(tag: 3) params: Vec<PbModelParam> = [],
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbAgentRunRequest {
-    @proto_derive.Message(tag: 1, present: true) conversation_state: Vec<u8> = [],
-    @proto_derive.Message(tag: 2, present: true) action: PbConversationAction,
-    @proto_derive.Message(tag: 4, present: true) mcp_tools: PbEmpty = PbEmpty {},
-    @proto_derive.Message(tag: 5) conversation_id: str = "",
-    @proto_derive.Message(tag: 9, present: true) model: PbRequestedModel,
-    @proto_derive.Message(tag: 16) group_id: str = "",
-    @proto_derive.Message(tag: 25) run_id: str = "",
-}
-
-@derive(Copy, Eq, Show, proto_derive.Message)
-priv enum PbExecControl {
-    @proto_derive.Message(tag: 1) StreamClose { @proto_derive.Message(tag: 1) exec_id: u32 = 0u32 },
-    @proto_derive.Message(tag: 3) Heartbeat { @proto_derive.Message(tag: 1) exec_id: u32 = 0u32 },
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv enum PbKvClientResult {
-    @proto_derive.Message(tag: 2) GetBlob { @proto_derive.Message(tag: 1) data: Vec<u8> = [] },
-    @proto_derive.Message(tag: 3) SetBlob,
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv struct PbKvClientMessage {
-    @proto_derive.Message(tag: 1) id: u32 = 0u32,
-    @proto_derive.Message(oneof: true) result: PbKvClientResult,
-}
-
-@derive(Eq, Show, proto_derive.Message)
-priv enum PbAgentClientMessage {
-    @proto_derive.Message(tag: 1) RunRequest(PbAgentRunRequest),
-    @proto_derive.Message(tag: 2) Exec(PbExecClientMessage),
-    @proto_derive.Message(tag: 3) Kv(PbKvClientMessage),
-    @proto_derive.Message(tag: 4) Action(PbConversationAction),
-    @proto_derive.Message(tag: 5) ExecControl(PbExecControl),
-}
-
 /// Encode `RequestContext` / `RequestContextPayload` (shared wire layout).
 pub fn encode_request_context(instructions: str, tools: Vec<openai_responses.ToolSpec>, workspace_dir: str) -> Vec<u8> {
-    let rules: Vec<PbCursorRule> = if !instructions.trim().is_empty() {
-        [PbCursorRule { name: "system-instructions", content: instructions.clone() }]
-    } else {
-        []
+    let w = proto.Writer.new()
+    if !instructions.trim().is_empty() {
+        pb_sub(mut w, 2u32) { mut rw =>
+            rw.string(1u32, "system-instructions")
+            rw.string(2u32, instructions)
+            pb_sub(mut rw, 3u32) { mut rtw => rtw.message(1u32, b"") }
+        }
     }
-    let mcp_meta: Option<PbMcpMetaToolOptions> = if !tools.is_empty() {
+    pb_sub(mut w, 4u32) { mut ew =>
+        ew.string(1u32, "linux")
+        ew.string(2u32, workspace_dir)
+        ew.string(3u32, "/bin/bash")
+        ew.string(10u32, "UTC")
+        ew.string(21u32, workspace_dir)
+    }
+    w.bool(33u32, true)
+    if !tools.is_empty() {
         let by_server: std.SecureMap<str, Vec<str>> = std.SecureMap.with_key(default_sip_key())
         for i in 0..tools.len() {
-            let t = tools[i]
-            let srv = if t.server.is_empty() { "proxy" } else { t.server.clone() }
+            let srv = if tools[i].server.is_empty() { "proxy" } else { tools[i].server.clone() }
             let list = by_server.remove(srv) ?? []
-            list.push(t.name.clone())
+            list.push(tools[i].name.clone())
             by_server.insert(srv, move list)
         }
-        let servers: Vec<PbMcpServerNames> = []
-        let keys = by_server.keys_view()
-        for ki in 0..keys.len {
-            let srv = keys[ki]
-            let list = by_server.get_cloned_str(srv) ?? []
-            let tool_names: Vec<PbToolName> = Vec.with_capacity(list.len())
-            for ti in 0..list.len() { tool_names.push(PbToolName { name: list[ti].clone() }) }
-            servers.push(PbMcpServerNames { id: srv.clone(), name: srv.clone(), tools: move tool_names })
+        pb_sub(mut w, 34u32) { mut mw =>
+            mw.bool(1u32, true)
+            let keys = by_server.keys_view()
+            for ki in 0..keys.len {
+                let srv = keys[ki]
+                pb_sub(mut mw, 2u32) { mut sw =>
+                    sw.string(1u32, srv)
+                    sw.string(2u32, srv)
+                    if by_server.get_view(srv) is .Some(list) {
+                        for ti in 0..list.len() {
+                            pb_sub(mut sw, 5u32) { mut tw => tw.string(1u32, list[ti]) }
+                        }
+                    }
+                }
+            }
         }
-        .Some(PbMcpMetaToolOptions { servers: move servers })
-    } else {
-        .None
     }
-    proto_derive.encode<PbRequestContext>(PbRequestContext {
-        rules: move rules,
-        env: PbRequestContextEnv { workspace: workspace_dir.clone(), cwd: workspace_dir.clone() },
-        mcp_meta_tool_options: move mcp_meta,
-    })
-}
-
-priv fn escape_history_tags(s: str) -> str {
-    s.replace("</conversation_history>", "<\\/conversation_history>")
-        .replace("</user>", "<\\/user>")
-        .replace("</assistant>", "<\\/assistant>")
+    w.bool(36u32, true); w.bool(39u32, true); w.bool(40u32, true); w.bool(41u32, true)
+    w.bool(42u32, true); w.bool(43u32, true); w.bool(44u32, true); w.bool(45u32, true)
+    w.finish()
 }
 
 priv fn build_seed_history_parts(history: Vec<openai_responses.HistoryEntry>) -> Vec<str> {
     let entries: Vec<str> = []
     for i in 0..history.len() {
-        let h = history[i].clone()
-        if h.content.is_empty() { continue }
-        let safe = escape_history_tags(h.content)
-        entries.push("<${h.role}>\n${safe}\n</${h.role}>")
+        if history[i].content.is_empty() { continue }
+        let safe = history[i].content
+            .replace("</conversation_history>", "<\\/conversation_history>")
+            .replace("</user>", "<\\/user>")
+            .replace("</assistant>", "<\\/assistant>")
+        entries.push("<${history[i].role}>\n${safe}\n</${history[i].role}>")
     }
     if entries.is_empty() { return [] }
-    let max_parts: u64 = 5u64
-    let count: u64 = std.num.min<u64>(max_parts, entries.len())
+    let count: u64 = std.num.min<u64>(5u64, entries.len())
     let total: u64 = 0u64
     for i in 0..entries.len() { total += entries[i].len() }
     let groups: Vec<Vec<str>> = []
     let current: Vec<str> = []
     let size: u64 = 0u64
     for i in 0..entries.len() {
-        let parts_after: u64 = count - groups.len() - 1u64
-        let remaining: u64 = entries.len() - i
+        let parts_after = count - groups.len() - 1u64
         if !current.is_empty() && parts_after > 0u64
-            && (size >= (total * (groups.len() + 1u64)) / count || remaining <= parts_after) {
+            && (size >= (total * (groups.len() + 1u64)) / count || entries.len() - i <= parts_after) {
             groups.push(move current)
             current = []
         }
-        let item = entries[i].clone()
-        size += item.len()
-        current.push(move item)
+        size += entries[i].len()
+        current.push(entries[i].clone())
     }
     groups.push(move current)
     let out: Vec<str> = []
@@ -494,80 +287,99 @@ priv fn build_seed_history_parts(history: Vec<openai_responses.HistoryEntry>) ->
     out
 }
 
-/// Encode `AgentClientMessage { run_request: AgentRunRequest { ... } }` reusing pre-encoded `req_ctx`.
 pub fn encode_run_request_with_context(spec: RunRequestSpec, req_ctx: [u8]) -> Vec<u8> {
-    let req_ctx_vec: Vec<u8> = std.slice.to_vec(req_ctx)
-    let action: PbConversationAction = if spec.resume {
-        .Resume { req_ctx: move req_ctx_vec }
-    } else {
-        let selected_context: Option<PbSelectedContext> = if !spec.images.is_empty() {
-            let imgs: Vec<PbSelectedImage> = Vec.with_capacity(spec.images.len())
-            for i in 0..spec.images.len() {
-                let img = spec.images[i]
-                imgs.push(PbSelectedImage {
-                    uuid: img.uuid.clone(),
-                    filename: img.filename.clone(),
-                    mime_type: img.mime_type.clone(),
-                    data: img.data.clone(),
-                })
-            }
-            .Some(PbSelectedContext { images: move imgs })
-        } else {
-            .None
-        }
-        let history: Vec<PbHistoryPart> = []
-        if spec.conversation_state.is_empty() && !spec.history.is_empty() {
-            let parts = build_seed_history_parts(spec.history)
-            for i in 0..parts.len() {
-                history.push(PbHistoryPart { text: parts[i].clone(), id: "${spec.run_id}-hist-${i}" })
-            }
-        }
-        .UserMessage {
-            msg: PbUserMessage { text: spec.text.clone(), run_id: spec.run_id.clone(), selected_context },
-            req_ctx: move req_ctx_vec,
-            history: move history,
-        }
-    }
-    let params: Vec<PbModelParam> = Vec.with_capacity(spec.parameters.len())
-    for i in 0..spec.parameters.len() {
-        params.push(PbModelParam { id: spec.parameters[i].id.clone(), value: spec.parameters[i].value.clone() })
-    }
     let group_id = if spec.conversation_group_id.is_empty() { spec.conversation_id.clone() } else { spec.conversation_group_id.clone() }
-    proto_derive.encode<PbAgentClientMessage>(.RunRequest(PbAgentRunRequest {
-        conversation_state: spec.conversation_state.clone(),
-        action: move action,
-        conversation_id: spec.conversation_id.clone(),
-        model: PbRequestedModel { model_id: spec.model_id.clone(), max_mode: spec.max_mode, params: move params },
-        group_id,
-        run_id: spec.run_id.clone(),
-    }))
+    let w = proto.Writer.new()
+    pb_sub(mut w, 1u32) { mut rr =>
+        rr.present_bytes(1u32, spec.conversation_state.view_of())
+        pb_sub(mut rr, 2u32) { mut act =>
+            if spec.resume {
+                pb_sub(mut act, 2u32) { mut rw => if req_ctx.len > 0u64 { rw.message(2u32, req_ctx) } }
+            } else {
+                pb_sub(mut act, 1u32) { mut uw =>
+                    pb_sub(mut uw, 1u32) { mut um =>
+                        um.string(1u32, spec.text)
+                        um.string(2u32, spec.run_id)
+                        if !spec.images.is_empty() {
+                            pb_sub(mut um, 3u32) { mut sc =>
+                                for i in 0..spec.images.len() {
+                                    let img = spec.images[i]
+                                    pb_sub(mut sc, 1u32) { mut iw =>
+                                        iw.string(2u32, img.uuid)
+                                        iw.string(3u32, img.filename)
+                                        iw.string(7u32, img.mime_type)
+                                        iw.bytes(8u32, img.data.view_of())
+                                    }
+                                }
+                            }
+                        }
+                        um.enum_i32(4u32, 1i32)
+                    }
+                    if req_ctx.len > 0u64 { uw.message(2u32, req_ctx) }
+                    if spec.conversation_state.is_empty() && !spec.history.is_empty() {
+                        let parts = build_seed_history_parts(spec.history)
+                        for i in 0..parts.len() {
+                            pb_sub(mut uw, 4u32) { mut hw =>
+                                hw.string(1u32, parts[i])
+                                hw.string(2u32, "${spec.run_id}-hist-${i}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rr.message(4u32, b"")
+        rr.string(5u32, spec.conversation_id)
+        pb_sub(mut rr, 9u32) { mut mw =>
+            mw.string(1u32, spec.model_id)
+            mw.bool(2u32, spec.max_mode)
+            for i in 0..spec.parameters.len() {
+                pb_sub(mut mw, 3u32) { mut pw =>
+                    pw.string(1u32, spec.parameters[i].id)
+                    pw.string(2u32, spec.parameters[i].value)
+                }
+            }
+        }
+        rr.string(16u32, group_id)
+        rr.string(25u32, spec.run_id)
+    }
+    w.finish()
 }
 
-/// Encode `AgentClientMessage { run_request: AgentRunRequest { ... } }`.
 pub fn encode_run_request(spec: RunRequestSpec) -> Vec<u8> {
     let req_ctx = encode_request_context(spec.instructions, spec.tools, spec.workspace_dir)
     encode_run_request_with_context(spec, req_ctx.view_of())
 }
 
 pub fn encode_exec_heartbeat(exec_id: u32) -> Vec<u8> {
-    proto_derive.encode<PbAgentClientMessage>(.ExecControl(.Heartbeat { exec_id }))
+    let w = proto.Writer.new()
+    pb_sub(mut w, 5u32) { mut c => pb_sub(mut c, 3u32) { mut h => h.uint32(1u32, exec_id) } }
+    w.finish()
 }
 
 pub fn encode_exec_stream_close(exec_id: u32) -> Vec<u8> {
-    proto_derive.encode<PbAgentClientMessage>(.ExecControl(.StreamClose { exec_id }))
+    let w = proto.Writer.new()
+    pb_sub(mut w, 5u32) { mut c => pb_sub(mut c, 1u32) { mut h => h.uint32(1u32, exec_id) } }
+    w.finish()
 }
 
 pub fn encode_cancel_action(reason: str) -> Vec<u8> {
-    proto_derive.encode<PbAgentClientMessage>(.Action(.Cancel { reason: reason.clone() }))
+    let w = proto.Writer.new()
+    pb_sub(mut w, 4u32) { mut a => pb_sub(mut a, 3u32) { mut c => c.string(1u32, reason) } }
+    w.finish()
 }
 
 pub fn encode_kv_set_result(id: u32) -> Vec<u8> {
-    proto_derive.encode<PbAgentClientMessage>(.Kv(PbKvClientMessage { id, result: .SetBlob }))
+    let w = proto.Writer.new()
+    pb_sub(mut w, 3u32) { mut k => k.uint32(1u32, id); k.message(3u32, b"") }
+    w.finish()
 }
 
 pub fn encode_kv_get_result(id: u32, blob_data: [u8]) -> Vec<u8> {
-    proto_derive.encode<PbAgentClientMessage>(.Kv(PbKvClientMessage {
-        id,
-        result: .GetBlob { data: std.slice.to_vec(blob_data) },
-    }))
+    let w = proto.Writer.new()
+    pb_sub(mut w, 3u32) { mut k =>
+        k.uint32(1u32, id)
+        pb_sub(mut k, 2u32) { mut g => g.bytes(1u32, blob_data) }
+    }
+    w.finish()
 }

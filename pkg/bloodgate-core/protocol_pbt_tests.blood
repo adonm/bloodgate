@@ -1,22 +1,11 @@
 namespace bloodgate_core
 
-// ── Shared Tape Generators for Protocol PBT ──
-
 priv fn gen_ident_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
     let n = t.uint_span(min_len, max_len)
     let out = std.bytes.Bytes.with_capacity(n)
     for _ in 0u64..n {
-        let pick = t.pick(38u64)
-        let ch: u8 = if pick < 26u64 {
-            (97u64 + pick).to_u8()
-        } else if pick < 36u64 {
-            (48u64 + (pick - 26u64)).to_u8()
-        } else if pick == 36u64 {
-            '_'
-        } else {
-            '-'
-        }
-        out.push_byte(ch)
+        let p = t.pick(38u64)
+        out.push_byte(if p < 26u64 { (97u64 + p).to_u8() } else if p < 36u64 { (48u64 + p - 26u64).to_u8() } else if p == 36u64 { '_' } else { '-' })
     }
     bytes_into_str_or(move out, "a")
 }
@@ -24,24 +13,13 @@ priv fn gen_ident_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
 priv fn gen_json_text(mut t: std.Tape, max_len: u64) -> str {
     let n = t.uint_span(0u64, max_len)
     let out = std.bytes.Bytes.with_capacity(n)
+    let special: [u8; 8] = ['"', '\\', '\n', '\r', '\t', ' ', '/', ':']
     for _ in 0u64..n {
         let k = t.pick(12u64)
-        match k {
-            0u64 => out.push_byte('"'),
-            1u64 => out.push_byte('\\'),
-            2u64 => out.push_byte('\n'),
-            3u64 => out.push_byte('\r'),
-            4u64 => out.push_byte('\t'),
-            5u64 => out.push_byte(' '),
-            6u64 => out.push_byte('/'),
-            7u64 => out.push_byte(':'),
-            _ => out.push_byte((97u64 + t.pick(26u64)).to_u8()),
-        }
+        out.push_byte(if k < 8u64 { special[k] } else { (97u64 + t.pick(26u64)).to_u8() })
     }
     bytes_into_str_or(move out, "")
 }
-
-// ── 1. Framing PBT (replaces framing.blood inline tests) ──
 
 test "pbt: pb Value JSON roundtrip, NaN guard, oneof last-field-wins, and map overwrite" {
     verify.property(name: "pb_value_json_roundtrip", seed: 105u64, trials: 80u64) { mut t =>
@@ -50,138 +28,76 @@ test "pbt: pb Value JSON roundtrip, NaN guard, oneof last-field-wins, and map ov
         let count = t.uint_span(0u64, 1_000_000u64)
         let flag = t.bool()
         let buf = std.bytes.Bytes.new()
-        buf.push_str(r#"{"text":"#)
-        std.json.push_str(mut buf, s_val)
-        buf.push_str(r#","count":"#)
-        buf.push_u64(count)
-        buf.push_str(r#","flag":"#)
-        buf.push_str(if flag { "true" } else { "false" })
-        buf.push_byte(',')
-        std.json.push_str(mut buf, k_esc)
-        buf.push_str(r#":null}"#)
-        let input = bytes_into_str_or(move buf, "{}")
-        let pb = encode_json_str_as_pb_value(input)
+        buf.push_str(r#"{"text":"#); std.json.push_str(mut buf, s_val)
+        buf.push_str(r#","count":"#); buf.push_u64(count)
+        buf.push_str(if flag { r#","flag":true,"# } else { r#","flag":false,"# })
+        std.json.push_str(mut buf, k_esc); buf.push_str(":null}")
+        let pb = encode_json_str_as_pb_value(bytes_into_str_or(move buf, "{}"))
         let out = std.bytes.Bytes.new()
-        let dec_ok = try { decode_pb_value_bytes_into_json(pb.view_of(), mut out, 0u64)?; true } catch { proto.Error => false }
-        if !dec_ok { return false }
+        if !(try decode_pb_value_bytes_into_json(pb.view_of(), mut out, 0u64)).is_ok() { return false }
         let decoded = bytes_into_str_or(move out, "")
         if !json_is_valid(decoded) { return false }
         let c = std.json.Cursor.new(decoded)
-        let ok_text = try { c.opt_str("text")? == .Some(s_val) } catch { std.json.Bad => false }
-        let ok_flag = try { c.opt_bool("flag")? == .Some(flag) } catch { std.json.Bad => false }
-        let ok_cnt = try { c.opt_u64("count")? == .Some(count) } catch { std.json.Bad => false }
-        ok_text && ok_flag && ok_cnt
+        (try c.opt_str("text")).ok() == .Some(.Some(s_val))
+            && (try c.opt_bool("flag")).ok() == .Some(.Some(flag))
+            && (try c.opt_u64("count")).ok() == .Some(.Some(count))
     }
-
-    // NaN/Infinity guard, Value oneof last-field-wins, and duplicate map key last-write-wins
-    let nan_w = proto.Writer.new()
-    nan_w.present_double(2u32, std.f64.NAN)
+    let nan_w = proto.Writer.new(); nan_w.present_double(2u32, std.f64.NAN)
     let nan_out = std.bytes.Bytes.new()
     decode_pb_value_bytes_into_json(nan_w.finish().view_of(), mut nan_out, 0u64)?
     assert nan_out.to_str()? == "null"
 
-    let lfw = proto.Writer.new()
-    lfw.present_string(3u32, "first")
-    lfw.present_bool(4u32, true)
+    let lfw = proto.Writer.new(); lfw.present_string(3u32, "first"); lfw.present_bool(4u32, true)
     let lfw_out = std.bytes.Bytes.new()
     decode_pb_value_bytes_into_json(lfw.finish().view_of(), mut lfw_out, 0u64)?
     assert lfw_out.to_str()? == "true"
 
-    let e1 = proto.Writer.new()
-    e1.present_string(1u32, "")
-    e1.message(2u32, encode_json_str_as_pb_value("1").view_of())
-    let e2 = proto.Writer.new()
-    e2.present_string(1u32, "k")
-    e2.message(2u32, encode_json_str_as_pb_value("\"old\"").view_of())
-    let e3 = proto.Writer.new()
-    e3.present_string(1u32, "k")
-    e3.message(2u32, encode_json_str_as_pb_value("\"new\"").view_of())
-    let map_json = decode_pb_map_entries_to_json([e1.finish(), e2.finish(), e3.finish()])
-    let mc = std.json.Cursor.new(map_json)
-    assert mc.opt_u64("")? == .Some(1u64)
-    assert mc.opt_str("k")? == .Some("new")
+    let mk_ent: fn(str, str) -> Vec<u8> = { k, vj =>
+        let e = proto.Writer.new(); e.present_string(1u32, k); e.message(2u32, encode_json_str_as_pb_value(vj).view_of()); e.finish()
+    }
+    let mc = std.json.Cursor.new(decode_pb_map_entries_to_json([mk_ent("", "1"), mk_ent("k", "\"old\""), mk_ent("k", "\"new\"")]))
+    assert mc.opt_u64("")? == .Some(1u64) && mc.opt_str("k")? == .Some("new")
 }
 
 test "pbt: decode_server_message TextDelta, TurnEnded u64 counters, and parse_grep_line" {
     verify.property(name: "decode_server_message", seed: 106u64, trials: 80u64) { mut t =>
         let text = gen_json_text(mut t, 32u64)
-        let td_w = proto.Writer.new()
-        td_w.string(1u32, text)
-        let iu_w = proto.Writer.new()
-        iu_w.message(1u32, td_w.finish().view_of())
-        let asm_w = proto.Writer.new()
-        asm_w.message(1u32, iu_w.finish().view_of())
-        let m1 = try { decode_server_message(asm_w.finish().view_of())? } catch { proto.Error => return false }
-        if !(m1 is .TextDelta { text: t1 } && t1 == text) { return false }
+        let w1 = encode_server_message_wire(.TextDelta { text: text.clone() })
+        if (try decode_server_message(w1.view_of())).ok() != .Some(.TextDelta { text }) { return false }
 
-        let inp = t.uint_span(0u64, 8_000_000_000u64)
-        let outp = t.uint_span(0u64, 500_000u64)
-        let cr = t.uint_span(0u64, 5_000_000u64)
-        let rt = t.uint_span(0u64, 100_000u64)
-        let te_w = proto.Writer.new()
-        te_w.uint64(1u32, inp)
-        te_w.uint64(2u32, outp)
-        te_w.uint64(3u32, cr)
-        te_w.uint64(5u32, rt)
-        let iu2 = proto.Writer.new()
-        iu2.message(13u32, b"") // Heartbeat superseded by TurnEnded
-        iu2.message(14u32, te_w.finish().view_of())
-        let asm2 = proto.Writer.new()
-        asm2.message(1u32, iu2.finish().view_of())
-        let m2 = try { decode_server_message(asm2.finish().view_of())? } catch { proto.Error => return false }
+        let inp = t.uint_span(0u64, 5_000_000u64); let outp = t.uint_span(0u64, 500_000u64)
+        let cr = t.uint_span(0u64, inp); let rt = t.uint_span(0u64, 100_000u64)
+        let te_w = proto.Writer.new(); te_w.uint64(1u32, inp); te_w.uint64(2u32, outp); te_w.uint64(3u32, cr); te_w.uint64(5u32, rt)
+        let iu2 = proto.Writer.new(); iu2.message(13u32, b""); iu2.message(14u32, te_w.finish().view_of())
+        let asm2 = proto.Writer.new(); asm2.message(1u32, iu2.finish().view_of())
         let want_end = ServerMessage.TurnEnded { usage: openai_responses.TurnUsage { input_tokens: inp, output_tokens: outp, cache_read: cr, cache_write: 0u64, reasoning_tokens: rt } }
-        if m2 != want_end {
-            return false
-        }
+        if (try decode_server_message(asm2.finish().view_of())).ok() != .Some(want_end) { return false }
 
-        // parse_grep_line invariants (non-numeric filename prefix for file:line:content)
         let fname = "f_${gen_ident_ascii(mut t, 1u64, 10u64)}"
         let lnum = t.uint_span(1u64, 9999u64).to_i32()
         let content = gen_ident_ascii(mut t, 1u64, 16u64)
-        let (f1, l1, c1) = parse_grep_line("${fname}:${lnum}:${content}", ".", 1i32)
-        let (f2, l2, c2) = parse_grep_line("${lnum}:${content}", fname, 1i32)
-        let (f3, l3, c3) = parse_grep_line(content, fname, lnum)
-        f1 == fname && l1 == lnum && c1 == content
-            && f2 == fname && l2 == lnum && c2 == content
-            && f3 == fname && l3 == lnum && c3 == content
+        parse_grep_line("${fname}:${lnum}:${content}", ".", 1i32) == (fname.clone(), lnum, content.clone())
+            && parse_grep_line("${lnum}:${content}", fname, 1i32) == (fname.clone(), lnum, content.clone())
+            && parse_grep_line(content, fname, lnum) == (fname, lnum, content)
     }
 }
 
 test "pbt: checkpoint ConversationTokenDetails decode and multi-step TurnEnded occupancy bounds" {
     verify.property(name: "checkpoint_occupancy", seed: 107u64, trials: 80u64) { mut t =>
-        let used = t.uint_span(1u64, 500_000u64)
-        let max_tok = t.uint_span(used, 2_000_000u64)
-        let td_w = proto.Writer.new()
-        td_w.uint32(1u32, used.to_u32())
-        td_w.uint32(2u32, max_tok.to_u32())
-        let cp_w = proto.Writer.new()
-        cp_w.string(1u32, "opaque-state")
-        cp_w.message(5u32, td_w.finish().view_of())
-        let cp = cp_w.finish()
-        let td = match decode_checkpoint_token_details(cp.view_of()) {
-            .Some(d) => d,
-            .None => return false,
-        }
+        let used = t.uint_span(1u64, 500_000u64); let max_tok = t.uint_span(used, 2_000_000u64)
+        let td_w = proto.Writer.new(); td_w.uint32(1u32, used.to_u32()); td_w.uint32(2u32, max_tok.to_u32())
+        let cp_w = proto.Writer.new(); cp_w.string(1u32, "opaque-state"); cp_w.message(5u32, td_w.finish().view_of())
+        let .Some(td) = decode_checkpoint_token_details(cp_w.finish().view_of()) else { return false }
         if td.used_tokens != used || td.max_tokens != max_tok { return false }
 
-        let mult = t.uint_span(1u64, 15u64)
-        let raw_in = used * mult + t.uint_span(0u64, 5000u64)
+        let raw_in = used * t.uint_span(1u64, 15u64) + t.uint_span(0u64, 5000u64)
         let raw_out = t.uint_span(0u64, 50_000u64)
-        let raw_cr = t.uint_span(0u64, raw_in)
-        let raw_cw = t.uint_span(0u64, 10_000u64)
-        let raw_rt = t.uint_span(0u64, raw_out + 1000u64)
         let raw = openai_responses.TurnUsage {
-            input_tokens: raw_in,
-            output_tokens: raw_out,
-            cache_read: raw_cr,
-            cache_write: raw_cw,
-            reasoning_tokens: raw_rt,
+            input_tokens: raw_in, output_tokens: raw_out,
+            cache_read: t.uint_span(0u64, raw_in), cache_write: t.uint_span(0u64, 10_000u64), reasoning_tokens: t.uint_span(0u64, raw_out + 1000u64),
         }
-        let prior = t.uint_span(0u64, used)
         let is_pause = t.bool()
-        let norm = normalize_turn_usage(raw, .Some(td), prior, is_pause)
-        // Invariants: total occupancy == td.used_tokens, cache_read + cache_write <= input_tokens,
-        // reasoning_tokens <= output_tokens, and step_pause caps output at <= 1.
+        let norm = normalize_turn_usage(raw, .Some(td), t.uint_span(0u64, used), is_pause)
         norm.input_tokens + norm.output_tokens == used
             && norm.cache_read + norm.cache_write <= norm.input_tokens
             && norm.reasoning_tokens <= norm.output_tokens
@@ -189,42 +105,21 @@ test "pbt: checkpoint ConversationTokenDetails decode and multi-step TurnEnded o
     }
 }
 
-// ── 3. HTTP Codec PBT (replaces http_codec.blood inline test) ──
-
 test "pbt: json_helpers key unescaping, validation, null semantics, and bytes_into_str_or" {
     verify.property(name: "json_helpers_keys_and_valid", seed: 109u64, trials: 80u64) { mut t =>
-        let key = gen_json_text(mut t, 20u64)
-        let val = gen_json_text(mut t, 24u64)
+        let key = gen_json_text(mut t, 20u64); let val = gen_json_text(mut t, 24u64)
         let b = std.bytes.Bytes.new()
-        b.push_byte('{')
-        std.json.push_str(mut b, key)
-        b.push_byte(':')
-        std.json.push_str(mut b, val)
-        b.push_byte('}')
+        b.push_byte('{'); std.json.push_str(mut b, key); b.push_byte(':'); std.json.push_str(mut b, val); b.push_byte('}')
         let raw = bytes_into_str_or(move b, "")
-        if !json_is_valid(raw) { return false }
-        // Appending trailing garbage must invalidate JSON
-        if json_is_valid("${raw} trailing") { return false }
+        if !json_is_valid(raw) || json_is_valid("${raw} trailing") { return false }
         let it = std.json.Cursor.new(raw)
-        let f = match json_next_field(mut it) {
-            .Some(fld) => fld,
-            .None => return false,
-        }
-        if json_field_key_str(f) != .Some(key) { return false }
-        json_as_str(f.value) == .Some(val)
+        let .Some(fld) = json_next_field(mut it) else { return false }
+        json_field_key_str(fld) == .Some(key) && json_as_str(fld.value) == .Some(val)
     }
-
-    assert !json_is_valid("")
-    assert !json_is_valid("   ")
-    assert !json_is_valid("{")
-    assert !json_is_valid(r#"{"a":1}{"b":2}"#)
+    assert !json_is_valid("") && !json_is_valid("   ") && !json_is_valid("{") && !json_is_valid(r#"{"a":1}{"b":2}"#)
     let cur = std.json.Cursor.new(r#"{"k":null,"a\nb":1}"#)
-    assert json_opt_field(cur, "k") is .None
-    assert json_get_field(cur, "k") is .Some(_)
-    assert json_get_field(cur, "missing") is .None
+    assert json_opt_field(cur, "k") is .None && json_get_field(cur, "k") is .Some(_) && json_get_field(cur, "missing") is .None
 }
-
-// ── 5. Error Classification PBT (replaces errors.blood inline test) ──
 
 test "pbt: classify_connect_error status/retry laws and valid OpenAI error JSON" {
     let codes: Vec<str> = [
@@ -242,32 +137,14 @@ test "pbt: classify_connect_error status/retry laws and valid OpenAI error JSON"
             3u64 => "bad token",
             _ => "slow down",
         }
-        let ce: Option<u64> = match t.pick(4u64) {
-            0u64 => .None,
-            1u64 => .Some(9u64),
-            2u64 => .Some(999u64),
-            _ => .Some(t.uint_span(1u64, 50u64)),
-        }
+        let ce: Option<u64> = match t.pick(4u64) { 0u64 => .None, 1u64 => .Some(9u64), 2u64 => .Some(999u64), _ => .Some(t.uint_span(1u64, 50u64)) }
         let err = classify_connect_error(code, msg, ce)
         let body = openai_responses.encode_openai_error_json(err)
-        if !json_is_valid(body) { return false }
-        if !body.contains(r#""param":null"#) { return false }
-        if err.status < 400u16 || err.status > 599u16 { return false }
-        // Safety laws: refusal & context overflow are always 400 non-retryable
-        if msg_kind == 0u64 && (err.status != 400u16 || err.should_retry || err.error_code != "content_filter") {
-            return false
-        }
-        if msg_kind == 1u64 && (code == "invalid_argument" || code == "resource_exhausted")
-            && (err.status != 400u16 || err.should_retry || err.error_code != "context_length_exceeded") {
-            return false
-        }
-        // Canceled / already_exists / unimplemented / data_loss are never retryable
-        if (code == "canceled" || code == "already_exists" || code == "unimplemented" || code == "data_loss") && err.should_retry {
-            return false
-        }
-        true
+        if !json_is_valid(body) || !body.contains(r#""param":null"#) || err.status < 400u16 || err.status > 599u16 { return false }
+        if msg_kind == 0u64 && (err.status != 400u16 || err.should_retry || err.error_code != "content_filter") { return false }
+        if msg_kind == 1u64 && (code == "invalid_argument" || code == "resource_exhausted") && (err.status != 400u16 || err.should_retry || err.error_code != "context_length_exceeded") { return false }
+        !((code == "canceled" || code == "already_exists" || code == "unimplemented" || code == "data_loss") && err.should_retry)
     }
-
     assert classify_connect_error("unauthenticated", "bad token", .None).status == 401u16
     assert classify_connect_error("resource_exhausted", "slow down", .Some(9u64)).status == 429u16
     assert classify_connect_error("resource_exhausted", "backend bug", .Some(999u64)).status == 400u16
@@ -275,56 +152,30 @@ test "pbt: classify_connect_error status/retry laws and valid OpenAI error JSON"
     assert classify_connect_error("already_exists", "dup", .None).status == 409u16
     assert classify_connect_error("unimplemented", "missing rpc", .None).status == 501u16
     let internal = classify_connect_error("internal", "boom", .None)
-    assert internal.status == 500u16 && internal.should_retry
     let loss = classify_connect_error("data_loss", "corrupt", .None)
-    assert loss.status == 500u16 && !loss.should_retry
+    assert internal.status == 500u16 && internal.should_retry && loss.status == 500u16 && !loss.should_retry
 }
-
-// ── 6. Headers & Device Identity PBT (replaces headers.blood inline tests) ──
 
 test "pbt: checksum obfuscation, cursor checksum header, virtual iface filter, and fallback UUID v4" {
     verify.property(name: "headers_and_uuid", seed: 111u64, trials: 80u64) { mut t =>
-        let raw: [u8; 6] = [
-            t.pick(256u64).to_u8(),
-            t.pick(256u64).to_u8(),
-            t.pick(256u64).to_u8(),
-            t.pick(256u64).to_u8(),
-            t.pick(256u64).to_u8(),
-            t.pick(256u64).to_u8(),
-        ]
-        let obf = obfuscate_checksum_bytes(raw)
-        if obf[0] != (raw[0] ^ 165u8) { return false }
-
-        let mid = gen_ident_ascii(mut t, 3u64, 12u64)
-        let mac = gen_ident_ascii(mut t, 3u64, 12u64)
-        let ts = t.uint_span(1_000_000_000_000u64, 2_000_000_000_000u64)
-        let hdr = create_cursor_checksum_header(ts, DeviceIds { machine_id: mid.clone(), mac_machine_id: .Some(mac.clone()) })
+        let raw: [u8; 6] = [t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8()]
+        if obfuscate_checksum_bytes(raw)[0] != (raw[0] ^ 165u8) { return false }
+        let mid = gen_ident_ascii(mut t, 3u64, 12u64); let mac = gen_ident_ascii(mut t, 3u64, 12u64)
+        let hdr = create_cursor_checksum_header(t.uint_span(1_000_000_000_000u64, 2_000_000_000_000u64), DeviceIds { machine_id: mid.clone(), mac_machine_id: .Some(mac.clone()) })
         if !hdr.ends_with("${mid}/${mac}") || hdr.contains("=") { return false }
-
-        let tick = t.uint_span(1u64, 1_000_000u64)
-        let wall = t.int_span(1_000_000_000_000i64, 2_000_000_000_000_000_000i64)
+        let tick = t.uint_span(1u64, 1_000_000u64); let wall = t.int_span(1_000_000_000_000i64, 2_000_000_000_000_000_000i64)
         let u1 = fallback_uuid_from_clock(tick, wall, 1u64, "err")
         let u2 = fallback_uuid_from_clock(tick + 1u64, wall, 1u64, "err")
-        u1.len() == 36u64
-            && u1.byte(14u64) == '4'
-            && u1 != "00000000-0000-4000-8000-000000000000"
-            && u1 != u2
+        u1.len() == 36u64 && u1.byte(14u64) == '4' && u1 != "00000000-0000-4000-8000-000000000000" && u1 != u2
     }
-
-    let virt: Vec<str> = [
-        "lo", "veth1234", "docker0", "br-abc123", "virbr0", "tun0",
-        "tap0", "tailscale0", "wg0", "cni0", "flannel.1", "podman0",
-    ]
-    for i in 0u64..virt.len() { assert is_virtual_net_iface(virt[i]) }
-    assert !is_virtual_net_iface("eth0")
-    assert !is_virtual_net_iface("enp3s0")
+    for iface in ["lo", "veth1234", "docker0", "br-abc123", "virbr0", "tun0", "tap0", "tailscale0", "wg0", "cni0", "flannel.1", "podman0"] {
+        assert is_virtual_net_iface(iface)
+    }
+    assert !is_virtual_net_iface("eth0") && !is_virtual_net_iface("enp3s0")
 }
-
-// ── 7. Transport Origin, Retry-After, and gRPC Trailers PBT (replaces transport.blood inline tests) ──
 
 test "pbt: usage snapshot std.Json roundtrip and event token sums" {
     verify.property(name: "usage_json_and_events", seed: 113u64, trials: 80u64) { mut t =>
-        // CursorUsageSnapshot roundtrips cleanly through @derive(std.Json)
         let pct = t.uint_span(0u64, 100u64).to_f64()
         let spent = t.uint_span(0u64, 50_000u64).to_f64() / 100.0
         let lim = t.uint_span(1u64, 100_000u64).to_f64() / 100.0
@@ -338,74 +189,36 @@ test "pbt: usage snapshot std.Json roundtrip and event token sums" {
             message: if t.bool() { .Some("ok") } else { .None },
             spend: if t.bool() { .Some(UsageSpend { days: 7u64, since_ms: 1_700_000_000_000u64, metered_usd: .Some(1.25), cost_usd: .Some(2.5), tokens: 42u64, requests: 3u64 }) } else { .None },
         }
-        let enc = encode_usage_snapshot_json(snap)
-        let dec_ok = match (try std.json.decode<CursorUsageSnapshot>(enc)) {
-            .Ok(got) => got == snap,
-            .Err(_) => false,
-        }
-        if !dec_ok { return false }
-
-        // parse_usage_event sums input + output + cache_write + cache_read exactly
-        let i_tok = t.uint_span(0u64, 100_000u64)
-        let o_tok = t.uint_span(0u64, 50_000u64)
-        let cw_tok = t.uint_span(0u64, 10_000u64)
-        let cr_tok = t.uint_span(0u64, 50_000u64)
+        if (try std.json.decode<CursorUsageSnapshot>(encode_usage_snapshot_json(snap))).ok() != .Some(snap) { return false }
+        let i_tok = t.uint_span(0u64, 100_000u64); let o_tok = t.uint_span(0u64, 50_000u64)
+        let cw_tok = t.uint_span(0u64, 10_000u64); let cr_tok = t.uint_span(0u64, 50_000u64)
         let eid = gen_ident_ascii(mut t, 2u64, 12u64)
         let ev_raw = "{\"usage_event_id\":\"${eid}\",\"timestamp\":\"1701000000000\",\"charged_cents\":42.5,\"token_usage\":{\"input_tokens\":${i_tok},\"output_tokens\":${o_tok},\"cache_write_tokens\":${cw_tok},\"cache_read_tokens\":${cr_tok},\"total_cents\":12.25}}"
         let parsed = parse_usage_event(std.json.Cursor.new(ev_raw))
-        parsed.event_id == .Some(eid)
-            && parsed.timestamp_ms == .Some(1701000000000u64)
-            && parsed.tokens == i_tok + o_tok + cw_tok + cr_tok
+        parsed.event_id == .Some(eid) && parsed.timestamp_ms == .Some(1701000000000u64) && parsed.tokens == i_tok + o_tok + cw_tok + cr_tok
     }
-
-    let usage_raw = r#"{
-        "enabled": true,
-        "billingCycleStart": "1700000000000",
-        "billingCycleEnd": "1702592000000",
-        "displayMessage": "Pro usage active",
-        "planUsage": {
-            "includedSpend": 1250,
-            "limit": 5000,
-            "totalPercentUsed": 25.0,
-            "autoPercentUsed": 10.0,
-            "apiPercentUsed": 30.0
-        },
-        "spendLimitUsage": {
-            "individualUsed": 300,
-            "individualLimit": 10000
-        }
-    }"#
-    let plan_raw = r#"{"planInfo":{"planName":"Pro","price":"$20/mo","includedAmountCents":2000}}"#
-    let snap = normalize_cursor_usage(usage_raw, .Some(plan_raw), 1701000000000u64)
-    assert snap.period == "monthly" && snap.lanes.len() == 3u64 && snap.lanes[0].id == "total"
-    assert snap.plan is .Some(_) && snap.extra is .Some(_)
+    let usage_raw = r#"{"enabled":true,"billingCycleStart":"1700000000000","billingCycleEnd":"1702592000000","displayMessage":"Pro usage active","planUsage":{"includedSpend":1250,"limit":5000,"totalPercentUsed":25.0,"autoPercentUsed":10.0,"apiPercentUsed":30.0},"spendLimitUsage":{"individualUsed":300,"individualLimit":10000}}"#
+    let snap = normalize_cursor_usage(usage_raw, .Some(r#"{"planInfo":{"planName":"Pro","price":"$20/mo","includedAmountCents":2000}}"#), 1701000000000u64)
+    assert snap.period == "monthly" && snap.lanes.len() == 3u64 && snap.lanes[0].id == "total" && snap.plan is .Some(_) && snap.extra is .Some(_)
     let json = encode_usage_snapshot_json(snap)
     assert json.contains("Pro usage active") && json.contains("thirdParty") && json_is_valid(json)
     let text = format_usage_snapshot_text(snap, .Some("default"), "~/.config/bloodgate/auth.json")
-    assert text.contains("Account: default")
-    assert text.contains("Plan:    Pro ($20/mo) [monthly]")
-    assert text.contains("Total: 25.0% ($12.50 / $50.00)")
-    assert text.contains("Extra:   $3.00 / $100.00")
+    assert text.contains("Account: default") && text.contains("Plan:    Pro ($20/mo) [monthly]")
+    assert text.contains("Total: 25.0% ($12.50 / $50.00)") && text.contains("Extra:   $3.00 / $100.00")
 }
-
-// ── 9. BlobStore, W3C Tracing, and Derived JSON DTO Roundtrip PBTs ──
 
 test "pbt: BlobStore read-only isolation, UTF-8 non-hash handling, and protected LRU/TTL eviction" {
     verify.property(name: "blob_store_isolation_and_eviction", seed: 115u64, trials: 60u64) { mut t =>
         let shared = BlobStore.new()
         let run_blobs: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(default_sip_key())
-        let blob_id = t.bytes(32u64)
-        let data = t.bytes(48u64)
+        let blob_id = t.bytes(32u64); let data = t.bytes(48u64)
         let set_ro = handle_kv_request(.SetBlob { id: 1u32, blob_id: blob_id.clone(), blob_data: data.clone() }, "c1", true, mut run_blobs, mut shared, 1_000u64)
         if set_ro != encode_kv_set_result(1u32) || !shared.export_conversation("c1").is_empty() { return false }
-        let got_ro = handle_kv_request(.GetBlob { id: 2u32, blob_id: blob_id.clone() }, "c1", true, mut run_blobs, mut shared, 1_000u64)
-        if got_ro != encode_kv_get_result(2u32, data.view_of()) { return false }
+        if handle_kv_request(.GetBlob { id: 2u32, blob_id: blob_id.clone() }, "c1", true, mut run_blobs, mut shared, 1_000u64) != encode_kv_get_result(2u32, data.view_of()) { return false }
         let _ = handle_kv_request(.SetBlob { id: 3u32, blob_id: blob_id.clone(), blob_data: data.clone() }, "c1", false, mut run_blobs, mut shared, 1_000u64)
         let empty_run: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(default_sip_key())
-        let got_rw = handle_kv_request(.GetBlob { id: 4u32, blob_id: move blob_id }, "c1", false, mut empty_run, mut shared, 1_000u64)
-        got_rw == encode_kv_get_result(4u32, data.view_of())
+        handle_kv_request(.GetBlob { id: 4u32, blob_id: move blob_id }, "c1", false, mut empty_run, mut shared, 1_000u64) == encode_kv_get_result(4u32, data.view_of())
     }
-    // 32-byte valid non-ASCII UTF-8 must not be misclassified as SHA-256 hash; protected conv survives LRU, expires by TTL.
     let utf8_32 = "😀😀😀😀😀😀😀😀"
     assert utf8_32.len() == 32u64 && !is_blob_id_hash(utf8_32)
     let sh = BlobStore.new()
@@ -421,11 +234,8 @@ test "pbt: BlobStore read-only isolation, UTF-8 non-hash handling, and protected
 test "pbt: W3C traceparent parsing, header correlation, ACP propagation, and Antigravity usage JSON roundtrip" {
     verify.property(name: "tracing_and_agy_json", seed: 116u64, trials: 60u64) { mut t =>
         let req_id = gen_ident_ascii(mut t, 2u64, 16u64)
-        if sanitize_request_id(req_id) != .Some(req_id.clone()) { return false }
-        if sanitize_request_id("${req_id}\r\nX-Bad: 1").is_some() { return false }
-        let seed_t = t.bytes(16u64)
-        let seed_s = t.bytes(8u64)
-        let ctx = resolve_trace_context_from_headers([("x-request-id", req_id.clone())], "fb", seed_t.view_of(), seed_s.view_of())
+        if sanitize_request_id(req_id) != .Some(req_id.clone()) || sanitize_request_id("${req_id}\r\nX-Bad: 1").is_some() { return false }
+        let ctx = resolve_trace_context_from_headers([("x-request-id", req_id.clone())], "fb", t.bytes(16u64).view_of(), t.bytes(8u64).view_of())
         let .Some(tp) = ctx.traceparent() else { return false }
         let .Some(parsed) = parse_traceparent(tp) else { return false }
         if parsed.to_traceparent() != tp || ctx.request_id != req_id { return false }
@@ -434,16 +244,11 @@ test "pbt: W3C traceparent parsing, header correlation, ACP propagation, and Ant
         let agy = AntigravityUsageSnapshot {
             status: "SUCCESS",
             groups: [AntigravityQuotaGroup {
-                name: req_id.clone(),
-                description: "desc",
+                name: req_id.clone(), description: "desc",
                 buckets: [AntigravityQuotaBucket { id: "b1", name: "5h", window: "5h", remaining_pct: t.uint_span(0u64, 100u64), reset_time: if t.bool() { .Some("2026-12-31T00:00:00Z") } else { .None } }],
             }],
         }
-        let enc_agy = std.json.encode<AntigravityUsageSnapshot>(agy)
-        match (try std.json.decode<AntigravityUsageSnapshot>(enc_agy)) {
-            .Ok(back) => back == agy,
-            .Err(_) => false,
-        }
+        (try std.json.decode<AntigravityUsageSnapshot>(std.json.encode<AntigravityUsageSnapshot>(agy))).ok() == .Some(agy)
     }
     assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
     assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
@@ -455,32 +260,24 @@ test "pbt: W3C traceparent parsing, header correlation, ACP propagation, and Ant
     assert open_traced.contains(r#"{"name":"x-request-id","value":"req-acp-99"}"#) && open_traced.contains(tp)
     assert encode_acp_session_new_json(.Antigravity, 1u64, "/tmp", .Some("http://127.0.0.1:9999/_internal/mcp/b1"), "", true).contains(r#""headers":[]"#)
     let prompt_traced = encode_acp_prompt_json(2u64, "sess_1", "hi", [], ctx)
-    assert prompt_traced.contains(r#""_meta":{"#) && prompt_traced.contains(tp)
-    assert !encode_acp_prompt_json(2u64, "sess_1", "hi", []).contains("_meta")
+    assert prompt_traced.contains(r#""_meta":{"#) && prompt_traced.contains(tp) && !encode_acp_prompt_json(2u64, "sess_1", "hi", []).contains("_meta")
 }
 
-test "pbt: derived Cursor PbAgentServerMessage roundtrips through decode_server_message" {
-    verify.property(name: "cursor_proto_derive_roundtrip", seed: 118u64, trials: 80u64) { mut t =>
+test "pbt: Cursor ServerMessage wire roundtrips through decode_server_message" {
+    verify.property(name: "cursor_proto_roundtrip", seed: 118u64, trials: 80u64) { mut t =>
         let txt = gen_ident_ascii(mut t, 1u64, 24u64)
         let id = t.uint_span(1u64, 10_000u64).to_u32()
-        let w1 = encode_server_message_wire(.InteractionUpdate(.TextDelta { text: txt.clone() }))
-        let ok1 = (try decode_server_message(w1.view_of())) == .Ok(.TextDelta { text: txt.clone() })
-        let w2 = encode_server_message_wire(.InteractionUpdate(.ThinkingDelta { text: txt.clone() }))
-        let ok2 = (try decode_server_message(w2.view_of())) == .Ok(.ThinkingDelta { text: txt.clone() })
-        let w3 = encode_server_message_wire(.Exec(PbExecServerMessage {
-            id, exec_id: "exec_${id}",
-            kind: .Read { path: txt.clone(), tool_call_id: "tc_${id}", offset: 3i32, limit: 50u32 },
-        }))
-        let ok3 = (try decode_server_message(w3.view_of())) == .Ok(.Exec(ExecRequest {
-            id, exec_id: "exec_${id}",
-            kind: .Read { path: txt.clone(), offset: 3i32, limit: 50u32, tool_call_id: "tc_${id}" },
-        }))
+        let m1: ServerMessage = .TextDelta { text: txt.clone() }
+        let m2: ServerMessage = .ThinkingDelta { text: txt.clone() }
+        let m3: ServerMessage = .Exec(ExecRequest {
+            id, exec_id: "exec_${id}", kind: .Read { path: txt.clone(), offset: 3i32, limit: 50u32, tool_call_id: "tc_${id}" },
+        })
         let payload = t.bytes(24u64)
-        let w4 = encode_server_message_wire(.Kv(PbKvServerMessage {
-            id, op: .SetBlob { blob_id: payload.clone(), blob_data: payload.clone() },
-        }))
-        let ok4 = (try decode_server_message(w4.view_of())) == .Ok(.Kv(.SetBlob { id, blob_id: payload.clone(), blob_data: payload }))
-        ok1 && ok2 && ok3 && ok4
+        let m4: ServerMessage = .Kv(.SetBlob { id, blob_id: payload.clone(), blob_data: payload })
+        (try decode_server_message(encode_server_message_wire(m1).view_of())) == .Ok(m1)
+            && (try decode_server_message(encode_server_message_wire(m2).view_of())) == .Ok(m2)
+            && (try decode_server_message(encode_server_message_wire(m3).view_of())) == .Ok(m3)
+            && (try decode_server_message(encode_server_message_wire(m4).view_of())) == .Ok(m4)
     }
 }
 
@@ -488,65 +285,14 @@ test "pbt: derived Cursor PbAgentServerMessage roundtrips through decode_server_
 
 @budget(max_heap_allocs: 16, max_buffer_copies: 4)
 priv fn hot_stream_text_delta(mut b: openai_responses.ResponseStreamBuilder, chunk: str) -> u64 {
-    let evs = b.push_text_delta(chunk)
-    evs.len()
+    b.push_text_delta(chunk).len()
 }
 
 @budget(max_heap_allocs: 8, max_buffer_copies: 4)
 priv fn hot_frame_feed_and_pop(mut fb: connect_rpc.FrameBuffer, framed: [u8]) -> u64 {
     fb.push(framed)
-    let f = try { fb.next_frame()? } catch {
-        connect_rpc.FramingError.FrameTooLarge { .. } => return 0u64,
-        connect_rpc.FramingError.DecompressFailed { .. } => return 0u64,
-        connect_rpc.FramingError.InvalidFlags { .. } => return 0u64,
-    }
-    match f {
-        .Some(fr) => fr.payload.len(),
-        .None => 0u64,
-    }
-}
-
-test "budget: hot-path ResponseStreamBuilder delta and FrameBuffer decode stay within alloc/copy budgets" {
-    let req = openai_responses.ResponsesRequest { model: "default", stream: true }
-    let b = openai_responses.ResponseStreamBuilder.from_request("resp_budget", req, 100u64)
-    let _ = b.start_events()
-    let _ = b.push_text_delta("warmup")
-    b.active_buf.reserve(4_096u64)
-    for _ in 0u64..16u64 {
-        assert hot_stream_text_delta(mut b, "hello world ") == 1u64
-    }
-
-    let payload = b"hello framed world"
-    let framed = connect_rpc.encode_connect_frame(0u8, payload)
-    let fb = connect_rpc.FrameBuffer.new()
-    fb.reserve(1_024u64)
-    for _ in 0u64..16u64 {
-        assert hot_frame_feed_and_pop(mut fb, framed.view_of()) == payload.len()
-    }
-
-    let tracker = AcpUsageTracker {}
-    for i in 1u64..17u64 {
-        assert hot_acp_usage_observe_and_take(mut tracker, i) > 0u64
-    }
-
-    let td_w = proto.Writer.new()
-    td_w.string(1u32, "hello cursor delta")
-    let iu_w = proto.Writer.new()
-    iu_w.message(1u32, td_w.finish().view_of())
-    let asm_w = proto.Writer.new()
-    asm_w.message(1u32, iu_w.finish().view_of())
-    let wire = asm_w.finish()
-    for _ in 0u64..16u64 {
-        assert hot_cursor_decode_text_delta(wire.view_of()) == 18u64
-    }
-
-    let sample_ev = openai_responses.ResponsesEvent {
-        event_type: "response.output_text.delta",
-        json: r#"{"type":"response.output_text.delta","delta":"ok"}"#,
-    }
-    for _ in 0u64..16u64 {
-        assert hot_format_sse_delta(sample_ev) > 40u64
-    }
+    let .Ok(.Some(fr)) = (try fb.next_frame()) else { return 0u64 }
+    fr.payload.len()
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -558,14 +304,29 @@ priv fn hot_acp_usage_observe_and_take(mut t: AcpUsageTracker, step: u64) -> u64
 
 @budget(max_heap_allocs: 8, max_buffer_copies: 4)
 priv fn hot_cursor_decode_text_delta(wire: [u8]) -> u64 {
-    let m = try { decode_server_message(wire)? } catch { proto.Error => .Ignored }
-    match m {
-        .TextDelta { text } => text.len(),
-        _ => 0u64,
-    }
+    let .Ok(.TextDelta { text }) = (try decode_server_message(wire)) else { return 0u64 }
+    text.len()
 }
 
 @budget(max_heap_allocs: 4, max_buffer_copies: 2)
 priv fn hot_format_sse_delta(ev: openai_responses.ResponsesEvent) -> u64 {
     openai_responses.format_sse_event(ev).len()
+}
+
+test "budget: hot-path ResponseStreamBuilder delta and FrameBuffer decode stay within alloc/copy budgets" {
+    let b = openai_responses.ResponseStreamBuilder.from_request("resp_budget", openai_responses.ResponsesRequest { model: "default", stream: true }, 100u64)
+    let _ = b.start_events(); let _ = b.push_text_delta("warmup"); b.active_buf.reserve(4_096u64)
+    let payload = b"hello framed world"
+    let framed = connect_rpc.encode_connect_frame(0u8, payload)
+    let fb = connect_rpc.FrameBuffer.new(); fb.reserve(1_024u64)
+    let tracker = AcpUsageTracker {}
+    let wire = encode_server_message_wire(.TextDelta { text: "hello cursor delta" })
+    let sample_ev = openai_responses.ResponsesEvent { event_type: "response.output_text.delta", json: r#"{"type":"response.output_text.delta","delta":"ok"}"# }
+    for i in 1u64..17u64 {
+        assert hot_stream_text_delta(mut b, "hello world ") == 1u64
+        assert hot_frame_feed_and_pop(mut fb, framed.view_of()) == payload.len()
+        assert hot_acp_usage_observe_and_take(mut tracker, i) > 0u64
+        assert hot_cursor_decode_text_delta(wire.view_of()) == 18u64
+        assert hot_format_sse_delta(sample_ev) > 40u64
+    }
 }

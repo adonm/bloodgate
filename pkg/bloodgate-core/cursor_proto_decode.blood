@@ -1,42 +1,58 @@
 namespace bloodgate_core
 
 @derive(Eq, Show, Copy)
-pub struct ConversationTokenDetails {
-    pub used_tokens: u64 = 0u64,
-    pub max_tokens: u64 = 0u64,
+pub struct ConversationTokenDetails { pub used_tokens: u64 = 0u64, pub max_tokens: u64 = 0u64 }
+
+priv fn pb_str1(mut r: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let s = ""
+    while r.next(data)? is .Some(f) { if f.number() == 1u32 { s = r.string(data, f)? } }
+    s
 }
 
-@derive(Copy, Eq, Show, proto_derive.Message)
-pub struct PbTokenDetails {
-    @proto_derive.Message(tag: 1) pub used_tokens: Option<u64> = .None,
-    @proto_derive.Message(tag: 2) pub max_tokens: Option<u64> = .None,
+priv fn pb_u64_1(mut r: proto.Reader, data: [u8]) -> u64 fails { proto.Error } {
+    let v: u64 = 0u64
+    while r.next(data)? is .Some(f) { if f.number() == 1u32 { v = r.uint64(data, f)? } }
+    v
 }
 
-@derive(Copy, Eq, Show, proto_derive.Message)
-pub struct PbCheckpointEnvelope {
-    @proto_derive.Message(tag: 5) pub details: Option<PbTokenDetails> = .None,
+priv fn pb_u32_1(mut r: proto.Reader, data: [u8]) -> u32 fails { proto.Error } {
+    let v: u32 = 0u32
+    while r.next(data)? is .Some(f) { if f.number() == 1u32 { v = r.uint32(data, f)? } }
+    v
 }
 
-/// Read field #5 (`ConversationTokenDetails`) from Cursor's opaque `ConversationStateStructure`
-/// checkpoint without touching any other fields.
+priv fn pb_i32_1(mut r: proto.Reader, data: [u8]) -> i32 fails { proto.Error } {
+    let v: i32 = 0i32
+    while r.next(data)? is .Some(f) { if f.number() == 1u32 { v = r.int32(data, f)? } }
+    v
+}
+
+priv fn pb_str_pair(mut r: proto.Reader, data: [u8], tag_b: u32) -> (str, str) fails { proto.Error } {
+    let a = ""; let b = ""
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 { a = r.string(data, f)? }
+        else if f.number() == tag_b { b = r.string(data, f)? }
+    }
+    (a, b)
+}
+
 pub fn decode_checkpoint_token_details(checkpoint: [u8]) -> Option<ConversationTokenDetails> {
     if checkpoint.len == 0u64 { return .None }
-    let env = try { proto_derive.decode<PbCheckpointEnvelope>(checkpoint, cursor_proto_opts())? } catch {
-        proto.Error => return .None,
+    let r = (try proto.Reader.new(checkpoint, cursor_proto_opts())).ok()?
+    let used: Option<u64> = .None
+    let max_tok: Option<u64> = .None
+    while (try r.next(checkpoint)).ok()? is .Some(f) {
+        if f.number() != 5u32 { continue }
+        let cr = (try r.child(checkpoint, f)).ok()?
+        while (try cr.next(checkpoint)).ok()? is .Some(cf) {
+            if cf.number() == 1u32 { used = (try cr.uint64(checkpoint, cf)).ok() }
+            else if cf.number() == 2u32 { max_tok = (try cr.uint64(checkpoint, cf)).ok() }
+        }
     }
-    let .Some(td) = env.details else { return .None }
-    if td.used_tokens.is_none() && td.max_tokens.is_none() { return .None }
-    .Some(ConversationTokenDetails {
-        used_tokens: td.used_tokens ?? 0u64,
-        max_tokens: td.max_tokens ?? 0u64,
-    })
+    if used.is_none() && max_tok.is_none() { return .None }
+    .Some(ConversationTokenDetails { used_tokens: used ?? 0u64, max_tokens: max_tok ?? 0u64 })
 }
 
-/// using `ConversationTokenDetails.used_tokens` from the latest Checkpoint.
-///
-/// Cursor's `TurnEnded.input_tokens` already includes `cache_read` and `cache_write`, and sums
-/// across every internal tool-call step in the Run. Normalizing into checkpoint occupancy keeps
-/// OpenCode's context meter accurate and prevents false auto-compactions on multi-tool turns.
 pub fn normalize_turn_usage(
     raw: openai_responses.TurnUsage,
     checkpoint_tokens: Option<ConversationTokenDetails>,
@@ -48,56 +64,24 @@ pub fn normalize_turn_usage(
     let raw_cr = std.num.min<u64>(raw.cache_read, raw_in)
     let raw_cw = std.num.min<u64>(raw.cache_write, raw_in - raw_cr)
     let raw_reas = std.num.min<u64>(raw.reasoning_tokens, raw_out)
-
-    match checkpoint_tokens {
-        .Some(td) => {
-            if td.used_tokens == 0u64 && raw_in > 0u64 {
-                return openai_responses.TurnUsage {
-                    input_tokens: raw_in,
-                    output_tokens: raw_out,
-                    cache_read: raw_cr,
-                    cache_write: raw_cw,
-                    reasoning_tokens: raw_reas,
-                }
-            }
-            let total = td.used_tokens
-            let output: u64 = if is_step_pause {
-                if total > 0u64 { 1u64 } else { 0u64 }
-            } else {
-                std.num.min<u64>(raw_out, total)
-            }
-            let input: u64 = total - output
-            let cache_read: u64 = if raw_in > 0u64 {
-                let prop = std.num.min<u64>(input, (input * raw_cr + (raw_in / 2u64)) / raw_in)
-                let prefix = if prior_used_tokens > 0u64 && raw_cr >= prior_used_tokens {
-                    std.num.min<u64>(input, prior_used_tokens)
-                } else { 0u64 }
-                std.num.min<u64>(input, std.num.max<u64>(prop, prefix))
-            } else {
-                std.num.min<u64>(input, prior_used_tokens)
-            }
-            let cache_write: u64 = if raw_in > 0u64 {
-                std.num.min<u64>(input - cache_read, (input * raw_cw + (raw_in / 2u64)) / raw_in)
-            } else { 0u64 }
-            let reasoning: u64 = if raw_out > 0u64 && !is_step_pause {
-                std.num.min<u64>(output, (output * raw_reas + (raw_out / 2u64)) / raw_out)
-            } else { 0u64 }
-            openai_responses.TurnUsage {
-                input_tokens: input,
-                output_tokens: output,
-                cache_read,
-                cache_write,
-                reasoning_tokens: reasoning,
-            }
-        },
-        .None => openai_responses.TurnUsage {
-            input_tokens: raw_in,
-            output_tokens: raw_out,
-            cache_read: raw_cr,
-            cache_write: raw_cw,
-            reasoning_tokens: raw_reas,
-        },
+    let clamped = openai_responses.TurnUsage {
+        input_tokens: raw_in, output_tokens: raw_out, cache_read: raw_cr, cache_write: raw_cw, reasoning_tokens: raw_reas,
     }
+    let .Some(td) = checkpoint_tokens else { return clamped }
+    if td.used_tokens == 0u64 && raw_in > 0u64 { return clamped }
+    let total = td.used_tokens
+    let output: u64 = if is_step_pause { if total > 0u64 { 1u64 } else { 0u64 } } else { std.num.min<u64>(raw_out, total) }
+    let input: u64 = total - output
+    let cache_read: u64 = if raw_in > 0u64 {
+        let prop = std.num.min<u64>(input, (input * raw_cr + (raw_in / 2u64)) / raw_in)
+        let prefix = if prior_used_tokens > 0u64 && raw_cr >= prior_used_tokens { std.num.min<u64>(input, prior_used_tokens) } else { 0u64 }
+        std.num.min<u64>(input, std.num.max<u64>(prop, prefix))
+    } else {
+        std.num.min<u64>(input, prior_used_tokens)
+    }
+    let cache_write: u64 = if raw_in > 0u64 { std.num.min<u64>(input - cache_read, (input * raw_cw + (raw_in / 2u64)) / raw_in) } else { 0u64 }
+    let reasoning: u64 = if raw_out > 0u64 && !is_step_pause { std.num.min<u64>(output, (output * raw_reas + (raw_out / 2u64)) / raw_out) } else { 0u64 }
+    openai_responses.TurnUsage { input_tokens: input, output_tokens: output, cache_read, cache_write, reasoning_tokens: reasoning }
 }
 
 @derive(Eq, Show)
@@ -118,11 +102,7 @@ pub enum ExecKind {
 }
 
 @derive(Eq, Show)
-pub struct ExecRequest {
-    pub id: u32 = 0u32,
-    pub exec_id: str = "",
-    pub kind: ExecKind,
-}
+pub struct ExecRequest { pub id: u32 = 0u32, pub exec_id: str = "", pub kind: ExecKind }
 
 @derive(Eq, Show)
 pub enum KvRequest {
@@ -150,219 +130,249 @@ pub enum ServerMessage {
     Ignored,
 }
 
-
-// ── Derived Cursor Server Protobuf Wire Schema (shared with mock_cursor_harness_tests) ──
-
-@derive(Copy, Eq, Show, proto_derive.Message)
-pub struct PbTurnUsage {
-    @proto_derive.Message(tag: 1) pub input_tokens: u64 = 0u64,
-    @proto_derive.Message(tag: 2) pub output_tokens: u64 = 0u64,
-    @proto_derive.Message(tag: 3) pub cache_read: u64 = 0u64,
-    @proto_derive.Message(tag: 4) pub cache_write: u64 = 0u64,
-    @proto_derive.Message(tag: 5) pub reasoning_tokens: u64 = 0u64,
+priv fn decode_turn_usage_pb(mut cr: proto.Reader, data: [u8]) -> openai_responses.TurnUsage fails { proto.Error } {
+    let u = openai_responses.TurnUsage {}
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => { u.input_tokens = cr.uint64(data, cf)? },
+            2u32 => { u.output_tokens = cr.uint64(data, cf)? },
+            3u32 => { u.cache_read = cr.uint64(data, cf)? },
+            4u32 => { u.cache_write = cr.uint64(data, cf)? },
+            5u32 => { u.reasoning_tokens = cr.uint64(data, cf)? },
+            _ => (),
+        }
+    }
+    u
 }
 
-@derive(Eq, Show, proto_derive.Message)
-pub enum PbInteractionUpdate {
-    @proto_derive.Message(tag: 1) TextDelta { @proto_derive.Message(tag: 1) pub text: str = "" },
-    @proto_derive.Message(tag: 2) ToolCallStarted { @proto_derive.Message(tag: 1) pub call_id: str = "", @proto_derive.Message(tag: 3) pub model_call_id: str = "" },
-    @proto_derive.Message(tag: 3) ToolCallCompleted { @proto_derive.Message(tag: 1) pub call_id: str = "" },
-    @proto_derive.Message(tag: 4) ThinkingDelta { @proto_derive.Message(tag: 1) pub text: str = "" },
-    @proto_derive.Message(tag: 5) ThinkingCompleted { @proto_derive.Message(tag: 1) pub duration_ms: i32 = 0i32 },
-    @proto_derive.Message(tag: 13) Heartbeat,
-    @proto_derive.Message(tag: 14) TurnEnded(PbTurnUsage),
-    @proto_derive.Message(tag: 16) StepStarted { @proto_derive.Message(tag: 1) pub step_id: u64 = 0u64 },
-    @proto_derive.Message(tag: 17) StepCompleted { @proto_derive.Message(tag: 1) pub step_id: u64 = 0u64 },
-    @proto_derive.Message(tag: 27) ToolRequestsListed { @proto_derive.Message(tag: 1) pub call_count: u32 = 0u32 },
-    @proto_derive.Message(fallback: true) Ignored,
+priv fn decode_interaction_update(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
+    let out: ServerMessage = .Ignored
+    while r.next(data)? is .Some(f) {
+        let cr = r.child(data, f)?
+        out = match f.number() {
+            1u32 => .TextDelta { text: pb_str1(mut cr, data)? },
+            2u32 => { let (call_id, model_call_id) = pb_str_pair(mut cr, data, 3u32)?; .ToolCallStarted { call_id, model_call_id } },
+            3u32 => .ToolCallCompleted { call_id: pb_str1(mut cr, data)? },
+            4u32 => .ThinkingDelta { text: pb_str1(mut cr, data)? },
+            5u32 => .ThinkingCompleted { duration_ms: pb_i32_1(mut cr, data)? },
+            13u32 => .Heartbeat,
+            14u32 => .TurnEnded { usage: decode_turn_usage_pb(mut cr, data)? },
+            16u32 => .StepStarted { step_id: pb_u64_1(mut cr, data)? },
+            17u32 => .StepCompleted { step_id: pb_u64_1(mut cr, data)? },
+            27u32 => .ToolRequestsListed { call_count: pb_u32_1(mut cr, data)? },
+            _ => .Ignored,
+        }
+    }
+    out
 }
 
-@derive(Eq, Show, proto_derive.Message)
-pub struct PbShellArgs {
-    @proto_derive.Message(tag: 1) pub command: str = "",
-    @proto_derive.Message(tag: 2) pub cwd: str = "",
-    @proto_derive.Message(tag: 3) pub timeout: u32 = 0u32,
-    @proto_derive.Message(tag: 4) pub tool_call_id: str = "",
+priv fn decode_exec_shell(mut cr: proto.Reader, data: [u8], streaming: bool) -> ExecKind fails { proto.Error } {
+    let command = ""; let cwd = ""; let timeout: u32 = 0u32; let tool_call_id = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => { command = cr.string(data, cf)? }, 2u32 => { cwd = cr.string(data, cf)? },
+            3u32 => { timeout = cr.uint32(data, cf)? }, 4u32 => { tool_call_id = cr.string(data, cf)? }, _ => (),
+        }
+    }
+    .Shell { command, cwd, timeout, tool_call_id, streaming }
 }
 
-@derive(Eq, Show, proto_derive.Message)
-pub enum PbExecServerKind {
-    @proto_derive.Message(tag: 2) Shell(PbShellArgs),
-    @proto_derive.Message(tag: 3) Write {
-        @proto_derive.Message(tag: 1) pub path: str = "",
-        @proto_derive.Message(tag: 2) pub txt: str = "",
-        @proto_derive.Message(tag: 3) pub tool_call_id: str = "",
-        @proto_derive.Message(tag: 5) pub raw_bytes: Vec<u8> = [],
-    },
-    @proto_derive.Message(tag: 4) Delete { @proto_derive.Message(tag: 1) pub path: str = "", @proto_derive.Message(tag: 2) pub tool_call_id: str = "" },
-    @proto_derive.Message(tag: 5) Grep {
-        @proto_derive.Message(tag: 1) pub pattern: str = "",
-        @proto_derive.Message(tag: 2) pub path: str = "",
-        @proto_derive.Message(tag: 3) pub glob: str = "",
-        @proto_derive.Message(tag: 4) pub output_mode: str = "",
-        @proto_derive.Message(tag: 8) pub case_insensitive: bool = false,
-        @proto_derive.Message(tag: 14) pub tool_call_id: str = "",
-    },
-    @proto_derive.Message(tag: 7) Read {
-        @proto_derive.Message(tag: 1) pub path: str = "",
-        @proto_derive.Message(tag: 2) pub tool_call_id: str = "",
-        @proto_derive.Message(tag: 4) pub offset: i32 = 0i32,
-        @proto_derive.Message(tag: 5) pub limit: u32 = 0u32,
-    },
-    @proto_derive.Message(tag: 8) Ls { @proto_derive.Message(tag: 1) pub path: str = "", @proto_derive.Message(tag: 3) pub tool_call_id: str = "" },
-    @proto_derive.Message(tag: 10) RequestContext,
-    @proto_derive.Message(tag: 11) McpCall {
-        @proto_derive.Message(tag: 1) pub name: str = "",
-        @proto_derive.Message(tag: 2, raw: true) pub entries: Vec<Vec<u8>> = [],
-        @proto_derive.Message(tag: 3) pub tool_call_id: str = "",
-        @proto_derive.Message(tag: 4) pub provider_id: str = "",
-        @proto_derive.Message(tag: 5) pub tool_name: str = "",
-    },
-    @proto_derive.Message(tag: 14) ShellStream(PbShellArgs),
-    @proto_derive.Message(tag: 17) ListMcpResources { @proto_derive.Message(tag: 1) pub server: str = "" },
-    @proto_derive.Message(tag: 18) ReadMcpResource { @proto_derive.Message(tag: 1) pub server: str = "", @proto_derive.Message(tag: 2) pub uri: str = "" },
-    @proto_derive.Message(tag: 28) Subagent {
-        @proto_derive.Message(tag: 1) pub tool_call_id: str = "",
-        @proto_derive.Message(tag: 2) pub subagent_type: str = "",
-        @proto_derive.Message(tag: 4) pub prompt: str = "",
-    },
-    @proto_derive.Message(tag: 36) McpState { @proto_derive.Message(tag: 1) pub server_identifiers: Vec<str> = [] },
-    @proto_derive.Message(fallback: true) Unknown { pub field_num: u32 },
+priv fn decode_exec_write(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let path = ""; let txt = ""; let tool_call_id = ""; let raw_bytes: Vec<u8> = []
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => { path = cr.string(data, cf)? }, 2u32 => { txt = cr.string(data, cf)? },
+            3u32 => { tool_call_id = cr.string(data, cf)? }, 5u32 => { raw_bytes = cr.bytes(data, cf)? }, _ => (),
+        }
+    }
+    let content = if !txt.is_empty() { txt } else if !raw_bytes.is_empty() { (try std.text.from_utf8(raw_bytes)).ok() ?? "" } else { "" }
+    .Write { path, content, tool_call_id }
 }
 
-@derive(Eq, Show, proto_derive.Message)
-pub struct PbExecServerMessage {
-    @proto_derive.Message(tag: 1) pub id: u32 = 0u32,
-    @proto_derive.Message(tag: 15) pub exec_id: str = "",
-    @proto_derive.Message(tag: 19) pub ignored_span: str = "",
-    @proto_derive.Message(tag: 55) pub ignored_flag: bool = false,
-    @proto_derive.Message(oneof: true) pub kind: PbExecServerKind = .Unknown { field_num: 0u32 },
+priv fn decode_exec_grep(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let pattern = ""; let path = ""; let glob = ""; let output_mode = ""; let case_insensitive = false; let tool_call_id = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => { pattern = cr.string(data, cf)? }, 2u32 => { path = cr.string(data, cf)? },
+            3u32 => { glob = cr.string(data, cf)? }, 4u32 => { output_mode = cr.string(data, cf)? },
+            8u32 => { case_insensitive = cr.bool(data, cf)? }, 14u32 => { tool_call_id = cr.string(data, cf)? }, _ => (),
+        }
+    }
+    .Grep { pattern, path, glob, output_mode, case_insensitive, tool_call_id }
 }
 
-@derive(Eq, Show, proto_derive.Message)
-pub enum PbKvServerOp {
-    @proto_derive.Message(tag: 2) GetBlob { @proto_derive.Message(tag: 1) pub blob_id: Vec<u8> = [] },
-    @proto_derive.Message(tag: 3) SetBlob { @proto_derive.Message(tag: 1) pub blob_id: Vec<u8> = [], @proto_derive.Message(tag: 2) pub blob_data: Vec<u8> = [] },
-    @proto_derive.Message(fallback: true) None,
+priv fn decode_exec_read(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let path = ""; let tool_call_id = ""; let offset: i32 = 0i32; let limit: u32 = 0u32
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => { path = cr.string(data, cf)? }, 2u32 => { tool_call_id = cr.string(data, cf)? },
+            4u32 => { offset = cr.int32(data, cf)? }, 5u32 => { limit = cr.uint32(data, cf)? }, _ => (),
+        }
+    }
+    .Read { path, offset, limit, tool_call_id }
 }
 
-@derive(Eq, Show, proto_derive.Message)
-pub struct PbKvServerMessage {
-    @proto_derive.Message(tag: 1) pub id: u32 = 0u32,
-    @proto_derive.Message(oneof: true) pub op: PbKvServerOp = .None,
+priv fn decode_exec_mcp_call(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let name = ""; let entries: Vec<Vec<u8>> = []; let tool_call_id = ""; let provider_id = ""; let tool_name = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => { name = cr.string(data, cf)? }, 2u32 => { entries.push(cr.bytes(data, cf)?) },
+            3u32 => { tool_call_id = cr.string(data, cf)? }, 4u32 => { provider_id = cr.string(data, cf)? },
+            5u32 => { tool_name = cr.string(data, cf)? }, _ => (),
+        }
+    }
+    .McpCall { tool_name: if !tool_name.is_empty() { tool_name } else { name }, provider_id, args_json: decode_pb_map_entries_to_json(entries), tool_call_id }
 }
 
-@derive(Copy, Eq, Show, proto_derive.Message)
-pub enum PbExecServerControl {
-    @proto_derive.Message(tag: 1) Abort { @proto_derive.Message(tag: 1) pub id: u32 = 0u32 },
-    @proto_derive.Message(fallback: true) Ignored,
+priv fn decode_exec_subagent(mut cr: proto.Reader, data: [u8]) -> ExecKind fails { proto.Error } {
+    let tool_call_id = ""; let subagent_type = ""; let prompt = ""
+    while cr.next(data)? is .Some(cf) {
+        match cf.number() {
+            1u32 => { tool_call_id = cr.string(data, cf)? }, 2u32 => { subagent_type = cr.string(data, cf)? },
+            4u32 => { prompt = cr.string(data, cf)? }, _ => (),
+        }
+    }
+    .Subagent { subagent_type, prompt, tool_call_id }
 }
 
-@derive(Copy, Eq, Show, proto_derive.Message)
-pub enum PbQueryVariant {
-    @proto_derive.Message(tag: 536_870_911) Never,
-    @proto_derive.Message(fallback: true) Any { pub field_num: u32 },
+priv fn decode_exec_kind_field(mut cr: proto.Reader, data: [u8], field_num: u32) -> ExecKind fails { proto.Error } {
+    match field_num {
+        2u32 | 14u32 => decode_exec_shell(mut cr, data, field_num == 14u32)?,
+        3u32 => decode_exec_write(mut cr, data)?,
+        4u32 => { let (path, tool_call_id) = pb_str_pair(mut cr, data, 2u32)?; .Delete { path, tool_call_id } },
+        5u32 => decode_exec_grep(mut cr, data)?,
+        7u32 => decode_exec_read(mut cr, data)?,
+        8u32 => { let (path, tool_call_id) = pb_str_pair(mut cr, data, 3u32)?; .Ls { path, tool_call_id } },
+        10u32 => .RequestContext,
+        11u32 => decode_exec_mcp_call(mut cr, data)?,
+        17u32 => .ListMcpResources { server: pb_str1(mut cr, data)? },
+        18u32 => { let (server, uri) = pb_str_pair(mut cr, data, 2u32)?; .ReadMcpResource { server, uri } },
+        28u32 => decode_exec_subagent(mut cr, data)?,
+        36u32 => {
+            let ids: Vec<str> = []
+            while cr.next(data)? is .Some(cf) { if cf.number() == 1u32 { ids.push(cr.string(data, cf)?) } }
+            .McpState { server_identifiers: ids }
+        },
+        n => .Unknown { field_num: n },
+    }
 }
 
-@derive(Copy, Eq, Show, proto_derive.Message)
-pub struct PbInteractionQuery {
-    @proto_derive.Message(tag: 1) pub id: u32 = 0u32,
-    @proto_derive.Message(oneof: true) pub variant: PbQueryVariant = .Any { field_num: 0u32 },
+priv fn decode_exec_server_message(mut r: proto.Reader, data: [u8]) -> ExecRequest fails { proto.Error } {
+    let id: u32 = 0u32; let exec_id = ""
+    let kind: ExecKind = .Unknown { field_num: 0u32 }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => { id = r.uint32(data, f)? },
+            15u32 => { exec_id = r.string(data, f)? },
+            19u32 | 55u32 => (),
+            n => { let cr = r.child(data, f)?; kind = decode_exec_kind_field(mut cr, data, n)? },
+        }
+    }
+    ExecRequest { id, exec_id, kind }
 }
 
-@derive(Eq, Show, proto_derive.Message)
-pub enum PbAgentServerMessage {
-    @proto_derive.Message(tag: 1) InteractionUpdate(PbInteractionUpdate),
-    @proto_derive.Message(tag: 2) Exec(PbExecServerMessage),
-    @proto_derive.Message(tag: 3, raw: true) Checkpoint(Vec<u8>),
-    @proto_derive.Message(tag: 4) Kv(PbKvServerMessage),
-    @proto_derive.Message(tag: 5) ExecControl(PbExecServerControl),
-    @proto_derive.Message(tag: 7) InteractionQuery(PbInteractionQuery),
-    @proto_derive.Message(fallback: true) Ignored,
-}
-
-priv fn project_interaction_update(move iu: PbInteractionUpdate) -> ServerMessage {
-    match move iu {
-        .TextDelta { text } => .TextDelta { text },
-        .ToolCallStarted { call_id, model_call_id } => .ToolCallStarted { call_id, model_call_id },
-        .ToolCallCompleted { call_id } => .ToolCallCompleted { call_id },
-        .ThinkingDelta { text } => .ThinkingDelta { text },
-        .ThinkingCompleted { duration_ms } => .ThinkingCompleted { duration_ms },
-        .Heartbeat => .Heartbeat,
-        .TurnEnded(u) => .TurnEnded {
-            usage: openai_responses.TurnUsage {
-                input_tokens: u.input_tokens,
-                output_tokens: u.output_tokens,
-                cache_read: u.cache_read,
-                cache_write: u.cache_write,
-                reasoning_tokens: u.reasoning_tokens,
+priv fn decode_kv_server_message(mut r: proto.Reader, data: [u8]) -> ServerMessage fails { proto.Error } {
+    let id: u32 = 0u32; let op: u8 = 0u8
+    let blob_id: Vec<u8> = []; let blob_data: Vec<u8> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => { id = r.uint32(data, f)? },
+            2u32 | 3u32 => {
+                op = f.number().to_u8(); blob_id = []; blob_data = []
+                let cr = r.child(data, f)?
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { blob_id = cr.bytes(data, cf)? }
+                    else if cf.number() == 2u32 { blob_data = cr.bytes(data, cf)? }
+                }
             },
-        },
-        .StepStarted { step_id } => .StepStarted { step_id },
-        .StepCompleted { step_id } => .StepCompleted { step_id },
-        .ToolRequestsListed { call_count } => .ToolRequestsListed { call_count },
-        .Ignored => .Ignored,
+            _ => (),
+        }
     }
+    match op { 2u8 => .Kv(.GetBlob { id, blob_id }), 3u8 => .Kv(.SetBlob { id, blob_id, blob_data }), _ => .Ignored }
 }
 
-priv fn project_exec_kind(move kind: PbExecServerKind) -> ExecKind {
-    match move kind {
-        .Shell(s) => .Shell { command: s.command, cwd: s.cwd, timeout: s.timeout, tool_call_id: s.tool_call_id, streaming: false },
-        .ShellStream(s) => .Shell { command: s.command, cwd: s.cwd, timeout: s.timeout, tool_call_id: s.tool_call_id, streaming: true },
-        .Write { path, txt, tool_call_id, raw_bytes } => {
-            let content = if !raw_bytes.is_empty() {
-                try { std.text.from_utf8(raw_bytes)? } catch { std.Malformed => txt }
-            } else {
-                txt
-            }
-            .Write { path, content, tool_call_id }
-        },
-        .Delete { path, tool_call_id } => .Delete { path, tool_call_id },
-        .Grep { pattern, path, glob, output_mode, case_insensitive, tool_call_id } =>
-            .Grep { pattern, path, glob, output_mode, case_insensitive, tool_call_id },
-        .Read { path, tool_call_id, offset, limit } => .Read { path, offset, limit, tool_call_id },
-        .Ls { path, tool_call_id } => .Ls { path, tool_call_id },
-        .RequestContext => .RequestContext,
-        .McpCall { name, entries, tool_call_id, provider_id, tool_name } => .McpCall {
-            tool_name: if !tool_name.is_empty() { tool_name } else { name },
-            provider_id,
-            args_json: decode_pb_map_entries_to_json(entries),
-            tool_call_id,
-        },
-        .ListMcpResources { server } => .ListMcpResources { server },
-        .ReadMcpResource { server, uri } => .ReadMcpResource { server, uri },
-        .Subagent { tool_call_id, subagent_type, prompt } => .Subagent { subagent_type, prompt, tool_call_id },
-        .McpState { server_identifiers } => .McpState { server_identifiers },
-        .Unknown { field_num } => .Unknown { field_num },
-    }
-}
-
-/// Encode a derived `PbAgentServerMessage` directly to protobuf wire bytes (used by tests and roundtrip PBTs).
-pub fn encode_server_message_wire(msg: PbAgentServerMessage) -> Vec<u8> {
-    proto_derive.encode<PbAgentServerMessage>(msg)
-}
-
-/// Decode an `AgentServerMessage` protobuf payload (proto3 last-field-wins semantics).
 pub fn decode_server_message(data: [u8]) -> ServerMessage fails { proto.Error } {
     if data.len == 0u64 { return .Ignored }
-    let msg = proto_derive.decode<PbAgentServerMessage>(data, cursor_proto_opts())?
-    match move msg {
-        .InteractionUpdate(iu) => project_interaction_update(move iu),
-        .Exec(e) => .Exec(ExecRequest { id: e.id, exec_id: e.exec_id, kind: project_exec_kind(move e.kind) }),
-        .Checkpoint(bytes) => .Checkpoint { bytes },
-        .Kv(kv) => match move kv.op {
-            .GetBlob { blob_id } => .Kv(.GetBlob { id: kv.id, blob_id }),
-            .SetBlob { blob_id, blob_data } => .Kv(.SetBlob { id: kv.id, blob_id, blob_data }),
-            .None => .Ignored,
-        },
-        .ExecControl(ctrl) => match ctrl {
-            .Abort { id } => .ExecAbort { id },
-            .Ignored => .Ignored,
-        },
-        .InteractionQuery(q) => {
-            let vfield = match q.variant { .Any { field_num } => field_num, .Never => 0u32 }
-            .InteractionQuery { id: q.id, variant_field: vfield }
-        },
-        .Ignored => .Ignored,
+    let r = proto.Reader.new(data, cursor_proto_opts())?
+    let out: ServerMessage = .Ignored
+    while r.next(data)? is .Some(f) {
+        out = match f.number() {
+            1u32 => { let cr = r.child(data, f)?; decode_interaction_update(mut cr, data)? },
+            2u32 => { let cr = r.child(data, f)?; .Exec(decode_exec_server_message(mut cr, data)?) },
+            3u32 => .Checkpoint { bytes: r.bytes(data, f)? },
+            4u32 => { let cr = r.child(data, f)?; decode_kv_server_message(mut cr, data)? },
+            5u32 => {
+                let cr = r.child(data, f)?
+                let abort_id: Option<u32> = .None
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { let ar = cr.child(data, cf)?; abort_id = .Some(pb_u32_1(mut ar, data)?) }
+                    else { abort_id = .None }
+                }
+                if abort_id is .Some(id) { .ExecAbort { id } } else { .Ignored }
+            },
+            7u32 => {
+                let cr = r.child(data, f)?
+                let id: u32 = 0u32; let vfield: u32 = 0u32
+                while cr.next(data)? is .Some(cf) {
+                    if cf.number() == 1u32 { id = cr.uint32(data, cf)? } else { vfield = cf.number() }
+                }
+                .InteractionQuery { id, variant_field: vfield }
+            },
+            _ => .Ignored,
+        }
     }
+    out
+}
+
+pub fn encode_server_message_wire(msg: ServerMessage) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match msg {
+        .TextDelta { text } => pb_sub(mut w, 1u32) { mut i => pb_sub(mut i, 1u32) { mut d => d.string(1u32, text) } },
+        .ThinkingDelta { text } => pb_sub(mut w, 1u32) { mut i => pb_sub(mut i, 4u32) { mut d => d.string(1u32, text) } },
+        .ThinkingCompleted { duration_ms } => pb_sub(mut w, 1u32) { mut i => pb_sub(mut i, 5u32) { mut d => d.int32(1u32, duration_ms) } },
+        .Heartbeat => pb_sub(mut w, 1u32) { mut i => i.message(13u32, b"") },
+        .TurnEnded { usage } => pb_sub(mut w, 1u32) { mut i =>
+            pb_sub(mut i, 14u32) { mut u =>
+                u.uint64(1u32, usage.input_tokens); u.uint64(2u32, usage.output_tokens)
+                u.uint64(3u32, usage.cache_read); u.uint64(4u32, usage.cache_write); u.uint64(5u32, usage.reasoning_tokens)
+            }
+        },
+        .StepStarted { step_id } => pb_sub(mut w, 1u32) { mut i => pb_sub(mut i, 16u32) { mut s => s.uint64(1u32, step_id) } },
+        .StepCompleted { step_id } => pb_sub(mut w, 1u32) { mut i => pb_sub(mut i, 17u32) { mut s => s.uint64(1u32, step_id) } },
+        .ToolRequestsListed { call_count } => pb_sub(mut w, 1u32) { mut i => pb_sub(mut i, 27u32) { mut s => s.uint32(1u32, call_count) } },
+        .ToolCallStarted { call_id, model_call_id } => pb_sub(mut w, 1u32) { mut i =>
+            pb_sub(mut i, 2u32) { mut s => s.string(1u32, call_id); s.string(3u32, model_call_id) }
+        },
+        .ToolCallCompleted { call_id } => pb_sub(mut w, 1u32) { mut i => pb_sub(mut i, 3u32) { mut s => s.string(1u32, call_id) } },
+        .Exec(e) => pb_sub(mut w, 2u32) { mut em =>
+            em.uint32(1u32, e.id); em.string(15u32, e.exec_id)
+            match e.kind {
+                .RequestContext => em.message(10u32, b""),
+                .Read { path, offset, limit, tool_call_id } => pb_sub(mut em, 7u32) { mut k =>
+                    k.string(1u32, path); k.string(2u32, tool_call_id); k.int32(4u32, offset); k.uint32(5u32, limit)
+                },
+                .Shell { command, cwd, timeout, tool_call_id, streaming } => pb_sub(mut em, if streaming { 14u32 } else { 2u32 }) { mut k =>
+                    k.string(1u32, command); k.string(2u32, cwd); k.uint32(3u32, timeout); k.string(4u32, tool_call_id)
+                },
+                _ => (),
+            }
+        },
+        .Checkpoint { bytes } => w.present_bytes(3u32, bytes.view_of()),
+        .Kv(kv) => pb_sub(mut w, 4u32) { mut km =>
+            match kv {
+                .GetBlob { id, blob_id } => { km.uint32(1u32, id); pb_sub(mut km, 2u32) { mut g => g.bytes(1u32, blob_id.view_of()) } },
+                .SetBlob { id, blob_id, blob_data } => {
+                    km.uint32(1u32, id)
+                    pb_sub(mut km, 3u32) { mut s => s.bytes(1u32, blob_id.view_of()); s.bytes(2u32, blob_data.view_of()) }
+                },
+            }
+        },
+        .ExecAbort { id } => pb_sub(mut w, 5u32) { mut c => pb_sub(mut c, 1u32) { mut a => a.uint32(1u32, id) } },
+        .InteractionQuery { id, variant_field } => pb_sub(mut w, 7u32) { mut q =>
+            q.uint32(1u32, id)
+            if variant_field >= 2u32 && variant_field <= 14u32 { if proto.FieldNumber.check(variant_field) is .Some(vf) { q.message(vf, b"") } }
+        },
+        .Ignored => (),
+    }
+    w.finish()
 }
