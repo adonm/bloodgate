@@ -86,9 +86,34 @@ test "stream builder encodes usage JSON, null in_progress usage, empty tool args
     assert inc_evs[inc_evs.len() - 1u64].json.contains(r#""incomplete_details":{"reason":"max_output_tokens"}"#)
     assert encode_openai_error_json(HttpErrorResponse { status: 400u16, message: "bad" }).contains(r#""message":"bad""#)
 }
-test "pbt: format_sse_event preserves multiline data framing and keepalive" {
-    verify.property(name: "sse_multiline_framing", seed: 120u64, trials: 80u64) { mut t =>
-        let sep = if t.bool() { "\n" } else { "\r\n" }
+@tag("fuzz")
+test "fuzz: responses request parser is total on arbitrary UTF-8" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.utf8(256u64)
+    let res = try parse_responses_request(raw)
+    assert res.is_ok() || res.is_err()
+}
+
+@tag("pbt")
+test "pbt: stream usage payload saturates total_tokens and returns valid response JSON" (seed: u64) {
+    verify.property(name: "stream_usage_full_range", seed: seed, trials: 80u64) { mut t =>
+        let u = TurnUsage {
+            input_tokens: t.uint_span(0u64, std.u64.MAX), output_tokens: t.uint_span(0u64, std.u64.MAX),
+            cache_read: t.uint_span(0u64, std.u64.MAX), reasoning_tokens: t.uint_span(0u64, std.u64.MAX),
+        }
+        let b = ResponseStreamBuilder.from_request("resp_usage", ResponsesRequest { model: "m" }, 1u64)
+        let (_, js) = b.finish_completed_with_json(u)
+        js.contains("\"total_tokens\":") && (try { let _ = std.json.Value.parse(js)?; true } catch { std.json.Bad => false })
+    }
+    let b = ResponseStreamBuilder.from_request("resp_max", ResponsesRequest { model: "m" }, 1u64)
+    let (_, js) = b.finish_completed_with_json(TurnUsage { input_tokens: std.u64.MAX, output_tokens: 1u64 })
+    assert js.contains("\"total_tokens\":18446744073709551615")
+}
+
+@tag("pbt")
+test "pbt: format_sse_event preserves multiline data framing and keepalive" (seed: u64) {
+    verify.property(name: "sse_multiline_framing", seed: seed, trials: 80u64) { mut t =>
+        let sep = match t.pick(3u64) { 0u64 => "\n", 1u64 => "\r\n", _ => "\r" }
         let json = "{\"x\":\"${t.ascii(16u64)}${sep}${t.ascii(16u64)}\"}"
         let out = format_sse_event(ResponsesEvent { event_type: "response.output_text.delta", json: json })
         let lines = out.split("\n")
@@ -102,4 +127,6 @@ test "pbt: format_sse_event preserves multiline data framing and keepalive" {
         }
         data_count == 2u64 && format_sse_event(ResponsesEvent { event_type: "keepalive", json: "" }) == ": keepalive\n\n"
     }
+    assert format_sse_event(ResponsesEvent { event_type: "a\nb", json: "{}" }) == "event: a b\ndata: {}\n\n"
+    assert format_sse_event(ResponsesEvent { event_type: "x", json: "a\rb" }) == "event: x\ndata: a\ndata: b\n\n"
 }

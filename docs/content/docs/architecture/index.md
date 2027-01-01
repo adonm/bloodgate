@@ -4,7 +4,7 @@ description: Core Blood-native principles, worker-pool topology, and the 4-packa
 icon: layers
 ---
 
-`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** organized as a **4-package Blood `0.0.30` workspace** (`workspace.blood`: `pkg/connect-rpc` [`caps: []`, `333` LOC] + `pkg/openai-responses` [`caps: []`, `1.0k` LOC] + `pkg/bloodgate-core` [`caps: []`, `4.6k` LOC] + `pkg/bloodgate` [`13.3k` LOC]; `19.2k` LOC total across `90` `.blood` files — **every file ≤ 537 LOC**, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage errors/warnings/advice**). It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only.
+`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** organized as a **4-package Blood `0.0.30` workspace** (`workspace.blood`: `pkg/connect-rpc` [`caps: []`, `382` LOC] + `pkg/openai-responses` [`caps: []`, `1.0k` LOC] + `pkg/bloodgate-core` [`caps: []`, `4.6k` LOC] + `pkg/bloodgate` [`13.3k` LOC]; `19.4k` LOC total across `90` `.blood` files — **every file ≤ 537 LOC**, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage errors/warnings/advice**). It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only.
 
 ## Core Blood-Native Design Principles
 
@@ -54,11 +54,11 @@ flowchart TB
 
 ## 4-Package Workspace & Module Map
 
-Root `workspace.blood` splits `bloodgate` into three strictly pure `caps: []` packages and a capability-gated runtime shell (`90` `.blood` files, `19,242` LOC):
+Root `workspace.blood` splits `bloodgate` into three strictly pure `caps: []` packages and a capability-gated runtime shell (`90` `.blood` files, `19,378` LOC):
 
 | Package | Caps & Role | Key Modules | LOC | Tests |
 | --- | --- | --- | ---: | ---: |
-| **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` | `framing`, `framing_tests` | 333 | pure VM |
-| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` | `types`, `parse`, `stream`, `sse`, `parse_tests`, `stream_verify_tests` | 1,016 | pure VM |
-| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 24 decomposed modules (≤ 385 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 4,638 | `37` total (VM) |
-| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 55 decomposed modules (≤ 537 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 13,288 | `72` (native) |
+| **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` | `framing`, `framing_tests` | 382 | pure VM |
+| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` | `types`, `parse`, `stream`, `sse`, `parse_tests`, `stream_verify_tests` | 1,060 | pure VM |
+| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 24 decomposed modules (≤ 385 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 4,717 | `43` total (VM) |
+| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 55 decomposed modules (≤ 537 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 13,207 | `73` (native) |

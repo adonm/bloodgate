@@ -3,7 +3,6 @@ namespace bloodgate
 priv const ACP_STDERR_TAIL_MAX: u64 = 4_096u64
 priv const ACP_MAX_SAVED_SESSIONS: u64 = 256u64
 priv const ACP_MAX_LINE_BYTES: u64 = 32 * 1024 * 1024u64
-priv const ACP_RX_COMPACT_THRESHOLD: u64 = 65_536u64
 priv const ACP_ISOLATED_AGY_SETTINGS_JSON: str = r#"{"allowNonWorkspaceAccess":false,"artifactReviewPolicy":"always-proceed","toolPermission":"ask","trustedWorkspaces":[]}"#
 
 @derive(Eq, Show)
@@ -13,7 +12,6 @@ pub linear struct AcpChild {
     pub backend: bloodgate_core.BackendKind,
     pub child: std.sys.IoChild,
     pub rx: std.bytes.Bytes,
-    pub rx_pos: u64,
     pub framer: acp.LineFramer,
     pub stderr_buf: std.bytes.Bytes,
     pub next_id: u64,
@@ -143,20 +141,18 @@ pub fn AcpChild.send_line(mut child_acp: AcpChild, json_line: str) -> bool {
 }
 
 priv fn acp_pump_framer(mut acp: AcpChild) -> Option<AcpReadLine> {
-    if acp.rx_pos >= acp.rx.len() {
-        if acp.rx_pos > 0u64 { acp.rx.clear(); acp.rx_pos = 0u64 }
-        return .None
-    }
+    if acp.rx.is_empty() { return .None }
     let out = std.bytes.Bytes.new()
-    match acp.framer.feed(acp.rx.view_range(acp.rx_pos, acp.rx.len()), mut out) {
+    match acp.framer.feed(acp.rx.view_of(), mut out) {
         .Line { consumed } => {
-            acp.rx_pos += consumed
-            if acp.rx_pos >= acp.rx.len() { acp.rx.clear(); acp.rx_pos = 0u64 }
-            else if acp.rx_pos >= ACP_RX_COMPACT_THRESHOLD { acp.rx.consume(acp.rx_pos); acp.rx_pos = 0u64 }
+            acp.rx.consume(std.num.min<u64>(consumed, acp.rx.len()))
             .Some(.Line(bloodgate_core.bytes_into_str_or(move out, "").trim().clone()))
         },
-        .TooLong { consumed } => { acp.rx_pos += consumed; .Some(.Error(acp.with_stderr_context("ACP stdout line exceeded max size"))) },
-        .NeedMore => { acp.rx.clear(); acp.rx_pos = 0u64; .None },
+        .TooLong { consumed } => {
+            acp.rx.consume(std.num.min<u64>(consumed, acp.rx.len()))
+            .Some(.Error(acp.with_stderr_context("ACP stdout line exceeded max size")))
+        },
+        .NeedMore => { acp.rx.clear(); .None },
     }
 }
 
@@ -309,7 +305,7 @@ pub fn AcpChild.spawn_and_init(
     let line_framer = match (try acp.LineFramer.new(ACP_MAX_LINE_BYTES)) { .Ok(f) => move f, .Err(_) => fail .Spawn { detail: "Invalid ACP line framer limit" } }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail .Spawn { detail: "Failed to spawn ${backend.display_name()} CLI ($bin): ${std.text.show(e)}" } }
     let acp = AcpChild {
-        backend, child, rx: std.bytes.Bytes.new(), rx_pos: 0u64, framer: move line_framer, stderr_buf: std.bytes.Bytes.new(),
+        backend, child, rx: std.bytes.Bytes.new(), framer: move line_framer, stderr_buf: std.bytes.Bytes.new(),
         next_id: 2u64, session_id: .None, bridge_id: .None, cache_key: .None, cwd: valid_cwd,
         model: "", thought_level: "", fast_mode: false, has_tools: false, tools_hash: 0u64, instructions_hash: 0u64,
         supports_session_close: false, last_used_ms: acp_monotonic_ms(),

@@ -8,19 +8,54 @@ priv fn gen_ident_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
     std.bytes.Bytes.into_str(move out) ?? "a"
 }
 
-test "pbt: FrameBuffer and connect payload decode reject malformed input without trapping" {
-    verify.property(name: "frame_malformed_safety", seed: 119u64, trials: 120u64) { mut t =>
-        let raw = t.bytes(96u64)
+@tag("pbt")
+test "pbt: FrameBuffer and connect payload decode classify mutated input safely" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "frame_ok"); rt.expect(.Sometimes, "frame_missing"); rt.expect(.Sometimes, "frame_error")
+    rt.expect(.Sometimes, "payload_ok"); rt.expect(.Sometimes, "payload_error")
+    verify.property(name: "frame_malformed_safety", seed: seed, trials: 120u64) { mut t =>
+        let mode = t.pick(4u64)
+        let raw = std.bytes.Bytes.new()
+        if mode == 0u64 {
+            let valid = encode_connect_frame(if t.bool() { FLAG_GZIP } else { FLAG_NONE }, t.bytes(48u64).view_of())
+            raw.push_bytes(valid.view_of())
+        } else if mode == 1u64 {
+            raw.push_byte(0u8); raw.push_u32_be(64u32); raw.push_bytes(t.bytes(8u64).view_of())
+        } else if mode == 2u64 {
+            raw.push_byte(0x04u8 | t.uint_span(0u64, 3u64).to_u8()); raw.push_u32_be(0u32)
+        } else { raw.push_bytes(t.bytes(96u64).view_of()) }
         let fb = FrameBuffer.new(); fb.push(raw.view_of())
-        let _ = try fb.next_frame()
-        let f = ConnectFrame { flags: t.uint_span(0u64, 3u64).to_u8(), payload: t.bytes(32u64) }
-        let _ = try decode_connect_payload(f)
+        match (try fb.next_frame()) {
+            .Ok(.Some(_)) => { let _ = rt.sometimes("frame_ok", mode == 0u64) },
+            .Ok(.None) => { let _ = rt.sometimes("frame_missing", true) },
+            .Err(_) => { let _ = rt.sometimes("frame_error", true) },
+        }
+        let pf = if t.bool() { ConnectFrame { flags: FLAG_GZIP, payload: std.bytes.of_str("not-gzip") } }
+            else { ConnectFrame { flags: FLAG_NONE, payload: t.bytes(32u64) } }
+        match (try decode_connect_payload_owned(move pf)) {
+            .Ok(_) => { let _ = rt.sometimes("payload_ok", true) },
+            .Err(_) => { let _ = rt.sometimes("payload_error", true) },
+        }
         true
     }
+    rt.assert_all()
 }
 
-test "pbt: connect frame raw and gzip roundtrip across arbitrary chunk boundaries" {
-    verify.property(name: "connect_frame_roundtrip", seed: 101u64, trials: 80u64) { mut t =>
+@tag("fuzz")
+test "fuzz: connect frame and payload decode mutations never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(128u64)
+    let fb = FrameBuffer.new(); fb.push(raw.view_of())
+    let frame_res = try fb.next_frame()
+    assert frame_res.is_ok() || frame_res.is_err()
+    let f = ConnectFrame { flags: t.uint_span(0u64, 3u64).to_u8(), payload: t.bytes(64u64) }
+    let dec_res = try decode_connect_payload_owned(move f)
+    assert dec_res.is_ok() || dec_res.is_err()
+}
+
+@tag("pbt")
+test "pbt: connect frame raw and gzip roundtrip across arbitrary chunk boundaries" (seed: u64) {
+    verify.property(name: "connect_frame_roundtrip", seed: seed, trials: 80u64) { mut t =>
         let payload = t.bytes(256u64); let use_gzip = t.bool()
         let framed = encode_connect_frame(if use_gzip { FLAG_GZIP } else { FLAG_NONE }, payload.view_of())
         let fb = FrameBuffer.new(); let pos: u64 = 0u64
@@ -36,8 +71,9 @@ test "pbt: connect frame raw and gzip roundtrip across arbitrary chunk boundarie
     }
 }
 
-test "pbt: frame buffer rejects every reserved Connect flag bit" {
-    verify.property(name: "frame_reserved_flags", seed: 102u64, trials: 80u64) { mut t =>
+@tag("pbt")
+test "pbt: frame buffer rejects every reserved Connect flag bit" (seed: u64) {
+    verify.property(name: "frame_reserved_flags", seed: seed, trials: 80u64) { mut t =>
         let raw_flags = t.uint_span(0u64, 255u64).to_u8()
         let flags: u8 = if (raw_flags & 0xFCu8) == 0u8 { raw_flags | 0x04u8 } else { raw_flags }
         let payload = t.bytes(16u64)
@@ -48,8 +84,9 @@ test "pbt: frame buffer rejects every reserved Connect flag bit" {
     }
 }
 
-test "pbt: try_encode_run_frame skips gzip on incompressible image headers and always decodes" {
-    verify.property(name: "run_frame_compression", seed: 103u64, trials: 60u64) { mut t =>
+@tag("pbt")
+test "pbt: try_encode_run_frame skips gzip on incompressible image headers and always decodes" (seed: u64) {
+    verify.property(name: "run_frame_compression", seed: seed, trials: 60u64) { mut t =>
         let kind = t.pick(4u64); let extra = t.uint_span(1024u64, 1600u64)
         let buf = std.bytes.Bytes.with_capacity(extra + 16u64)
         if kind == 0u64 { buf.push_bytes(b"\x89PNG\r\n\x1a\n") }
@@ -66,8 +103,9 @@ test "pbt: try_encode_run_frame skips gzip on incompressible image headers and a
     }
 }
 
-test "pbt: parse_end_stream_error roundtrips Connect errors and ErrorDetails protobuf" {
-    verify.property(name: "end_stream_error_details", seed: 104u64, trials: 60u64) { mut t =>
+@tag("pbt")
+test "pbt: parse_end_stream_error roundtrips Connect errors and ErrorDetails protobuf" (seed: u64) {
+    verify.property(name: "end_stream_error_details", seed: seed, trials: 60u64) { mut t =>
         let code = gen_ident_ascii(mut t, 3u64, 18u64); let msg = gen_ident_ascii(mut t, 1u64, 24u64)
         let title = gen_ident_ascii(mut t, 1u64, 16u64); let detail = gen_ident_ascii(mut t, 1u64, 20u64)
         let k = gen_ident_ascii(mut t, 1u64, 10u64); let v = gen_ident_ascii(mut t, 1u64, 10u64)

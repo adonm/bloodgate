@@ -21,8 +21,9 @@ priv fn gen_json_text(mut t: std.Tape, max_len: u64) -> str {
     bytes_into_str_or(move out, "")
 }
 
-test "pbt: pb Value JSON roundtrip, NaN guard, oneof last-field-wins, and map overwrite" {
-    verify.property(name: "pb_value_json_roundtrip", seed: 105u64, trials: 80u64) { mut t =>
+@tag("pbt")
+test "pbt: pb Value JSON roundtrip, NaN guard, oneof last-field-wins, and map overwrite" (seed: u64) {
+    verify.property(name: "pb_value_json_roundtrip", seed: seed, trials: 80u64) { mut t =>
         let s_val = gen_json_text(mut t, 20u64)
         let k_esc = gen_json_text(mut t, 12u64)
         let count = t.uint_span(0u64, 1_000_000u64)
@@ -64,6 +65,10 @@ test "cursor decode preserves TextDelta alongside timestamp and trailing unknown
     let iu = proto.Writer.new(); iu.message(1u32, td.finish().view_of()); iu.uint64(25u32, 1_798_776_307_975u64)
     let asm = proto.Writer.new(); asm.message(1u32, iu.finish().view_of()); asm.message(8u32, b"\x01")
     assert decode_server_message(asm.finish().view_of())? == .TextDelta { text: "hello from cursor" }
+    let ab_inner = proto.Writer.new(); ab_inner.uint32(1u32, 7u32)
+    let ab_msg = proto.Writer.new(); ab_msg.message(1u32, ab_inner.finish().view_of()); ab_msg.uint64(3u32, 99u64)
+    let ab_asm = proto.Writer.new(); ab_asm.message(5u32, ab_msg.finish().view_of()); ab_asm.uint64(9u32, 1u64)
+    assert decode_server_message(ab_asm.finish().view_of())? == .ExecAbort { id: 7u32 }
 
     let ex = proto.Writer.new(); ex.uint32(1u32, 7u32); ex.uint64(49u32, 99u64)
     let em = proto.Writer.new(); em.message(2u32, ex.finish().view_of())
@@ -71,8 +76,43 @@ test "cursor decode preserves TextDelta alongside timestamp and trailing unknown
     assert got is .Exec(ExecRequest { id: 7u32, kind: .Unknown { field_num: 49u32 }, .. })
 }
 
-test "pbt: normalize_turn_usage full-range counters stay clamped without overflow" {
-    verify.property(name: "normalize_usage_full_range", seed: 121u64, trials: 120u64) { mut t =>
+@tag("pbt")
+test "pbt: AcpUsageTracker saturates accumulations and preserves usage bounds" (seed: u64) {
+    verify.property(name: "acp_usage_full_range", seed: seed, trials: 80u64) { mut t =>
+        let tr = AcpUsageTracker {}
+        for _ in 0u64..t.uint_span(1u64, 8u64) {
+            let used: Option<u64> = if t.bool() { .Some(t.uint_span(0u64, std.u64.MAX)) } else { .None }
+            let a: Option<u64> = if t.bool() { .Some(t.uint_span(0u64, std.u64.MAX)) } else { .None }
+            let b: Option<u64> = if t.bool() { .Some(t.uint_span(0u64, std.u64.MAX)) } else { .None }
+            let c: Option<u64> = if t.bool() { .Some(t.uint_span(0u64, std.u64.MAX)) } else { .None }
+            let d: Option<u64> = if t.bool() { .Some(t.uint_span(0u64, std.u64.MAX)) } else { .None }
+            tr.observe_raw(used, a, b, c, d)
+            let u = tr.take_step_usage()
+            if u.reasoning_tokens > u.output_tokens || u.cache_read > u.input_tokens { return false }
+        }
+        true
+    }
+}
+
+@tag("pbt")
+test "pbt: account cooldown saturates near u64 max and preserves monotonic bounds" (seed: u64) {
+    verify.property(name: "account_cooldown_full_range", seed: seed, trials: 120u64) { mut t =>
+        let prev = AccountCooldown {
+            next_recover_ms: t.uint_span(0u64, std.u64.MAX), backoff_level: t.uint_span(0u64, 5u64).to_u32(), last_reason: "",
+        }
+        let now = t.uint_span(0u64, std.u64.MAX)
+        let ra: Option<u64> = if t.bool() { .Some(t.uint_span(0u64, std.u64.MAX)) } else { .None }
+        let next = compute_next_account_cooldown(prev, now, ra, "429")
+        let dur = quota_backoff_duration_ms(next.backoff_level)
+        next.backoff_level <= 5u32 && next.backoff_level >= prev.backoff_level
+            && next.next_recover_ms >= now && next.next_recover_ms >= prev.next_recover_ms
+            && dur >= 30_000u64 && dur <= 1_800_000u64
+    }
+}
+
+@tag("pbt")
+test "pbt: normalize_turn_usage full-range counters stay clamped without overflow" (seed: u64) {
+    verify.property(name: "normalize_usage_full_range", seed: seed, trials: 120u64) { mut t =>
         let raw = openai_responses.TurnUsage {
             input_tokens: t.uint_span(0u64, std.u64.MAX), output_tokens: t.uint_span(0u64, std.u64.MAX),
             cache_read: t.uint_span(0u64, std.u64.MAX), cache_write: t.uint_span(0u64, std.u64.MAX),
@@ -84,19 +124,51 @@ test "pbt: normalize_turn_usage full-range counters stay clamped without overflo
     }
 }
 
-test "pbt: cursor protocol decoders are total on arbitrary bytes" {
-    verify.property(name: "cursor_decoder_malformed", seed: 119u64, trials: 120u64) { mut t =>
-        let raw = t.bytes(96u64)
-        let _ = try decode_server_message(raw.view_of())
+@tag("pbt")
+test "pbt: cursor protocol decoders classify arbitrary bytes safely" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "text_delta"); rt.expect(.Sometimes, "ignored"); rt.expect(.Sometimes, "decode_error")
+    rt.expect(.Sometimes, "pb_json"); rt.expect(.Sometimes, "pb_error")
+    verify.property(name: "cursor_decoder_malformed", seed: seed, trials: 120u64) { mut t =>
+        let mode = t.pick(4u64)
+        let raw: Vec<u8> = if mode == 0u64 { encode_server_message_wire(.TextDelta { text: t.ascii(8u64) }) }
+            else if mode == 1u64 { std.slice.to_vec(b"\x0a\x7f\x0a") }
+            else if mode == 2u64 { [] } else { t.bytes(96u64) }
+        match (try decode_server_message(raw.view_of())) {
+            .Ok(.TextDelta { .. }) => { let _ = rt.sometimes("text_delta", mode == 0u64) },
+            .Ok(.Ignored) => { let _ = rt.sometimes("ignored", true) },
+            .Ok(_) => (), .Err(proto.Error) => { let _ = rt.sometimes("decode_error", true) },
+        }
+        let pb_raw: Vec<u8> = if t.bool() { encode_json_str_as_pb_value("{\"a\":1}") } else { std.slice.to_vec(b"\x0a\x7f") }
         let out = std.bytes.Bytes.new()
-        let _ = try decode_pb_value_bytes_into_json(raw.view_of(), mut out, 0u64)
+        match (try decode_pb_value_bytes_into_json(pb_raw.view_of(), mut out, 0u64)) {
+            .Ok(_) => {
+                if !json_is_valid(std.bytes.Bytes.into_str(move out) ?? "") { return false }
+                let _ = rt.sometimes("pb_json", true)
+            },
+            .Err(proto.Error) => { let _ = rt.sometimes("pb_error", true) },
+        }
         let _ = decode_checkpoint_token_details(raw.view_of())
         true
     }
+    rt.assert_all()
 }
 
-test "pbt: decode_server_message TextDelta, TurnEnded u64 counters, and parse_grep_line" {
-    verify.property(name: "decode_server_message", seed: 106u64, trials: 80u64) { mut t =>
+@tag("fuzz")
+test "fuzz: cursor protocol decoders never trap on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(128u64)
+    let msg_res = try decode_server_message(raw.view_of())
+    assert msg_res.is_ok() || msg_res.is_err()
+    let out = std.bytes.Bytes.new()
+    let pb_res = try decode_pb_value_bytes_into_json(raw.view_of(), mut out, 0u64)
+    assert pb_res.is_ok() || pb_res.is_err()
+    let _ = decode_checkpoint_token_details(raw.view_of())
+}
+
+@tag("pbt")
+test "pbt: decode_server_message TextDelta, TurnEnded u64 counters, and parse_grep_line" (seed: u64) {
+    verify.property(name: "decode_server_message", seed: seed, trials: 80u64) { mut t =>
         let text = gen_json_text(mut t, 32u64)
         let w1 = encode_server_message_wire(.TextDelta { text: text.clone() })
         if (try decode_server_message(w1.view_of())).ok() != .Some(.TextDelta { text }) { return false }
@@ -118,8 +190,9 @@ test "pbt: decode_server_message TextDelta, TurnEnded u64 counters, and parse_gr
     }
 }
 
-test "pbt: checkpoint ConversationTokenDetails decode and multi-step TurnEnded occupancy bounds" {
-    verify.property(name: "checkpoint_occupancy", seed: 107u64, trials: 80u64) { mut t =>
+@tag("pbt")
+test "pbt: checkpoint ConversationTokenDetails decode and multi-step TurnEnded occupancy bounds" (seed: u64) {
+    verify.property(name: "checkpoint_occupancy", seed: seed, trials: 80u64) { mut t =>
         let used = t.uint_span(1u64, 500_000u64); let max_tok = t.uint_span(used, 2_000_000u64)
         let td_w = proto.Writer.new(); td_w.uint32(1u32, used.to_u32()); td_w.uint32(2u32, max_tok.to_u32())
         let cp_w = proto.Writer.new(); cp_w.string(1u32, "opaque-state"); cp_w.message(5u32, td_w.finish().view_of())
@@ -141,8 +214,9 @@ test "pbt: checkpoint ConversationTokenDetails decode and multi-step TurnEnded o
     }
 }
 
-test "pbt: json_helpers key unescaping, validation, null semantics, and bytes_into_str_or" {
-    verify.property(name: "json_helpers_keys_and_valid", seed: 109u64, trials: 80u64) { mut t =>
+@tag("pbt")
+test "pbt: json_helpers key unescaping, validation, null semantics, and bytes_into_str_or" (seed: u64) {
+    verify.property(name: "json_helpers_keys_and_valid", seed: seed, trials: 80u64) { mut t =>
         let key = gen_json_text(mut t, 20u64); let val = gen_json_text(mut t, 24u64)
         let b = std.bytes.Bytes.new()
         b.push_byte('{'); std.json.push_str(mut b, key); b.push_byte(':'); std.json.push_str(mut b, val); b.push_byte('}')
@@ -157,13 +231,14 @@ test "pbt: json_helpers key unescaping, validation, null semantics, and bytes_in
     assert json_opt_field(cur, "k") is .None && json_get_field(cur, "k") is .Some(_) && json_get_field(cur, "missing") is .None
 }
 
-test "pbt: classify_connect_error status/retry laws and valid OpenAI error JSON" {
+@tag("pbt")
+test "pbt: classify_connect_error status/retry laws and valid OpenAI error JSON" (seed: u64) {
     let codes: Vec<str> = [
         "unauthenticated", "permission_denied", "resource_exhausted", "invalid_argument",
         "canceled", "already_exists", "unimplemented", "internal", "unavailable",
         "deadline_exceeded", "data_loss", "unknown_custom",
     ]
-    verify.property(name: "error_classification_laws", seed: 110u64, trials: 100u64) { mut t =>
+    verify.property(name: "error_classification_laws", seed: seed, trials: 100u64) { mut t =>
         let code = codes[t.pick(codes.len())]
         let msg_kind = t.pick(5u64)
         let msg = match msg_kind {
@@ -192,8 +267,9 @@ test "pbt: classify_connect_error status/retry laws and valid OpenAI error JSON"
     assert internal.status == 500u16 && internal.should_retry && loss.status == 500u16 && !loss.should_retry
 }
 
-test "pbt: checksum obfuscation, cursor checksum header, virtual iface filter, and fallback UUID v4" {
-    verify.property(name: "headers_and_uuid", seed: 111u64, trials: 80u64) { mut t =>
+@tag("pbt")
+test "pbt: checksum obfuscation, cursor checksum header, virtual iface filter, and fallback UUID v4" (seed: u64) {
+    verify.property(name: "headers_and_uuid", seed: seed, trials: 80u64) { mut t =>
         let raw: [u8; 6] = [t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8()]
         if obfuscate_checksum_bytes(raw)[0] != (raw[0] ^ 165u8) { return false }
         let mid = gen_ident_ascii(mut t, 3u64, 12u64); let mac = gen_ident_ascii(mut t, 3u64, 12u64)
@@ -210,8 +286,9 @@ test "pbt: checksum obfuscation, cursor checksum header, virtual iface filter, a
     assert !is_virtual_net_iface("eth0") && !is_virtual_net_iface("enp3s0")
 }
 
-test "pbt: usage snapshot std.Json roundtrip and event token sums" {
-    verify.property(name: "usage_json_and_events", seed: 113u64, trials: 80u64) { mut t =>
+@tag("pbt")
+test "pbt: usage snapshot std.Json roundtrip and event token sums" (seed: u64) {
+    verify.property(name: "usage_json_and_events", seed: seed, trials: 80u64) { mut t =>
         let pct = t.uint_span(0u64, 100u64).to_f64()
         let spent = t.uint_span(0u64, 50_000u64).to_f64() / 100.0
         let lim = t.uint_span(1u64, 100_000u64).to_f64() / 100.0
@@ -243,8 +320,9 @@ test "pbt: usage snapshot std.Json roundtrip and event token sums" {
     assert text.contains("Total: 25.0% ($12.50 / $50.00)") && text.contains("Extra:   $3.00 / $100.00")
 }
 
-test "pbt: BlobStore read-only isolation, UTF-8 non-hash handling, and protected LRU/TTL eviction" {
-    verify.property(name: "blob_store_isolation_and_eviction", seed: 115u64, trials: 60u64) { mut t =>
+@tag("pbt")
+test "pbt: BlobStore read-only isolation, UTF-8 non-hash handling, and protected LRU/TTL eviction" (seed: u64) {
+    verify.property(name: "blob_store_isolation_and_eviction", seed: seed, trials: 60u64) { mut t =>
         let shared = BlobStore.new()
         let run_blobs: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(default_sip_key())
         let blob_id = t.bytes(32u64); let data = t.bytes(48u64)
@@ -255,6 +333,10 @@ test "pbt: BlobStore read-only isolation, UTF-8 non-hash handling, and protected
         let empty_run: std.SecureMap<str, Vec<u8>> = std.SecureMap.with_key(default_sip_key())
         handle_kv_request(.GetBlob { id: 4u32, blob_id: move blob_id }, "c1", false, mut empty_run, mut shared, 1_000u64) == encode_kv_get_result(4u32, data.view_of())
     }
+    let ctrl_id = std.bytes.Bytes.new()
+    for _ in 0u64..31u64 { ctrl_id.push_byte('a') }
+    ctrl_id.push_byte(0x09u8)
+    assert is_blob_id_hash(ctrl_id.view_of()) && !is_blob_id_hash(std.bytes.of_str("abcdefghijklmnopqrstuvwxyz012345"))
     let utf8_32 = "😀😀😀😀😀😀😀😀"
     assert utf8_32.len() == 32u64 && !is_blob_id_hash(utf8_32)
     let sh = BlobStore.new()
@@ -267,8 +349,9 @@ test "pbt: BlobStore read-only isolation, UTF-8 non-hash handling, and protected
     assert exp.len() == 1u64 && exp[0] == "c-old" && sh.conversation_count() == 1u64
 }
 
-test "pbt: W3C traceparent parsing, header correlation, ACP propagation, and Antigravity usage JSON roundtrip" {
-    verify.property(name: "tracing_and_agy_json", seed: 116u64, trials: 60u64) { mut t =>
+@tag("pbt")
+test "pbt: W3C traceparent parsing, header correlation, ACP propagation, and Antigravity usage JSON roundtrip" (seed: u64) {
+    verify.property(name: "tracing_and_agy_json", seed: seed, trials: 60u64) { mut t =>
         let req_id = gen_ident_ascii(mut t, 2u64, 16u64)
         if sanitize_request_id(req_id) != .Some(req_id.clone()) || sanitize_request_id("${req_id}\r\nX-Bad: 1").is_some() { return false }
         let ctx = resolve_trace_context_from_headers([("x-request-id", req_id.clone())], "fb", t.bytes(16u64).view_of(), t.bytes(8u64).view_of())
@@ -299,8 +382,9 @@ test "pbt: W3C traceparent parsing, header correlation, ACP propagation, and Ant
     assert prompt_traced.contains(r#""_meta":{"#) && prompt_traced.contains(tp) && !encode_acp_prompt_json(2u64, "sess_1", "hi", []).contains("_meta")
 }
 
-test "pbt: Cursor ServerMessage wire roundtrips through decode_server_message" {
-    verify.property(name: "cursor_proto_roundtrip", seed: 118u64, trials: 80u64) { mut t =>
+@tag("pbt")
+test "pbt: Cursor ServerMessage wire roundtrips through decode_server_message" (seed: u64) {
+    verify.property(name: "cursor_proto_roundtrip", seed: seed, trials: 80u64) { mut t =>
         let txt = gen_ident_ascii(mut t, 1u64, 24u64)
         let id = t.uint_span(1u64, 10_000u64).to_u32()
         let m1: ServerMessage = .TextDelta { text: txt.clone() }
@@ -349,6 +433,7 @@ priv fn hot_format_sse_delta(ev: openai_responses.ResponsesEvent) -> u64 {
     openai_responses.format_sse_event(ev).len()
 }
 
+@tag("budget")
 test "budget: hot-path ResponseStreamBuilder delta and FrameBuffer decode stay within alloc/copy budgets" {
     let b = openai_responses.ResponseStreamBuilder.from_request("resp_budget", openai_responses.ResponsesRequest { model: "default", stream: true }, 100u64)
     let _ = b.start_events(); let _ = b.push_text_delta("warmup"); b.active_buf.reserve(4_096u64)
