@@ -4,7 +4,7 @@ All notable changes to `bloodgate` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2027-01-01
 
 ### Added
 - **Property tests & formal verification upgrades:** Added FillFirst to the formal `AccountPoolState` explore/conform/liveness suite, arbitrary-byte malformed-input properties for the Cursor protobuf decoder and Connect `FrameBuffer`/gzip payload codec, and a multiline SSE framing property for `format_sse_event`.

@@ -46,5 +46,5 @@ One-command `bloodgate setup opencode`, OpenRouter vs LiteLLM discovery, and Cod
 ::card[API Surface](./reference/api-surface.md){icon=terminal}
 Complete reference for `/health`, `/metrics`, `/<backend>/v1/responses` (HTTP, SSE, WebSockets), and `/usage`.
 ::card[Roadmap](./reference/roadmap.md){icon=list}
-Completed `v0.1.0`–`v0.4.0` milestones (Waves 1–5) and upstream Blood platform tracking toward `v1.0.0`.
+Completed `v0.1.0`–`v0.5.0` milestones (Waves 1–5 plus Blood 0.0.30 hardening) and upstream Blood platform tracking toward `v1.0.0`.
 :::
