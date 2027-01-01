@@ -18,7 +18,7 @@ blood check --all-errors
 # Zero-suppression lint & dead-code check
 blood lint --dead
 
-# Run all 36 pure core tests on the Blood VM (zero OS caps)
+# Run all 37 pure core tests on the Blood VM (zero OS caps)
 BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
 
 # Run all 72 native runtime, service-layer, CLI & loopback E2E tests

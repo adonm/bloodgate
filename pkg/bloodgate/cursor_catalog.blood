@@ -57,9 +57,9 @@ pub fn resolve_proxy_agent_origin(
     origin
 }
 
-priv fn peek_fresh_catalog_cache(state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, now_ms: u64) -> Option<bloodgate_core.ModelCatalogCache> {
+priv fn peek_fresh_catalog_cache(state_shared: view std.sync.Shared<std.sync.Mutex<ProxyState>>, now_ms: u64) -> Option<bloodgate_core.ModelCatalog> {
     std.sync.Shared.with_mutex(state_shared) { mut st =>
-        if st.catalog.is_fresh(now_ms) && st.catalog_cache.is_fresh(now_ms) { .Some(st.catalog_cache.clone()) } else { .None }
+        if st.catalog.is_fresh(now_ms) { .Some(st.catalog.clone()) } else { .None }
     }
 }
 
@@ -74,7 +74,7 @@ priv fn fetch_cursor_models_with_retry(handles: view ProxyHandles, api_base: str
 }
 
 /// Single-flight Cursor model catalog refresh returning cached pre-serialized `/models` and `/model/info` payloads.
-pub fn resolve_proxy_catalog_cache(handles: view ProxyHandles, token: str) -> bloodgate_core.ModelCatalogCache
+pub fn resolve_proxy_catalog_cache(handles: view ProxyHandles, token: str) -> bloodgate_core.ModelCatalog
     needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock } fails { openai_responses.HttpErrorResponse } {
     if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
     let is_leader = for _ in 0u64..400u64 {
@@ -86,20 +86,19 @@ pub fn resolve_proxy_catalog_cache(handles: view ProxyHandles, token: str) -> bl
     defer { if is_leader { std.sync.Shared.with_mutex(handles.catalog_lock) { mut flag => flag = 0u64 } } }
     let now2 = wall_epoch_ms()
     let (recheck_opt, api_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        let f: Option<bloodgate_core.ModelCatalogCache> = if st.catalog.is_fresh(now2) && st.catalog_cache.is_fresh(now2) { .Some(st.catalog_cache.clone()) } else { .None }
+        let f: Option<bloodgate_core.ModelCatalog> = if st.catalog.is_fresh(now2) { .Some(st.catalog.clone()) } else { .None }
         (f, st.config.api_base.clone(), st.device_ids.clone())
     }
     if recheck_opt is .Some(c) { return c }
     let models = fetch_cursor_models_with_retry(handles, api_base, token, ids)?
     let fetched_ms = wall_epoch_ms(); let published = bloodgate_core.build_published_models(models)
-    let cache = bloodgate_core.ModelCatalogCache {
+    let catalog = bloodgate_core.ModelCatalog {
+        models: models.clone(), fetched_at_ms: fetched_ms,
         models_json: bloodgate_core.format_published_models_openai_json(published, fetched_ms),
-        model_info_json: bloodgate_core.format_published_models_litellm_json(published), published, fetched_at_ms: fetched_ms,
+        model_info_json: bloodgate_core.format_published_models_litellm_json(published), published,
     }
-    std.sync.Shared.with_mutex(handles.state) { mut st =>
-        st.catalog = bloodgate_core.ModelCatalog { models: models.clone(), fetched_at_ms: fetched_ms }; st.catalog_cache = cache.clone()
-    }
-    cache
+    std.sync.Shared.with_mutex(handles.state) { mut st => st.catalog = catalog.clone() }
+    catalog
 }
 
 priv fn resolve_proxy_model_selection_with_handles(

@@ -53,6 +53,31 @@ pub fn decode_checkpoint_token_details(checkpoint: [u8]) -> Option<ConversationT
     .Some(ConversationTokenDetails { used_tokens: used ?? 0u64, max_tokens: max_tok ?? 0u64 })
 }
 
+priv fn mul_div_round_slow(a: u64, b: u64, d: u64) -> u64 {
+    let q = 0u64; let rem = 0u64
+    for i in 0u64..64u64 {
+        let bit = (b >> (63u64 - i)) & 1u64
+        let carry0 = if rem >= d - rem { 1u64 } else { 0u64 }
+        rem = if carry0 == 1u64 { rem - (d - rem) } else { rem + rem }
+        let carry1 = if bit == 1u64 && rem >= d - a { 1u64 } else { 0u64 }
+        if bit == 1u64 { rem = if carry1 == 1u64 { rem - (d - a) } else { rem + a } }
+        q = q * 2u64 + carry0 + carry1
+    }
+    q + (if rem >= d - d / 2u64 { 1u64 } else { 0u64 })
+}
+
+priv fn proportional_round(total: u64, part: u64, whole: u64) -> u64 {
+    if whole == 0u64 || total == 0u64 || part == 0u64 { return 0u64 }
+    let p = std.num.min<u64>(part, whole)
+    let half = whole / 2u64
+    if total <= (std.u64.MAX - half) / p {
+        return std.num.min<u64>(total, (total * p + half) / whole)
+    }
+    let q = total / whole
+    let frac = mul_div_round_slow(total % whole, p, whole)
+    std.num.min<u64>(total, q * p + frac)
+}
+
 pub fn normalize_turn_usage(
     raw: openai_responses.TurnUsage,
     checkpoint_tokens: Option<ConversationTokenDetails>,
@@ -73,14 +98,14 @@ pub fn normalize_turn_usage(
     let output: u64 = if is_step_pause { if total > 0u64 { 1u64 } else { 0u64 } } else { std.num.min<u64>(raw_out, total) }
     let input: u64 = total - output
     let cache_read: u64 = if raw_in > 0u64 {
-        let prop = std.num.min<u64>(input, (input * raw_cr + (raw_in / 2u64)) / raw_in)
+        let prop = proportional_round(input, raw_cr, raw_in)
         let prefix = if prior_used_tokens > 0u64 && raw_cr >= prior_used_tokens { std.num.min<u64>(input, prior_used_tokens) } else { 0u64 }
         std.num.min<u64>(input, std.num.max<u64>(prop, prefix))
     } else {
         std.num.min<u64>(input, prior_used_tokens)
     }
-    let cache_write: u64 = if raw_in > 0u64 { std.num.min<u64>(input - cache_read, (input * raw_cw + (raw_in / 2u64)) / raw_in) } else { 0u64 }
-    let reasoning: u64 = if raw_out > 0u64 && !is_step_pause { std.num.min<u64>(output, (output * raw_reas + (raw_out / 2u64)) / raw_out) } else { 0u64 }
+    let cache_write: u64 = if raw_in > 0u64 { proportional_round(input - cache_read, raw_cw, raw_in) } else { 0u64 }
+    let reasoning: u64 = if raw_out > 0u64 && !is_step_pause { proportional_round(output, raw_reas, raw_out) } else { 0u64 }
     openai_responses.TurnUsage { input_tokens: input, output_tokens: output, cache_read, cache_write, reasoning_tokens: reasoning }
 }
 
