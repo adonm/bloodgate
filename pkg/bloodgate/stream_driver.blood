@@ -228,7 +228,7 @@ pub fn drive_responses_stream(
                 return finish_stream_failed(mut builder, emitted_start, opts.backend.slug(), http_err(502u16, "worker_closed", "Backend Run worker terminated unexpectedly", "server_error", true), handles, on_event)
             },
         }
-        let delta_evs: Vec<openai_responses.ResponsesEvent> = match step_ev {
+        match step_ev {
             .Failed(err) => {
                 let plan = plan_pre_output_cursor_retry(err, active_entry.account_name, emitted_start, opts, req, handles, mut tried_accounts, mut quota_failovers, mut retried_auth, mut retried_transport)
                 HeldRunEntry.release_finished(move active_entry)
@@ -244,13 +244,22 @@ pub fn drive_responses_stream(
                 return .Ok(finish_stream_terminal(move active_entry, false, reason, usage, checkpoint, mut builder, mut emitted_start, req, handles, response_id, opts, cache_dir, on_event)),
             .TurnDone { usage, checkpoint } =>
                 return .Ok(finish_stream_terminal(move active_entry, true, "", usage, checkpoint, mut builder, mut emitted_start, req, handles, response_id, opts, cache_dir, on_event)),
-            .ThinkingDelta { text } => builder.push_thinking_delta(text),
-            .TextDelta { text } => builder.push_text_delta(text),
-            .ToolCall(pc) => builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom),
-        }
-        if !(ensure_stream_started(mut builder, mut emitted_start, on_event) && emit_responses_events(delta_evs, on_event)) {
-            HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
-            return .Ok(builder.build_response_object_json("incomplete", .None))
+            .ThinkingDelta { text } | .TextDelta { text } if text.is_empty() => continue,
+            ev => {
+                let started_ok = ensure_stream_started(mut builder, mut emitted_start, on_event)
+                let delta_evs: Vec<openai_responses.ResponsesEvent> = if !started_ok { [] } else {
+                    match ev {
+                        .ThinkingDelta { text } => builder.push_thinking_delta(text),
+                        .TextDelta { text } => builder.push_text_delta(text),
+                        .ToolCall(pc) => builder.push_tool_call(pc.call_id, pc.name, pc.args_json, pc.is_custom),
+                        _ => [],
+                    }
+                }
+                if !(started_ok && emit_responses_events(delta_evs, on_event)) {
+                    HeldRunEntry.abort_and_release(move active_entry, "client disconnected")
+                    return .Ok(builder.build_response_object_json("incomplete", .None))
+                }
+            },
         }
     }
 }

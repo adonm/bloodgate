@@ -52,8 +52,9 @@ priv fn is_bloodgate_mcp_server_name(srv: str) -> bool {
 
 priv fn strip_hex_prefix(rest: str, sep: str, min_len: u64, max_len: u64) -> Option<str> {
     let .Some(pos) = bloodgate_core.str_find_opt(rest, sep) else { return .None }
-    if pos >= min_len && pos <= max_len && (pos + 1u64) < rest.len() && is_ascii_hex_str(rest[0u64..pos]) {
-        return .Some(rest[(pos + 1u64)..rest.len()].clone())
+    let after = pos + sep.len()
+    if pos >= min_len && pos <= max_len && after < rest.len() && is_ascii_hex_str(rest[0u64..pos]) {
+        return .Some(rest[after..rest.len()].clone())
     }
     .None
 }
@@ -63,10 +64,14 @@ priv fn strip_bloodgate_tool_prefix(raw: str) -> Option<str> {
         let rest = raw[bloodgate_core.ACP_MCP_TOOL_PREFIX.len()..raw.len()]
         return .Some(strip_hex_prefix(rest, "_", 4u64, 16u64) ?? rest.clone())
     }
+    if raw.starts_with("bloodgate__") && raw.len() > 11u64 { return .Some(raw[11u64..raw.len()].clone()) }
     if raw.starts_with("bloodgate/") && raw.len() > 10u64 { return .Some(raw[10u64..raw.len()].clone()) }
     if raw.starts_with("bloodgate_") && raw.len() > 10u64 {
         let rest = raw[10u64..raw.len()]
-        return .Some(strip_hex_prefix(rest, "/", 1u64, rest.len()) ?? (strip_hex_prefix(rest, "_", 4u64, 16u64) ?? rest.clone()))
+        return .Some(
+            strip_hex_prefix(rest, "/", 1u64, rest.len())
+                ?? (strip_hex_prefix(rest, "__", 4u64, 16u64) ?? (strip_hex_prefix(rest, "_", 4u64, 16u64) ?? rest.clone())),
+        )
     }
     .None
 }
@@ -78,10 +83,14 @@ priv fn first_non_empty_json_str3(cur: std.json.Cursor, k1: str, k2: str, k3: st
     if !v2.is_empty() { v2 } else { bloodgate_core.json_str(cur, k3, "") }
 }
 
-priv fn extract_mcp_fields_from_object(tc: std.json.Cursor, field: str) -> (str, str) {
-    let .Some(obj) = bloodgate_core.json_opt_field(tc, field) else { return ("", "") }
-    if !(bloodgate_core.json_kind(obj) is .Object) { return ("", "") }
-    (first_non_empty_json_str3(obj, "ServerName", "serverName", "server_name"), first_non_empty_json_str3(obj, "ToolName", "toolName", "tool_name"))
+priv fn extract_mcp_fields_from_object(tc: std.json.Cursor, field: str) -> (str, str, str) {
+    let .Some(obj) = bloodgate_core.json_opt_field(tc, field) else { return ("", "", "") }
+    if !(bloodgate_core.json_kind(obj) is .Object) { return ("", "", "") }
+    (
+        first_non_empty_json_str3(obj, "ServerName", "serverName", "server_name"),
+        first_non_empty_json_str3(obj, "ToolName", "toolName", "tool_name"),
+        bloodgate_core.json_str(obj, "variant", ""),
+    )
 }
 
 priv fn matches_registered_tool(candidate: str, registered_tools: Vec<openai_responses.ToolSpec>) -> bool {
@@ -99,14 +108,19 @@ pub fn should_approve_acp_permission_for_tools(params_json: str, registered_tool
     if registered_tools.is_empty() { return false }
     let .Some(tc) = bloodgate_core.json_opt_field(std.json.Cursor.new(params_json), "toolCall") else { return false }
     let name = bloodgate_core.json_str(tc, "name", "")
-    let (raw_srv, raw_tool) = extract_mcp_fields_from_object(tc, "rawInput")
+    let (raw_srv, raw_tool, raw_variant) = extract_mcp_fields_from_object(tc, "rawInput")
     let (mcp_srv, mcp_tool) = if !raw_srv.is_empty() { (raw_srv, raw_tool) } else {
-        let (a_srv, a_tool) = extract_mcp_fields_from_object(tc, "args")
+        let (a_srv, a_tool, _) = extract_mcp_fields_from_object(tc, "args")
         (a_srv, if raw_tool.is_empty() { a_tool } else { raw_tool })
     }
     if !mcp_srv.is_empty() { return is_bloodgate_mcp_server_name(mcp_srv) && matches_registered_tool(mcp_tool, registered_tools) }
     if strip_bloodgate_tool_prefix(name) is .Some(stripped) {
         return matches_registered_tool(stripped, registered_tools) || matches_registered_tool(name, registered_tools)
+    }
+    if (name.is_empty() || !is_known_native_acp_tool(name)) && (raw_variant.is_empty() || raw_variant == "MCPTool") {
+        if strip_bloodgate_tool_prefix(mcp_tool) is .Some(stripped) {
+            return matches_registered_tool(stripped, registered_tools) || matches_registered_tool(mcp_tool, registered_tools)
+        }
     }
     let title = bloodgate_core.json_str(tc, "title", "")
     let prefix_len: u64 = if title.starts_with("MCP Tool ") { 9u64 } else if title.starts_with("MCP:") { 4u64 } else { return false }
