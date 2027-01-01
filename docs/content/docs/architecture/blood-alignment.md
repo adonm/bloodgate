@@ -1,20 +1,20 @@
 ---
-title: Blood 0.0.28 Alignment
+title: Blood 0.0.30 Alignment
 description: Package graph, explicit tls.Tls capability wiring, linear types, pkg/verify formal suites, and the 4-package workspace roadmap.
 icon: code
 ---
 
-`bloodgate` is written in **100% pure Blood (`0.0.28`)** with zero `unsafe`, zero C/FFI shims, and zero `blood lint` suppressions (`blood-lint.json` is `{}`).
+`bloodgate` is written in **100% pure Blood (`0.0.30`)** with zero `unsafe`, zero C/FFI shims, and zero `blood lint` suppressions (`blood-lint.json` is `{}`).
 
 ## Official `.Blood` Package Graph
 
 `workspace.blood`, `pkg/bloodgate-core/package.blood`, and `pkg/bloodgate/package.blood` depend exclusively on official first-party Blood packages (`source: .Blood`):
 
 - **9 direct dependencies:** `proto`, `tls` (`caps: [.Fs]`), `http` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `bsqlite` (`caps: [.Clock, .Fs, .Random, .Stdio]`), `pdf`, `cache`, `metrics`, `jsonrpc`, `log` (`std.Log` with `log.Stderr` / `log.Memory`).
-- **3 transitive dependencies:** `html`, `schedule` (granted `[.Clock]`), `tls.io` (granted `[.Fs, .Net]`), with `source: .Blood` on root `Grant` entries as required by Blood `0.0.28`.
+- **3 transitive dependencies:** `html`, `schedule` (granted `[.Clock]`), `tls.io` (granted `[.Fs, .Net]`), with `source: .Blood` on root `Grant` entries as required by Blood `0.0.30`.
 - **Test dependency:** `verify` (`pkg/verify` property testing, stateful model exploration, linearizability, liveness, and mutation gates).
 
-### Blood `0.0.28` Capability Ceiling, Hardening & Hygiene
+### Blood `0.0.30` Capability Ceiling, Hardening & Hygiene
 
 - **Explicit per-package `caps`:** `pkg/bloodgate-core/package.blood` enforces `caps: []` (zero OS capabilities), while `pkg/bloodgate/package.blood` pins `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (dropping unused `.Db` and `.Tty`).
 - **Explicit `tls.Tls` wiring:** `tls.io` and HTTP/2 socket operations propagate `needs { tls.Tls }` through `transport.blood`, `cursor_exec.blood`, `run_manager.blood`, `server.blood`, `bench.blood`, and `main.blood`, while root entrypoints provide `provide { tls.Unaudited, http.Client.Host } { ... }` explicitly.
@@ -32,7 +32,7 @@ Live OS handles, leases, and pools are modeled with Blood's `linear` types so fo
 
 ## Formal Verification & Static Analysis
 
-- **Test suite (`104` tests across `91` `.blood` files):** `32` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core`) + `72` native tests (`blood test pkg/bloodgate`, including in-process service-layer tests in `services_tests.blood`, `Stdio.Capture` CLI & `--help` drift-sync tests in `cli_stdio_tests.blood`, and `23` `@tag("slow")` E2E tests).
+- **Test suite (`108` tests across `90` `.blood` files):** `36` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core`) + `72` native tests (`blood test pkg/bloodgate`, including in-process service-layer tests in `services_tests.blood`, `Stdio.Capture` CLI & `--help` drift-sync tests in `cli_stdio_tests.blood`, and `23` `@tag("slow")` E2E tests).
 - **Property, budget & perf verification:** `14` `verify.property` suites (`11` pure VM + `3` runtime), `6` `@budget` allocation/copy guards (`ResponseStreamBuilder`, `FrameBuffer`, `AcpUsageTracker`, `cursor_proto`, `format_sse_event`, `http_codec`), `8` native `blood bench` microbenchmarks, `29` `@cold` slow-path annotations, lock-free `Shared<ProxyConfig>` + `CachePadded<Atomic<u64>>` (`GatewayAtomics`), and CI `blood profile --prove` + `--alloc --heap-live --save/--compare` gates.
 - **Stateful `pkg/verify` suites:** `8` stateful `Model`/`Sut` specs (`AccountPoolState`, `ResponseStreamBuilder`, and `AcpUsageTracker` in pure VM core; `HeldRunPool`, `McpBridgeRegistry`, `AcpMuxHost`, `AcpIdlePool`, and `H2ConnPool` in runtime shell) with `30` `verify.breaks()` mutation gates.
 - **App-level `service`/`layer` seams & fake test layers:** `AuthStore` (`Live` / `Memory`), `Upstream` (`Live` / `Stub`), and `AcpRuntime` (`Live` / `Stub`) in `pkg/bloodgate/services.blood` plus stdlib `MemFs`, `Clock.Test`, `Env.Fixed`, `Env.Test`, `Random.Fixed`, `http.Client.Stub`, and linear `TempDir` isolate unit tests without sockets or subprocesses.
@@ -40,10 +40,10 @@ Live OS handles, leases, and pools are modeled with Blood's `linear` types so fo
 
 ## 4-Package Pure-Core Workspace Split (Complete)
 
-Root `workspace.blood` splits `bloodgate` into four capability-isolated packages (`19,340` LOC across `91` `.blood` files, every file ≤ 537 LOC):
+Root `workspace.blood` splits `bloodgate` into four capability-isolated packages (`19,211` LOC across `90` `.blood` files, every file ≤ 537 LOC):
 
 1. **`pkg/connect-rpc` (`connect_rpc`, `caps: []`, `333` LOC) & `pkg/openai-responses` (`openai_responses`, `caps: []`, `1,016` LOC):** Reusable zero-capability codecs for Connect-RPC 5-byte envelopes and OpenAI Responses API parsing/streaming/SSE.
-2. **`pkg/bloodgate-core` (`bloodgate_core`, `caps: []`, `4,691` LOC):** Holds pure DTOs, W3C `traceparent`/`x-request-id` correlation, JSON/protobuf helpers, error classification, header/checksum/UUID derivation, content-addressed `BlobStore`, Cursor & ACP protocol codecs, BPE fallback token estimation, model catalog normalization, account pool routing state machine, declarative JSON config & JSONC merge, and usage snapshot normalization — `32` total pure VM tests across the 3 `caps: []` packages.
+2. **`pkg/bloodgate-core` (`bloodgate_core`, `caps: []`, `4,606` LOC):** Holds pure DTOs, W3C `traceparent`/`x-request-id` correlation, JSON/protobuf helpers, error classification, header/checksum/UUID derivation, content-addressed `BlobStore`, Cursor & ACP protocol codecs, model catalog normalization, account pool routing state machine, declarative JSON config & JSONC merge, and usage snapshot normalization — `36` total pure VM tests across the 3 `caps: []` packages.
 3. **`pkg/bloodgate` (`bloodgate`, explicit OS `caps`, `13,288` LOC):** Owns HTTP/1.1 + SSE/WS server, HTTP/2 Connect-RPC transport (`pkg/pool`), held-run linear runtime pool, unified ACP process/mux/MCP runtime, app-level `AuthStore`/`Upstream`/`AcpRuntime` services, `@derive(cli.Command)` CLI, OAuth/vscdb auth, disk session cache, `pkg/log` + `pkg/metrics` + `pkg/otel.http` + `pkg/ratelimit`, and `72` native tests.
 4. **Boundary enforcement:** `bandage.toml` `[[boundary]]` rules isolate the three pure packages from `bloodgate` and OS/IO dependencies (`http`, `tls`, `bsqlite`, `metrics`, `log`, `schedule`, `otel`, `otel.http`).
 

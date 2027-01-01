@@ -1,10 +1,10 @@
 ---
 title: Development & Testing
-description: Build bloodgate with Blood 0.0.28, run fast and E2E test suites, check lint and Bandage gates, and run benchmarks.
+description: Build bloodgate with Blood 0.0.30, run fast and E2E test suites, check lint and Bandage gates, and run benchmarks.
 icon: code
 ---
 
-`bloodgate` pins **Blood `0.0.28`** in `workspace.blood` (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` [all `caps: []`] + `pkg/bloodgate`) and builds natively with zero external C dependencies.
+`bloodgate` pins **Blood `0.0.30`** in `workspace.blood` (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` [all `caps: []`] + `pkg/bloodgate`) and builds natively with zero external C dependencies.
 
 ## Build & Verification Loop
 
@@ -18,7 +18,7 @@ blood check --all-errors
 # Zero-suppression lint & dead-code check
 blood lint --dead
 
-# Run all 32 pure core tests on the Blood VM (zero OS caps)
+# Run all 36 pure core tests on the Blood VM (zero OS caps)
 BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
 
 # Run all 72 native runtime, service-layer, CLI & loopback E2E tests

@@ -1,21 +1,14 @@
 namespace bloodgate
 
-pub struct GatewayRateLimiter { priv enabled: bool = false, priv inner: ratelimit.AtomicLimiter }
-
-pub fn GatewayRateLimiter.disabled() -> GatewayRateLimiter {
-    GatewayRateLimiter { enabled: false, inner: ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited()) }
+pub fn rate_limiter_from_config(rps: u64, burst: u64) -> ratelimit.AtomicLimiter {
+    let cfg = if rps == 0u64 { ratelimit.Config.unlimited() } else { ratelimit.Config.per_second(rps, if burst > 0u64 { burst } else { rps }) }
+    ratelimit.AtomicLimiter.new(cfg)
 }
 
-pub fn GatewayRateLimiter.from_config(rps: u64, burst: u64) -> GatewayRateLimiter {
-    if rps == 0u64 { return GatewayRateLimiter.disabled() }
-    GatewayRateLimiter { enabled: true, inner: ratelimit.AtomicLimiter.new(ratelimit.Config.per_second(rps, if burst > 0u64 { burst } else { rps })) }
-}
-
-pub fn GatewayRateLimiter.check(lim: GatewayRateLimiter, now_ns: u64) -> Option<u64> {
-    if !lim.enabled { return .None }
-    match lim.inner.check(now_ns) {
+pub fn rate_limit_retry_seconds(lim: ratelimit.AtomicLimiter, now_ns: u64) -> Option<u64> {
+    match lim.check(now_ns) {
         .Allowed => .None,
-        .Denied { retry_after_ns } => .Some(std.num.max<u64>(1u64, (retry_after_ns + 999_999_999u64) / 1_000_000_000u64)),
+        .Denied { retry_after_ns } => .Some(std.num.max<u64>(1u64, retry_after_ns / 1_000_000_000u64 + (if retry_after_ns % 1_000_000_000u64 == 0u64 { 0u64 } else { 1u64 }))),
         .ExceedsBurst => .Some(1u64),
     }
 }
@@ -89,12 +82,13 @@ pub fn OtelSpanBridge.shutdown_and_flush(b: OtelSpanBridge) needs { http.Client,
     if b.batch is .Some(shared) { let _ = shared.shutdown() }
 }
 
-test "GatewayRateLimiter and OtelSpanBridge" {
-    assert GatewayRateLimiter.disabled().check(1_000_000_000u64) is .None
-    let lim = GatewayRateLimiter.from_config(2u64, 2u64)
-    assert lim.check(1_000_000_000u64) is .None && lim.check(1_000_000_000u64) is .None
-    let denied = lim.check(1_000_000_000u64)
-    assert denied is .Some(s) && s >= 1u64 && lim.check(2_000_000_000u64) is .None
+test "rate limiter and OtelSpanBridge" {
+    let unlimited = rate_limiter_from_config(0u64, 0u64)
+    assert rate_limit_retry_seconds(unlimited, 1_000_000_000u64) is .None
+    let lim = rate_limiter_from_config(2u64, 2u64)
+    assert rate_limit_retry_seconds(lim, 1_000_000_000u64) is .None && rate_limit_retry_seconds(lim, 1_000_000_000u64) is .None
+    let denied = rate_limit_retry_seconds(lim, 1_000_000_000u64)
+    assert denied is .Some(s) && s >= 1u64 && rate_limit_retry_seconds(lim, 2_000_000_000u64) is .None
 
     let off = OtelSpanBridge.disabled(); assert !off.is_enabled(); OtelSpanBridge.release(move off)
     let bridge = OtelSpanBridge.from_endpoint(.Some("http://127.0.0.1:4318"))

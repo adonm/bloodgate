@@ -4,7 +4,7 @@ description: Install bloodgate, authenticate backends, start the local gateway, 
 icon: rocket
 ---
 
-Prebuilt release tarballs (binary + `LICENSE` + `SKILL.md`) are published for **Linux (`x86_64`, `arm64`)** and **macOS (`arm64`)** with SHA-256 verification, or you can build directly from source with **Blood `0.0.28`**.
+Prebuilt release tarballs (binary + `LICENSE` + `SKILL.md`) are published for **Linux (`x86_64`, `arm64`)** and **macOS (`arm64`)** with SHA-256 verification, or you can build directly from source with **Blood `0.0.30`**.
 
 ## Install
 
@@ -34,9 +34,9 @@ Or run once without installing globally:
 mise x github:adonm/bloodgate -- bloodgate --port 8787
 ```
 
-### From source (Blood `0.0.28`)
+### From source (Blood `0.0.30`)
 
-`workspace.blood` pins `toolchain: "0.0.28"`, so `blood` selects or downloads the matching compiler automatically:
+`workspace.blood` pins `toolchain: "0.0.30"`, so `blood` selects or downloads the matching compiler automatically:
 
 ```sh
 git clone https://github.com/adonm/bloodgate.git

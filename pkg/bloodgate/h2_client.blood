@@ -5,7 +5,7 @@ pub const MAX_NON200_ERROR_BODY_BYTES: u64 = 65_536u64
 /// Full-duplex bidirectional HTTP/2 Connect-RPC stream over `http.H2Socket` (`H2Config.streaming()`).
 pub struct BidiRunClient {
     priv socket: http.H2Socket, priv stream_id: u32, priv origin: str = "", priv frames: connect_rpc.FrameBuffer,
-    priv pending_events: Vec<BidiEvent> = [], priv pending_head: u64 = 0u64, priv unreleased_bytes: u64 = 0u64,
+    priv pending_events: std.VecDeque<BidiEvent> = std.VecDeque.new(), priv unreleased_bytes: u64 = 0u64,
     priv has_pending_write: bool = false, priv saw_end_stream_frame: bool = false,
     priv raw_error_body: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub compress: bool = true, pub response_status: u16 = 0u16, pub retry_after_ms: Option<u64> = .None,
@@ -24,17 +24,18 @@ pub struct RunClientOptions {
 
 priv fn parse_h2_header_str(headers: Vec<http.H2Field>, target_lower: str) -> Option<str> {
     for i in 0..headers.len() {
-        let name = try { std.text.from_utf8_slice(headers[i].name.view_of())? } catch { std.Malformed => continue }
-        if std.text.ascii_lower_str(name) == target_lower {
-            let val = try { std.text.from_utf8_slice(headers[i].value.view_of())? } catch { std.Malformed => continue }
-            return .Some(val)
+        if headers[i].named(target_lower) {
+            return .Some(try { std.text.from_utf8_slice(headers[i].value.view_of())? } catch { std.Malformed => continue })
         }
     }
     .None
 }
 
 priv fn parse_h2_status(headers: Vec<http.H2Field>) -> u16 {
-    if parse_h2_header_str(headers, ":status") is .Some(v) { (bloodgate_core.parse_u64_opt(v) ?? 0u64).to_u16() } else { 0u16 }
+    for i in 0..headers.len() {
+        if headers[i].named(":status") { return http.h2.parse_status_bytes(headers[i].value.view_of()) ?? 0u16 }
+    }
+    0u16
 }
 
 priv fn parse_h2_retry_after_ms(headers: Vec<http.H2Field>) -> Option<u64> {
@@ -151,19 +152,12 @@ priv fn drain_frames_into_pending(mut c: BidiRunClient) fails { TransportError }
     loop {
         let .Some(frame) = (try { c.frames.next_frame()? } catch { e => fail .Framing { detail: std.text.show(e) } }) else { break }
         if frame.is_end_stream() { c.saw_end_stream_frame = true }
-        c.pending_events.push(.Frame(move frame))
+        c.pending_events.push_back(.Frame(move frame))
     }
 }
 
 priv fn pop_pending_event(mut c: BidiRunClient) -> Option<BidiEvent> {
-    if c.pending_head >= c.pending_events.len() {
-        if !c.pending_events.is_empty() { c.pending_events.clear(); c.pending_head = 0u64 }
-        return .None
-    }
-    let ev = try { std.Vec.replace(mut c.pending_events, c.pending_head, .Timeout)? } catch { std.NotFound => return .None }
-    c.pending_head += 1u64
-    if c.pending_head >= c.pending_events.len() { c.pending_events.clear(); c.pending_head = 0u64 }
-    .Some(ev)
+    c.pending_events.pop_front()
 }
 
 priv fn apply_trailer_fields(mut c: BidiRunClient, fields: Vec<http.H2Field>, emit_synthetic: bool) {
@@ -171,13 +165,13 @@ priv fn apply_trailer_fields(mut c: BidiRunClient, fields: Vec<http.H2Field>, em
     if parse_grpc_error_trailers(fields) is .Some(terr) {
         c.trailer_error = .Some(terr.clone())
         if emit_synthetic && !c.saw_end_stream_frame {
-            c.saw_end_stream_frame = true; c.pending_events.push(.Frame(make_synthetic_end_stream_frame(terr)))
+            c.saw_end_stream_frame = true; c.pending_events.push_back(.Frame(make_synthetic_end_stream_frame(terr)))
         }
     }
 }
 
 priv fn mark_eof_and_drain(mut c: BidiRunClient) fails { TransportError } {
-    drain_frames_into_pending(mut c)?; c.remote_closed = true; c.pending_events.push(.EndOfStream)
+    drain_frames_into_pending(mut c)?; c.remote_closed = true; c.pending_events.push_back(.EndOfStream)
 }
 
 priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) fails { TransportError } {
@@ -185,8 +179,8 @@ priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) fai
         .Headers { stream, headers, end_stream } if stream == c.stream_id => {
             c.response_status = parse_h2_status(headers)
             if parse_h2_retry_after_ms(headers) is .Some(ms) { c.retry_after_ms = .Some(ms) }
-            c.pending_events.push(.Headers { status: c.response_status })
-            if end_stream { apply_trailer_fields(mut c, headers, !is_non200_status(c)); c.remote_closed = true; c.pending_events.push(.EndOfStream) }
+            c.pending_events.push_back(.Headers { status: c.response_status })
+            if end_stream { apply_trailer_fields(mut c, headers, !is_non200_status(c)); c.remote_closed = true; c.pending_events.push_back(.EndOfStream) }
         },
         .Data { stream, bytes, end_stream } if stream == c.stream_id => {
             if !bytes.is_empty() {
@@ -201,15 +195,15 @@ priv fn handle_h2_stream_event(mut c: BidiRunClient, ev: http.H2StreamEvent) fai
                 }
             }
             drain_frames_into_pending(mut c)?
-            if end_stream { c.remote_closed = true; c.pending_events.push(.EndOfStream) }
+            if end_stream { c.remote_closed = true; c.pending_events.push_back(.EndOfStream) }
         },
         .Trailers { stream, trailers } if stream == c.stream_id => {
-            drain_frames_into_pending(mut c)?; apply_trailer_fields(mut c, trailers, true); c.remote_closed = true; c.pending_events.push(.EndOfStream)
+            drain_frames_into_pending(mut c)?; apply_trailer_fields(mut c, trailers, true); c.remote_closed = true; c.pending_events.push_back(.EndOfStream)
         },
         .Reset { stream, code } if stream == c.stream_id => {
-            let _ = (try drain_frames_into_pending(mut c)).is_ok(); c.remote_closed = true; c.pending_events.push(.Reset { code })
+            let _ = (try drain_frames_into_pending(mut c)).is_ok(); c.remote_closed = true; c.pending_events.push_back(.Reset { code })
         },
-        .GoAway => { c.saw_goaway = true; if c.remote_closed { c.pending_events.push(.EndOfStream) } },
+        .GoAway => { c.saw_goaway = true; if c.remote_closed { c.pending_events.push_back(.EndOfStream) } },
         _ => (),
     }
 }

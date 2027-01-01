@@ -1,6 +1,6 @@
 # bloodgate Roadmap
 
-`0.x` tracks backend reliability, OpenCode V2 parity, and deep Blood `0.0.28` architectural alignment. **`1.0.0`** is reserved for a pure-core workspace split, zero Bandage baseline findings, full ACP/H2 formal verification, and audited TLS/crypto.
+`0.x` tracks backend reliability, OpenCode V2 parity, and deep Blood `0.0.30` architectural alignment. **`1.0.0`** is reserved for a pure-core workspace split, zero Bandage baseline findings, full ACP/H2 formal verification, and audited TLS/crypto.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and the in-repo [Bloody documentation site](docs/) for the current system topology, module map, and known architectural constraints.
 

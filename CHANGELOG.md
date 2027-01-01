@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Property tests & formal verification upgrades:** Added FillFirst to the formal `AccountPoolState` explore/conform/liveness suite, arbitrary-byte malformed-input properties for the Cursor protobuf decoder and Connect `FrameBuffer`/gzip payload codec, and a multiline SSE framing property for `format_sse_event`.
+
+### Changed
+- **Blood `0.0.30` upgrade:** Updated `workspace.blood`, regenerated `package.lock` (19 official `.Blood` dependencies to `refs/tags/v0.0.30`), migrated `pkg/metrics` to `Registry.with_config`/`Registry.register`, and bumped CI/release `BLOOD_VERSION` pins and active docs/SVGs to `0.0.30`.
+- **Upstream alignment & code-size reductions:** Adopted `std.perf.rss_bytes`, `std.VecDeque` and `http.H2Field.named`/`http.h2.parse_status_bytes`, `std.sys.which`/`std.sys.Fs.resolve`/`std.sys.Fs.symlink`/`std.sys.config_dir`, `std.mime.sniff`, `std.bytes.utf8_safe_prefix_len`, `std.Uuid`, `std.json.object`, `std.text.eq_ignore_ascii_case`, and `std.u64.saturating_sub`; removed the redundant `GatewayRateLimiter` wrapper, duplicated `is_auth_rejection` checks, dead `bpe_tokens` module and unused `incantation.bpe`/`regex` dependencies (`19,211` LOC across `90` `.blood` files, `108` tests = `36` VM + `72` native).
+- **Skill packaging:** Removed the duplicate tracked `skills/bloodgate/SKILL.md`; the release workflow now renders it from the canonical embedded `BLOODGATE_SKILL_MD` via `bloodgate skill install --dir skills`.
+
+### Fixed
+- **Cursor empty responses:** Preserved `TextDelta`/`ThinkingDelta` frames when Cursor includes the new `InteractionUpdate` timestamp field or trailing unknown top-level protobuf fields, and hardened unknown scalar fields in `ExecServerMessage`.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

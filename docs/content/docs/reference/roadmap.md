@@ -4,7 +4,7 @@ description: Completed v0.1.0–v0.4.0 milestones (Waves 1–5) and upstream Blo
 icon: check
 ---
 
-`0.x` tracks backend reliability, OpenCode V2 parity, and deep **Blood `0.0.28`** architectural alignment. **`1.0.0`** is reserved for a pure-core workspace split, zero Bandage baseline findings, full ACP/H2 formal verification, and audited TLS/crypto.
+`0.x` tracks backend reliability, OpenCode V2 parity, and deep **Blood `0.0.30`** architectural alignment. **`1.0.0`** is reserved for a pure-core workspace split, zero Bandage baseline findings, full ACP/H2 formal verification, and audited TLS/crypto.
 
 ## Completed Milestones (`v0.1.0` – `v0.4.0`)
 
@@ -47,7 +47,7 @@ icon: check
 - [x] **Extracted reusable `caps: []` workspace packages:** `pkg/connect-rpc` (`connect_rpc`) and `pkg/openai-responses` (`openai_responses`) added to `workspace.blood`, `bandage.toml` (`public_packages` + `[[boundary]]`), CI, and root `.bloodpkg.json`.
 - [x] **Adopted official Blood `0.0.28` stdlib & packages:** `pkg/pool` (`KeyedPool` replacing custom linear `H2ConnPool`), `std.cli` (`@derive(cli.Command)` declarative CLI & auto-generated `--help`), `pkg/ratelimit` (`AtomicLimiter` HTTP `429` + `Retry-After`), and `pkg/otel` + `pkg/otel.http` (opt-in OTLP/HTTP trace export).
 - [x] **Adopted vetted `mark: ok` BloodPkg community libraries (`caps: []`):** `AnonJon/blood-jsonc` (`v0.1.0`), `Blood-Libs/acp` (`v0.2.0` `LineFramer` + NDJSON primitives), and `thevilledev/blood-incantation#pkg/bpe` (`v0.3.0` fallback token counting).
-- [x] **Full module decomposition, >50% LOC compression & zero Bandage advice:** Decomposed and compressed all modules across the `91`-file workspace from `40.2k` to **`19.3k` LOC** (every file **≤ 537 LOC**), achieving **0 Bandage errors, 0 warnings, 0 advice, 0.0% duplication**, and **0 `blood lint --dead` findings**, with **104 passing tests** (`32` VM + `72` native), sanitizers, `0B` leaked heap at exit, and bubblewrap OpenCode Code Mode verification.
+- [x] **Full module decomposition, >50% LOC compression & zero Bandage advice:** Decomposed and compressed all modules across the `90`-file workspace from `40.2k` to **`19.2k` LOC** (every file **≤ 537 LOC**), achieving **0 Bandage errors, 0 warnings, 0 advice, 0.0% duplication**, and **0 `blood lint --dead` findings**, with **108 passing tests** (`36` VM + `72` native), sanitizers, `0B` leaked heap at exit, and bubblewrap OpenCode Code Mode verification.
 
 ## Upstream Blood Platform Tracking
 
