@@ -15,7 +15,7 @@ priv fn UsageView.from_tracker(t: AcpUsageTracker) -> UsageView {
     }
 }
 
-@derive(Copy, Eq, Hash, Show) priv enum UsageAction { ObsStep1, ObsStep2, ObsTailOut, ObsReset, TakeStep }
+@derive(Copy, Eq, Hash, Show) priv enum UsageAction { ObsStep1, ObsStep2, ObsTailOut, ObsReset, ObsZeroUsed, ObsLarge, TakeStep }
 
 priv fn usage_expected_take(s: UsageView) -> openai_responses.TurnUsage {
     if !s.dirty { return openai_responses.TurnUsage {} }
@@ -45,7 +45,7 @@ priv fn usage_model_observe(orig: UsageView, used_opt: Option<u64>, in_opt: Opti
 
 impl verify.Named<UsageAction> for UsageModel {
     fn action_name(_m: Self, a: UsageAction) -> str {
-        match a { .ObsStep1 => "obs_step1", .ObsStep2 => "obs_step2", .ObsTailOut => "obs_tail_out", .ObsReset => "obs_reset", .TakeStep => "take_step" }
+        match a { .ObsStep1 => "obs_step1", .ObsStep2 => "obs_step2", .ObsTailOut => "obs_tail_out", .ObsReset => "obs_reset", .ObsZeroUsed => "obs_zero_used", .ObsLarge => "obs_large", .TakeStep => "take_step" }
     }
 }
 
@@ -55,6 +55,7 @@ impl verify.Model<UsageView, UsageAction> for UsageModel {
         out.push(.ObsStep1); out.push(.ObsStep2)
         if s.cum_out < 8u64 || s.cum_thought < 6u64 { out.push(.ObsTailOut) }
         if s.cum_in > 6u64 { out.push(.ObsReset) }
+        out.push(.ObsZeroUsed); if s.cum_in != 65_000u64 { out.push(.ObsLarge) }
         out.push(.TakeStep)
     }
     fn step(m: Self, s: UsageView, a: UsageAction) -> Option<UsageView> {
@@ -63,6 +64,8 @@ impl verify.Model<UsageView, UsageAction> for UsageModel {
             .ObsStep2 => .Some(usage_model_observe(s, .Some(30u64), .Some(20u64), .Some(8u64), .Some(35u64), .Some(6u64), m.bug_keep_emitted_on_reset)),
             .ObsTailOut => if s.cum_out < 8u64 || s.cum_thought < 6u64 { .Some(usage_model_observe(s, .None, .None, .Some(8u64), .None, .Some(6u64), m.bug_keep_emitted_on_reset)) } else { .None },
             .ObsReset => if s.cum_in > 6u64 { .Some(usage_model_observe(s, .None, .Some(6u64), .Some(4u64), .Some(3u64), .Some(6u64), m.bug_keep_emitted_on_reset)) } else { .None },
+            .ObsZeroUsed => .Some(usage_model_observe(s, .Some(0u64), .None, .None, .None, .None, m.bug_keep_emitted_on_reset)),
+            .ObsLarge => if s.cum_in != 65_000u64 { .Some(usage_model_observe(s, .Some(70_000u64), .Some(65_000u64), .Some(12_345u64), .Some(60_000u64), .Some(2_345u64), m.bug_keep_emitted_on_reset)) } else { .None },
             .TakeStep => {
                 let next = s
                 if !s.dirty { return .Some(next) }
@@ -91,6 +94,8 @@ impl verify.Sut<UsageView, UsageAction> for UsageSut {
             .ObsStep2 => sut.tracker.observe_raw(.Some(30u64), .Some(20u64), .Some(8u64), .Some(35u64), .Some(6u64)),
             .ObsTailOut => { if !(sut.tracker.cum_out < 8u64 || sut.tracker.cum_thought < 6u64) { fail verify.Refused {} }; sut.tracker.observe_raw(.None, .None, .Some(8u64), .None, .Some(6u64)) },
             .ObsReset => { if sut.tracker.cum_in <= 6u64 { fail verify.Refused {} }; sut.tracker.observe_raw(.None, .Some(6u64), .Some(4u64), .Some(3u64), .Some(6u64)) },
+            .ObsZeroUsed => sut.tracker.observe_raw(.Some(0u64), .None, .None, .None, .None),
+            .ObsLarge => { if sut.tracker.cum_in == 65_000u64 { fail verify.Refused {} }; sut.tracker.observe_raw(.Some(70_000u64), .Some(65_000u64), .Some(12_345u64), .Some(60_000u64), .Some(2_345u64)) },
             .TakeStep => {
                 let (was_dirty, cached_before) = (sut.tracker.dirty, sut.tracker.step_cached)
                 let taken = sut.tracker.take_step_usage()
