@@ -121,6 +121,37 @@ test "pbt: derived std.Json roundtrips for DoctorReport, BenchSummary, HealthRun
     }
 }
 
+test "websocket frame assembly validates fragmentation, UTF-8, control frames, and idle ping policy" {
+    let st = WsConnState { ws_buf: std.bytes.Bytes.new(), frag_buf: std.bytes.Bytes.new(), last_activity_ms: 1_000u64 }
+    let mask = true
+    let ping = http.WsFrame { fin: true, opcode: http.WS_OPCODE_PING, payload: std.slice.to_vec(b"p"), masked: mask }
+    assert ws_next_message(ping, mut st) == .Pong { payload: std.slice.to_vec(b"p") }
+    let pong = http.WsFrame { fin: true, opcode: http.WS_OPCODE_PONG, payload: [], masked: mask }
+    assert ws_next_message(pong, mut st) == .Ignore
+    let close = http.WsFrame { fin: true, opcode: http.WS_OPCODE_CLOSE, payload: [], masked: mask }
+    assert ws_next_message(close, mut st) == .Close { code: 1000u16 }
+    let unmasked = http.WsFrame { fin: true, opcode: http.WS_OPCODE_TEXT, payload: std.slice.to_vec(b"x"), masked: false }
+    assert ws_next_message(unmasked, mut st) == .Close { code: 1002u16 }
+    let cont = http.WsFrame { fin: true, opcode: http.WS_OPCODE_CONTINUATION, payload: std.slice.to_vec(b"x"), masked: mask }
+    assert ws_next_message(cont, mut st) == .Close { code: 1002u16 }
+    let part1 = http.WsFrame { fin: false, opcode: http.WS_OPCODE_TEXT, payload: std.slice.to_vec(b"\xe2\x82"), masked: mask }
+    assert ws_next_message(part1, mut st) == .Ignore && st.in_fragment
+    let part2 = http.WsFrame { fin: true, opcode: http.WS_OPCODE_CONTINUATION, payload: std.slice.to_vec(b"\xac"), masked: mask }
+    assert ws_next_message(part2, mut st) == .Text { text: "€" } && !st.in_fragment
+    let _ = ws_next_message(http.WsFrame { fin: false, opcode: http.WS_OPCODE_TEXT, payload: std.slice.to_vec(b"a"), masked: mask }, mut st)
+    let text_in_frag = http.WsFrame { fin: false, opcode: http.WS_OPCODE_TEXT, payload: std.slice.to_vec(b"a"), masked: mask }
+    assert ws_next_message(text_in_frag, mut st) == .Close { code: 1002u16 }
+    st.in_fragment = false; st.frag_buf.clear()
+    let bad1 = http.WsFrame { fin: false, opcode: http.WS_OPCODE_TEXT, payload: std.slice.to_vec(b"\xff"), masked: mask }
+    assert ws_next_message(bad1, mut st) == .Ignore
+    let bad2 = http.WsFrame { fin: true, opcode: http.WS_OPCODE_CONTINUATION, payload: [], masked: mask }
+    assert ws_next_message(bad2, mut st) == .Close { code: 1007u16 } && !st.in_fragment
+    assert !ws_should_ping(30_999u64, st) && ws_should_ping(31_000u64, st)
+    assert !ws_should_close_idle(300_999u64, st) && ws_should_close_idle(301_000u64, st)
+    st.awaiting_pong = true; st.pong_deadline_ms = 60_000u64
+    assert !ws_should_ping(90_000u64, st) && !ws_should_close_idle(59_999u64, st) && ws_should_close_idle(60_000u64, st)
+}
+
 test "http_codec absolute-form targets and obs-text headers preserve all headers" {
     let raw = std.bytes.Bytes.new()
     raw.push_str("GET https://example.com:8443/health?k=v HTTP/1.1\r\nHost: example.com\r\nX-Bin: ")
@@ -133,6 +164,17 @@ test "http_codec absolute-form targets and obs-text headers preserve all headers
     let hdrs = parse_headers_from_span(raw.view_of(), head.headers)
     assert path == "/health"
     assert hdrs.len() == 3u64 && header_value(hdrs, "authorization") == .Some("Bearer tok") && header_value(hdrs, "x-bin").is_some()
+    let raw10 = std.bytes.of_str("GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let pos10: u64 = 0u64
+    let hend10 = try { http.scan_head(raw10, mut pos10)? } catch { std.NotFound => 0u64 }
+    let h10 = http.parse_head(raw10, hend10, build_http_conn_limits(MAX_HEADER_BYTES, 64u64, MAX_BODY_BYTES))?
+    assert h10.minor == 0u8 && h10.keep_alive && !http_inbound_keep_alive(h10)
+    let raw11 = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    let pos11: u64 = 0u64
+    let hend11 = try { http.scan_head(raw11, mut pos11)? } catch { std.NotFound => 0u64 }
+    let h11 = http.parse_head(raw11, hend11, build_http_conn_limits(MAX_HEADER_BYTES, 64u64, MAX_BODY_BYTES))?
+    assert http_inbound_keep_alive(h11) && deadline_remaining_ms(1_000u64, 999u64) == .Some(1u64)
+    assert deadline_remaining_ms(1_000u64, 1_000u64) is .None && http_deadline_ms(std.u64.MAX, 5u64) == std.u64.MAX
 }
 
 @budget(max_heap_allocs: 2, max_buffer_copies: 2)

@@ -5,7 +5,6 @@ priv struct UsageView {
     last_used: u16 = 0u16, cum_in: u16 = 0u16, cum_out: u16 = 0u16, cum_cached: u16 = 0u16, cum_thought: u16 = 0u16,
     step_in: u16 = 0u16, step_out: u16 = 0u16, step_cached: u16 = 0u16, step_thought: u16 = 0u16,
     emitted_out: u16 = 0u16, emitted_thought: u16 = 0u16, dirty: bool = false,
-    double_emit_violated: bool = false, clamp_violated: bool = false,
 }
 
 priv fn UsageView.from_tracker(t: AcpUsageTracker) -> UsageView {
@@ -28,15 +27,15 @@ priv fn usage_expected_take(s: UsageView) -> openai_responses.TurnUsage {
     openai_responses.TurnUsage { input_tokens: inp, output_tokens: out_d, cache_read: std.num.min<u64>(s.step_cached.to_u64(), inp), reasoning_tokens: std.num.min<u64>(th_d, out_d) }
 }
 
-priv fn usage_model_observe(orig: UsageView, used_opt: Option<u16>, in_opt: Option<u16>, out_opt: Option<u16>, cached_opt: Option<u16>, thought_opt: Option<u16>) -> UsageView {
+priv fn usage_model_observe(orig: UsageView, used_opt: Option<u16>, in_opt: Option<u16>, out_opt: Option<u16>, cached_opt: Option<u16>, thought_opt: Option<u16>, keep_emitted: bool) -> UsageView {
     let s = orig
     if used_opt is .Some(u) && u > 0u16 { if u != s.last_used { s.dirty = true }; s.last_used = u }
     let (ni, no, nc, nt) = (in_opt ?? s.cum_in, out_opt ?? s.cum_out, cached_opt ?? s.cum_cached, thought_opt ?? s.cum_thought)
     if ni == s.cum_in && no == s.cum_out && nc == s.cum_cached && nt == s.cum_thought { return s }
     let d_in = if ni >= s.cum_in { ni - s.cum_in } else { ni }
-    let d_out = if no >= s.cum_out { no - s.cum_out } else { s.emitted_out = 0u16; no }
+    let d_out = if no >= s.cum_out { no - s.cum_out } else { if !keep_emitted { s.emitted_out = 0u16 }; no }
     let d_cached = if nc >= s.cum_cached { nc - s.cum_cached } else { nc }
-    let d_thought = if nt >= s.cum_thought { nt - s.cum_thought } else { s.emitted_thought = 0u16; nt }
+    let d_thought = if nt >= s.cum_thought { nt - s.cum_thought } else { if !keep_emitted { s.emitted_thought = 0u16 }; nt }
     if used_opt.is_none() && d_in == 0u16 && d_cached == 0u16 && (s.step_in > 0u16 || s.step_cached > 0u16) {
         s.step_out = s.step_out + d_out; s.step_thought = s.step_thought + d_thought
     } else { s.step_in = d_in; s.step_out = d_out; s.step_cached = d_cached; s.step_thought = d_thought }
@@ -44,7 +43,7 @@ priv fn usage_model_observe(orig: UsageView, used_opt: Option<u16>, in_opt: Opti
     s
 }
 
-@derive(Copy, Eq, Show) priv struct UsageModel { bug_allow_double_emit: bool = false, bug_skip_clamp: bool = false }
+@derive(Copy, Eq, Show) priv struct UsageModel { bug_keep_emitted_on_reset: bool = false }
 
 impl verify.Named<UsageAction> for UsageModel {
     fn action_name(_m: Self, a: UsageAction) -> str {
@@ -62,22 +61,21 @@ impl verify.Model<UsageView, UsageAction> for UsageModel {
     }
     fn step(m: Self, s: UsageView, a: UsageAction) -> Option<UsageView> {
         match a {
-            .ObsStep1 => .Some(usage_model_observe(s, .Some(20u16), .Some(10u16), .Some(4u16), .Some(5u16), .Some(2u16))),
-            .ObsStep2 => .Some(usage_model_observe(s, .Some(30u16), .Some(20u16), .Some(8u16), .Some(35u16), .Some(6u16))),
-            .ObsTailOut => if s.cum_out < 8u16 || s.cum_thought < 6u16 { .Some(usage_model_observe(s, .None, .None, .Some(8u16), .None, .Some(6u16))) } else { .None },
-            .ObsReset => if s.cum_in > 6u16 { .Some(usage_model_observe(s, .None, .Some(6u16), .Some(4u16), .Some(3u16), .Some(6u16))) } else { .None },
+            .ObsStep1 => .Some(usage_model_observe(s, .Some(20u16), .Some(10u16), .Some(4u16), .Some(5u16), .Some(2u16), m.bug_keep_emitted_on_reset)),
+            .ObsStep2 => .Some(usage_model_observe(s, .Some(30u16), .Some(20u16), .Some(8u16), .Some(35u16), .Some(6u16), m.bug_keep_emitted_on_reset)),
+            .ObsTailOut => if s.cum_out < 8u16 || s.cum_thought < 6u16 { .Some(usage_model_observe(s, .None, .None, .Some(8u16), .None, .Some(6u16), m.bug_keep_emitted_on_reset)) } else { .None },
+            .ObsReset => if s.cum_in > 6u16 { .Some(usage_model_observe(s, .None, .Some(6u16), .Some(4u16), .Some(3u16), .Some(6u16), m.bug_keep_emitted_on_reset)) } else { .None },
             .TakeStep => {
                 let next = s
-                if !s.dirty { if m.bug_allow_double_emit && s.cum_out > 0u16 { next.double_emit_violated = true }; return .Some(next) }
-                if m.bug_skip_clamp && s.step_cached.to_u64() > usage_expected_take(s).input_tokens { next.clamp_violated = true }
+                if !s.dirty { return .Some(next) }
                 next.emitted_out = next.cum_out; next.emitted_thought = next.cum_thought; next.dirty = false; .Some(next)
             },
         }
     }
     fn check(_m: Self, s: UsageView, mut broken: Vec<verify.FailureId>) {
-        if s.double_emit_violated { broken.push(verify.FailureId.invariant("usage_no_double_emit", .Custom("double_emit"))) }
-        if s.clamp_violated { broken.push(verify.FailureId.invariant("usage_clamp_bounds", .Custom("cache_exceeds_input"))) }
-        if s.emitted_out > s.cum_out && s.cum_out > 0u16 { broken.push(verify.FailureId.invariant("usage_emitted_bounds", .Custom("emitted_out_gt_cum"))) }
+        if s.emitted_out > s.cum_out || s.emitted_thought > s.cum_thought {
+            broken.push(verify.FailureId.invariant("usage_emitted_bounds", .Custom("emitted_exceeds_cum")))
+        }
     }
 }
 
@@ -129,9 +127,9 @@ test "verify: AcpUsageTracker explore, conform, refine_out, and fail-first mutat
     let (sut_c, sut_r) = (UsageSut {}, UsageSut {})
     sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "acp_usage_conform" })
     sp.refine_out(explored.space, mut sut_r, verify.RefineOptions { name: "acp_usage_refine_out" }, |v: UsageView| -> UsageView { v }, check_usage_out)
-
-    assert_breaks("model_double_emit", verify.spec<UsageModel, UsageView, UsageAction>(UsageModel { bug_allow_double_emit: true }).try_explore(verify.ExploreOptions { name: "mut_usage_double_emit", max_states: .Some(2_000u64) }).verdict, verify.BreakOptions { op: .Some("usage_no_double_emit") })
-    assert_breaks("model_skip_clamp", verify.spec<UsageModel, UsageView, UsageAction>(UsageModel { bug_skip_clamp: true }).try_explore(verify.ExploreOptions { name: "mut_usage_clamp", max_states: .Some(2_000u64) }).verdict, verify.BreakOptions { op: .Some("usage_clamp_bounds") })
+    verify.spec<UsageModel, UsageView, UsageAction>(UsageModel {}).campaign(
+        verify.CampaignOptions { name: "acp_usage_campaign", seed: 0x5553_4147_45u64, trials: 32u64, max_steps: 16u64 })
+    assert_breaks("model_keep_emitted_on_reset", verify.spec<UsageModel, UsageView, UsageAction>(UsageModel { bug_keep_emitted_on_reset: true }).try_explore(verify.ExploreOptions { name: "mut_usage_emitted_bounds", max_states: .Some(2_000u64) }).verdict, verify.BreakOptions { op: .Some("usage_emitted_bounds") })
     let sut_dirty = UsageSut { bug_skip_clear_dirty: true }
     assert_breaks("sut_skip_clear_dirty", sp.try_refine_out(explored.space, mut sut_dirty, verify.RefineOptions { name: "mut_usage_dirty" }, |v: UsageView| -> UsageView { v }, check_usage_out))
     let sut_unclamp = UsageSut { bug_skip_clamp_cache: true }

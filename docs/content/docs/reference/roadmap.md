@@ -25,7 +25,7 @@ icon: check
 
 ## Wave 2 — Pure-Core Workspace Split & Complexity Burn-Down (`v0.5.0` — Complete)
 
-- [x] **Untangle 5 purity edges & split into 2 packages (Track B2 — Complete):** Created `workspace.blood` with `pkg/bloodgate-core` (`name: "bloodgate_core"`, `caps: []`, `11.7k` LOC, `43` pure unit/PBT/`@budget`/`pkg/verify` tests passing on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (explicit OS `caps`, `24.8k` LOC, `67` native tests) enforced by `bandage.toml` `[[boundary]]` rules.
+- [x] **Untangle 5 purity edges & split into 2 packages (Track B2 — Complete):** Created `workspace.blood` with `pkg/bloodgate-core` (`name: "bloodgate_core"`, `caps: []`, `11.7k` LOC, `44` pure unit/PBT/`@budget`/`pkg/verify` tests passing on `BLOOD_TEST_VM=1`) and `pkg/bloodgate` (explicit OS `caps`, `24.8k` LOC, `67` native tests) enforced by `bandage.toml` `[[boundary]]` rules.
 - [x] **Burn down `bandage-baseline.json` (`55` → `0`) and gate CI (Track B3 — Complete):** Decomposed all `55` high-complexity hotspots across `bloodgate-core` and `bloodgate` below `complexity.max = 35`, deleted `bandage-baseline.json`, tightened `duplication.threshold` (`5.0` → `2.0`, currently `0.0%`), and gated `.github/workflows/ci.yml` with `bandage --fail-on warn`, `bandage complexity --fail-on warn`, and `bandage arch`.
 - [x] **App-level `service`/`layer` seams (Track B3 — Complete):** Added `AuthStore` (`Live` / `Memory`), `Upstream` (`Live` / `Stub`), and `AcpRuntime` (`Live` / `Stub`) services in `pkg/bloodgate/services.blood` with deterministic in-process unit tests (`pkg/bloodgate/services_tests.blood`) exercising auth lifecycle, Cursor usage/spend pagination, health, setup CSV, and doctor checks without sockets or subprocesses.
 
@@ -47,7 +47,7 @@ icon: check
 - [x] **Extracted reusable `caps: []` workspace packages:** `pkg/connect-rpc` (`connect_rpc`) and `pkg/openai-responses` (`openai_responses`) added to `workspace.blood`, `bandage.toml` (`public_packages` + `[[boundary]]`), CI, and root `.bloodpkg.json`.
 - [x] **Adopted official Blood `0.0.28` stdlib & packages:** `pkg/pool` (`KeyedPool` replacing custom linear `H2ConnPool`), `std.cli` (`@derive(cli.Command)` declarative CLI & auto-generated `--help`), `pkg/ratelimit` (`AtomicLimiter` HTTP `429` + `Retry-After`), and `pkg/otel` + `pkg/otel.http` (opt-in OTLP/HTTP trace export).
 - [x] **Adopted vetted `mark: ok` BloodPkg community libraries (`caps: []`):** `AnonJon/blood-jsonc` (`v0.1.0`), `Blood-Libs/acp` (`v0.2.0` `LineFramer` + NDJSON primitives), and `thevilledev/blood-incantation#pkg/bpe` (`v0.3.0` fallback token counting).
-- [x] **Full module decomposition, >50% LOC compression & zero Bandage advice:** Decomposed and compressed all modules across the `90`-file workspace from `40.2k` to **`19.4k` LOC** (every file **≤ 537 LOC**), achieving **0 Bandage errors, 0 warnings, 0 advice, 0.0% duplication**, and **0 `blood lint --dead` findings**, with **116 passing tests** (`43` VM + `73` native), sanitizers, `0B` leaked heap at exit, and bubblewrap OpenCode Code Mode verification.
+- [x] **Full module decomposition, >50% LOC compression & zero Bandage advice:** Decomposed and compressed all modules across the `90`-file workspace from `40.2k` to **`19.4k` LOC** (every file **≤ 537 LOC**), achieving **0 Bandage errors, 0 warnings, 0 advice, 0.0% duplication**, and **0 `blood lint --dead` findings**, with **118 passing tests** (`44` VM + `74` native), sanitizers, `0B` leaked heap at exit, and bubblewrap OpenCode Code Mode verification.
 
 ## Upstream Blood Platform Tracking
 

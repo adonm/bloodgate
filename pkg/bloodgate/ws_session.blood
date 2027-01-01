@@ -41,6 +41,7 @@ priv fn run_ws_response_create_turn(
         }
         while !st.turn_done && !st.ws_closed {
             if is_stop_requested(stop) { let _ = ws_cancel_and_close(fd, cancel_flag, 1001u16, mut st); break }
+            if !ws_tick_idle(fd, std.sys.Clock.now() / 1_000_000u64, mut st) { let _ = ws_cancel_and_close(fd, cancel_flag, 0u16, mut st); break }
             loop {
                 match turn_ev_ch.try_recv() {
                     .Ok(msg) => { deliver_ws_turn_msg(fd, msg, backend, handles, cancel_flag, true, mut st); if st.turn_done || st.ws_closed { break } },
@@ -67,19 +68,12 @@ priv fn handle_ws_idle_frame(
     mut poller_opt: Option<std.sys.Poller>, mut poll_events: Vec<std.sys.PollEvent>, mut st: WsConnState,
     backend: bloodgate_core.BackendKind, handles: view ProxyHandles, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.Log, Upstream, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.tasks.Tasks } {
-    if !frame.masked { let _ = send_ws_close(fd, 1002u16); return false }
-    if frame.opcode == http.WS_OPCODE_PING { return send_ws_frame(fd, http.WS_OPCODE_PONG, frame.payload.view_of()) }
-    if frame.opcode == http.WS_OPCODE_PONG { return true }
-    if frame.opcode == http.WS_OPCODE_CLOSE { let _ = send_ws_close(fd, 1000u16); return false }
-    let valid_text = (frame.opcode == http.WS_OPCODE_TEXT && !st.in_fragment) || (frame.opcode == http.WS_OPCODE_CONTINUATION && st.in_fragment)
-    if !valid_text { let _ = send_ws_close(fd, 1002u16); return false }
-    if frame.opcode == http.WS_OPCODE_TEXT { st.frag_buf.clear() }
-    let payload = frame.payload.view_of()
-    if payload.len > MAX_WS_FRAME_BYTES || st.frag_buf.len() > MAX_WS_FRAME_BYTES - payload.len { let _ = send_ws_close(fd, 1009u16); return false }
-    st.frag_buf.push_bytes(payload)
-    if !frame.fin { st.in_fragment = true; return true }
-    st.in_fragment = false
-    let msg_str = bloodgate_core.bytes_to_str_or(st.frag_buf, ""); st.frag_buf.clear()
+    let msg_str = match ws_next_message(frame, mut st) {
+        .Pong { payload } => return send_ws_frame(fd, http.WS_OPCODE_PONG, payload.view_of()),
+        .Close { code } => { let _ = send_ws_close(fd, code); return false },
+        .Ignore => return true,
+        .Text { text } => text,
+    }
     if msg_str.trim().is_empty() { return true }
     let cur = std.json.Cursor.new(msg_str)
     let ev_type_opt: Option<str> = try { Option.Some(cur.opt_str("type")? ?? "response.create") } catch { std.json.Bad => .None }
@@ -107,7 +101,7 @@ priv fn handle_ws_responses(
             .TooLarge => { let _ = send_ws_close(fd, 1009u16); break },
             .Malformed => { let _ = send_ws_close(fd, 1002u16); break },
             .Frame { frame, consumed } => {
-                st.ws_buf.consume(consumed); st.last_activity_ms = std.sys.Clock.now() / 1_000_000u64; st.awaiting_pong = false
+                st.ws_buf.consume(consumed); ws_note_activity(mut st, std.sys.Clock.now() / 1_000_000u64)
                 if !handle_ws_idle_frame(fd, req.headers, frame, mut poller_opt, mut poll_events, mut st, backend, handles, stop) { break }
             },
         }

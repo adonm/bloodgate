@@ -42,7 +42,7 @@ priv enum StreamAction {
 }
 
 @derive(Copy, Eq, Show)
-priv struct ResponseStreamModel { bug_forget_close_message: bool = false, bug_skip_seq: bool = false }
+priv struct ResponseStreamModel { bug_forget_close_message: bool = false, bug_double_terminal: bool = false, bug_unclosed_terminal: bool = false }
 
 impl verify.Named<StreamAction> for ResponseStreamModel {
     fn action_name(_m: Self, a: StreamAction) -> str {
@@ -81,7 +81,6 @@ impl verify.Model<StreamState, StreamAction> for ResponseStreamModel {
             .ThinkingDelta => {
                 if !m.bug_forget_close_message { next.close_message() }
                 if !next.step_delta(true) { return .None }
-                if m.bug_skip_seq { next.seq += 1u8; next.bad_seq = true }
                 .Some(next)
             },
             .CloseReasoning => { if !next.reasoning_open { return .None }; next.close_reasoning(); next.deltas_in_item = 0u8; .Some(next) },
@@ -91,9 +90,18 @@ impl verify.Model<StreamState, StreamAction> for ResponseStreamModel {
                 if next.output_index >= VERIFY_STREAM_MAX_ITEMS { return .None }
                 next.close_both(); next.output_index += 1u8; next.completed_items += 1u8; next.seq += 4u8; .Some(next)
             },
-            .FinishCompleted => { next.close_both(); next.phase = .Completed; next.seq += 1u8; next.terminal_emitted += 1u8; .Some(next) },
-            .FinishIncomplete => { next.close_both(); next.phase = .Incomplete; next.seq += 1u8; next.terminal_emitted += 1u8; .Some(next) },
-            .FinishFailed => { next.close_both(); next.phase = .Failed; next.seq += 2u8; next.terminal_emitted += 1u8; .Some(next) },
+            .FinishCompleted => {
+                if !m.bug_unclosed_terminal { next.close_both() }
+                next.phase = .Completed; next.seq += 1u8; next.terminal_emitted += if m.bug_double_terminal { 2u8 } else { 1u8 }; .Some(next)
+            },
+            .FinishIncomplete => {
+                if !m.bug_unclosed_terminal { next.close_both() }
+                next.phase = .Incomplete; next.seq += 1u8; next.terminal_emitted += if m.bug_double_terminal { 2u8 } else { 1u8 }; .Some(next)
+            },
+            .FinishFailed => {
+                if !m.bug_unclosed_terminal { next.close_both() }
+                next.phase = .Failed; next.seq += 2u8; next.terminal_emitted += if m.bug_double_terminal { 2u8 } else { 1u8 }; .Some(next)
+            },
         }
     }
 
@@ -101,9 +109,6 @@ impl verify.Model<StreamState, StreamAction> for ResponseStreamModel {
         if s.reasoning_open && s.message_open { broken.push(verify.FailureId.invariant("stream_items", .Custom("dual_open_items"))) }
         let open: u8 = (if s.reasoning_open { 1u8 } else { 0u8 }) + (if s.message_open { 1u8 } else { 0u8 })
         if s.completed_items + open != s.output_index { broken.push(verify.FailureId.invariant("stream_items", .Custom("output_index_mismatch"))) }
-        if s.bad_json { broken.push(verify.FailureId.invariant("stream_json", .Custom("invalid_event_json"))) }
-        if s.bad_seq { broken.push(verify.FailureId.invariant("stream_seq", .Custom("non_monotonic_seq"))) }
-        if s.bad_item_order { broken.push(verify.FailureId.invariant("stream_items", .Custom("unclosed_item_transition"))) }
         let is_term = (s.phase is .Completed) || (s.phase is .Incomplete) || (s.phase is .Failed)
         if is_term {
             if s.reasoning_open || s.message_open { broken.push(verify.FailureId.invariant("stream_terminal", .Custom("open_item_after_terminal"))) }
@@ -221,6 +226,8 @@ test "verify: ResponseStreamBuilder exhaustive exploration and real SUT conforma
     assert space.is_exhausted() && space.states_len() > 50u64 && space.states_len() < 2_000u64
     let sut = ResponseStreamSut.new()
     sp.conform(space, mut sut, verify.ConformOptions { name: "response_stream_conform" })
+    verify.spec<ResponseStreamModel, StreamState, StreamAction>(ResponseStreamModel {}).campaign(
+        verify.CampaignOptions { name: "response_stream_campaign", seed: 0x5354_5245_414du64, trials: 32u64, max_steps: 16u64 })
 }
 
 test "verify: ResponseStreamBuilder mutation tests catch unclosed items and skipped sequence numbers" {
@@ -232,6 +239,7 @@ test "verify: ResponseStreamBuilder mutation tests catch unclosed items and skip
         verify.breaks("sut_forget_close_message", sp.try_conform(space, mut s1, verify.ConformOptions { name: "mutant_sut_forget_close_message" }), verify.BreakOptions { kind: .Some(.ConformDrift) }),
         verify.breaks("sut_skip_seq", sp.try_conform(space, mut s2, verify.ConformOptions { name: "mutant_sut_skip_seq" }), verify.BreakOptions { kind: .Some(.ConformDrift) }),
         assert_model_breaks("model_forget_close_message", ResponseStreamModel { bug_forget_close_message: true }, "stream_items", "dual_open_items"),
-        assert_model_breaks("model_skip_seq", ResponseStreamModel { bug_skip_seq: true }, "stream_seq", "non_monotonic_seq"),
+        assert_model_breaks("model_double_terminal", ResponseStreamModel { bug_double_terminal: true }, "stream_terminal", "terminal_event_count"),
+        assert_model_breaks("model_unclosed_terminal", ResponseStreamModel { bug_unclosed_terminal: true }, "stream_terminal", "open_item_after_terminal"),
     ])
 }

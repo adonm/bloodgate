@@ -22,7 +22,16 @@ test "e2e websocket rfc6455 pipelined post-upgrade frame unmasked 1002 and live 
             mws_close(move u_ws)
             assert u_hs.contains("101 Switching Protocols") && close_code == .Some(1002u64) && closed_after
 
-            // 2. Pipelined upgrade + PING -> PONG, plus live mid-stream response.interrupt while backend is stalled
+            // 2. Fragmented invalid UTF-8 text closes with RFC 6455 1007
+            let .Some((bad_ws, bad_hs)) = mws_open(port) else { assert false; return }
+            mws_send(bad_ws, http.WS_OPCODE_TEXT, b"\xff", true, false)
+            mws_send(bad_ws, http.WS_OPCODE_CONTINUATION, b"", true, true)
+            let bad_close = mws_close_code(mut bad_ws, TEST_SOCK_TOTAL_TIMEOUT_MS)
+            let bad_closed = mws_eof(mut bad_ws, 2_000u64)
+            mws_close(move bad_ws)
+            assert bad_hs.contains("101 Switching Protocols") && bad_close == .Some(1007u64) && bad_closed
+
+            // 3. Pipelined upgrade + PING -> PONG, plus live mid-stream response.interrupt while backend is stalled
             let ping_f = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"pipe-ping", .Some(MOCK_WS_MASK))
             let .Some((p_ws, p_hs)) = mws_open(port, "OpenAI-Beta: responses_websockets=2026-02-06\r\n", ping_f.view_of()) else { assert false; return }
             defer mws_close(move p_ws)
@@ -33,7 +42,10 @@ test "e2e websocket rfc6455 pipelined post-upgrade frame unmasked 1002 and live 
             mws_text(p_ws, r#"{"type":"response.create","model":"m","input":"slow stream"}"#)
             let (stream_so_far, first_frame) = mws_until(mut p_ws, "first-delta")
             let rid = extract_any_response_id(stream_so_far)
-            mws_text(p_ws, "{\"type\":\"response.interrupt\",\"response_id\":\"${rid}\"}")
+            let interrupt_msg = "{\"type\":\"response.interrupt\",\"response_id\":\"${rid}\"}"
+            let cut = interrupt_msg.len() / 2u64
+            mws_send(p_ws, http.WS_OPCODE_TEXT, std.bytes.of_str(interrupt_msg[0u64..cut]).view_of(), true, false)
+            mws_send(p_ws, http.WS_OPCODE_CONTINUATION, std.bytes.of_str(interrupt_msg[cut..interrupt_msg.len()]).view_of())
             let (_, ack_text) = mws_until(mut p_ws, "\"type\":\"response.interrupt.accepted\"", mock_now_ms() + 5_000u64)
             let _ = release_ch.try_send(1u8)
             mws_send(p_ws, http.WS_OPCODE_CLOSE, b"")

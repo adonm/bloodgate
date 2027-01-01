@@ -54,11 +54,11 @@ flowchart TB
 
 ## 4-Package Workspace & Module Map
 
-Root `workspace.blood` splits `bloodgate` into three strictly pure `caps: []` packages and a capability-gated runtime shell (`90` `.blood` files, `19,378` LOC):
+Root `workspace.blood` splits `bloodgate` into three strictly pure `caps: []` packages and a capability-gated runtime shell (`90` `.blood` files, `19,563` LOC):
 
 | Package | Caps & Role | Key Modules | LOC | Tests |
 | --- | --- | --- | ---: | ---: |
 | **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` | `framing`, `framing_tests` | 382 | pure VM |
-| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` | `types`, `parse`, `stream`, `sse`, `parse_tests`, `stream_verify_tests` | 1,060 | pure VM |
-| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 24 decomposed modules (≤ 385 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 4,717 | `43` total (VM) |
-| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 55 decomposed modules (≤ 537 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 13,207 | `73` (native) |
+| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` | `types`, `parse`, `stream`, `sse`, `parse_tests`, `stream_verify_tests` | 1,068 | pure VM |
+| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 24 decomposed modules (production ≤ 405 LOC; tests ≤ 526 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 4,790 | `44` total (VM) |
+| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 55 decomposed modules (≤ 537 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 13,311 | `74` (native) |

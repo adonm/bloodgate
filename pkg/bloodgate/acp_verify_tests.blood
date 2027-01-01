@@ -117,6 +117,8 @@ test "verify: McpBridgeRegistry explore, conform, refine_out, and fail-first mut
     let (sut_c, sut_r) = (McpRegSut {}, McpRegSut {})
     sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "mcp_reg_conform" })
     sp.refine_out(explored.space, mut sut_r, verify.RefineOptions { name: "mcp_reg_refine_out" }, |v: McpRegView| -> McpRegView { v }, check_mcp_reg_out)
+    verify.spec<McpRegModel, McpRegView, McpRegAction>(McpRegModel {}).campaign(
+        verify.CampaignOptions { name: "mcp_bridge_registry_campaign", seed: 0x4D43_5052u64, trials: 24u64, max_steps: 16u64 })
     let e_bad = verify.spec<McpRegModel, McpRegView, McpRegAction>(McpRegModel { bug_stale_index: true }).try_explore(verify.ExploreOptions { name: "mut_mcp_stale_idx", max_states: .Some(1_000u64) })
     let (sut_drop, sut_len) = (McpRegSut { bug_drop_unregister: true }, McpRegSut { bug_wrong_len_output: true })
     verify.assert_all_break([
@@ -153,7 +155,7 @@ priv fn mux_expected_prune_closed(s: MuxHostView) -> u64 {
 }
 
 @derive(Copy, Eq, Show)
-priv struct MuxHostModel { bug_evict_active: bool = false }
+priv struct MuxHostModel { bug_evict_active: bool = false, bug_crash_leaks: bool = false }
 
 impl verify.Named<MuxHostAction> for MuxHostModel {
     fn action_name(_m: Self, a: MuxHostAction) -> str {
@@ -169,7 +171,7 @@ impl verify.Model<MuxHostView, MuxHostAction> for MuxHostModel {
     fn actions(_m: Self, s: MuxHostView, mut out: Vec<MuxHostAction>) {
         if !s.alive && s.epoch < 2u8 { out.push(.StartHost) }
         if s.alive {
-            for k in 0u8..2u8 { out.push(.BeginPrompt { k }); out.push(.FinishClean { k }) }
+            for k in 0u8..2u8 { out.push(.BeginPrompt { k }); if s.active[k.to_u64()] { out.push(.FinishClean { k }) } }
             if s.epoch >= 2u8 { out.push(.FinishStaleEpoch { k: 0u8 }) }
             out.push(.Prune); out.push(.HostCrash)
         }
@@ -203,13 +205,16 @@ impl verify.Model<MuxHostView, MuxHostAction> for MuxHostModel {
                 .Some(next)
             },
             .AdvanceTick => { if next.tick != 0u8 { return .None }; next.tick = 1u8; .Some(next) },
-            .HostCrash => { if !next.alive { return .None }; next.alive = false; next.slots = [0u8, 0u8]; next.active = [false, false]; .Some(next) },
+            .HostCrash => {
+                if !next.alive { return .None }
+                next.alive = false
+                if !m.bug_crash_leaks { next.slots = [0u8, 0u8]; next.active = [false, false] }
+                .Some(next)
+            },
         }
     }
     fn check(_m: Self, s: MuxHostView, mut broken: Vec<verify.FailureId>) {
         if s.active_evicted { broken.push(verify.FailureId.invariant("mux_active_protected", .Custom("active_session_evicted"))) }
-        if s.stale_epoch_inserted { broken.push(verify.FailureId.invariant("mux_epoch_guard", .Custom("stale_epoch_inserted"))) }
-        if s.dual_attach_hijack { broken.push(verify.FailureId.invariant("mux_lease_guard", .Custom("dual_attach_hijack"))) }
         if !s.alive && (s.slots[0] != 0u8 || s.slots[1] != 0u8 || s.active[0] || s.active[1]) {
             broken.push(verify.FailureId.invariant("mux_crash_cleanup", .Custom("leaked_state_after_crash")))
         }
@@ -260,8 +265,7 @@ impl verify.Sut<MuxHostView, MuxHostAction> for MuxHostSut {
                 let ki = k.to_u64()
                 if !sut.st.child_alive || !sut.active[ki] { fail verify.Refused {} }
                 sut.active[ki] = false
-                let ep = sut.st.host_epoch
-                if sut.st.child_alive && sut.st.host_epoch == ep { sut.st.sessions.insert("pck_${k}", make_mux_record(ep, k, sut.tick)) }
+                sut.st.sessions.insert("pck_${k}", make_mux_record(sut.st.host_epoch, k, sut.tick))
             },
             .FinishStaleEpoch { k } => {
                 if !sut.st.child_alive || sut.st.host_epoch < 2u64 { fail verify.Refused {} }
@@ -319,10 +323,14 @@ test "verify: AcpMuxHost explore, conform, refine_out, and fail-first mutation g
     let (sut_c, sut_r) = (MuxHostSut { st: AcpMuxState.new() }, MuxHostSut { st: AcpMuxState.new() })
     sp.conform(explored.space, mut sut_c, verify.ConformOptions { name: "acp_mux_conform" })
     sp.refine_out(explored.space, mut sut_r, verify.RefineOptions { name: "acp_mux_refine_out" }, |v: MuxHostView| -> MuxHostView { v }, check_mux_out)
+    verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(MuxHostModel {}).campaign(
+        verify.CampaignOptions { name: "acp_mux_campaign", seed: 0x4D55_5845_4Du64, trials: 32u64, max_steps: 16u64 })
     let e_evict = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(MuxHostModel { bug_evict_active: true }).try_explore(verify.ExploreOptions { name: "mut_mux_evict_active", max_states: .Some(3_000u64) })
+    let e_crash = verify.spec<MuxHostModel, MuxHostView, MuxHostAction>(MuxHostModel { bug_crash_leaks: true }).try_explore(verify.ExploreOptions { name: "mut_mux_crash_leaks", max_states: .Some(3_000u64) })
     let (sut_ig, sut_stale) = (MuxHostSut { st: AcpMuxState.new(), bug_ignore_active_on_prune: true }, MuxHostSut { st: AcpMuxState.new(), bug_allow_stale_epoch_insert: true })
     verify.assert_all_break([
         verify.breaks("model_evict_active", e_evict.verdict, verify.BreakOptions { op: .Some("mux_active_protected") }),
+        verify.breaks("model_crash_leaks", e_crash.verdict, verify.BreakOptions { op: .Some("mux_crash_cleanup") }),
         verify.breaks("sut_ignore_active_on_prune", sp.try_refine_out(explored.space, mut sut_ig, verify.RefineOptions { name: "mut_mux_ignore_active" }, |v: MuxHostView| -> MuxHostView { v }, check_mux_out), verify.BreakOptions {}),
         verify.breaks("sut_allow_stale_epoch", sp.try_refine_out(explored.space, mut sut_stale, verify.RefineOptions { name: "mut_mux_stale_epoch" }, |v: MuxHostView| -> MuxHostView { v }, check_mux_out), verify.BreakOptions {}),
     ])

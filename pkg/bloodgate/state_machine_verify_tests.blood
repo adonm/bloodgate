@@ -39,6 +39,7 @@ priv fn make_held_entry(b: HeldBackend, k: u8, tick: u8) -> HeldRunEntry {
 @derive(Copy, Eq, Hash, Show)
 priv struct HeldState {
     tick: u8 = 0u8, slots: [u8; 4] = [0u8, 0u8, 0u8, 0u8], claim: [bool; 2] = [false, false],
+    reap_done: bool = false,
     cross_backend_leak: bool = false, double_claim_accepted: bool = false, cap_or_ttl_violation: bool = false,
 }
 
@@ -51,7 +52,7 @@ priv enum HeldAction {
 }
 
 @derive(Copy, Eq, Show)
-priv struct HeldModel { bug_cross_backend_checkout: bool = false, bug_allow_double_claim: bool = false }
+priv struct HeldModel { bug_retain_expired: bool = false, bug_future_timestamp: bool = false }
 
 impl verify.Named<HeldAction> for HeldModel {
     fn action_name(_m: Self, a: HeldAction) -> str {
@@ -82,7 +83,6 @@ impl verify.Model<HeldState, HeldAction> for HeldModel {
         if s.slots[2] != 0u8 && s.slots[3] != 0u8 { out.push(.EvictPool { is_acp: true }) }
         if s.tick == 0u8 { out.push(.AdvanceTime) }
         if s.tick == 1u8 && (s.slots[0] == 1u8 || s.slots[1] == 1u8 || s.slots[2] == 1u8 || s.slots[3] == 1u8) { out.push(.ReapExpired) }
-        if out.is_empty() { out.push(.ReapExpired) }
     }
     fn step(m: Self, s: HeldState, a: HeldAction) -> Option<HeldState> {
         let next = s
@@ -90,19 +90,17 @@ impl verify.Model<HeldState, HeldAction> for HeldModel {
             .Insert { backend, key } => {
                 let si = held_si(backend, key)
                 if next.slots[si] != 0u8 { return .None }
-                next.slots[si] = next.tick + 1u8; .Some(next)
+                next.slots[si] = if m.bug_future_timestamp { next.tick + 2u8 } else { next.tick + 1u8 }; .Some(next)
             },
             .CheckoutResponse { backend, key } => {
-                let (si, oi) = (held_si(backend, key), held_si(held_other(backend), key))
+                let si = held_si(backend, key)
                 if next.slots[si] != 0u8 { next.slots[si] = 0u8 }
-                else if m.bug_cross_backend_checkout && next.slots[oi] != 0u8 { next.slots[oi] = 0u8; next.cross_backend_leak = true }
                 .Some(next)
             },
             .TakeConversation { backend, key } | .TakeCacheKey { backend, key } => { next.slots[held_si(backend, key)] = 0u8; .Some(next) },
             .ClaimContinuation { backend, key } => {
                 let (si, ki) = (held_si(backend, key), key.to_u64())
-                if next.claim[ki] { if m.bug_allow_double_claim { next.slots[si] = 0u8; next.double_claim_accepted = true } }
-                else if next.slots[si] != 0u8 { next.slots[si] = 0u8; next.claim[ki] = true }
+                if !next.claim[ki] && next.slots[si] != 0u8 { next.slots[si] = 0u8; next.claim[ki] = true }
                 .Some(next)
             },
             .ReleaseClaim { key } => { next.claim[key.to_u64()] = false; .Some(next) },
@@ -113,14 +111,18 @@ impl verify.Model<HeldState, HeldAction> for HeldModel {
                 }
                 .Some(next)
             },
-            .AdvanceTime => { if next.tick != 0u8 { return .None }; next.tick = 1u8; next.claim = [false, false]; .Some(next) },
-            .ReapExpired => { if next.tick == 1u8 { for i in 0u64..4u64 { if next.slots[i] == 1u8 { next.slots[i] = 0u8 } } }; .Some(next) },
+            .AdvanceTime => { if next.tick != 0u8 { return .None }; next.tick = 1u8; next.claim = [false, false]; next.reap_done = false; .Some(next) },
+            .ReapExpired => {
+                if next.tick != 1u8 { return .None }
+                if !m.bug_retain_expired { for i in 0u64..4u64 { if next.slots[i] == 1u8 { next.slots[i] = 0u8 } } }
+                next.reap_done = true; .Some(next)
+            },
         }
     }
     fn check(_m: Self, s: HeldState, mut broken: Vec<verify.FailureId>) {
-        if s.cross_backend_leak { broken.push(verify.FailureId.invariant("held_isolation", .Custom("cross_backend_leak"))) }
-        if s.double_claim_accepted { broken.push(verify.FailureId.invariant("held_single_claim", .Custom("double_claim_accepted"))) }
-        if s.cap_or_ttl_violation { broken.push(verify.FailureId.invariant("held_cap_ttl", .Custom("cap_or_ttl_violation"))) }
+        if s.reap_done && s.tick == 1u8 && (s.slots[0] == 1u8 || s.slots[1] == 1u8 || s.slots[2] == 1u8 || s.slots[3] == 1u8) {
+            broken.push(verify.FailureId.invariant("held_cap_ttl", .Custom("expired_entry_retained")))
+        }
         if s.tick == 0u8 && (s.slots[0] == 2u8 || s.slots[1] == 2u8 || s.slots[2] == 2u8 || s.slots[3] == 2u8) {
             broken.push(verify.FailureId.invariant("held_clock", .Custom("future_timestamp_entry")))
         }
@@ -178,11 +180,12 @@ priv fn replay_held_step(mut pool: HeldRunPool, a: HeldAction, mut st: HeldState
             for j in 0u64..ev.len() { if ev[j].backend.is_acp() != is_acp { st.cross_backend_leak = true } }
             abort_held_runs(move ev, "verify evict_pool")
         },
-        .AdvanceTime => { st.tick = 1u8; exp_claim = [false, false] },
+        .AdvanceTime => { st.tick = 1u8; st.reap_done = false; exp_claim = [false, false] },
         .ReapExpired => {
             let now_ms = held_ms(st.tick)
             let exp = pool.take_expired(now_ms, bloodgate_core.HELD_RUN_TTL_MS)
             for j in 0u64..exp.len() { if now_ms < exp[j].last_active_ms || (now_ms - exp[j].last_active_ms) <= bloodgate_core.HELD_RUN_TTL_MS { st.cap_or_ttl_violation = true } }
+            st.reap_done = true
             abort_held_runs(move exp, "verify reap_expired")
         },
     }
@@ -290,6 +293,8 @@ test "verify: HeldRunPool exhaustive exploration and real SUT conformance" {
     assert space.is_exhausted() && space.states_len() > 50u64 && space.states_len() < 2_000u64
     let sut = HeldRunPoolSut {}
     sp.conform(space, mut sut, verify.ConformOptions { name: "held_run_pool_conform" })
+    verify.spec<HeldModel, HeldState, HeldAction>(HeldModel {}).campaign(
+        verify.CampaignOptions { name: "held_run_pool_campaign", seed: 0x4845_4C44_504fu64, trials: 32u64, max_steps: 16u64 })
 }
 
 test "verify: HeldRunPool concurrent continuation single-claim linearizability" {
@@ -317,8 +322,8 @@ test "verify: HeldRunPool mutation tests catch isolation and double-claim bugs" 
     let sp = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel {})
     let space = sp.explore(verify.ExploreOptions { name: "held_mutant_base", deadlock: true })
     let (s1, s2) = (HeldRunPoolSut { bug_drop_backend_check: true }, HeldRunPoolSut { bug_allow_double_claim: true })
-    let e_cross = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel { bug_cross_backend_checkout: true }).try_explore(verify.ExploreOptions { name: "mutant_model_cross_backend" })
-    let e_dup = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel { bug_allow_double_claim: true }).try_explore(verify.ExploreOptions { name: "mutant_model_double_claim" })
+    let e_retain = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel { bug_retain_expired: true }).try_explore(verify.ExploreOptions { name: "mutant_model_retain_expired" })
+    let e_clock = verify.spec<HeldModel, HeldState, HeldAction>(HeldModel { bug_future_timestamp: true }).try_explore(verify.ExploreOptions { name: "mutant_model_future_timestamp" })
     let bad_calls: Vec<verify.Call<HeldLinOp>> = [
         lin_done(0u16, 0u64, 1u64, 0u64, .Insert { is_acp: false }), lin_done(1u16, 2u64, 6u64, 0u64, .Claim { is_acp: false, res: .Claimed }),
         lin_done(2u16, 3u64, 7u64, 0u64, .Claim { is_acp: false, res: .Claimed }),
@@ -328,8 +333,8 @@ test "verify: HeldRunPool mutation tests catch isolation and double-claim bugs" 
     verify.assert_all_break([
         verify.breaks("sut_drop_backend_check", sp.try_conform(space, mut s1, verify.ConformOptions { name: "mutant_drop_backend_check" }), drift),
         verify.breaks("sut_allow_double_claim", sp.try_conform(space, mut s2, verify.ConformOptions { name: "mutant_allow_double_claim" }), drift),
-        verify.breaks("model_cross_backend_leak", e_cross.verdict, verify.BreakOptions { op: .Some("held_isolation"), kind: .Some(.Custom("cross_backend_leak")) }),
-        verify.breaks("model_double_claim_accepted", e_dup.verdict, verify.BreakOptions { op: .Some("held_single_claim"), kind: .Some(.Custom("double_claim_accepted")) }),
+        verify.breaks("model_retain_expired", e_retain.verdict, verify.BreakOptions { op: .Some("held_cap_ttl"), kind: .Some(.Custom("expired_entry_retained")) }),
+        verify.breaks("model_future_timestamp", e_clock.verdict, verify.BreakOptions { op: .Some("held_clock"), kind: .Some(.Custom("future_timestamp_entry")) }),
         verify.breaks("history_double_claim_non_linearizable", p_nonlin, verify.BreakOptions { kind: .Some(.Linearizability) }),
     ])
 }

@@ -451,3 +451,76 @@ test "budget: hot-path ResponseStreamBuilder delta and FrameBuffer decode stay w
         assert hot_format_sse_delta(sample_ev) > 40u64
     }
 }
+priv fn wire_sub(field: proto.FieldNumber, inner: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new(); w.message(field, inner); w.finish()
+}
+
+test "cursor wire fixtures cover every server message, exec kind, and unknown-field layout" {
+    let msgs: Vec<(ServerMessage, Vec<u8>)> = [
+        (.TextDelta { text: "hi" }, encode_server_message_wire(.TextDelta { text: "hi" })),
+        (.ThinkingDelta { text: "th" }, encode_server_message_wire(.ThinkingDelta { text: "th" })),
+        (.ThinkingCompleted { duration_ms: -7i32 }, encode_server_message_wire(.ThinkingCompleted { duration_ms: -7i32 })),
+        (.Heartbeat, encode_server_message_wire(.Heartbeat)),
+        (.TurnEnded { usage: openai_responses.TurnUsage { input_tokens: 9u64, output_tokens: 4u64, cache_read: 2u64, cache_write: 1u64, reasoning_tokens: 1u64 } },
+            encode_server_message_wire(.TurnEnded { usage: openai_responses.TurnUsage { input_tokens: 9u64, output_tokens: 4u64, cache_read: 2u64, cache_write: 1u64, reasoning_tokens: 1u64 } })),
+        (.StepStarted { step_id: 11u64 }, encode_server_message_wire(.StepStarted { step_id: 11u64 })),
+        (.StepCompleted { step_id: 12u64 }, encode_server_message_wire(.StepCompleted { step_id: 12u64 })),
+        (.ToolRequestsListed { call_count: 3u32 }, encode_server_message_wire(.ToolRequestsListed { call_count: 3u32 })),
+        (.ToolCallStarted { call_id: "c1", model_call_id: "m1" }, encode_server_message_wire(.ToolCallStarted { call_id: "c1", model_call_id: "m1" })),
+        (.ToolCallCompleted { call_id: "c1" }, encode_server_message_wire(.ToolCallCompleted { call_id: "c1" })),
+        (.Checkpoint { bytes: [1u8, 2u8, 3u8] }, encode_server_message_wire(.Checkpoint { bytes: [1u8, 2u8, 3u8] })),
+        (.Kv(.GetBlob { id: 4u32, blob_id: [9u8, 8u8] }), encode_server_message_wire(.Kv(.GetBlob { id: 4u32, blob_id: [9u8, 8u8] }))),
+        (.Kv(.SetBlob { id: 5u32, blob_id: [9u8], blob_data: [7u8, 6u8] }), encode_server_message_wire(.Kv(.SetBlob { id: 5u32, blob_id: [9u8], blob_data: [7u8, 6u8] }))),
+        (.Exec(ExecRequest { id: 1u32, exec_id: "e", kind: .RequestContext }), encode_server_message_wire(.Exec(ExecRequest { id: 1u32, exec_id: "e", kind: .RequestContext }))),
+        (.Exec(ExecRequest { id: 1u32, exec_id: "e", kind: .Shell { command: "ls", cwd: "/", timeout: 5u32, tool_call_id: "t", streaming: true } }),
+            encode_server_message_wire(.Exec(ExecRequest { id: 1u32, exec_id: "e", kind: .Shell { command: "ls", cwd: "/", timeout: 5u32, tool_call_id: "t", streaming: true } }))),
+    ]
+    for i in 0u64..msgs.len() {
+        assert (try decode_server_message(msgs[i].1.view_of())) == .Ok(msgs[i].0.clone())
+    }
+
+    let q = proto.Writer.new(); q.uint32(1u32, 5u32); q.message(3u32, b""); q.uint64(99u32, 42u64)
+    let q_wire = wire_sub(7u32, q.finish().view_of())
+    assert decode_server_message(q_wire.view_of())? == .InteractionQuery { id: 5u32, variant_field: 3u32 }
+    let q_unknown = proto.Writer.new(); q_unknown.uint32(1u32, 6u32); q_unknown.uint64(99u32, 1u64)
+    assert decode_server_message(wire_sub(7u32, q_unknown.finish().view_of()).view_of())? == .InteractionQuery { id: 6u32, variant_field: 0u32 }
+
+    let ab = proto.Writer.new(); ab.uint64(99u32, 1u64)
+    let ab_in = proto.Writer.new(); ab_in.uint32(1u32, 7u32)
+    let ab_msg = proto.Writer.new(); ab_msg.message(1u32, ab_in.finish().view_of()); ab_msg.uint64(99u32, 2u64)
+    assert decode_server_message(wire_sub(5u32, ab_msg.finish().view_of()).view_of())? == .ExecAbort { id: 7u32 }
+    assert decode_server_message(wire_sub(5u32, ab.finish().view_of()).view_of())? == .Ignored
+
+    let map_val = proto.Writer.new(); map_val.string(3u32, "v")
+    let entry = proto.Writer.new(); entry.string(1u32, "k"); entry.message(2u32, map_val.finish().view_of())
+    let write = proto.Writer.new(); write.string(1u32, "p"); write.string(2u32, "txt"); write.string(3u32, "t")
+    let write_raw = proto.Writer.new(); write_raw.string(1u32, "p"); write_raw.bytes(5u32, b"raw")
+    let mcp_call = proto.Writer.new(); mcp_call.message(2u32, entry.finish().view_of()); mcp_call.string(3u32, "t"); mcp_call.string(4u32, "prov"); mcp_call.string(5u32, "tool")
+    let del = proto.Writer.new(); del.string(1u32, "p"); del.string(2u32, "t")
+    let grep = proto.Writer.new(); grep.string(1u32, "pat"); grep.string(2u32, "p"); grep.string(3u32, "*.rs"); grep.string(4u32, "content"); grep.bool(8u32, true); grep.string(14u32, "t")
+    let ls = proto.Writer.new(); ls.string(1u32, "p"); ls.string(3u32, "t")
+    let list_res = proto.Writer.new(); list_res.string(1u32, "srv")
+    let read_res = proto.Writer.new(); read_res.string(1u32, "srv"); read_res.string(2u32, "uri")
+    let sub = proto.Writer.new(); sub.string(1u32, "t"); sub.string(2u32, "type"); sub.string(4u32, "prompt")
+    let state = proto.Writer.new(); state.string(1u32, "s1"); state.string(1u32, "s2")
+    let kinds: Vec<(proto.FieldNumber, ExecKind, Vec<u8>)> = [
+        (proto.FieldNumber(3u32), .Write { path: "p", content: "txt", tool_call_id: "t" }, write.finish()),
+        (proto.FieldNumber(3u32), .Write { path: "p", content: "raw", tool_call_id: "" }, write_raw.finish()),
+        (proto.FieldNumber(4u32), .Delete { path: "p", tool_call_id: "t" }, del.finish()),
+        (proto.FieldNumber(5u32), .Grep { pattern: "pat", path: "p", glob: "*.rs", output_mode: "content", case_insensitive: true, tool_call_id: "t" }, grep.finish()),
+        (proto.FieldNumber(7u32), .Read { path: "p", offset: 0i32, limit: 0u32, tool_call_id: "" }, { let r = proto.Writer.new(); r.string(1u32, "p"); r.finish() }),
+        (proto.FieldNumber(8u32), .Ls { path: "p", tool_call_id: "t" }, ls.finish()),
+        (proto.FieldNumber(11u32), .McpCall { tool_name: "tool", provider_id: "prov", args_json: r#"{"k":"v"}"#, tool_call_id: "t" }, mcp_call.finish()),
+        (proto.FieldNumber(17u32), .ListMcpResources { server: "srv" }, list_res.finish()),
+        (proto.FieldNumber(18u32), .ReadMcpResource { server: "srv", uri: "uri" }, read_res.finish()),
+        (proto.FieldNumber(28u32), .Subagent { subagent_type: "type", prompt: "prompt", tool_call_id: "t" }, sub.finish()),
+        (proto.FieldNumber(36u32), .McpState { server_identifiers: ["s1", "s2"] }, state.finish()),
+        (proto.FieldNumber(99u32), .Unknown { field_num: 99u32 }, b""),
+    ]
+    for i in 0u64..kinds.len() {
+        let ex = proto.Writer.new(); ex.uint32(1u32, 9u32); ex.string(15u32, "eid"); ex.message(kinds[i].0, kinds[i].2.view_of())
+        let want = ExecRequest { id: 9u32, exec_id: "eid", kind: kinds[i].1.clone() }
+        assert decode_server_message(wire_sub(2u32, ex.finish().view_of()).view_of())? == .Exec(want)
+    }
+}
+

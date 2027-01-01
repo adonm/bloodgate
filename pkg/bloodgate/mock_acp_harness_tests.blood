@@ -304,15 +304,9 @@ priv fn acp_test_agy_cfg(dir: str, ag_bin: str) -> bloodgate_core.ProxyConfig {
     }
 }
 
-priv fn acp_test_bind_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
-    try { Option.Some(bind_proxy_listener("127.0.0.1", 0u16)?) } catch { std.sys.IoError => .None }
-}
-
 priv fn acp_test_local_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } {
     try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError => 0u16 }
 }
-
-priv fn acp_test_recv_u16(ch: std.sync.Channel<u16>) -> u16 { try { ch.recv()? } catch { std.sync.ChannelClosed => 0u16 } }
 priv fn acp_test_recv_str(ch: std.sync.Channel<str>) -> str { (try { Option.Some(ch.recv()?) } catch { std.sync.ChannelClosed => .None }) ?? "" }
 priv fn acp_test_fs_exists(path: str, fallback: bool) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError => fallback } }
 priv fn acp_test_read_u64_file(path: str) -> u64 needs { std.sys.Fs } { bloodgate_core.parse_u64_opt((fs_read_text_opt(path) ?? "").trim()) ?? 0u64 }
@@ -333,20 +327,16 @@ priv fn acp_test_wait_pid_exit(pid: u64, max_iters: u64, step_ms: i64) -> bool n
     false
 }
 
-priv fn acp_test_http_raw(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    http_raw_exchange(port, raw_req)
-}
-
 priv fn acp_test_http_delete(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    acp_test_http_raw(port, "DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+    mock_req(port, "DELETE", path)
 }
 
 priv fn acp_test_http_post_headers(port: u16, path: str, extra_headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    acp_test_http_raw(port, "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    mock_req(port, "POST", path, body, extra_headers)
 }
 
 priv fn acp_test_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { acp_test_http_post_headers(port, path, "", body) }
-priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { acp_test_http_raw(port, "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n") }
+priv fn acp_test_http_get(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { mock_req(port, "GET", path) }
 priv fn acp_post_agy(port: u16, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { acp_test_http_post(port, "/antigravity/v1/responses", body) }
 priv fn acp_body_post(port: u16, path: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { acp_test_http_body(acp_test_http_post(port, path, body)) }
 priv fn acp_body_agy(port: u16, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { acp_test_http_body(acp_post_agy(port, body)) }
@@ -421,24 +411,22 @@ priv fn with_acp_test_proxy(
     defer std.sync.Shared.release_atomic(move stop)
     let port_ch = std.sync.Channel.unbounded<u16>()
     defer std.sync.Channel.release(move port_ch)
-    let port_tx = port_ch.sink()
-    defer std.sync.Sink.release(move port_tx)
     scope {
         let srv_task = fork {
             let st_stop = std.sync.Shared.share(stop)
-            match acp_test_bind_listener() {
+            match mock_bind_listener(port_ch) {
                 .Some(listener) => {
                     let actual_port = acp_test_local_port(listener)
                     let cfg = cfg_in.clone()
                     cfg.port = actual_port
-                    let _ = port_tx.try_send(actual_port)
+                    let _ = port_ch.try_send(actual_port)
                     run_proxy_server_on_listener(move listener, cfg, st_stop)
                 },
-                .None => { let _ = port_tx.try_send(0u16) },
+                .None => (),
             }
             std.sync.Shared.release_atomic(move st_stop)
         }
-        let p = acp_test_recv_u16(port_ch)
+        let p = mock_recv_port(port_ch)
         assert p > 0u16
         run_body(p)
         stop.with { a => a.store(true, .Release) }

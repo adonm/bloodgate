@@ -13,7 +13,58 @@ priv struct WsInterruptAck { @std.Json(rename: "type") kind: str = "response.int
 priv struct WsConnState {
     pub ws_buf: std.bytes.Bytes, pub frag_buf: std.bytes.Bytes,
     pub in_fragment: bool = false, pub awaiting_pong: bool = false, pub last_activity_ms: u64 = 0u64,
+    pub pong_deadline_ms: u64 = 0u64,
     pub need_more_ws: bool = false, pub turn_done: bool = false, pub ws_closed: bool = false,
+}
+
+@derive(Eq, Show)
+priv enum WsFrameAction { Ignore, Pong { payload: Vec<u8> }, Text { text: str }, Close { code: u16 } }
+
+priv fn ws_next_message(frame: http.WsFrame, mut st: WsConnState) -> WsFrameAction {
+    if !frame.masked { return .Close { code: 1002u16 } }
+    if frame.opcode == http.WS_OPCODE_PING { return .Pong { payload: frame.payload.clone() } }
+    if frame.opcode == http.WS_OPCODE_PONG { return .Ignore }
+    if frame.opcode == http.WS_OPCODE_CLOSE { return .Close { code: 1000u16 } }
+    let valid_text = (frame.opcode == http.WS_OPCODE_TEXT && !st.in_fragment) || (frame.opcode == http.WS_OPCODE_CONTINUATION && st.in_fragment)
+    if !valid_text { return .Close { code: 1002u16 } }
+    if frame.opcode == http.WS_OPCODE_TEXT { st.frag_buf.clear() }
+    let payload = frame.payload.view_of()
+    if payload.len > MAX_WS_FRAME_BYTES || st.frag_buf.len() > MAX_WS_FRAME_BYTES - payload.len { return .Close { code: 1009u16 } }
+    st.frag_buf.push_bytes(payload)
+    if !frame.fin { st.in_fragment = true; return .Ignore }
+    st.in_fragment = false
+    let text = match (try std.text.from_utf8_slice(st.frag_buf.view_of())) {
+        .Ok(v) => v,
+        .Err(std.Malformed) => { st.frag_buf.clear(); return .Close { code: 1007u16 } },
+    }
+    st.frag_buf.clear()
+    .Text { text }
+}
+
+priv fn ws_note_activity(mut st: WsConnState, now_ms: u64) {
+    st.last_activity_ms = now_ms; st.awaiting_pong = false; st.pong_deadline_ms = 0u64
+}
+
+priv fn ws_idle_ms(now_ms: u64, last_activity_ms: u64) -> u64 {
+    if now_ms >= last_activity_ms { now_ms - last_activity_ms } else { 0u64 }
+}
+
+priv fn ws_should_ping(now_ms: u64, st: WsConnState) -> bool {
+    !st.awaiting_pong && ws_idle_ms(now_ms, st.last_activity_ms) >= WS_IDLE_PING_MS
+}
+
+priv fn ws_should_close_idle(now_ms: u64, st: WsConnState) -> bool {
+    (st.awaiting_pong && st.pong_deadline_ms > 0u64 && now_ms >= st.pong_deadline_ms)
+        || ws_idle_ms(now_ms, st.last_activity_ms) >= WS_IDLE_CLOSE_MS
+}
+
+priv fn ws_tick_idle(fd: std.os.Fd, now_ms: u64, mut st: WsConnState) -> bool needs { std.sys.Net } {
+    if ws_should_close_idle(now_ms, st) { let _ = send_ws_close(fd, 1000u16); return false }
+    if ws_should_ping(now_ms, st) {
+        if !send_ws_frame(fd, http.WS_OPCODE_PING, b"") { return false }
+        st.awaiting_pong = true; st.pong_deadline_ms = now_ms + WS_IDLE_PING_MS
+    }
+    true
 }
 priv enum WsTurnMsg { Event(openai_responses.ResponsesEvent), Done, Failed(openai_responses.HttpErrorResponse) }
 
@@ -146,12 +197,8 @@ priv fn recv_ws_idle_bytes(
     mut st: WsConnState, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match recv_with_poller(fd, mut poller_opt, mut poll_events, mut st.ws_buf, 32_768u64, WS_IDLE_PING_MS, stop) {
-        .Bytes(_) => { st.last_activity_ms = std.sys.Clock.now() / 1_000_000u64; st.awaiting_pong = false; true },
-        .Timeout => {
-            let now = std.sys.Clock.now() / 1_000_000u64
-            if st.awaiting_pong || (now >= st.last_activity_ms && (now - st.last_activity_ms) >= WS_IDLE_CLOSE_MS) { let _ = send_ws_close(fd, 1000u16); return false }
-            st.awaiting_pong = true; send_ws_frame(fd, http.WS_OPCODE_PING, b"")
-        },
+        .Bytes(_) => { ws_note_activity(mut st, std.sys.Clock.now() / 1_000_000u64); true },
+        .Timeout => ws_tick_idle(fd, std.sys.Clock.now() / 1_000_000u64, mut st),
         .Shutdown => { let _ = send_ws_close(fd, 1001u16); false },
         .Eof | .Error => false,
     }
@@ -186,7 +233,7 @@ priv fn poll_ws_client_during_turn(
     if !st.ws_buf.is_empty() && !st.need_more_ws { return true }
     if poller_opt is .Some(_) {
         return match recv_with_poller(fd, mut poller_opt, mut poll_events, mut st.ws_buf, 16_384u64, 5u64, stop) {
-            .Bytes(_) => { st.need_more_ws = false; true },
+            .Bytes(_) => { ws_note_activity(mut st, std.sys.Clock.now() / 1_000_000u64); st.need_more_ws = false; true },
             .Timeout => false,
             .Shutdown => ws_cancel_and_close(fd, cancel_flag, 1001u16, mut st),
             .Eof | .Error => ws_cancel_and_close(fd, cancel_flag, 0u16, mut st),
@@ -204,23 +251,22 @@ priv fn handle_ws_active_turn_frame(
     fd: std.os.Fd, frame: http.WsFrame, backend: bloodgate_core.BackendKind, handles: view ProxyHandles,
     cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>, mut st: WsConnState,
 ) -> bool needs { std.sys.Net } {
-    if !frame.masked { return ws_cancel_and_close(fd, cancel_flag, 1002u16, mut st) }
-    if frame.opcode == http.WS_OPCODE_PING {
-        return if send_ws_frame(fd, http.WS_OPCODE_PONG, frame.payload.view_of()) { true } else { ws_cancel_and_close(fd, cancel_flag, 0u16, mut st) }
+    match ws_next_message(frame, mut st) {
+        .Pong { payload } => if send_ws_frame(fd, http.WS_OPCODE_PONG, payload.view_of()) { true } else { ws_cancel_and_close(fd, cancel_flag, 0u16, mut st) },
+        .Close { code } => ws_cancel_and_close(fd, cancel_flag, code, mut st),
+        .Ignore => true,
+        .Text { text } => {
+            let cur = std.json.Cursor.new(text)
+            let ev = bloodgate_core.json_str(cur, "type", "")
+            if ev == "response.interrupt" || ev == "response.cancel" {
+                cancel_flag.with { a => a.store(true, .Release) }
+                if !handle_ws_interrupt_event(fd, ev, cur, backend, handles) { st.ws_closed = true; return false }
+            } else if !ev.is_empty() {
+                let _ = send_ws_error(fd, bloodgate_core.bad_request_error("turn_in_progress", "A response is already streaming on this WebSocket connection"))
+            }
+            true
+        },
     }
-    if frame.opcode == http.WS_OPCODE_PONG { st.awaiting_pong = false; return true }
-    if frame.opcode == http.WS_OPCODE_CLOSE { return ws_cancel_and_close(fd, cancel_flag, 1000u16, mut st) }
-    if frame.opcode == http.WS_OPCODE_TEXT && frame.fin {
-        let cur = std.json.Cursor.new(bloodgate_core.utf8_slice_or(frame.payload.view_of(), ""))
-        let ev = bloodgate_core.json_str(cur, "type", "")
-        if ev == "response.interrupt" || ev == "response.cancel" {
-            cancel_flag.with { a => a.store(true, .Release) }
-            if !handle_ws_interrupt_event(fd, ev, cur, backend, handles) { st.ws_closed = true; return false }
-        } else if !ev.is_empty() {
-            let _ = send_ws_error(fd, bloodgate_core.bad_request_error("turn_in_progress", "A response is already streaming on this WebSocket connection"))
-        }
-    }
-    true
 }
 
 priv fn drain_ws_client_frames_during_turn(
@@ -233,7 +279,7 @@ priv fn drain_ws_client_frames_during_turn(
             .TooLarge => { let _ = ws_cancel_and_close(fd, cancel_flag, 1009u16, mut st); break },
             .Malformed => { let _ = ws_cancel_and_close(fd, cancel_flag, 1002u16, mut st); break },
             .Frame { frame, consumed } => {
-                st.ws_buf.consume(consumed); st.last_activity_ms = std.sys.Clock.now() / 1_000_000u64
+                st.ws_buf.consume(consumed); ws_note_activity(mut st, std.sys.Clock.now() / 1_000_000u64)
                 if !handle_ws_active_turn_frame(fd, frame, backend, handles, cancel_flag, mut st) { break }
             },
         }

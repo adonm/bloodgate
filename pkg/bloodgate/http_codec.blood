@@ -4,6 +4,7 @@ priv const MAX_HEADER_BYTES: u64 = 65_536u64
 priv const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024u64
 priv const MAX_WS_FRAME_BYTES: u64 = 16 * 1024 * 1024u64
 priv const HTTP_READ_TIMEOUT_MS: u64 = 30_000u64
+priv const HTTP_BODY_TIMEOUT_MS: u64 = 60_000u64
 priv const HTTP_KEEPALIVE_IDLE_MS: u64 = 5_000u64
 priv const WS_IDLE_PING_MS: u64 = 30_000u64
 priv const WS_IDLE_CLOSE_MS: u64 = 300_000u64
@@ -86,6 +87,13 @@ priv fn recv_with_poller(
     } catch { std.sys.IoError => .Error }
 }
 
+priv fn http_now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000u64 }
+priv fn http_deadline_ms(start_ms: u64, timeout_ms: u64) -> u64 { std.u64.saturating_add(start_ms, timeout_ms) }
+priv fn deadline_remaining_ms(deadline_ms: u64, now_ms: u64) -> Option<u64> {
+    if now_ms >= deadline_ms { .None } else { .Some(deadline_ms - now_ms) }
+}
+priv fn http_inbound_keep_alive(head: http.RequestHead) -> bool { !head.upgrade && head.minor >= 1u8 && head.keep_alive }
+
 priv fn build_http_conn_limits(max_head: u64, max_headers: u64, max_body: u64) -> http.ConnLimits
     requires max_head > 0u64 && max_head <= MAX_HEADER_BYTES && max_headers > 0u64 && max_body > 0u64 && max_body <= MAX_BODY_BYTES
     ensures { lim => lim.max_head <= MAX_HEADER_BYTES && lim.max_body <= MAX_BODY_BYTES } {
@@ -94,9 +102,10 @@ priv fn build_http_conn_limits(max_head: u64, max_headers: u64, max_body: u64) -
 
 priv fn recv_body_step(
     fd: std.os.Fd, mut poller_opt: Option<std.sys.Poller>, mut poll_events: Vec<std.sys.PollEvent>,
-    mut rx: std.bytes.Bytes, max_bytes: u64, eof_msg: str, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    mut rx: std.bytes.Bytes, max_bytes: u64, eof_msg: str, deadline_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<(), ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, max_bytes, HTTP_READ_TIMEOUT_MS, stop) {
+    let .Some(wait_ms) = deadline_remaining_ms(deadline_ms, http_now_ms()) else { return .Err(.Timeout) }
+    match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, max_bytes, wait_ms, stop) {
         .Bytes(_) => .Ok(()),
         .Timeout => .Err(.Timeout),
         .Shutdown | .Error => .Err(.Eof),
@@ -108,15 +117,19 @@ priv fn read_http_head_end(
     fd: std.os.Fd, mut poller_opt: Option<std.sys.Poller>, mut poll_events: Vec<std.sys.PollEvent>,
     mut rx: std.bytes.Bytes, first_byte_timeout_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<u64, ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let scan_pos: u64 = 0u64; let is_first = rx.is_empty()
+    let scan_pos: u64 = 0u64
+    let started_ms = http_now_ms()
+    let first_deadline_ms = http_deadline_ms(started_ms, first_byte_timeout_ms)
+    let head_deadline_ms = http_deadline_ms(started_ms, HTTP_READ_TIMEOUT_MS)
     loop {
         let found: Option<u64> = try { .Some(http.scan_head(rx.view_of(), mut scan_pos)?) } catch { std.NotFound => .None }
         if found is .Some(end) { return .Ok(end) }
         if rx.len() >= MAX_HEADER_BYTES {
             return .Err(.Error { status: 431u16, code: "request_header_fields_too_large", message: "Request headers exceed maximum size" })
         }
-        let wait_ms = if is_first { first_byte_timeout_ms } else { HTTP_READ_TIMEOUT_MS }
-        let started_empty = rx.is_empty(); is_first = false
+        let started_empty = rx.is_empty()
+        let deadline_ms = if started_empty { first_deadline_ms } else { head_deadline_ms }
+        let .Some(wait_ms) = deadline_remaining_ms(deadline_ms, http_now_ms()) else { return .Err(.Timeout) }
         match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, 16_384u64, wait_ms, stop) {
             .Bytes(_) => (),
             .Timeout => return .Err(.Timeout),
@@ -128,7 +141,7 @@ priv fn read_http_head_end(
 
 priv fn read_chunked_http_body(
     fd: std.os.Fd, mut poller_opt: Option<std.sys.Poller>, mut poll_events: Vec<std.sys.PollEvent>,
-    mut rx: std.bytes.Bytes, header_end: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    mut rx: std.bytes.Bytes, header_end: u64, deadline_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<(Vec<u8>, u64), ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let dec = http.ChunkedDecoder.new(); let out = std.bytes.Bytes.new(); let scan_pos = header_end
     loop {
@@ -143,18 +156,18 @@ priv fn read_chunked_http_body(
         if rx.len() >= header_end + MAX_BODY_BYTES + 65_536u64 {
             return .Err(.Error { status: 413u16, code: "payload_too_large", message: "Chunked request body exceeds maximum size" })
         }
-        if recv_body_step(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, "Connection closed before chunked body completed", stop) is .Err(e) { return .Err(e) }
+        if recv_body_step(fd, mut poller_opt, mut poll_events, mut rx, 32_768u64, "Connection closed before chunked body completed", deadline_ms, stop) is .Err(e) { return .Err(e) }
     }
 }
 
 priv fn read_fixed_http_body(
     fd: std.os.Fd, mut poller_opt: Option<std.sys.Poller>, mut poll_events: Vec<std.sys.PollEvent>,
-    mut rx: std.bytes.Bytes, header_end: u64, content_length: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    mut rx: std.bytes.Bytes, header_end: u64, content_length: u64, deadline_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<(Vec<u8>, u64), ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let need = header_end + content_length
     while rx.len() < need {
         let want = std.num.min<u64>(need - rx.len(), 65_536u64)
-        if recv_body_step(fd, mut poller_opt, mut poll_events, mut rx, want, "Connection closed before request body completed", stop) is .Err(e) { return .Err(e) }
+        if recv_body_step(fd, mut poller_opt, mut poll_events, mut rx, want, "Connection closed before request body completed", deadline_ms, stop) is .Err(e) { return .Err(e) }
     }
     let slice = rx.view_range(header_end, need)
     let bb = std.bytes.Bytes.with_capacity(slice.len)
@@ -180,12 +193,13 @@ priv fn read_http_request(
         return .Error { status: 413u16, code: "payload_too_large", message: "Request body exceeds maximum size" }
     }
     if head.expect_continue && (head.chunked || head.content_length > 0u64) && !send_raw(fd, b"HTTP/1.1 100 Continue\r\n\r\n") { return .Eof }
+    let body_deadline_ms = http_deadline_ms(http_now_ms(), HTTP_BODY_TIMEOUT_MS)
     let (body, consumed): (Vec<u8>, u64) = if head.chunked {
-        match read_chunked_http_body(fd, mut poller_opt, mut poll_events, mut rx, header_end, stop) { .Ok(p) => p, .Err(e) => return e }
+        match read_chunked_http_body(fd, mut poller_opt, mut poll_events, mut rx, header_end, body_deadline_ms, stop) { .Ok(p) => p, .Err(e) => return e }
     } else if head.content_length > 0u64 {
-        match read_fixed_http_body(fd, mut poller_opt, mut poll_events, mut rx, header_end, head.content_length, stop) { .Ok(p) => p, .Err(e) => return e }
+        match read_fixed_http_body(fd, mut poller_opt, mut poll_events, mut rx, header_end, head.content_length, body_deadline_ms, stop) { .Ok(p) => p, .Err(e) => return e }
     } else { ([], header_end) }
-    .Ok(HttpInboundRequest { method: head.method, path, headers, body, upgrade: head.upgrade, keep_alive: !head.upgrade && head.keep_alive, consumed })
+    .Ok(HttpInboundRequest { method: head.method, path, headers, body, upgrade: head.upgrade, keep_alive: http_inbound_keep_alive(head), consumed })
 }
 
 priv fn reason_phrase(status: u16) -> str {
