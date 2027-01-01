@@ -40,11 +40,11 @@ Live OS handles, leases, and pools are modeled with Blood's `linear` types so fo
 
 ## 4-Package Pure-Core Workspace Split (Complete)
 
-Root `workspace.blood` splits `bloodgate` into four capability-isolated packages (`19,552` LOC across `90` `.blood` files, every file ≤ 537 LOC):
+Root `workspace.blood` splits `bloodgate` into four capability-isolated packages (`19,559` LOC across `90` `.blood` files, every file ≤ 537 LOC):
 
 1. **`pkg/connect-rpc` (`connect_rpc`, `caps: []`, `382` LOC) & `pkg/openai-responses` (`openai_responses`, `caps: []`, `1,068` LOC):** Reusable zero-capability codecs for Connect-RPC 5-byte envelopes and OpenAI Responses API parsing/streaming/SSE.
 2. **`pkg/bloodgate-core` (`bloodgate_core`, `caps: []`, `4,813` LOC):** Holds pure DTOs, W3C `traceparent`/`x-request-id` correlation, JSON/protobuf helpers, error classification, header/checksum/UUID derivation, content-addressed `BlobStore`, Cursor & ACP protocol codecs, model catalog normalization, account pool routing state machine, declarative JSON config & JSONC merge, and usage snapshot normalization — `44` total pure VM tests across the 3 `caps: []` packages.
-3. **`pkg/bloodgate` (`bloodgate`, explicit OS `caps`, `13,275` LOC):** Owns HTTP/1.1 + SSE/WS server, HTTP/2 Connect-RPC transport (`pkg/pool`), held-run linear runtime pool, unified ACP process/mux/MCP runtime, app-level `AuthStore`/`Upstream`/`AcpRuntime` services, `@derive(cli.Command)` CLI, OAuth/vscdb auth, disk session cache, `pkg/log` + `pkg/metrics` + `pkg/otel.http` + `pkg/ratelimit`, and `74` native tests.
+3. **`pkg/bloodgate` (`bloodgate`, explicit OS `caps`, `13,282` LOC):** Owns HTTP/1.1 + SSE/WS server, HTTP/2 Connect-RPC transport (`pkg/pool`), held-run linear runtime pool, unified ACP process/mux/MCP runtime, app-level `AuthStore`/`Upstream`/`AcpRuntime` services, `@derive(cli.Command)` CLI, OAuth/vscdb auth, disk session cache, `pkg/log` + `pkg/metrics` + `pkg/otel.http` + `pkg/ratelimit`, and `74` native tests.
 4. **Boundary enforcement:** `bandage.toml` `[[boundary]]` rules isolate the three pure packages from `bloodgate` and OS/IO dependencies (`http`, `tls`, `bsqlite`, `metrics`, `log`, `schedule`, `otel`, `otel.http`).
 
 See the [Roadmap](../reference/roadmap.md) for Waves 1–5 tracking these improvements.
