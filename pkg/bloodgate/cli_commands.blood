@@ -107,7 +107,7 @@ priv fn cred_status_fields(cred: StoredCredential, now_ms: u64) -> CredStatusFie
     CredStatusFieldsJson { kind: cred_kind_label(cred), sub: cred_sub_opt(cred), status: cred_status_label(cred, now_ms) }
 }
 
-priv fn format_auth_status_json(store_path: str, store: BloodgateAuthStore, resolved: Option<LoadedCredential>, now_ms: u64) -> str {
+priv fn build_auth_status_report(store_path: str, store: BloodgateAuthStore, resolved: Option<LoadedCredential>, now_ms: u64) -> AuthStatusReportJson {
     let resolved_json: Option<ResolvedAuthJson> = if resolved is .Some(r) {
         .Some(ResolvedAuthJson { source: r.source.clone(), account: r.account.clone(), cred: cred_status_fields(r.cred, now_ms) })
     } else { .None }
@@ -118,31 +118,27 @@ priv fn format_auth_status_json(store_path: str, store: BloodgateAuthStore, reso
         let .Some(cred) = store.accounts.lookup(name) else { continue }
         accounts.push(AuthAccountStatusJson { name: name.clone(), active: store.active == .Some(name.clone()), cred: cred_status_fields(cred, now_ms) })
     }
-    std.json.encode_pretty<AuthStatusReportJson>(AuthStatusReportJson {
-        store_path: store_path.clone(), active_account: store.active.clone(), resolved: move resolved_json, accounts: move accounts,
-    })
+    AuthStatusReportJson { store_path: store_path.clone(), active_account: store.active.clone(), resolved: move resolved_json, accounts: move accounts }
 }
 
-priv fn print_auth_status_text(store_path: str, store: BloodgateAuthStore, resolved: Option<LoadedCredential>, now_ms: u64) needs { std.sys.Stdio } {
-    write_stdout_line("Store:  $store_path")
-    match resolved {
+priv fn print_auth_status_text(rep: AuthStatusReportJson) needs { std.sys.Stdio } {
+    write_stdout_line("Store:  ${rep.store_path}")
+    match rep.resolved {
         .Some(r) => {
             let acct = if r.account is .Some(a) { "$a " } else { "" }
-            let sub = if cred_sub_opt(r.cred) is .Some(s) { " [$s]" } else { "" }
-            write_stdout_line("Active: ${acct}(${cred_kind_label(r.cred)}, ${cred_status_label(r.cred, now_ms)})${sub}")
+            let sub = if r.cred.sub is .Some(s) { " [$s]" } else { "" }
+            write_stdout_line("Active: ${acct}(${r.cred.kind}, ${r.cred.status})${sub}")
             write_stdout_line("Source: ${r.source}")
         },
         .None => write_stdout_line("Active: none (run 'bloodgate login')"),
     }
-    let keys = store.accounts.keys_view()
-    if keys.len == 0u64 { write_stdout_line("Saved accounts: none"); return }
+    if rep.accounts.len() == 0u64 { write_stdout_line("Saved accounts: none"); return }
     write_stdout_line("Saved accounts:")
-    for i in 0..keys.len {
-        let name = keys[i]
-        let .Some(cred) = store.accounts.lookup(name) else { continue }
-        let mark = if store.active == .Some(name.clone()) { "*" } else { " " }
-        let sub = if cred_sub_opt(cred) is .Some(s) { "  $s" } else { "" }
-        write_stdout_line("  $mark $name  (${cred_kind_label(cred)}, ${cred_status_label(cred, now_ms)})${sub}")
+    for i in 0..rep.accounts.len() {
+        let a = rep.accounts[i]
+        let mark = if a.active { "*" } else { " " }
+        let sub = if a.cred.sub is .Some(s) { "  $s" } else { "" }
+        write_stdout_line("  $mark ${a.name}  (${a.cred.kind}, ${a.cred.status})${sub}")
     }
 }
 
@@ -151,8 +147,9 @@ pub fn run_cli_auth_status(cfg: bloodgate_core.ProxyConfig, json_out: bool) -> u
     let store = AuthStore.load_store(store_path)
     let now_ms = wall_epoch_ms()
     let resolved = (try AuthStore.load_credential(cfg.auth_file_override, cfg.account_override)).ok()
-    if json_out { write_stdout_line(format_auth_status_json(store_path, store, resolved, now_ms)) }
-    else { print_auth_status_text(store_path, store, resolved, now_ms) }
+    let rep = build_auth_status_report(store_path, store, resolved, now_ms)
+    if json_out { write_stdout_line(std.json.encode_pretty<AuthStatusReportJson>(rep)) }
+    else { print_auth_status_text(rep) }
     0u8
 }
 
