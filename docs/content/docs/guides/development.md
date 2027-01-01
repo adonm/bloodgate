@@ -51,6 +51,10 @@ blood test --skip-tag slow
 BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core/protocol_pbt_tests.blood pkg/bloodgate-core/state_machine_verify_tests.blood
 blood test pkg/bloodgate/runtime_pbt_tests.blood pkg/bloodgate/state_machine_verify_tests.blood
 
+# Seeded PBT sweep and raw-tape fuzz lane (pure VM)
+BLOOD_TEST_VM=1 blood test --seeds 0:16 -k pbt pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
+BLOOD_TEST_VM=1 blood test --engine vm --fuzz 2s -k "fuzz:" pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core
+
 # Re-run only previously failing tests
 blood test --failed
 ```

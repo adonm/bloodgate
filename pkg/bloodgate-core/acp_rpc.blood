@@ -1,23 +1,20 @@
 namespace bloodgate_core
 
-@derive(std.Json) @std.Json(rename_all: "camelCase") pub struct AcpSessionIdParams { pub session_id: str }
-@derive(std.Json) @std.Json(rename_all: "camelCase") priv struct AcpSetConfigParams { session_id: str, config_id: str, value: str }
-@derive(std.Json) @std.Json(rename_all: "camelCase") pub struct AcpAuthenticateParams { pub method_id: str }
-
-pub fn jsonrpc_encode_request_raw(req_id: u64, method: str, params_json: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + params_json.len())
-    try { jsonrpc.encode_request_raw_into(jsonrpc.Id.int(req_id.to_i64()), method, .Some(params_json.clone()), mut out)? } catch { jsonrpc.Error => return "{}" }
+pub fn encode_acp_client_request_json(req_id: u64, req: acp.ClientRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    try { acp.encode_client_request_into(jsonrpc.Id.int(req_id.to_i64()), req, mut out)? } catch { acp.Error => return "{}" }
     bytes_into_str_or(move out, "{}")
 }
-pub fn jsonrpc_encode_request_typed<P: std.Json>(req_id: u64, method: str, params: P) -> str {
-    let out = std.bytes.Bytes.with_capacity(128u64 + method.len())
-    try { jsonrpc.encode_request_typed_into<P>(jsonrpc.Id.int(req_id.to_i64()), method, params, mut out)? } catch { jsonrpc.Error => return "{}" }
+pub fn encode_acp_client_notification_json(note: acp.ClientNotification) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    try { acp.encode_client_notification_into(note, mut out)? } catch { acp.Error => return "{}" }
     bytes_into_str_or(move out, "{}")
 }
-pub fn jsonrpc_encode_notification_typed<P: std.Json>(method: str, params: P) -> str {
-    let out = std.bytes.Bytes.with_capacity(96u64 + method.len())
-    try { jsonrpc.encode_notification_typed_into<P>(method, params, mut out)? } catch { jsonrpc.Error => return "{}" }
-    bytes_into_str_or(move out, "{}")
+pub fn encode_acp_client_response_json(id: jsonrpc.Id, resp: acp.ClientResponse) -> str {
+    let fb = r#"{"jsonrpc":"2.0","result":{},"id":null}"#
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    try { acp.encode_client_response_into(id, resp, mut out)? } catch { acp.Error => return fb }
+    bytes_into_str_or(move out, fb)
 }
 pub fn jsonrpc_encode_result_raw(id: jsonrpc.Id, result_json: str) -> str {
     let fb = r#"{"jsonrpc":"2.0","result":{},"id":null}"#
@@ -31,8 +28,6 @@ pub fn jsonrpc_encode_error(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
     bytes_into_str_or(move out, r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#)
 }
 
-@derive(std.Json) priv struct AcpMcpHeader { name: str, value: str }
-@derive(std.Json) priv struct AcpMcpServer { @std.Json(rename: "type") kind: str = "http", name: str, url: str, headers: Vec<AcpMcpHeader> }
 @derive(std.Json) priv struct AcpSystemPromptAppend { append: str }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct AcpAntigravityMeta {
@@ -41,41 +36,46 @@ priv struct AcpAntigravityMeta {
 }
 @derive(std.Json) priv struct AcpSessionOpenMeta { antigravity: AcpAntigravityMeta }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpSessionOpenParams {
-    @std.Json(omit_empty: true) session_id: Option<str> = .None, cwd: str, mcp_servers: Vec<AcpMcpServer>,
-    @std.Json(rename: "_meta", omit_empty: true) meta: Option<AcpSessionOpenMeta> = .None,
-}
-@derive(std.Json) @std.Json(tag: "type")
-priv enum AcpPromptPart {
-    @std.Json(rename: "image") Image { data: str, @std.Json(rename: "mimeType") mime_type: str },
-    @std.Json(rename: "text") Text { text: str },
+priv struct AcpResumeParams {
+    session_id: str, cwd: str, mcp_servers: Vec<acp.McpServer>,
+    @std.Json(rename: "_meta", omit_empty: true) meta: Option<acp.Meta> = .None,
 }
 @derive(std.Json) priv struct AcpTraceMeta {
     @std.Json(rename: "x-request-id", omit_empty: true) request_id: str = "",
     @std.Json(omit_empty: true) traceparent: Option<str> = .None,
 }
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpPromptParams { session_id: str, prompt: Vec<AcpPromptPart>, @std.Json(rename: "_meta", omit_empty: true) meta: Option<AcpTraceMeta> = .None }
+
+priv fn acp_meta_opt<T: std.Json>(value: T) -> Option<acp.Meta> {
+    try { Option.Some(acp.Meta.from_typed<T>(value)?) } catch { acp.Error => .None }
+}
+priv fn encode_typed_request_wire<P: std.Json>(req_id: u64, method: str, params: P) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    try { jsonrpc.encode_request_typed_into<P>(jsonrpc.Id.int(req_id.to_i64()), method, params, mut out)? } catch { jsonrpc.Error => return "{}" }
+    bytes_into_str_or(move out, "{}")
+}
 
 priv fn encode_acp_session_open_json(
     backend: BackendKind, method: str, req_id: u64, session_id_opt: Option<str>,
     cwd: str, mcp_url_opt: Option<str>, instructions: str, has_tools: bool, trace: TraceContext = TraceContext {},
 ) -> str {
-    let mcp_servers: Vec<AcpMcpServer> = []
+    let mcp_servers: Vec<acp.McpServer> = []
     if mcp_url_opt is .Some(murl) {
-        let headers: Vec<AcpMcpHeader> = []
-        if !trace.request_id.is_empty() { headers.push(AcpMcpHeader { name: "x-request-id", value: trace.request_id.clone() }) }
-        if trace.traceparent() is .Some(tp) { headers.push(AcpMcpHeader { name: "traceparent", value: tp }) }
-        mcp_servers.push(AcpMcpServer { name: ACP_MCP_SERVER_NAME, url: murl.clone(), headers: move headers })
+        let headers: Vec<acp.HttpHeader> = []
+        if !trace.request_id.is_empty() { headers.push(acp.HttpHeader.new("x-request-id", trace.request_id.clone())) }
+        if trace.traceparent() is .Some(tp) { headers.push(acp.HttpHeader.new("traceparent", tp)) }
+        mcp_servers.push(acp.McpServer.Http { server: acp.McpServerHttp { name: ACP_MCP_SERVER_NAME, url: murl.clone(), headers: move headers, meta: .None } })
     }
-    let meta: Option<AcpSessionOpenMeta> = if backend is .Antigravity {
+    let meta: Option<acp.Meta> = if backend is .Antigravity {
         let parts: Vec<str> = []
         if session_id_opt.is_none() && !instructions.trim().is_empty() { parts.push(instructions.trim().clone()) }
         if has_tools { parts.push("IMPORTANT: When tools are needed, always call the provided mcp_bloodgate_* tools rather than built-in filesystem or shell tools.") }
         let sp: Option<AcpSystemPromptAppend> = if parts.is_empty() { .None } else { .Some(AcpSystemPromptAppend { append: std.text.join(parts, "\n\n") }) }
-        .Some(AcpSessionOpenMeta { antigravity: AcpAntigravityMeta { eager_mcp_servers: if mcp_url_opt.is_some() { [ACP_MCP_SERVER_NAME] } else { [] }, system_prompt: sp } })
+        acp_meta_opt<AcpSessionOpenMeta>(AcpSessionOpenMeta { antigravity: AcpAntigravityMeta { eager_mcp_servers: if mcp_url_opt.is_some() { [ACP_MCP_SERVER_NAME] } else { [] }, system_prompt: sp } })
     } else { .None }
-    jsonrpc_encode_request_typed(req_id, method, AcpSessionOpenParams { session_id: session_id_opt.clone(), cwd: cwd.clone(), mcp_servers: move mcp_servers, meta })
+    if session_id_opt is .Some(sid) {
+        return encode_typed_request_wire(req_id, method, AcpResumeParams { session_id: sid.clone(), cwd: cwd.clone(), mcp_servers: move mcp_servers, meta })
+    }
+    encode_acp_client_request_json(req_id, .NewSession { request: acp.NewSessionRequest { cwd: cwd.clone(), mcp_servers: move mcp_servers, meta } })
 }
 
 pub fn encode_acp_session_new_json(backend: BackendKind, req_id: u64, cwd: str, mcp_url_opt: Option<str>, instructions: str, has_tools: bool, trace: TraceContext = TraceContext {}) -> str {
@@ -85,7 +85,7 @@ pub fn encode_acp_session_resume_json(backend: BackendKind, req_id: u64, session
     encode_acp_session_open_json(backend, "session/resume", req_id, .Some(session_id.clone()), cwd, mcp_url_opt, instructions, has_tools, trace)
 }
 pub fn encode_acp_session_close_json(req_id: u64, session_id: str) -> str {
-    jsonrpc_encode_request_typed(req_id, "session/close", AcpSessionIdParams { session_id: session_id.clone() })
+    encode_acp_client_request_json(req_id, .CloseSession { request: acp.CloseSessionRequest { session_id: session_id.clone(), meta: .None } })
 }
 
 pub fn parse_acp_init_supports_session_close(init_result_json: str) -> bool {
@@ -101,19 +101,20 @@ pub fn parse_acp_init_supports_session_close(init_result_json: str) -> bool {
 }
 
 pub fn encode_acp_set_config_json(req_id: u64, session_id: str, config_id: str, value: str) -> str {
-    jsonrpc_encode_request_typed(req_id, "session/set_config_option", AcpSetConfigParams { session_id: session_id.clone(), config_id: config_id.clone(), value: value.clone() })
+    encode_acp_client_request_json(req_id, .SetSessionConfigOption { request: acp.SetSessionConfigOptionRequest {
+        session_id: session_id.clone(), config_id: config_id.clone(), value: .ValueId { value: value.clone() }, meta: .None,
+    } })
 }
 
 pub fn encode_acp_prompt_json(req_id: u64, session_id: str, text: str, images: Vec<openai_responses.ImageAttachment>, trace: TraceContext = TraceContext {}) -> str {
-    let prompt: Vec<AcpPromptPart> = Vec.with_capacity(images.len() + 1u64)
+    let prompt: Vec<acp.ContentBlock> = Vec.with_capacity(images.len() + 1u64)
     for i in 0u64..images.len() {
-        prompt.push(.Image { data: std.enc.base64_str(images[i].data.view_of(), std.enc.Base64.Standard), mime_type: images[i].mime_type.clone() })
+        prompt.push(acp.ContentBlock.image(std.enc.base64_str(images[i].data.view_of(), std.enc.Base64.Standard), images[i].mime_type.clone()))
     }
-    if !text.is_empty() || prompt.is_empty() { prompt.push(.Text { text: text.clone() }) }
-    let meta: Option<AcpTraceMeta> = if trace.is_empty() { .None } else { .Some(AcpTraceMeta { request_id: trace.request_id.clone(), traceparent: trace.traceparent() }) }
-    jsonrpc_encode_request_typed(req_id, "session/prompt", AcpPromptParams { session_id: session_id.clone(), prompt: move prompt, meta })
+    if !text.is_empty() || prompt.is_empty() { prompt.push(acp.ContentBlock.text(text.clone())) }
+    let meta: Option<acp.Meta> = if trace.is_empty() { .None } else { acp_meta_opt<AcpTraceMeta>(AcpTraceMeta { request_id: trace.request_id.clone(), traceparent: trace.traceparent() }) }
+    encode_acp_client_request_json(req_id, .Prompt { request: acp.PromptRequest { session_id: session_id.clone(), prompt: move prompt, meta } })
 }
-
 priv fn acp_msg_has_http_status(lower: str, code: str) -> bool {
     let prefixes: [str; 10] = ["http ", "http/1.1 ", "http/2 ", "status ", "status=", "status: ", "code ", "code=", "code: ", "error "]
     for i in 0u64..10u64 { if lower.contains("${prefixes[i]}${code}") { return true } }

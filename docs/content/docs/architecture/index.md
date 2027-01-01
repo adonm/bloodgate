@@ -12,7 +12,7 @@ icon: layers
 2. **Linear resource ownership (`17` linear types):** Live sockets, child processes, leases, and MCP bridges are modeled as `linear struct` / `linear enum` types (`IdleH2Conn`, `H2ConnPool`, `AcpChild`, `AcpIdlePool`, `AcpSessionLease`, `AcpCacheLease`, `HeldRunEntry`, `HeldRunPool`, `SpawnRunRequest`, `SpawnAcpRunRequest`, `ProxyHandles`, `McpToolInvocation`, `McpBridgeSlot`, `McpBridgeRegistry`, `AcpMuxCmd`, `MuxRpcWaiter`, `MuxPromptSub`) so dropped leases or leaked handles fail at compile time.
 3. **Structured concurrency with starvation-free MCP isolation:** `server.blood` orchestrates dedicated `std.tasks` worker pools (`fork` + `Channel`/`Sink` + `std.sync.Shared<Mutex<...>>`) with a **separate loopback HTTP listener and worker pool** for internal `/_internal/mcp/<id>` callbacks so blocking ACP `tools/call` callbacks can never starve public `/v1/responses` traffic.
 4. **Lazy backend activation & isolated sandboxes:** Startup spawns zero child processes and makes zero upstream calls. Backends initialize on first `/<backend>/v1/*` hit, Antigravity runs under an isolated `--gemini-dir` (`~/.cache/bloodgate/agy-gemini`, `toolPermission: "ask"`), Cursor tokens are never forwarded to Grok, and idle ACP processes are reaped automatically (`--acp-idle-secs`, default `3600s`).
-5. **Formal state-machine & property verification (`pkg/verify`):** Core protocol codecs and concurrent pools are tested with `14` `verify.property` suites, `3` stateful `Model`/`Sut` specs (`HeldRunPool`, `AccountPoolState`, `ResponseStreamBuilder`: `8` `.explore()`, `4` `.conform()`, `1` `.linearizable()`, `2` `.liveness()`), `14` `verify.breaks` mutation gates, and `@budget` allocation guards.
+5. **Formal state-machine & property verification (`pkg/verify`):** Core protocol codecs and concurrent pools are tested with `25` `verify.property` suites (including seeded `--seeds` sweeps and raw `fuzz:` tape roots), `8` stateful `Model`/`Sut` specs with seeded `verify.Spec.campaign` histories, `28` `verify.breaks` mutation gates, and `6` `@budget` allocation guards.
 
 ## System Topology & Worker Pools
 
@@ -54,11 +54,11 @@ flowchart TB
 
 ## 4-Package Workspace & Module Map
 
-Root `workspace.blood` splits `bloodgate` into three strictly pure `caps: []` packages and a capability-gated runtime shell (`90` `.blood` files, `19,541` LOC):
+Root `workspace.blood` splits `bloodgate` into three strictly pure `caps: []` packages and a capability-gated runtime shell (`90` `.blood` files, `19,544` LOC):
 
 | Package | Caps & Role | Key Modules | LOC | Tests |
 | --- | --- | --- | ---: | ---: |
 | **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` | `framing`, `framing_tests` | 382 | pure VM |
 | **`pkg/openai-responses`** (`openai_responses`) | `caps: []` | `types`, `parse`, `stream`, `sse`, `parse_tests`, `stream_verify_tests` | 1,068 | pure VM |
-| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 24 decomposed modules (production ≤ 405 LOC; tests ≤ 526 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 4,799 | `44` total (VM) |
-| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 55 decomposed modules (≤ 537 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 13,280 | `74` (native) |
+| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` | 24 decomposed modules (production ≤ 405 LOC; tests ≤ 526 LOC): `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `tracing`, `setup`, `config`, `auth_pool`, `usage_codec`, `errors`, `blobs`, `bench`, tests | 4,805 | `44` total (VM) |
+| **`pkg/bloodgate`** (`bloodgate`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`entry: "bloodgate.main"`) | 55 decomposed modules (≤ 537 LOC): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `run_manager`, `cursor_*`, `stream_driver`, `transport`, `h2_client`, `auth*`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `bench`, tests | 13,275 | `74` (native) |

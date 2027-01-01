@@ -184,17 +184,11 @@ pub fn AcpChild.read_line(mut acp: AcpChild, timeout_ms: u64) -> AcpReadLine nee
 pub fn AcpChild.abort(move acp: AcpChild) needs { std.sys.Process } { let AcpChild { child, .. } = move acp; std.sys.IoChild.abort(move child) }
 pub fn AcpChild.is_alive(mut acp: AcpChild) -> bool { (try { acp.child.try_wait()? } catch { std.sys.IoError => return false }).is_none() }
 
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpPermissionOutcomeInner { outcome: str, @std.Json(omit_empty: true) option_id: Option<str> = .None }
-@derive(std.Json)
-priv struct AcpPermissionResultJson { outcome: AcpPermissionOutcomeInner }
-
-pub fn send_acp_permission_outcome(mut acp: AcpChild, req_id_raw: str, option_id: str) {
+pub fn send_acp_permission_outcome(mut proc: AcpChild, req_id_raw: str, option_id: str) {
     let .Ok(id) = try jsonrpc.parse_id(req_id_raw) else { return }
     if id.is_null() { return }
-    let inner = if option_id.is_empty() { AcpPermissionOutcomeInner { outcome: "cancelled" } }
-        else { AcpPermissionOutcomeInner { outcome: "selected", option_id: .Some(option_id.clone()) } }
-    let _ = acp.send_line(bloodgate_core.jsonrpc_encode_result_raw(id, std.json.encode<AcpPermissionResultJson>(AcpPermissionResultJson { outcome: inner })))
+    let response = if option_id.is_empty() { acp.RequestPermissionResponse.cancelled() } else { acp.RequestPermissionResponse.selected(option_id.clone()) }
+    let _ = proc.send_line(bloodgate_core.encode_acp_client_response_json(id, .RequestPermission { response }))
 }
 
 pub fn send_acp_method_not_found(mut acp: AcpChild, req_id_raw: str, method: str) {
@@ -284,15 +278,6 @@ priv fn acp_auth_method_for_backend(backend: bloodgate_core.BackendKind, cfg: bl
     }
 }
 
-@derive(Copy, std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpInitFsCaps { read_text_file: bool = false, write_text_file: bool = false }
-@derive(Copy, std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpInitClientCaps { fs: AcpInitFsCaps = AcpInitFsCaps {}, terminal: bool = false }
-@derive(std.Json)
-priv struct AcpInitClientInfo { name: str = "bloodgate", title: str = "bloodgate", version: str }
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpInitParams { protocol_version: u64 = 1u64, client_capabilities: AcpInitClientCaps = AcpInitClientCaps {}, client_info: AcpInitClientInfo }
-
 pub fn AcpChild.spawn_and_init(
     backend: bloodgate_core.BackendKind, bin: str, cfg: bloodgate_core.ProxyConfig,
     cwd: str, cursor_token_opt: Option<str>, cached_agy_dir: Option<str> = .None,
@@ -305,24 +290,27 @@ pub fn AcpChild.spawn_and_init(
     }
     let line_framer = match (try acp.LineFramer.new(ACP_MAX_LINE_BYTES)) { .Ok(f) => move f, .Err(_) => fail .Spawn { detail: "Invalid ACP line framer limit" } }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail .Spawn { detail: "Failed to spawn ${backend.display_name()} CLI ($bin): ${std.text.show(e)}" } }
-    let acp = AcpChild {
+    let proc = AcpChild {
         backend, child, rx: std.bytes.Bytes.new(), framer: move line_framer, stderr_buf: std.bytes.Bytes.new(),
         next_id: 2u64, session_id: .None, bridge_id: .None, cache_key: .None, cwd: valid_cwd,
         model: "", thought_level: "", fast_mode: false, has_tools: false, tools_hash: 0u64, instructions_hash: 0u64,
         supports_session_close: false, last_used_ms: acp_monotonic_ms(),
     }
-    errdefer AcpChild.abort(move acp)
-    let init_req = bloodgate_core.jsonrpc_encode_request_typed(1u64, "initialize", AcpInitParams { client_info: AcpInitClientInfo { version: BLOODGATE_VERSION } })
-    if !acp.send_line(init_req) { fail .Io { detail: acp.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI") } }
-    acp.supports_session_close = bloodgate_core.parse_acp_init_supports_session_close(acp_wait_for_response(mut acp, 1u64, bloodgate_core.ACP_INIT_TIMEOUT_MS)?)
+    errdefer AcpChild.abort(move proc)
+    let init_req = bloodgate_core.encode_acp_client_request_json(1u64, .Initialize { request: acp.InitializeRequest {
+        protocol_version: acp.PROTOCOL_V1, client_capabilities: acp.ClientCapabilities.new(),
+        client_info: .Some(acp.Implementation { name: "bloodgate", title: .Some("bloodgate"), version: BLOODGATE_VERSION }), meta: .None,
+    } })
+    if !proc.send_line(init_req) { fail .Io { detail: proc.with_stderr_context("Failed to send ACP initialize to ${backend.display_name()} CLI") } }
+    proc.supports_session_close = bloodgate_core.parse_acp_init_supports_session_close(acp_wait_for_response(mut proc, 1u64, bloodgate_core.ACP_INIT_TIMEOUT_MS)?)
     if acp_auth_method_for_backend(backend, cfg) is .Some(method_id) {
-        let aid = acp_alloc_id(mut acp)
-        if !acp.send_line(bloodgate_core.jsonrpc_encode_request_typed(aid, "authenticate", bloodgate_core.AcpAuthenticateParams { method_id: method_id.clone() })) {
-            fail .Auth { detail: acp.with_stderr_context("Failed to send ACP authenticate to ${backend.display_name()} CLI") }
+        let aid = acp_alloc_id(mut proc)
+        if !proc.send_line(bloodgate_core.encode_acp_client_request_json(aid, .Authenticate { request: acp.AuthenticateRequest.new(method_id.clone()) })) {
+            fail .Auth { detail: proc.with_stderr_context("Failed to send ACP authenticate to ${backend.display_name()} CLI") }
         }
-        let _ = try { acp_wait_for_response(mut acp, aid, 10_000u64)? } catch { err => fail .Auth { detail: "${backend.display_name()} authentication failed: ${err.detail()}" } }
+        let _ = try { acp_wait_for_response(mut proc, aid, 10_000u64)? } catch { err => fail .Auth { detail: "${backend.display_name()} authentication failed: ${err.detail()}" } }
     }
-    move acp
+    move proc
 }
 
 pub fn AcpChild.try_close_session(mut acp: AcpChild) -> bool needs { std.sys.Clock } {
