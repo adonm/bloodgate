@@ -33,6 +33,11 @@ priv fn tr_alloc_id(mut tr: AcpTurnTransport) -> u64 { if tr_is_mux(tr) { acp_mu
 priv fn tr_send_cancel_if_direct(mut tr: AcpTurnTransport, sid: str) { if !tr_is_mux(tr) { let _ = tr.direct[0].send_line(encode_acp_session_cancel_json(sid)) } }
 priv fn tr_close_session_if_mux(tr: AcpTurnTransport, sid: str) { if tr_is_mux(tr) { mux_send_close_session(tr.mux[0].mux_tx, tr.mux[0].mux_state, sid) } }
 priv fn tr_stderr_context(mut tr: AcpTurnTransport, msg: str) -> str { if tr_is_mux(tr) { msg.clone() } else { tr.direct[0].with_stderr_context(msg) } }
+priv fn tr_supports_session_resume(backend: bloodgate_core.BackendKind, tr: AcpTurnTransport) -> bool {
+    if backend is .Antigravity { return true }
+    if tr_is_mux(tr) { std.sync.Shared.with_mutex(tr.mux[0].mux_state) { mut st => st.supports_session_resume } }
+    else { tr.direct[0].supports_session_resume }
+}
 
 priv fn tr_abort(move tr: AcpTurnTransport) needs { std.sys.Process } {
     let AcpTurnTransport { direct, mux } = move tr
@@ -85,7 +90,7 @@ priv struct AcpTurnCtx {
     pub trace: bloodgate_core.TraceContext, pub cfg: bloodgate_core.ProxyConfig,
     pub cli_bin: str, pub cwd: str, pub cursor_token: Option<str>, pub cached_agy_dir: Option<str>,
     pub has_tools: bool, pub cur_tools_hash: u64, pub cur_instructions_hash: u64,
-    pub allow_warm: bool, pub can_retry_warm: bool, pub bridge_id: str,
+    pub allow_warm: bool, pub can_retry_warm: bool, pub was_warm_child: bool = false, pub bridge_id: str,
     pub mcp_url_opt: Option<str> = .None, pub session_id: str = "",
     pub history: bloodgate_core.AcpHistoryPrefix = bloodgate_core.AcpHistoryPrefix { known: true },
     pub replay_from: u64 = 0u64, pub is_fresh_session: bool = true,
@@ -148,7 +153,7 @@ priv fn acp_open_transport(
     acp_mux_state: view std.sync.Shared<std.sync.Mutex<AcpMuxState>>,
 ) -> Option<AcpTurnTransport> needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if use_mux {
-        ctx.can_retry_warm = ctx.allow_warm
+        ctx.can_retry_warm = ctx.allow_warm; ctx.was_warm_child = true
         return .Some(tr_from_mux(AcpMuxTurnHandle {
             mux_tx: std.sync.Sink.share(acp_mux_tx), mux_state: std.sync.Shared.share(acp_mux_state),
             spawn: MuxSpawnSpec { cli_bin: ctx.cli_bin.clone(), cfg: ctx.cfg.clone(), cached_agy_dir: ctx.cached_agy_dir.clone() },
@@ -164,12 +169,12 @@ priv fn acp_open_transport(
     } else { .None }
     match move checked_out {
         .Some(c) => {
-            ctx.can_retry_warm = ctx.allow_warm
+            ctx.can_retry_warm = ctx.allow_warm; ctx.was_warm_child = true
             log_event(.Debug, "acp", "${ctx.backend.slug()} checked out warm child (has_session=${c.session_id.is_some()}, closeable=${c.supports_session_close})")
             .Some(tr_from_direct(move c))
         },
         .None => {
-            ctx.can_retry_warm = false
+            ctx.can_retry_warm = ctx.allow_warm; ctx.was_warm_child = false
             log_event(.Debug, "acp", "${ctx.backend.slug()} spawning fresh ACP child (${ctx.cli_bin})")
             match try AcpChild.spawn_and_init(ctx.backend, ctx.cli_bin, ctx.cfg, ctx.cwd, ctx.cursor_token, ctx.cached_agy_dir) {
                 .Ok(c) => .Some(tr_from_direct(move c)),
@@ -234,7 +239,7 @@ priv fn acp_try_resume_saved_session(
     move tr: AcpTurnTransport, mut ctx: AcpTurnCtx, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>,
     acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> (Option<AcpTurnTransport>, Option<AcpSessionLease>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if !ctx.allow_warm || !(ctx.backend is .Antigravity) || ctx.warm_mismatch || ctx.concurrent_collision { return (.Some(move tr), .None) }
+    if !ctx.allow_warm || !tr_supports_session_resume(ctx.backend, tr) || ctx.warm_mismatch || ctx.concurrent_collision { return (.Some(move tr), .None) }
     let .Some(pck) = ctx.req.prompt_cache_key else { return (.Some(move tr), .None) }
     if pck.is_empty() { return (.Some(move tr), .None) }
     let .Some(saved) = load_acp_saved_session(acp_meta, ctx.backend, pck, ctx.cfg.cache_dir_override, wall_epoch_ms()) else { return (.Some(move tr), .None) }
@@ -388,7 +393,7 @@ priv fn acp_wait_held_tool_outputs(
             let _ = ev_tx.try_send(.Failed(acp_held_timeout_error(ctx.backend)))
             return false
         }
-        if acp_poll_held_stream(mut tr, ctx, prompt_id, acp_held_poll_backoff_ms(held_for, 50u64), ev_tx, mut counters, mut clean_finish) is .Some(r) {
+        if acp_poll_held_stream(mut tr, ctx, prompt_id, acp_held_poll_backoff_ms(held_for, 10u64), ev_tx, mut counters, mut clean_finish) is .Some(r) {
             abort_all_pending_invocations(move batch, r); return false
         }
     }
@@ -415,7 +420,7 @@ priv fn acp_poll_stream_step(
     let timeout_ms = acp_effective_prompt_timeout(ctx.cfg, counters.emitted_output)
     let elapsed_ms = std.u64.saturating_sub(acp_monotonic_ms(), if !counters.emitted_output { turn_start_ms } else { counters.last_activity_ms })
     if elapsed_ms >= timeout_ms {
-        if !tr_is_mux(tr) && !counters.emitted_output && ctx.can_retry_warm {
+        if !tr_is_mux(tr) && !counters.emitted_output && ctx.can_retry_warm && ctx.was_warm_child {
             log_event_traced(.Warn, "acp", ctx.trace, "${ctx.backend.slug()} warm child exceeded TTFT timeout (${timeout_ms}ms); retrying fresh")
             should_retry_fresh = true; return false
         }
@@ -498,7 +503,7 @@ priv fn acp_finalize_turn(
     Vec.drain_with(move direct) { move acp =>
         if clean_finish && !ctx.concurrent_collision && has_lease {
             acp.history = history.clone()
-            if ctx.backend is .Antigravity && acp.cache_key is .Some(pck) { acp_save_session_record(acp_meta, ctx, pck, wall_epoch_ms(), history) }
+            if ((ctx.backend is .Antigravity) || acp.supports_session_resume) && acp.cache_key is .Some(pck) { acp_save_session_record(acp_meta, ctx, pck, wall_epoch_ms(), history) }
         }
         if clean_finish && acp.is_alive() && ctx.cfg.acp_max_idle_per_backend > 0u64
             && ((!ctx.concurrent_collision && acp.cache_key.is_some()) || (acp.supports_session_close && acp.try_close_session() && acp.is_alive())) {

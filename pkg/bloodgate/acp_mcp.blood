@@ -269,18 +269,7 @@ priv fn format_mcp_tool_result_json(id: jsonrpc.Id, output: str, is_error: bool)
     }))
 }
 
-pub fn handle_internal_mcp_request(
-    bridge_id: str, body: [u8], registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-) -> (u16, str) needs { std.sys.Random } {
-    handle_internal_mcp_request_inner(bridge_id, body, registry, false) { false }
-}
 
-pub fn handle_internal_mcp_request_with_stop(
-    bridge_id: str, body: [u8], registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> (u16, str) needs { std.sys.Random } {
-    handle_internal_mcp_request_inner(bridge_id, body, registry, true) { is_stop_requested(stop) }
-}
 
 priv fn mcp_lookup_bridge_tool(
     bridge_id: str, tool_name: str, lookup_name: str,
@@ -313,10 +302,7 @@ priv fn mcp_dispatch_tool_invocation(
     ok
 }
 
-priv fn mcp_wait_tool_reply(reply_ch: view std.sync.Channel<McpToolReply>, check_stop: bool, should_stop: () -> bool) -> McpToolReply {
-    if !check_stop {
-        return try { reply_ch.recv()? } catch { std.sync.ChannelClosed => McpToolReply { output: "Tool call cancelled", is_error: true } }
-    }
+priv fn mcp_wait_tool_reply(reply_ch: view std.sync.Channel<McpToolReply>, should_stop: () -> bool) -> McpToolReply {
     loop {
         if should_stop() { return McpToolReply { output: "Tool call cancelled (server shutting down)", is_error: true } }
         match reply_ch.recv_timeout(100_000_000u64) {
@@ -329,7 +315,7 @@ priv fn mcp_wait_tool_reply(reply_ch: view std.sync.Channel<McpToolReply>, check
 
 priv fn handle_mcp_tools_call(
     bridge_id: str, id: jsonrpc.Id, params_opt: Option<str>,
-    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, check_stop: bool, should_stop: () -> bool,
+    registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, should_stop: () -> bool,
 ) -> (u16, str) needs { std.sys.Random } {
     let (tool_name, raw_args) = match params_opt {
         .Some(raw) => {
@@ -352,13 +338,13 @@ priv fn handle_mcp_tools_call(
     if !mcp_dispatch_tool_invocation(bridge_id, move inv, registry) {
         return (200u16, format_mcp_tool_result_json(id, "ACP MCP bridge inactive for session", true))
     }
-    let reply = mcp_wait_tool_reply(reply_ch, check_stop, should_stop)
+    let reply = mcp_wait_tool_reply(reply_ch, should_stop)
     (200u16, format_mcp_tool_result_json(id, reply.output, reply.is_error))
 }
 
-priv fn handle_internal_mcp_request_inner(
+pub fn handle_internal_mcp_request(
     bridge_id: str, body: [u8], registry: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
-    check_stop: bool, should_stop: () -> bool,
+    should_stop: () -> bool,
 ) -> (u16, str) needs { std.sys.Random } {
     let incoming = match try jsonrpc.parse_incoming_bytes_with(body, jsonrpc.Options { max_batch_len: 0u64, ..jsonrpc.Options.default() }) {
         .Ok(v) => move v,
@@ -390,7 +376,7 @@ priv fn handle_internal_mcp_request_inner(
                 .None => (200u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.new(-32001i32, "Unknown MCP bridge session"))),
             }
         },
-        "tools/call" => handle_mcp_tools_call(bridge_id, req.id, req.params, registry, check_stop, should_stop),
+        "tools/call" => handle_mcp_tools_call(bridge_id, req.id, req.params, registry, should_stop),
         _ => (200u16, bloodgate_core.jsonrpc_encode_error(req.id, jsonrpc.RpcError.method_not_found_name(req.method))),
     }
 }

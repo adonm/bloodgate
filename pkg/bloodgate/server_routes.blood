@@ -26,19 +26,20 @@ priv fn find_published_model_json(published: Vec<bloodgate_core.PublishedModelEn
 
 priv fn dispatch_mcp_request(
     fd: std.os.Fd, req: HttpInboundRequest, trace: bloodgate_core.TraceContext,
-    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, use_stop: bool,
-) needs { std.Log, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    acp_mcp: view std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, ka: bool,
+) -> bool needs { std.Log, std.sys.Net, std.sys.Clock, std.sys.Random } {
     if req.method is .Post {
         let bridge_id = req.path[15u64..req.path.len()]
         let btrace = std.sync.Shared.with_mutex(acp_mcp) { mut reg => reg.trace_for_bridge(bridge_id) }
         let mcp_trace = merge_mcp_trace_context(req.headers, if btrace.is_empty() { trace } else { btrace })
         log_event_traced(.Debug, "mcp", mcp_trace, "POST /_internal/mcp/${bridge_id}")
-        let (status, resp_json) = if use_stop { handle_internal_mcp_request_with_stop(bridge_id, req.body.view_of(), acp_mcp, stop) } else { handle_internal_mcp_request(bridge_id, req.body.view_of(), acp_mcp) }
-        let _ = if status == 202u16 || resp_json.is_empty() { send_empty_response(fd, status, false, mcp_trace) } else { send_json_response(fd, status, resp_json, [], false, mcp_trace) }
-        return
+        let (status, resp_json) = handle_internal_mcp_request(bridge_id, req.body.view_of(), acp_mcp) { is_stop_requested(stop) }
+        let sent = if status == 202u16 || resp_json.is_empty() { send_empty_response(fd, status, ka, mcp_trace) } else { send_json_response(fd, status, resp_json, [], ka, mcp_trace) }
+        return sent && ka
     }
-    if req.method is .Delete { let _ = send_empty_response(fd, 204u16, false, trace); return }
+    if req.method is .Delete { return send_empty_response(fd, 204u16, ka, trace) && ka }
     let _ = send_json_response(fd, 405u16, r#"{"error":"method_not_allowed"}"#, [("Allow", "POST, DELETE")], false, trace)
+    false
 }
 
 priv fn collect_health_runtime_stats(handles: view ProxyHandles, now_ms: u64) -> (HealthRuntimeStats, bloodgate_core.ProxyConfig, str, u16, u64, u64) {
@@ -93,14 +94,7 @@ priv fn fetch_cursor_usage_json(handles: view ProxyHandles) -> Result<str, opena
     let tok = try { resolve_proxy_token(handles.auth, false)? } catch { e => return .Err(e) }
     let (api_base, web_base) = handles.config.with { c => (c.api_base.clone(), c.website_base.clone()) }
     let ids = std.sync.Shared.with_mutex(handles.state) { mut st => st.device_ids.clone() }
-    let snap = try { fetch_cursor_usage(api_base, web_base, tok, ids)? } catch {
-        e => {
-            let is_401 = is_auth_rejection(e)
-            if !is_401 { return .Err(classify_transport_rpc_error(e)) }
-            let tok2 = try { resolve_proxy_token(handles.auth, true)? } catch { e2 => return .Err(e2) }
-            try { fetch_cursor_usage(api_base, web_base, tok2, ids)? } catch { e2 => return .Err(classify_transport_rpc_error(e2)) }
-        },
-    }
+    let snap = try { with_proxy_token_refresh(handles.auth, tok) { t => try fetch_cursor_usage(api_base, web_base, t, ids) }? } catch { e => return .Err(e) }
     .Ok(bloodgate_core.encode_usage_snapshot_json(snap))
 }
 
@@ -266,7 +260,7 @@ priv fn dispatch_http_request(
             log_event_traced(.Warn, "http", trace, "rejected public request to internal MCP route ${req.path}")
             return send_err_ka(fd, http_err(404u16, "not_found", "Not found"), ka, trace)
         }
-        dispatch_mcp_request(fd, req, trace, handles.acp_mcp, stop, false); return false
+        return dispatch_mcp_request(fd, req, trace, handles.acp_mcp, stop, ka)
     }
     if req.method is .Get && (req.path == "/health" || req.path == "/") {
         let (stats, cfg, host, port, _, _) = collect_health_runtime_stats(handles, 0u64)

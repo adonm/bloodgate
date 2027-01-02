@@ -12,50 +12,14 @@ priv fn format_display_host(host: str) -> str {
     if host.contains(":") && !(host.starts_with("[") && host.ends_with("]")) { "[${host}]" } else { host.clone() }
 }
 
-priv fn connect_host_for_cli(host: str) -> str {
-    if host == "0.0.0.0" || host == "::" || host.is_empty() { "127.0.0.1" } else { host.clone() }
-}
-
-priv fn drain_health_probe_socket(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut tmp: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    loop {
-        if buf.len() >= 32_768u64 { return false }
-        tmp.clear()
-        match (try std.sys.Net.recv_upto(fd, mut tmp, 4_096u64)) {
-            .Ok(n) => if n == 0u64 { return true } else { buf.push_bytes(tmp.view_of()) },
-            .Err(e) => return !(e.kind is .WouldBlock),
-        }
-    }
-}
-
-priv fn extract_http_200_body(move buf: std.bytes.Bytes) -> Option<str> {
-    if buf.is_empty() { return .None }
-    let raw = bloodgate_core.bytes_into_str_or(move buf, "")
-    let .Some(idx) = (try raw.find("\r\n\r\n")).ok() else { return .None }
-    let head = raw[0u64..idx]
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") { return .None }
-    .Some(raw[(idx + 4u64)..raw.len()].trim().clone())
-}
-
-priv fn probe_daemon_health(host: str, port: u16) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let addr = "${format_display_host(connect_host_for_cli(host))}:${port}"
-    let .Ok(sock) = (try std.sys.SocketAddr.parse(addr)) else { return .None }
-    let .Ok(fd) = (try std.sys.Net.connect(sock, .Some(std.os.Timespec { sec: 1i64, nsec: 500_000_000i64 }))) else { return .None }
-    defer std.sys.Net.close_quiet(move fd)
-    if (try std.sys.Net.send(fd, "GET /health HTTP/1.1\r\nHost: ${addr}\r\nConnection: close\r\n\r\n")).is_err() { return .None }
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return .None }
-    let .Ok(poller) = (try std.sys.Poll.open()) else { return .None }
-    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
-    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_err() { return .None }
-    let buf = std.bytes.Bytes.new(); let tmp = std.bytes.Bytes.with_capacity(4_096u64)
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let deadline_ms = (std.sys.Clock.now() / 1_000_000u64) + 2_000u64
-    while buf.len() < 32_768u64 {
-        let now_ms = std.sys.Clock.now() / 1_000_000u64
-        if now_ms >= deadline_ms { break }
-        let .Ok(ready) = (try std.sys.Poll.wait(mut poller, mut events, .Some((deadline_ms - now_ms) * 1_000_000u64))) else { break }
-        if ready > 0u64 && drain_health_probe_socket(fd, mut buf, mut tmp) { break }
-    }
-    extract_http_200_body(move buf)
+priv fn probe_daemon_health(host: str, port: u16) -> Option<str> needs { http.Client } {
+    let url = "http://${bloodgate_core.format_url_host(host)}:${port}/health"
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 2_000 }).with_max_response_bytes(32_768u64)
+    let .Ok(resp) = (try http.Client.execute(req)) else { return .None }
+    if resp.status != 200u16 { return .None }
+    let body = (try std.text.from_utf8_slice(resp.body.view_of())).ok() ?? ""
+    let trimmed = body.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
 }
 
 @derive(std.Json)
@@ -177,7 +141,7 @@ pub fn run_doctor_backend_checks(cfg: bloodgate_core.ProxyConfig) -> (u64, Vec<D
 }
 
 pub fn run_doctor_checks(cfg: bloodgate_core.ProxyConfig) -> DoctorReport
-    needs { AuthStore, AcpRuntime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthStore, AcpRuntime, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let checks: Vec<DoctorCheck> = []
     let daemon_url = "http://${format_display_host(cfg.host)}:${cfg.port}"
     let daemon_running = match probe_daemon_health(cfg.host, cfg.port) {

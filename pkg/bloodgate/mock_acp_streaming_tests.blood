@@ -64,11 +64,11 @@ test "ACP unit edge cases: permissions, toolSummary stripping, MCP JSON-RPC, usa
             ("b1", r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#, 200u16, r#""protocolVersion":"2025-11-25""#),
         ]
         for i in 0u64..mcp_cases.len() {
-            let (st, body) = handle_internal_mcp_request(mcp_cases[i].0, mcp_cases[i].1, reg)
+            let (st, body) = handle_internal_mcp_request(mcp_cases[i].0, mcp_cases[i].1, reg) { false }
             assert st == mcp_cases[i].2
             if mcp_cases[i].3.is_empty() { assert body.is_empty() } else { assert body.contains(mcp_cases[i].3) }
         }
-        assert handle_internal_mcp_request("b1", r#"{"jsonrpc":"2.0","id":"req-1","method":"ping"}"#, reg).1.contains(r#""result":{}"#)
+        assert handle_internal_mcp_request("b1", r#"{"jsonrpc":"2.0","id":"req-1","method":"ping"}"#, reg) { false }.1.contains(r#""result":{}"#)
 
         let inv_ch = std.sync.Channel.unbounded<McpToolInvocation>()
         defer { std.sync.Channel.close_drain(move inv_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "test cleanup") } }
@@ -76,7 +76,7 @@ test "ACP unit edge cases: permissions, toolSummary stripping, MCP JSON-RPC, usa
         std.sync.Shared.with_mutex(reg) { mut r =>
             r.register("b_known", [openai_responses.ToolSpec { name: "read_file", description: "Read", parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"}}}"# }], move inv_tx)
         }
-        let (st_unk_t, body_unk_t) = handle_internal_mcp_request("b_known", r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#, reg)
+        let (st_unk_t, body_unk_t) = handle_internal_mcp_request("b_known", r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#, reg) { false }
         std.sync.Shared.with_mutex(reg) { mut r => r.unregister("b_known") }
         assert st_unk_t == 200u16
         acp_assert_contains(body_unk_t, [r#""isError":true"#, "Unknown tool: no_such_tool"])
@@ -102,8 +102,31 @@ test "ACP unit edge cases: permissions, toolSummary stripping, MCP JSON-RPC, usa
         tr_snake2.observe_cursor(.None, std.json.Cursor.new(r#"{"input_tokens":400,"output_tokens":50,"cache_read_tokens":600,"thought_tokens":15}"#))
         assert tr_snake2.take_step_usage() == openai_responses.TurnUsage { input_tokens: 1_000u64, output_tokens: 50u64, cache_read: 600u64, reasoning_tokens: 15u64 }
 
-        let tl_cases: Vec<(str, str)> = [("none", ""), ("off", ""), ("disabled", ""), ("extra-high", "xhigh"), ("extra_high", "xhigh")]
+        let tl_cases: Vec<(str, str)> = [("", ""), ("none", "none"), ("off", "none"), ("disabled", "none"), ("minimal", "minimal"), ("min", "minimal"), ("max", "max"), ("extra-high", "xhigh"), ("extra_high", "xhigh"), ("adaptive", "adaptive")]
         for i in 0u64..tl_cases.len() { assert bloodgate_core.normalize_acp_thought_level(tl_cases[i].0) == tl_cases[i].1 }
+
+        let stop_cases: Vec<(str, bool, str)> = [
+            ("end_turn", true, ""),
+            ("max_tokens", false, "max_output_tokens"),
+            ("max_turn_requests", false, "max_turn_requests"),
+            ("refusal", false, "content_filter"),
+            ("cancelled", false, "cancelled"),
+            ("vendor_limit", false, "vendor_limit"),
+        ]
+        for i in 0u64..stop_cases.len() {
+            let (sr, expect_done, expect_reason) = stop_cases[i]
+            let c = AcpPromptCounters {}
+            let act = finish_acp_prompt(std.json.Cursor.new("{\"id\":1,\"result\":{\"stopReason\":\"${sr}\"}}"), mut c)
+            if expect_done {
+                assert act is .TurnDone && (c.finish is .Some(.TurnDone { .. }))
+            } else {
+                assert act is .TurnIncomplete
+                match c.finish {
+                    .Some(.TurnIncomplete { reason, .. }) => assert reason == expect_reason,
+                    _ => assert false,
+                }
+            }
+        }
 
         let sample_utf8 = "a🚀b"
         let floor_cases: Vec<(u64, u64)> = [(0u64, 0u64), (1u64, 1u64), (2u64, 1u64), (3u64, 1u64), (4u64, 1u64), (5u64, 5u64), (99u64, 6u64)]
@@ -250,4 +273,88 @@ test "ACP E2E: concurrent dual-attach lease guard, child crash during held-wait,
         assert crash_follow.starts_with("HTTP/1.1 400 ") && crash_follow.contains("previous_response_not_found")
     })
     } }
+}
+
+
+test "Batch 2 transport reliability: MCP keep-alive reuse, HTTP 408 body timeout, and WS idle activity ordering" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        // 1. WS idle activity ordering: bytes arriving at/past pong deadline reset awaiting_pong instead of closing.
+        let ws_st = WsConnState { ws_buf: std.bytes.Bytes.new(), frag_buf: std.bytes.Bytes.new(), last_activity_ms: 1_000u64, awaiting_pong: true, pong_deadline_ms: 2_000u64 }
+        assert ws_should_close_idle(2_000u64, ws_st)
+        ws_note_activity(mut ws_st, 2_000u64)
+        assert !ws_st.awaiting_pong && ws_st.pong_deadline_ms == 0u64 && !ws_should_close_idle(2_000u64, ws_st)
+
+        // 2. MCP keep-alive over a single TCP connection: two sequential POSTs succeed with Connection: keep-alive.
+        let reg = std.sync.Shared.new_mutex(McpBridgeRegistry.new())
+        defer { std.sync.Shared.release_mutex_with(move reg) { move r => McpBridgeRegistry.release_all(move r) } }
+        let inv_ch = std.sync.Channel.unbounded<McpToolInvocation>()
+        defer { std.sync.Channel.close_drain(move inv_ch) { move inv => McpToolInvocation.abort_and_release(move inv, "cleanup") } }
+        let inv_tx = inv_ch.sink()
+        std.sync.Shared.with_mutex(reg) { mut r =>
+            r.register("b_ka", [openai_responses.ToolSpec { name: "ping_tool", description: "Ping", parameters_json: "{}", server: "proxy", is_custom: false }], move inv_tx)
+        }
+        let mcp_lfd = bind_proxy_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move mcp_lfd)
+        let mcp_port = std.sys.Net.local_port(mcp_lfd)?
+        let srv_stop = std.sync.Shared.share(stop); defer std.sync.Shared.release_atomic(move srv_stop)
+        let srv_reg = std.sync.Shared.share(reg); defer std.sync.Shared.release_mutex_with(move srv_reg) { move r => McpBridgeRegistry.release_all(move r) }
+        scope {
+            let srv_task = fork {
+                if (try std.sys.Net.accept(mcp_lfd)) is .Ok(cfd) { handle_mcp_connection(move cfd, srv_reg, srv_stop) }
+            }
+            defer std.tasks.Task.join_ok(move srv_task)
+            let cfd = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: mcp_port }, .None)?
+            defer std.sys.Net.close_quiet(move cfd)
+            let b1 = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#
+            let req1 = "POST /_internal/mcp/b_ka HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${b1.len()}\r\nConnection: keep-alive\r\n\r\n${b1}"
+            std.sys.Net.send(cfd, std.bytes.of_str(req1).view_of())?
+            let rx1 = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(cfd, mut rx1, 8_192u64)?
+            let r1 = bloodgate_core.bytes_into_str_or(move rx1, "")
+            acp_assert_contains(r1, ["HTTP/1.1 200 OK", "Connection: keep-alive", "protocolVersion"])
+            let b2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+            let req2 = "POST /_internal/mcp/b_ka HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${b2.len()}\r\nConnection: close\r\n\r\n${b2}"
+            std.sys.Net.send(cfd, std.bytes.of_str(req2).view_of())?
+            let rx2 = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Net.recv_upto(cfd, mut rx2, 8_192u64)?
+                if n == 0u64 { break }
+            }
+            let r2 = bloodgate_core.bytes_into_str_or(move rx2, "")
+            acp_assert_contains(r2, ["HTTP/1.1 200 OK", "Connection: close", "ping_tool"])
+        }
+
+        // 3. HTTP body read timeout returns 408 Request Timeout with x-should-retry: true.
+        let t_lfd = bind_proxy_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move t_lfd)
+        let t_port = std.sys.Net.local_port(t_lfd)?
+        let t_stop = std.sync.Shared.share(stop); defer std.sync.Shared.release_atomic(move t_stop)
+        scope {
+            let t_srv = fork {
+                if (try std.sys.Net.accept(t_lfd)) is .Ok(sfd) {
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let poller_opt = open_fd_poller(sfd); defer close_poller_opt(mut poller_opt)
+                    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64); let rx = std.bytes.Bytes.new()
+                    match read_http_request(sfd, mut poller_opt, mut pevs, mut rx, 1_000u64, t_stop, 120u64) {
+                        .Error { status, code, message } => send_read_http_error(sfd, status, code, message),
+                        _ => assert false,
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move t_srv)
+            let cfd = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: t_port }, .None)?
+            defer std.sys.Net.close_quiet(move cfd)
+            std.sys.Net.send(cfd, b"POST /cursor/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 500\r\n\r\npartial")?
+            let resp_buf = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Net.recv_upto(cfd, mut resp_buf, 8_192u64)?
+                if n == 0u64 { break }
+            }
+            let resp = bloodgate_core.bytes_into_str_or(move resp_buf, "")
+            acp_assert_contains(resp, ["HTTP/1.1 408", "x-should-retry: true", "request_body_timeout", "Connection: close"])
+        }
+    }
 }

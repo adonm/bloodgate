@@ -198,7 +198,7 @@ priv fn recv_ws_idle_bytes(
     mut st: WsConnState, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match recv_with_poller(fd, mut poller_opt, mut poll_events, mut st.ws_buf, 32_768u64, WS_IDLE_PING_MS, stop) {
-        .Bytes(_) => ws_tick_idle(fd, std.sys.Clock.now() / 1_000_000u64, mut st),
+        .Bytes(_) => { ws_note_activity(mut st, std.sys.Clock.now() / 1_000_000u64); true },
         .Timeout => ws_tick_idle(fd, std.sys.Clock.now() / 1_000_000u64, mut st),
         .Shutdown => { let _ = send_ws_close(fd, 1001u16); false },
         .Eof | .Error => false,
@@ -239,6 +239,16 @@ priv fn poll_ws_client_during_turn(
             .Shutdown => ws_cancel_and_close(fd, cancel_flag, 1001u16, mut st),
             .Eof | .Error => ws_cancel_and_close(fd, cancel_flag, 0u16, mut st),
         }
+    }
+    if set_nonblock_quiet(fd, true) {
+        let probed: bool = try {
+            let n = std.sys.Net.recv_upto(fd, mut st.ws_buf, 16_384u64)?
+            if n == 0u64 { ws_cancel_and_close(fd, cancel_flag, 0u16, mut st) } else { st.need_more_ws = false; true }
+        } catch {
+            e => if e.kind is .WouldBlock { false } else { ws_cancel_and_close(fd, cancel_flag, 0u16, mut st) },
+        }
+        let _ = set_nonblock_quiet(fd, false)
+        if probed || st.ws_closed { return probed }
     }
     match turn_ev_ch.recv_timeout(20_000_000u64) {
         .Ok(msg) => deliver_ws_turn_msg(fd, msg, backend, handles, cancel_flag, false, mut st),

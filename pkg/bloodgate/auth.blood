@@ -129,18 +129,27 @@ pub struct AuthState {
     pub loaded_stat: Option<(i64, u64)> = .None, pub loaded_source_stat: Option<(i64, u64)> = .None,
     pub last_stat_check_ms: u64 = 0u64, pub has_stat_checked: bool = false,
     pub stat_check_interval_ms: u64 = AUTH_STAT_CHECK_INTERVAL_MS, pub account_tokens: Map<str, (str, Option<u64>)>,
+    pub pool_accounts_sig: Option<(str, Option<(i64, u64)>)> = .None,
+    pub pool_accounts_cache: Option<(Vec<str>, Option<str>)> = .None,
 }
 
 pub fn AuthState.new(api_base: str, auth_file: Option<str>, account: Option<str>) -> AuthState {
     AuthState { api_base: api_base.clone(), auth_file: auth_file.clone(), account: account.clone(), account_tokens: Map.new() }
 }
 
-pub fn AuthState.list_pool_accounts(state: AuthState) -> (Vec<str>, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+pub fn AuthState.list_pool_accounts(mut state: AuthState) -> (Vec<str>, Option<str>) needs { std.sys.Env, std.sys.Fs } {
     if resolved_account_override(state.account).is_some() { return ([], .None) }
     let path = state.auth_file.clone() ?? bloodgate_auth_file_path()
-    if !(std.sys.Fs.exists(path) ?? false) { return ([], .None) }
+    let stat = file_stat_sig(path)
+    if stat.is_none() { state.pool_accounts_sig = .None; state.pool_accounts_cache = .None; return ([], .None) }
+    let key = (path.clone(), stat)
+    if state.pool_accounts_sig == .Some(key.clone()) {
+        if state.pool_accounts_cache is .Some(cached) { return cached.clone() }
+    }
     let store = load_bloodgate_auth_store(path); let names = store.accounts.keys(); names.sort()
-    (names, store.active)
+    let res = (names, store.active)
+    state.pool_accounts_sig = .Some(key); state.pool_accounts_cache = .Some(res.clone())
+    res
 }
 
 pub fn AuthState.resolve_token_for_account(mut state: AuthState, account_name: str, force_refresh: bool) -> str
@@ -303,12 +312,16 @@ test "bloodgate standalone auth store save, switch, remove, and hot-reload" {
         let _ = switch_active_account(store_path, "personal")?
         assert load_stored_credential_info(.Some(store_path.clone()), .None)?.account == .Some("personal")
         let auth = AuthState.new(bloodgate_core.CURSOR_API_BASE, .Some(store_path.clone()), .None)
+        assert auth.list_pool_accounts() == (["personal", "work"], .Some("personal"))
+        assert auth.list_pool_accounts() == (["personal", "work"], .Some("personal"))
         assert auth.resolve_token(false)? == jwt2 && auth.cached_access_exp_ms == .Some(4_000_000_000_000u64)
         let _ = switch_active_account(store_path, "work")?; let _ = save_account_credential(store_path, "extra", .ApiKey { key: "crsr_extra" }, false)?
+        assert auth.list_pool_accounts() == (["extra", "personal", "work"], .Some("work"))
         assert auth.resolve_token(false)? == jwt2
         auth.stat_check_interval_ms = 0u64; assert auth.resolve_token(false)? == jwt1
         let (removed, after) = remove_account_credential(store_path, .Some("work"))?
         assert removed == "work" && !after.accounts.contains("work") && after.active == .Some("personal")
+        assert auth.list_pool_accounts() == (["extra", "personal"], .Some("personal"))
     }
 }
 

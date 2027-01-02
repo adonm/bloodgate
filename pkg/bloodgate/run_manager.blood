@@ -205,9 +205,8 @@ priv fn resolve_or_create_cursor_conv(
 }
 
 priv fn spawn_fresh_run_entry(
-    req: openai_responses.ResponsesRequest, trace: bloodgate_core.TraceContext, handles: view ProxyHandles,
-    response_id: str, now_ms: u64, ttl_ms: u64, max_held: u64, read_only: bool, force_refresh_token: bool,
-    exclude_accounts: Vec<str> = [],
+    req: openai_responses.ResponsesRequest, handles: view ProxyHandles, response_id: str,
+    now_ms: u64, opts: StreamDriverOptions, force_refresh_token: bool, exclude_accounts: Vec<str> = [],
 ) -> Result<HeldRunEntry, openai_responses.HttpErrorResponse>
     needs { Upstream, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let selected_account = select_cursor_pool_account(handles, req.prompt_cache_key, exclude_accounts, now_ms)
@@ -216,27 +215,27 @@ priv fn spawn_fresh_run_entry(
     let sel = resolve_proxy_model_selection_with_handles(handles, token, req.model, req.reasoning_effort)
 
     let (conv_id, checkpoint, abort_conv_id, ids, compress, allow_local) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        let (cid, cp, abort_cid) = resolve_or_create_cursor_conv(mut st, req, sel.wire_model_id, now_ms, read_only)
+        let (cid, cp, abort_cid) = resolve_or_create_cursor_conv(mut st, req, sel.wire_model_id, now_ms, opts.read_only)
         (cid, cp, abort_cid, st.device_ids.clone(), st.config.compress_runs, st.config.allow_insecure_local)
     }
     if abort_conv_id is .Some(old_cid) {
         abort_held_runs(std.sync.Shared.with_mutex(handles.held) { mut p => p.take_conversation_for_backend(.Cursor, old_cid) }, "superseded by new turn")
     }
-    evict_held_runs(std.sync.Shared.with_mutex(handles.held) { mut p => p.take_evicted_if_over_for_pool(false, max_held) }, handles.metrics)
+    evict_held_runs(std.sync.Shared.with_mutex(handles.held) { mut p => p.take_evicted_if_over_for_pool(false, opts.max_held) }, handles.metrics)
 
     let user_text = if !req.latest_user_text.is_empty() { req.latest_user_text.clone() }
         else if !req.tool_outputs.is_empty() { "Continue based on the tool outputs provided in the conversation history." } else { "" }
     let cmd_ch = std.sync.Channel.unbounded<bloodgate_core.RunCommand>(); let cmd_tx = cmd_ch.sink()
     let ev_ch = std.sync.Channel.unbounded<bloodgate_core.RunStepEvent>(); let ev_tx = ev_ch.sink()
     let spawn_req = SpawnRunRequest {
-        origin, token, device_ids: ids, compress, allow_insecure_local: allow_local, held_run_ttl_ms: ttl_ms, read_only,
+        origin, token, device_ids: ids, compress, allow_insecure_local: allow_local, held_run_ttl_ms: opts.ttl_ms, read_only: opts.read_only,
         req_spec: bloodgate_core.RunRequestSpec {
             conversation_id: conv_id.clone(), conversation_group_id: req.prompt_cache_key.clone() ?? conv_id.clone(),
             run_id: new_uuid_v4(), model_id: sel.wire_model_id, max_mode: sel.max_mode, parameters: sel.parameters,
             text: user_text, instructions: req.instructions.clone(), history: req.history.clone(), images: req.images.clone(),
             tools: req.tools.clone(), conversation_state: checkpoint, workspace_dir: req.workspace_dir.clone(), resume: false,
         },
-        trace: trace.clone(), cmd_rx: move cmd_ch, ev_tx: move ev_tx,
+        trace: opts.trace.clone(), cmd_rx: move cmd_ch, ev_tx: move ev_tx,
     }
     if handles.spawn_tx.try_send(move spawn_req) is .Err(se) {
         std.sync.Sink.release(move cmd_tx); std.sync.Channel.release(move ev_ch)

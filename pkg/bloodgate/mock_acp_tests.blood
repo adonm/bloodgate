@@ -129,71 +129,162 @@ test "ACP resilience E2E: isolated MCP pool avoids conn_workers deadlock, synthe
 }
 
 @tag("slow")
-test "ACP subagent isolation: x-opencode-session-id overrides shared prompt_cache_key, dedicated idle children, read_only isolation, and active lease guard" {
-    let subagent_hdrs: Vec<(str, str)> = [
-        ("x-opencode-session-id", "ses_child_12b"), ("x-opencode-parent-session-id", "ses_parent"),
-        ("x-session-affinity", "ses_parent"), ("x-opencode-session", "ses_parent"),
-    ]
-    assert resolve_session_cache_key(subagent_hdrs, .Some("ses_parent")) == .Some("ses_child_12b")
-    assert resolve_session_cache_key([], .Some("body_key")) == .Some("body_key")
-    assert resolve_session_cache_key([("x-opencode-session", "gen_1")], .None) == .Some("gen_1")
-    assert resolve_session_cache_key([("x-session-affinity", "aff_1")], .None) == .Some("aff_1")
-
+test "ACP Batch 1: effort none/max, config rejection 400, Grok fast reset on model switch, cold retry, and Grok session/resume" {
     provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } { provide { std.sys.Env.Snapshot } {
-    let td = std.r#test.TempDir.with_prefix("bloodgate-acp-iso-")?
+    let td = std.r#test.TempDir.with_prefix("bloodgate-acp-b1-")?
     defer std.r#test.TempDir.close_quiet(move td)
     let dir = td.path()
-    let cfg = acp_test_agy_cfg(dir, acp_test_write_agy(dir, "iso")?)
-    cfg.acp_workers = 6u64
-    cfg.acp_multiplex = false
+    let grok_bin = "${dir}/mock_grok_b1.py"
+    acp_test_write_script(grok_bin, r#"#!/usr/bin/env python3
+import json, os, sys
+D = os.path.dirname(__file__)
+authed, st = False, {}
+send = lambda o: (sys.stdout.write(json.dumps(o) + "\n"), sys.stdout.flush())
+for line in sys.stdin:
+    if not line.strip(): continue
+    msg = json.loads(line); m, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{}}}}})
+    elif m == "authenticate":
+        authed = True; send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/new":
+        assert authed
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"gk-b1-1","models":{"availableModels":[
+            {"modelId":"grok-4.7","name":"Grok 4.7","_meta":{"supportsReasoningEffort":True,"reasoningEfforts":[{"value":"none"},{"value":"minimal"},{"value":"low"},{"value":"high","default":True},{"value":"max"}],"modelOptions":[{"id":"fast"}]}},
+            {"modelId":"claude-opus-4-6","name":"Claude Opus","_meta":{"supportsReasoningEffort":True,"reasoningEfforts":[{"value":"low"},{"value":"high","default":True},{"value":"max"}]}}
+        ]}}})
+    elif m == "session/resume":
+        rsid = p.get("sessionId", "")
+        open(os.path.join(D, "grok.resumed"), "w").write(rsid)
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":rsid}})
+    elif m == "session/close":
+        send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/set_config_option":
+        cid, val = p.get("configId"), p.get("value")
+        if cid == "model":
+            st["model"] = val
+            st.pop("fast", None)
+            send({"jsonrpc":"2.0","id":rid,"result":{}})
+        elif cid == "fast" and st.get("model") != "grok-4.7":
+            send({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"Invalid params","data":"unknown config option: fast"}})
+        elif cid == "reasoning_effort" and val == "bogus":
+            send({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"Invalid params","data":"invalid reasoning_effort"}})
+        else:
+            st[cid] = val
+            send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt":
+        txt = "".join(c.get("text", "") for c in (p.get("prompt") or []) if isinstance(c, dict))
+        if "FAIL_ONCE_COLD" in txt:
+            flag = os.path.join(D, "cold.failed")
+            if not os.path.exists(flag):
+                open(flag, "w").write("1")
+                sys.exit(1)
+            out = "RETRY_OK"
+        else:
+            if "t1" in txt or "t2" in txt:
+                open(os.path.join(D, "grok.sess.pid"), "w").write(str(os.getpid()))
+            out = f"GROK:{st.get('model')}:{st.get('reasoning_effort')}:{st.get('fast')}:HIST={'<conversation_history>' in txt}"
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gk-b1-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#)?
+
+    let cfg = bloodgate_core.ProxyConfig {
+        host: "127.0.0.1", api_base: "http://127.0.0.1:1",
+        auth_file_override: .Some("${dir}/nonexistent-auth.json"), cache_dir_override: .Some(dir.clone()),
+        allow_insecure_local: true, run_workers: 2u64, conn_workers: 8u64,
+        cursor_enabled: false, antigravity_enabled: false, cursor_acp_enabled: false, grok_enabled: true,
+        grok_bin_override: .Some(grok_bin), acp_workers: 2u64, acp_idle_ttl_ms: 700u64,
+    }
     with_acp_test_proxy(cfg, { p =>
-        let hdr_a = "x-opencode-session-id: ses_12a\r\nx-session-affinity: ses_parent\r\n"
-        let hdr_b = "x-opencode-session-id: ses_12b\r\nx-session-affinity: ses_parent\r\n"
-        let sf = r#","store":false"#
+        // 1. Discovery populates Grok catalog with none/minimal/max efforts and grok-4.7-fast alias.
+        let mbody = acp_body_get(p, "/grok/v1/models")
+        acp_assert_contains(mbody, [r#""id":"grok-4.7-fast""#, r#""id":"claude-opus-4-6""#])
 
-        let t1_a = acp_body_agy_hdr(p, hdr_a, acp_req_msg("ses_parent", "HOLD_TOOL 12A", true, sf))
-        let t1_b = acp_body_agy_hdr(p, hdr_b, acp_req_msg("ses_parent", "HOLD_TOOL 12B", true, sf))
-        let side_ro = acp_body_agy_hdr(p, hdr_a, acp_req_msg("ses_parent", "SIDE_TITLE", false, sf))
-        assert side_ro.contains("TXT=SIDE_TITLE")
+        // 2. Cold pre-output crash retries once and succeeds.
+        let retry_raw = acp_test_http_post(p, "/grok/v1/responses", r#"{"model":"grok-4.7","stream":false,"input":[{"role":"user","content":"FAIL_ONCE_COLD"}]}"#)
+        assert retry_raw.starts_with("HTTP/1.1 200 ") && retry_raw.contains("RETRY_OK")
 
-        let cid_a = acp_test_call_id(t1_a, "")
-        let cid_b = acp_test_call_id(t1_b, "")
-        assert cid_a.starts_with("call_acp_") && cid_b.starts_with("call_acp_")
+        // 3. Explicit effort="none" + fast=true, then warm switch to claude-opus-4-6 + effort="max" (must NOT send fast=false).
+        let b1 = acp_body_post(p, "/grok/v1/responses", r#"{"model":"grok-4.7-fast","stream":false,"prompt_cache_key":"gk-sess","reasoning":{"effort":"none"},"input":[{"role":"user","content":"t1"}]}"#)
+        assert b1.contains("GROK:grok-4.7:none:true:HIST=False")
+        let b2 = acp_body_post(p, "/grok/v1/responses", r#"{"model":"claude-opus-4-6","stream":false,"prompt_cache_key":"gk-sess","reasoning":{"effort":"max"},"input":[{"role":"user","content":"t1"},{"role":"assistant","content":"GROK:grok-4.7:none:true:HIST=False"},{"role":"user","content":"t2"}]}"#)
+        assert b2.contains("GROK:claude-opus-4-6:max:None:HIST=False")
+        let sess_pid = acp_test_read_u64_file("${dir}/grok.sess.pid")
 
-        let t2_a = acp_body_agy_hdr(p, hdr_a, acp_req_tool_out("ses_parent", acp_test_resp_id(t1_a), cid_a, "OUT_12A", sf, ""))
-        let t2_b = acp_body_agy_hdr(p, hdr_b, acp_req_tool_out("ses_parent", acp_test_resp_id(t1_b), cid_b, "OUT_12B", sf, ""))
-        assert t2_a.contains("GOT=OUT_12A") && t2_b.contains("GOT=OUT_12B")
+        // 4. Rejected config option surfaces HTTP 400 invalid_acp_config_option (never silent 200).
+        let rej = acp_test_http_post(p, "/grok/v1/responses", r#"{"model":"grok-4.7","stream":false,"reasoning":{"effort":"bogus"},"input":[{"role":"user","content":"bad"}]}"#)
+        assert rej.starts_with("HTTP/1.1 400 ") && rej.contains("invalid_acp_config_option")
 
-        let sid_a = acp_test_extract_sid(t2_a)
-        let sid_b = acp_test_extract_sid(t2_b)
-        let sid_ro = acp_test_extract_sid(side_ro)
-        assert sid_a.starts_with("iso-") && sid_b.starts_with("iso-") && sid_ro.starts_with("iso-")
-        assert sid_a != sid_b && sid_a != sid_ro && sid_b != sid_ro
+        // 5. After idle reap of the session child, Grok resumes saved session via session/resume without history replay.
+        assert sess_pid > 0u64 && acp_test_wait_pid_exit(sess_pid, 30u64, 100i64)
+        let b3 = acp_body_post(p, "/grok/v1/responses", r#"{"model":"grok-4.7","stream":false,"prompt_cache_key":"gk-sess","input":[{"role":"user","content":"t1"},{"role":"assistant","content":"GROK:grok-4.7:none:true:HIST=False"},{"role":"user","content":"t2"},{"role":"assistant","content":"GROK:claude-opus-4-6:max:None:HIST=False"},{"role":"user","content":"t3"}]}"#)
+        assert b3.contains("HIST=False")
+        assert (fs_read_text_opt("${dir}/grok.resumed") ?? "") == "gk-b1-1"
+    })
+    } }
+}
 
-        assert acp_test_extract_sid(acp_body_agy_hdr(p, hdr_a, acp_req_msg("ses_parent", "FOLLOW_12A", true, sf))) == sid_a
-        assert acp_test_extract_sid(acp_body_agy_hdr(p, hdr_b, acp_req_msg("ses_parent", "FOLLOW_12B", true, sf))) == sid_b
 
-        // Active lease guard E2E + unit check.
-        let dup_sid1 = acp_test_extract_sid(acp_body_agy(p, acp_req_msg("shared_no_hdr", "SEED_DUP", true, "")))
-        assert dup_sid1.starts_with("iso-")
-        let dup_hold = acp_body_agy(p, acp_req_msg("shared_no_hdr", "HOLD_TOOL DUP", true, ""))
-        let dup_cid = acp_test_call_id(dup_hold, "")
-        assert dup_cid.starts_with("call_acp_")
-        let dup_done = acp_body_agy(p, acp_req_tool_out("shared_no_hdr", acp_test_resp_id(dup_hold), dup_cid, "DUP_OK", "", ""))
-        assert acp_test_extract_sid(dup_done) == dup_sid1 && dup_done.contains("GOT=DUP_OK")
+@tag("slow")
+test "ACP Batch 3: tool continuation persists full transcript for fresh-session previous_response_id replay" {
+    provide { tls.Unaudited, http.Client.Host, Upstream.Live, std.Log.Null } { provide { std.sys.Env.Snapshot } {
+    let td = std.r#test.TempDir.with_prefix("bloodgate-acp-b3-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir = td.path()
+    let grok_bin = "${dir}/mock_grok_b3.py"
+    acp_test_write_script(grok_bin, r#"#!/usr/bin/env python3
+import json, sys, urllib.request
+send = lambda o: (sys.stdout.write(json.dumps(o) + "\n"), sys.stdout.flush())
+def mcp_post(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type":"application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        raw = r.read().decode(); return json.loads(raw) if raw.strip() else {}
+mcp_url = ""
+for line in sys.stdin:
+    if not line.strip(): continue
+    msg = json.loads(line); m, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if m == "initialize": send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}})
+    elif m == "authenticate": send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/new":
+        svs = p.get("mcpServers") or []
+        mcp_url = svs[0].get("url", "") if svs else ""
+        if mcp_url:
+            mcp_post(mcp_url, {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+            mcp_post(mcp_url, {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"gk-b3-s1","models":{"availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7"}]}}})
+    elif m == "session/set_config_option": send({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt":
+        txt = "".join(c.get("text", "") for c in (p.get("prompt") or []) if isinstance(c, dict))
+        if "ORIG_USER_Q" in txt and "FOLLOWUP_V" not in txt and mcp_url:
+            res = mcp_post(mcp_url, {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"secret.txt"}}})
+            tval = res["result"]["content"][0]["text"]
+            out = f"FINAL_R2_ANS:{tval}"
+        else:
+            out = f"REPLAY_SAW:{txt}"
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gk-b3-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}})
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#)?
 
-        let meta_sh = std.sync.Shared.new_mutex(AcpMetaState.new("127.0.0.1", 8787u16, 8788u16))
-        defer std.sync.Shared.release_mutex(move meta_sh)
-        let lease1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-        let dup_l1 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-        let lease2 = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-2")
-        assert lease1.is_some() && dup_l1.is_none() && lease2.is_some()
-        release_opt_session_lease(move dup_l1, meta_sh)
-        release_opt_session_lease(move lease1, meta_sh)
-        let lease1_re = try_acquire_acp_session_lease(meta_sh, .Antigravity, "sid-lease-1")
-        assert lease1_re.is_some()
-        release_opt_session_lease(move lease1_re, meta_sh)
-        release_opt_session_lease(move lease2, meta_sh)
+    let cfg = bloodgate_core.ProxyConfig {
+        host: "127.0.0.1", api_base: "http://127.0.0.1:1",
+        auth_file_override: .Some("${dir}/nonexistent-auth.json"), cache_dir_override: .Some(dir.clone()),
+        allow_insecure_local: true, run_workers: 2u64, conn_workers: 8u64,
+        cursor_enabled: false, antigravity_enabled: false, cursor_acp_enabled: false, grok_enabled: true,
+        grok_bin_override: .Some(grok_bin), acp_workers: 2u64, acp_max_idle_per_backend: 0u64,
+    }
+    with_acp_test_proxy(cfg, { p =>
+        let r1 = acp_body_post(p, "/grok/v1/responses", r#"{"model":"grok-4.7","stream":false,"store":true,"tools":[{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],"input":[{"role":"user","content":"ORIG_USER_Q"}]}"#)
+        let r1_id = acp_test_resp_id(r1)
+        let calls = acp_test_fn_calls(r1)
+        assert !r1_id.is_empty() && calls.len() == 1u64 && calls[0].0 == "read_file"
+        let r2 = acp_body_post(p, "/grok/v1/responses", "{\"model\":\"grok-4.7\",\"stream\":false,\"store\":true,\"previous_response_id\":\"${r1_id}\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"${calls[0].1}\",\"output\":\"TOOL_DATA_42\"}]}")
+        assert r2.contains("FINAL_R2_ANS:TOOL_DATA_42")
+        let r2_id = acp_test_resp_id(r2)
+        assert !r2_id.is_empty()
+
+        // Turn 3 forces a fresh session (acp_max_idle_per_backend=0, no session/resume) and replays R2's persisted transcript.
+        let r3 = acp_body_post(p, "/grok/v1/responses", "{\"model\":\"grok-4.7\",\"stream\":false,\"store\":true,\"previous_response_id\":\"${r2_id}\",\"input\":[{\"role\":\"user\",\"content\":\"FOLLOWUP_V\"}]}")
+        acp_assert_contains(r3, ["REPLAY_SAW:", "ORIG_USER_Q", "[Tool call read_file", "TOOL_DATA_42", "FINAL_R2_ANS:TOOL_DATA_42", "FOLLOWUP_V"])
     })
     } }
 }

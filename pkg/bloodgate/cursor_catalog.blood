@@ -46,12 +46,7 @@ pub fn resolve_proxy_agent_origin(
         (valid, st.config.api_base.clone(), st.device_ids.clone())
     }
     if cached is .Some(origin) { return origin }
-    let origin = try { Upstream.fetch_agent_url(api_base, token, ids)? } catch {
-        e => if is_auth_rejection(e) {
-            let refreshed = resolve_proxy_token(auth_shared, true)?
-            try { Upstream.fetch_agent_url(api_base, refreshed, ids)? } catch { e2 => fail classify_transport_rpc_error(e2) }
-        } else { fail classify_transport_rpc_error(e) },
-    }
+    let origin = with_proxy_token_refresh(auth_shared, token) { t => try Upstream.fetch_agent_url(api_base, t, ids) }?
     let fetched_ms = wall_epoch_ms()
     std.sync.Shared.with_mutex(state_shared) { mut st => st.agent_origin = .Some(origin.clone()); st.agent_origin_fetched_ms = fetched_ms }
     origin
@@ -63,42 +58,50 @@ priv fn peek_fresh_catalog_cache(state_shared: view std.sync.Shared<std.sync.Mut
     }
 }
 
-priv fn fetch_cursor_models_with_retry(handles: view ProxyHandles, api_base: str, token: str, ids: bloodgate_core.DeviceIds) -> Vec<bloodgate_core.ModelCatalogEntry>
-    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock } fails { openai_responses.HttpErrorResponse } {
-    try { Upstream.fetch_models(api_base, token, ids)? } catch {
-        e => if !is_auth_rejection(e) { fail classify_transport_rpc_error(e) } else {
-            let refreshed = resolve_proxy_token(handles.auth, true)?
-            try { Upstream.fetch_models(api_base, refreshed, ids)? } catch { e2 => fail classify_transport_rpc_error(e2) }
+priv fn with_proxy_token_refresh<T>(
+    auth_shared: view std.sync.Shared<std.sync.Mutex<AuthState>>, token: str,
+    op: str -> Result<T, TransportError>,
+) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } fails { openai_responses.HttpErrorResponse } {
+    match op(token) {
+        .Ok(v) => v,
+        .Err(e) => if !is_auth_rejection(e) { fail classify_transport_rpc_error(e) } else {
+            let refreshed = resolve_proxy_token(auth_shared, true)?
+            match op(refreshed) { .Ok(v2) => v2, .Err(e2) => fail classify_transport_rpc_error(e2) }
         },
     }
+}
+
+priv fn fetch_cursor_models_with_retry(handles: view ProxyHandles, api_base: str, token: str, ids: bloodgate_core.DeviceIds) -> Vec<bloodgate_core.ModelCatalogEntry>
+    needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock } fails { openai_responses.HttpErrorResponse } {
+    with_proxy_token_refresh(handles.auth, token) { t => try Upstream.fetch_models(api_base, t, ids) }?
 }
 
 /// Single-flight Cursor model catalog refresh returning cached pre-serialized `/models` and `/model/info` payloads.
 pub fn resolve_proxy_catalog_cache(handles: view ProxyHandles, token: str) -> bloodgate_core.ModelCatalog
     needs { Upstream, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock } fails { openai_responses.HttpErrorResponse } {
     if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
-    let is_leader = for _ in 0u64..400u64 {
-        let claimed: bool = std.sync.Shared.with_mutex(handles.catalog_lock) { mut flag => if flag == 0u64 { flag = 1u64; true } else { false } }
-        if claimed { break true }
-        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
-        if peek_fresh_catalog_cache(handles.state, wall_epoch_ms()) is .Some(c) { return c }
-    } else { false }
-    defer { if is_leader { std.sync.Shared.with_mutex(handles.catalog_lock) { mut flag => flag = 0u64 } } }
-    let now2 = wall_epoch_ms()
-    let (recheck_opt, api_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
-        let f: Option<bloodgate_core.ModelCatalog> = if st.catalog.is_fresh(now2) { .Some(st.catalog.clone()) } else { .None }
-        (f, st.config.api_base.clone(), st.device_ids.clone())
+    let res = try {
+        handles.catalog_sf.run_cloned("cursor") {
+            let now2 = wall_epoch_ms()
+            let (recheck_opt, api_base, ids) = std.sync.Shared.with_mutex(handles.state) { mut st =>
+                let f: Option<bloodgate_core.ModelCatalog> = if st.catalog.is_fresh(now2) { .Some(st.catalog.clone()) } else { .None }
+                (f, st.config.api_base.clone(), st.device_ids.clone())
+            }
+            if recheck_opt is .Some(c) { return .Ok(c) }
+            let models = match try fetch_cursor_models_with_retry(handles, api_base, token, ids) { .Ok(m) => m, .Err(e) => return .Err(e) }
+            let fetched_ms = wall_epoch_ms(); let published = bloodgate_core.build_published_models(models)
+            let catalog = bloodgate_core.ModelCatalog {
+                models: models.clone(), fetched_at_ms: fetched_ms,
+                models_json: bloodgate_core.format_published_models_openai_json(published, fetched_ms),
+                model_info_json: bloodgate_core.format_published_models_litellm_json(published), published,
+            }
+            std.sync.Shared.with_mutex(handles.state) { mut st => st.catalog = catalog.clone() }
+            .Ok(catalog)
+        }?
+    } catch {
+        std.tasks.Cancelled => fail http_err(503u16, "request_cancelled", "Catalog refresh cancelled", "server_error", true),
     }
-    if recheck_opt is .Some(c) { return c }
-    let models = fetch_cursor_models_with_retry(handles, api_base, token, ids)?
-    let fetched_ms = wall_epoch_ms(); let published = bloodgate_core.build_published_models(models)
-    let catalog = bloodgate_core.ModelCatalog {
-        models: models.clone(), fetched_at_ms: fetched_ms,
-        models_json: bloodgate_core.format_published_models_openai_json(published, fetched_ms),
-        model_info_json: bloodgate_core.format_published_models_litellm_json(published), published,
-    }
-    std.sync.Shared.with_mutex(handles.state) { mut st => st.catalog = catalog.clone() }
-    catalog
+    match res { .Ok(c) => c, .Err(e) => fail e }
 }
 
 priv fn resolve_proxy_model_selection_with_handles(
@@ -116,4 +119,33 @@ priv fn resolve_proxy_model_selection_with_handles(
         },
     }
     bloodgate_core.resolve_model_selection(models, requested_model, reasoning_effort)
+}
+
+
+test "with_proxy_token_refresh retries once on 401 and skips retry on content refusal" {
+    let stub = http.ClientStubConfig.empty()
+        .with_default_reply(http.StubReply.Ok { status: 200u16, body: std.bytes.of_str(r#"{"access_token":"fresh_tok_2"}"#) })
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, http.Client.Stub(move stub) } {
+        let store_path = "/virtual/bg-retry/auth.json"
+        let _ = save_account_credential(store_path, "acct", .OAuth { access: "old_tok_1", refresh: "ref_tok_1", expires_ms: 4_000_000_000_000u64 }, true)?
+        let auth = std.sync.Shared.new_mutex(AuthState.new(bloodgate_core.CURSOR_API_BASE, .Some(store_path), .None))
+        defer std.sync.Shared.release_mutex(move auth)
+
+        let calls: u64 = 0u64
+        let ok_res = with_proxy_token_refresh(auth, "old_tok_1") { tok =>
+            calls += 1u64
+            if tok == "old_tok_1" { .Err(.Rpc { code: "unauthenticated", status: 401u16, detail: "expired" }) }
+            else { .Ok("got:${tok}") }
+        }?
+        assert ok_res == "got:fresh_tok_2" && calls == 2u64
+
+        let ref_calls: u64 = 0u64
+        let ref_res: Result<str, openai_responses.HttpErrorResponse> = try {
+            with_proxy_token_refresh(auth, "fresh_tok_2") { _tok =>
+                ref_calls += 1u64
+                .Err(.Rpc { code: "unauthenticated", status: 401u16, detail: "refused to serve this request based on its content" })
+            }?
+        }
+        assert ref_calls == 1u64 && (ref_res is .Err(_))
+    }
 }

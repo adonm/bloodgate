@@ -30,25 +30,34 @@ priv fn run_live_acp_attempt(
     if !can_reuse && tr_is_mux(tr) {
         tr.mux[0].session_epoch = std.sync.Shared.with_mutex(tr.mux[0].mux_state) { mut st => st.host_epoch }
     }
-    let .Some(prompt_req) = acp_prompt_request(backend, req, cfg, ctx.is_fresh_session) else {
+    if !acp_apply_replay_history(backend, mut ctx.req, cfg, ctx.is_fresh_session) {
         tr_close_session_if_mux(tr, ctx.session_id); tr_abort(move tr); release_opt_session_lease(move session_lease, acp_meta)
         ctx.invoke_close_reason = "missing response history"
         let _ = ev_tx.try_send(.Failed(missing_previous_response()))
         return .Done
     }
-    if backend is .Antigravity && !ctx.concurrent_collision && req.prompt_cache_key is .Some(pck) {
+    if tr_supports_session_resume(backend, tr) && !ctx.concurrent_collision && req.prompt_cache_key is .Some(pck) {
         forget_acp_saved_session(acp_meta, backend, pck, cfg.cache_dir_override)
     }
-    if !apply_acp_session_config(backend, mut tr, ctx.session_id, req, acp_meta) {
-        let err_msg = tr_stderr_context(mut tr, if tr_is_mux(tr) { "Failed to configure shared Antigravity ACP session" } else { "Failed to configure ACP session" })
-        tr_close_session_if_mux(tr, ctx.session_id); tr_abort(move tr); release_opt_session_lease(move session_lease, acp_meta)
-        ctx.invoke_close_reason = "session config failed"
-        if ctx.can_retry_warm { return .RetryFresh }
-        let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err_msg)))
-        return .Done
+    match apply_acp_session_config(backend, mut tr, ctx.session_id, req, acp_meta) {
+        .Ok => (),
+        .Rejected { key, value, detail } => {
+            tr_close_session_if_mux(tr, ctx.session_id); tr_abort(move tr); release_opt_session_lease(move session_lease, acp_meta)
+            ctx.invoke_close_reason = "session config rejected"
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.bad_request_error("invalid_acp_config_option", "${backend.display_name()} rejected ${key}='${value}': ${detail}")))
+            return .Done
+        },
+        .TransportError => {
+            let err_msg = tr_stderr_context(mut tr, if tr_is_mux(tr) { "Failed to configure shared Antigravity ACP session" } else { "Failed to configure ACP session" })
+            tr_close_session_if_mux(tr, ctx.session_id); tr_abort(move tr); release_opt_session_lease(move session_lease, acp_meta)
+            ctx.invoke_close_reason = "session config failed"
+            if ctx.can_retry_warm { return .RetryFresh }
+            let _ = ev_tx.try_send(.Failed(bloodgate_core.classify_acp_error(backend, err_msg)))
+            return .Done
+        },
     }
     let prompt_id = tr_alloc_id(mut tr)
-    let prompt_text = bloodgate_core.build_acp_prompt_text(backend, prompt_req, ctx.is_fresh_session, .Some(ctx.replay_from))
+    let prompt_text = bloodgate_core.build_acp_prompt_text(backend, ctx.req, ctx.is_fresh_session, .Some(ctx.replay_from))
     let prompt_json = bloodgate_core.encode_acp_prompt_json(prompt_id, ctx.session_id, prompt_text, req.images, trace)
     if tr_start_prompt(mut tr, ctx.session_id, prompt_id, prompt_json, req.tools) is .Some(err_msg) {
         let is_mux = tr_is_mux(tr)
@@ -59,9 +68,13 @@ priv fn run_live_acp_attempt(
         return .Done
     }
     let turn_start_ms = acp_monotonic_ms()
-    ctx.history.advance(prompt_req, ctx.replay_from, response_id)
-    let counters = AcpPromptCounters { last_activity_ms: turn_start_ms, history: ctx.history.clone() }
+    let seed_transcript = seed_acp_transcript(backend, req, ctx.req, cfg, ctx.is_fresh_session)
+    ctx.history.advance(ctx.req, ctx.replay_from, response_id)
+    let counters = AcpPromptCounters { last_activity_ms: turn_start_ms, history: ctx.history.clone(), transcript: seed_transcript }
     let (clean_finish, should_retry_fresh) = acp_run_prompt_loop(mut tr, ctx, prompt_id, turn_start_ms, cmd_rx, ev_tx, invoke_ch, mut counters)
+    if !should_retry_fresh && clean_finish && !counters.transcript.is_empty() {
+        let _ = ev_tx.try_send(.Transcript { entries: std.mem.replace(mut counters.transcript, []) })
+    }
     finish = counters.finish.clone()
     acp_finalize_turn(move tr, move session_lease, ctx, prompt_id, clean_finish, counters.history, acp_meta, acp_idle)
     if should_retry_fresh { .RetryFresh } else { .Done }
@@ -112,16 +125,37 @@ pub fn acp_worker_loop(
     }
 }
 
-pub fn acp_prompt_request(backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest, cfg: bloodgate_core.ProxyConfig, fresh: bool) -> Option<openai_responses.ResponsesRequest>
+priv fn seed_acp_transcript(
+    backend: bloodgate_core.BackendKind, req: openai_responses.ResponsesRequest,
+    prompt_req: openai_responses.ResponsesRequest, cfg: bloodgate_core.ProxyConfig, is_fresh: bool,
+) -> Vec<openai_responses.HistoryEntry> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<openai_responses.HistoryEntry> = if !is_fresh && req.tool_outputs.is_empty() && req.previous_response_id is .Some(prev_id) && !prev_id.is_empty() {
+        match load_acp_response_disk(cfg.cache_dir_override, backend.slug(), prev_id, wall_epoch_ms(), bloodgate_core.RESPONSE_TTL_MS) {
+            .Some(pd) if !pd.transcript.is_empty() => {
+                let merged = pd.transcript.clone()
+                for i in 0u64..req.history.len() { merged.push(req.history[i].clone()) }
+                merged
+            },
+            _ => prompt_req.history.clone(),
+        }
+    } else { prompt_req.history.clone() }
+    if !prompt_req.latest_user_text.is_empty() {
+        out.push(openai_responses.HistoryEntry { role: "user", content: prompt_req.latest_user_text.clone() })
+    }
+    out
+}
+
+priv fn acp_apply_replay_history(backend: bloodgate_core.BackendKind, mut req: openai_responses.ResponsesRequest, cfg: bloodgate_core.ProxyConfig, fresh: bool) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let .Some(prev_id) = req.previous_response_id else { return .Some(req.clone()) }
-    if (!req.store && req.tools.is_empty() && req.tool_outputs.is_empty()) || !fresh || !req.tool_outputs.is_empty() || prev_id.is_empty() { return .Some(req.clone()) }
-    let .Some(prev_disk) = load_acp_response_disk(cfg.cache_dir_override, backend.slug(), prev_id, wall_epoch_ms(), bloodgate_core.RESPONSE_TTL_MS) else { return .None }
-    if prev_disk.transcript.is_empty() { return .None }
-    let replay = req.clone()
-    replay.history = prev_disk.transcript.clone()
-    for i in 0u64..req.history.len() { replay.history.push(req.history[i].clone()) }
-    .Some(replay)
+    let .Some(prev_id) = req.previous_response_id else { return true }
+    if (!req.store && req.tools.is_empty() && req.tool_outputs.is_empty()) || !fresh || !req.tool_outputs.is_empty() || prev_id.is_empty() { return true }
+    let .Some(prev_disk) = load_acp_response_disk(cfg.cache_dir_override, backend.slug(), prev_id, wall_epoch_ms(), bloodgate_core.RESPONSE_TTL_MS) else { return false }
+    if prev_disk.transcript.is_empty() { return false }
+    let merged = move prev_disk.transcript
+    let cur_hist = std.mem.replace(mut req.history, [])
+    for i in 0u64..cur_hist.len() { merged.push(cur_hist[i].clone()) }
+    req.history = merged
+    true
 }
 
 priv fn prepare_fresh_acp_request(

@@ -1,15 +1,11 @@
 namespace bloodgate_core
 
 @derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpSessionNewModelsWire { models: Option<AcpModelsBlockWire> = .None, config_options: Option<Vec<AcpConfigOptWire>> = .None }
+priv struct AcpSessionNewModelsWire { models: Option<AcpModelsBlockWire> = .None, @std.Json(raw: true) config_options: str = "null" }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct AcpModelsBlockWire { available_models: Vec<AcpAvailModelWire> = [] }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct AcpAvailModelWire { model_id: Option<str> = .None, name: Option<str> = .None, @std.Json(rename: "_meta", raw: true) meta_raw: str = "null" }
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpConfigChoiceWire { value: Option<str> = .None, name: Option<str> = .None }
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct AcpConfigOptWire { id: Option<str> = .None, category: Option<str> = .None, current_value: Option<str> = .None, options: Option<Vec<AcpConfigChoiceWire>> = .None }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct GrokEffortWire { value: Option<str> = .None, id: Option<str> = .None, @std.Json(rename: "default") is_default: Option<bool> = .None }
 @derive(std.Json) priv struct GrokModelOptWire { id: Option<str> = .None }
@@ -28,9 +24,13 @@ priv fn strip_zero_width(raw: str) -> str { raw.replace("\u{200B}", "").trim().c
 priv fn acp_max_output_tokens(ctx: u64) -> u64 { if ctx >= 1_000_000u64 { 128_000u64 } else { 64_000u64 } }
 
 priv fn sort_acp_efforts(raw_effs: Vec<str>) -> Vec<str> {
-    let ordered: [str; 4] = ["low", "medium", "high", "xhigh"]
+    let ordered: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     let sorted: Vec<str> = []
-    for i in 0u64..4u64 { if raw_effs.contains(ordered[i]) { sorted.push(ordered[i].clone()) } }
+    for i in 0u64..7u64 { if raw_effs.contains(ordered[i]) { sorted.push(ordered[i].clone()) } }
+    for i in 0u64..raw_effs.len() {
+        let e = raw_effs[i]
+        if !e.is_empty() && !sorted.contains(e) { sorted.push(e.clone()) }
+    }
     sorted
 }
 
@@ -102,27 +102,45 @@ pub fn rewrite_cursor_acp_effort(wire_id: str, target_effort: str) -> str {
     if replaced { bytes_into_str_or(move out, wire_id) } else { wire_id.clone() }
 }
 
-priv fn apply_agy_config_opt(
-    opt: AcpConfigOptWire, mut base_ids: Vec<str>, mut base_names: std.SecureMap<str, str>, mut cfg_efforts: Vec<str>,
+priv fn collect_acp_config_choices(opts_cur: std.json.Cursor, mut out: Vec<(str, str)>, depth: u64) {
+    if depth > 4u64 || !(json_kind(opts_cur) is .Array) { return }
+    let it = opts_cur
+    while json_next_elem(mut it) is .Some(el) {
+        if !(json_kind(el) is .Object) { continue }
+        if json_opt_str(el, "value") is .Some(val) && !val.is_empty() {
+            out.push((val.clone(), json_opt_str(el, "name") ?? val))
+        } else if json_opt_field(el, "options") is .Some(nested) {
+            collect_acp_config_choices(nested, mut out, depth + 1u64)
+        }
+    }
+}
+
+priv fn apply_agy_config_opt_cursor(
+    opt: std.json.Cursor, mut base_ids: Vec<str>, mut base_names: std.SecureMap<str, str>, mut cfg_efforts: Vec<str>,
 ) -> Option<str> {
-    let cat = opt.category ?? (opt.id ?? "")
+    if !(json_kind(opt) is .Object) { return .None }
+    let cat = json_opt_str(opt, "category") ?? (json_opt_str(opt, "id") ?? "")
     let def_t: Option<str> = .None
     if cat == "thought_level" {
-        if opt.current_value is .Some(cv) { let n = normalize_acp_thought_level(cv); if !n.is_empty() { def_t = .Some(n) } }
-        if opt.options is .Some(choices) {
+        if json_opt_field(opt, "currentValue") is .Some(cvc) && json_as_str(cvc) is .Some(cv) {
+            let n = normalize_acp_thought_level(cv)
+            if !n.is_empty() { def_t = .Some(n) }
+        }
+        if json_opt_field(opt, "options") is .Some(oc) {
+            let choices: Vec<(str, str)> = []
+            collect_acp_config_choices(oc, mut choices, 0u64)
             for ci in 0u64..choices.len() {
-                let n = normalize_acp_thought_level(choices[ci].value ?? "")
+                let n = normalize_acp_thought_level(choices[ci].0)
                 if !n.is_empty() { push_unique_str(mut cfg_efforts, n) }
             }
         }
-    } else if cat == "model" && opt.options is .Some(choices) {
+    } else if cat == "model" && json_opt_field(opt, "options") is .Some(oc) {
+        let choices: Vec<(str, str)> = []
+        collect_acp_config_choices(oc, mut choices, 0u64)
         for ci in 0u64..choices.len() {
-            let val = (choices[ci].value ?? "").clone()
-            if !val.is_empty() {
-                let nm = (choices[ci].name ?? val).clone()
-                base_ids.push(val.clone())
-                base_names.insert(val, nm)
-            }
+            let (val, nm) = choices[ci]
+            base_ids.push(val.clone())
+            base_names.insert(val.clone(), nm.clone())
         }
     }
     def_t
@@ -154,9 +172,11 @@ pub fn parse_antigravity_acp_models(result_json: str, key: std.crypto.SipKey = d
     let (base_ids, cfg_efforts): (Vec<str>, Vec<str>) = ([], [])
     let base_names: std.SecureMap<str, str> = std.SecureMap.with_key(key)
     let default_thought: Option<str> = .None
-    if wire.config_options is .Some(opts) {
-        for i in 0u64..opts.len() {
-            if apply_agy_config_opt(opts[i], mut base_ids, mut base_names, mut cfg_efforts) is .Some(dt) { default_thought = .Some(dt) }
+    let opt_cur = std.json.Cursor.new(wire.config_options)
+    if json_kind(opt_cur) is .Array {
+        let it = opt_cur
+        while json_next_elem(mut it) is .Some(opt) {
+            if apply_agy_config_opt_cursor(opt, mut base_ids, mut base_names, mut cfg_efforts) is .Some(dt) { default_thought = .Some(dt) }
         }
     }
     if base_ids.is_empty() {
@@ -255,7 +275,7 @@ priv fn parse_grok_meta(raw: str) -> (u64, bool, Vec<str>, Option<str>, bool) {
     let m = try { std.json.decode<GrokModelMetaWire>(raw)? } catch { std.json.Bad => GrokModelMetaWire {} }
     let ctx: u64 = match m.total_context_tokens { .Some(t) if t > 0u64 => t, _ => 256_000u64 }
     if m.context_windows is .Some(cws) { for ci in 0u64..cws.len() { if cws[ci] > ctx { ctx = cws[ci] } } }
-    let efforts: Vec<str> = []
+    let raw_efforts: Vec<str> = []
     let def_eff: Option<str> = match m.reasoning_effort {
         .Some(re) => { let n = normalize_acp_thought_level(re); if n.is_empty() { .None } else { .Some(n) } },
         .None => .None,
@@ -264,10 +284,14 @@ priv fn parse_grok_meta(raw: str) -> (u64, bool, Vec<str>, Option<str>, bool) {
         for ri in 0u64..res.len() {
             let n = normalize_acp_thought_level(res[ri].value ?? (res[ri].id ?? ""))
             if n.is_empty() { continue }
-            push_unique_str(mut efforts, n)
+            push_unique_str(mut raw_efforts, n)
             if res[ri].is_default ?? false { def_eff = .Some(n) }
         }
     }
+    if def_eff is .Some(d) && !raw_efforts.contains(d) {
+        if raw_efforts.is_empty() { raw_efforts.push(d.clone()) } else { def_eff = .None }
+    }
+    let efforts = sort_acp_efforts(raw_efforts)
     let has_fast = match m.model_options {
         .Some(mos) => for mi in 0u64..mos.len() { if (mos[mi].id ?? "") == "fast" { break true } } else { false },
         .None => false,

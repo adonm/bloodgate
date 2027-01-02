@@ -39,10 +39,15 @@ priv fn handle_client_connection(
                 handles.atomics.with { a => a.end_request() }
                 if !keep || served >= 256u64 { return }
             },
-            .Error { status, code, message } => { let _ = send_error_response(fd, http_err(status, code, message), false); return },
+            .Error { status, code, message } => { send_read_http_error(fd, status, code, message); return },
             .Eof | .Timeout => return,
         }
     }
+}
+
+priv fn send_read_http_error(fd: std.os.Fd, status: u16, code: str, message: str) needs { std.sys.Net } {
+    let is_timeout = status == 408u16
+    let _ = send_error_response(fd, http_err(status, code, message, if is_timeout { "timeout_error" } else { "invalid_request_error" }, is_timeout), false)
 }
 
 priv fn handle_mcp_connection(
@@ -51,16 +56,24 @@ priv fn handle_mcp_connection(
     defer std.sys.Net.close_quiet(move fd)
     let _ = set_nonblock_quiet(fd, false)
     let poller_opt = open_fd_poller(fd); defer close_poller_opt(mut poller_opt)
-    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64); let rx = std.bytes.Bytes.new()
-    if is_stop_requested(stop) { return }
-    match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, 5_000u64, stop) {
-        .Ok(req) => {
-            rx.consume(req.consumed)
-            if req.path.starts_with("/_internal/mcp/") { dispatch_mcp_request(fd, req, bloodgate_core.TraceContext {}, acp_mcp, stop, true) }
-            else { let _ = send_json_response(fd, 404u16, r#"{"error":"not_found"}"#, [], false) }
-        },
-        .Error { status, code, message } => { let _ = send_error_response(fd, http_err(status, code, message), false) },
-        .Eof | .Timeout => (),
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64); let rx = std.bytes.Bytes.new(); let served: u64 = 0u64
+    loop {
+        if is_stop_requested(stop) { return }
+        let timeout_ms = if served == 0u64 { 5_000u64 } else { HTTP_KEEPALIVE_IDLE_MS }
+        match read_http_request(fd, mut poller_opt, mut poll_events, mut rx, timeout_ms, stop) {
+            .Ok(req) => {
+                rx.consume(req.consumed)
+                served += 1u64
+                if !req.path.starts_with("/_internal/mcp/") {
+                    let _ = send_json_response(fd, 404u16, r#"{"error":"not_found"}"#, [], false)
+                    return
+                }
+                let keep = dispatch_mcp_request(fd, req, bloodgate_core.TraceContext {}, acp_mcp, stop, req.keep_alive)
+                if !keep || served >= 256u64 { return }
+            },
+            .Error { status, code, message } => { send_read_http_error(fd, status, code, message); return },
+            .Eof | .Timeout => return,
+        }
     }
 }
 
@@ -88,17 +101,24 @@ priv fn reap_expired_server_pools(
     abort_held_runs(move exp_held, "held run expired")
 }
 
+@derive(Copy)
+priv enum AcceptMode { Polled { reset_nb: bool }, Blocking }
+@derive(Copy)
+priv enum ConnKind { Public, Mcp }
+
 priv fn enqueue_accepted_connection(
-    move cfd: std.os.Fd, reset_nb: bool, nb_on_full: bool, is_mcp: bool,
+    move cfd: std.os.Fd, mode: AcceptMode, kind: ConnKind,
     tx: view std.sync.Sink<std.os.Fd>, gateway_metrics: GatewayMetrics,
 ) needs { std.Log, std.sys.Net } {
-    if reset_nb { let _ = set_nonblock_quiet(cfd, false) }
+    if mode is .Polled { reset_nb: true } { let _ = set_nonblock_quiet(cfd, false) }
     if tx.try_send(move cfd) is .Err(se) {
         match move se {
             .Full { item } => {
-                if nb_on_full { let _ = set_nonblock_quiet(item, true) }
-                if is_mcp { gateway_metrics.record_mcp_queue_full(); log_event(.Warn, "server", "internal MCP connection queue full; returning 503") }
-                else { gateway_metrics.record_public_queue_full(); log_event(.Warn, "server", "public connection queue full; returning 503") }
+                if mode is .Polled { .. } { let _ = set_nonblock_quiet(item, true) }
+                match kind {
+                    .Mcp => { gateway_metrics.record_mcp_queue_full(); log_event(.Warn, "server", "internal MCP connection queue full; returning 503") },
+                    .Public => { gateway_metrics.record_public_queue_full(); log_event(.Warn, "server", "public connection queue full; returning 503") },
+                }
                 let _ = send_http_response(item, 503u16, "application/json; charset=utf-8",
                     r#"{"error":{"type":"server_error","code":"server_overloaded","message":"Proxy worker pool saturated"}}"#,
                     [("Retry-After", "1")], false, false)
@@ -109,11 +129,11 @@ priv fn enqueue_accepted_connection(
     }
 }
 
-priv fn drain_listener_accepts(lfd: std.os.Fd, nonblock: bool, is_mcp: bool, tx: view std.sync.Sink<std.os.Fd>, gateway_metrics: GatewayMetrics) needs { std.Log, std.sys.Net } {
+priv fn drain_listener_accepts(lfd: std.os.Fd, nonblock: bool, kind: ConnKind, tx: view std.sync.Sink<std.os.Fd>, gateway_metrics: GatewayMetrics) needs { std.Log, std.sys.Net } {
     let max_a = if nonblock { MAX_ACCEPTS_PER_WAKE } else { 1u64 }
     for _ in 0u64..max_a {
         let opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lfd)?) } catch { std.sys.IoError => .None }
-        match move opt { .Some(cfd) => enqueue_accepted_connection(move cfd, nonblock, true, is_mcp, tx, gateway_metrics), .None => break }
+        match move opt { .Some(cfd) => enqueue_accepted_connection(move cfd, .Polled { reset_nb: nonblock }, kind, tx, gateway_metrics), .None => break }
     }
 }
 
@@ -141,8 +161,8 @@ priv fn run_polled_accept_loop(
             if events[ei].token.raw == 1u64 { accept_pub = true }
             if events[ei].token.raw == 2u64 { accept_mcp = true }
         }
-        if accept_pub { drain_listener_accepts(listener, pub_nb, false, conn_tx, gateway_metrics) }
-        if accept_mcp && !mcp_listeners.is_empty() { drain_listener_accepts(mcp_listeners[0], mcp_nb, true, mcp_conn_tx, gateway_metrics) }
+        if accept_pub { drain_listener_accepts(listener, pub_nb, .Public, conn_tx, gateway_metrics) }
+        if accept_mcp && !mcp_listeners.is_empty() { drain_listener_accepts(mcp_listeners[0], mcp_nb, .Mcp, mcp_conn_tx, gateway_metrics) }
     }
     let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError => false }
 }
@@ -162,7 +182,7 @@ priv fn run_fallback_accept_loop(
 ) needs { std.Log, std.sys.Net } {
     while !is_stop_requested(stop) {
         let opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError => .None }
-        match move opt { .Some(cfd) => enqueue_accepted_connection(move cfd, false, false, false, conn_tx, gateway_metrics), .None => break }
+        match move opt { .Some(cfd) => enqueue_accepted_connection(move cfd, .Blocking, .Public, conn_tx, gateway_metrics), .None => break }
     }
 }
 
@@ -248,7 +268,7 @@ pub fn run_proxy_server_on_listener(
         state: std.sync.Shared.new_mutex(move initial_state),
         auth: std.sync.Shared.new_mutex(AuthState.new(config.api_base, config.auth_file_override, config.account_override)),
         held: std.sync.Shared.new_mutex(HeldRunPool.new()),
-        spawn_tx: spawn_ch.sink(), persist_tx: persist_ch.sink(), catalog_lock: std.sync.Shared.new_mutex(0u64),
+        spawn_tx: spawn_ch.sink(), persist_tx: persist_ch.sink(), catalog_sf: std.sync.SingleFlight.new<str, bloodgate_core.ModelCatalog, openai_responses.HttpErrorResponse>(),
         acp_meta: std.sync.Shared.new_mutex(AcpMetaState.new(bind_host, bound_port, mcp_port, random_sip_key())),
         acp_idle: std.sync.Shared.new_mutex(AcpIdlePool.new()), acp_mcp: std.sync.Shared.new_mutex(McpBridgeRegistry.new(random_sip_key())),
         acp_spawn_tx: acp_spawn_ch.sink(), acp_mux_tx: acp_mux_ch.sink(),

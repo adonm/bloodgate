@@ -58,11 +58,16 @@ pub struct AcpPromptCounters {
     pub usage: bloodgate_core.AcpUsageTracker = bloodgate_core.AcpUsageTracker {},
     pub last_activity_ms: u64 = 0u64, pub emitted_output: bool = false, pub failed_msg: str = "",
     pub history: bloodgate_core.AcpHistoryPrefix = bloodgate_core.AcpHistoryPrefix {},
+    pub transcript: Vec<openai_responses.HistoryEntry> = [],
     pub assistant_text: str = "", pub finish: Option<bloodgate_core.RunStepEvent> = .None,
 }
 
 pub fn AcpPromptCounters.flush_assistant(mut counters: AcpPromptCounters) {
-    counters.history.append("assistant", counters.assistant_text); counters.assistant_text = ""
+    if !counters.assistant_text.is_empty() {
+        counters.history.append("assistant", counters.assistant_text)
+        counters.transcript.push(openai_responses.HistoryEntry { role: "assistant", content: counters.assistant_text.clone() })
+        counters.assistant_text = ""
+    }
 }
 
 pub fn AcpPromptCounters.record_tool_call(mut counters: AcpPromptCounters, call: bloodgate_core.PendingToolCall) {
@@ -70,6 +75,7 @@ pub fn AcpPromptCounters.record_tool_call(mut counters: AcpPromptCounters, call:
     let entry = if call.is_custom { "[Custom tool call ${call.name} (${call.call_id})]: ${openai_responses.unwrap_custom_tool_input(call.args_json)}" }
         else { "[Tool call ${call.name} (${call.call_id})]: ${call.args_json}" }
     counters.history.append("assistant", entry)
+    counters.transcript.push(openai_responses.HistoryEntry { role: "assistant", content: entry })
 }
 
 @derive(Copy, Eq, Show)
@@ -78,7 +84,7 @@ pub enum AcpLineAction { Continue, TurnDone, TurnIncomplete, Failed }
 priv fn emit_acp_content_delta(text: str, is_thinking: bool, ev_tx: view std.sync.Sink<bloodgate_core.RunStepEvent>, mut counters: AcpPromptCounters) {
     if text.is_empty() { return }
     if is_thinking { counters.flush_assistant(); let _ = ev_tx.try_send(.ThinkingDelta { text: text.clone() }) }
-    else { if counters.history.known { counters.assistant_text.push(text) }; let _ = ev_tx.try_send(.TextDelta { text: text.clone() }) }
+    else { counters.assistant_text.push(text); let _ = ev_tx.try_send(.TextDelta { text: text.clone() }) }
     counters.emitted_output = true
 }
 
@@ -106,10 +112,12 @@ priv fn finish_acp_prompt(cur: std.json.Cursor, mut counters: AcpPromptCounters)
     let final_usage = counters.usage.take_step_usage()
     counters.emitted_output = true
     let incomplete_reason: Option<str> = match stop_reason {
+        "" | "end_turn" => .None,
         "max_tokens" | "length" => .Some("max_output_tokens"),
+        "max_turn_requests" => .Some("max_turn_requests"),
         "refusal" | "content_filter" => .Some("content_filter"),
         "cancelled" | "canceled" => .Some("cancelled"),
-        _ => .None,
+        other => .Some(other.clone()),
     }
     if incomplete_reason is .Some(reason) {
         counters.finish = .Some(.TurnIncomplete { reason, usage: final_usage, checkpoint: [] })
@@ -167,7 +175,9 @@ priv fn apply_acp_continue_outputs(
         } else { .None }
         match matched {
             .Some(out_s) => {
-                counters.history.append("user", "[Tool result for ${inv.call_id}]\n${out_s}")
+                let res_entry = "[Tool result for ${inv.call_id}]\n${out_s}"
+                counters.history.append("user", res_entry)
+                counters.transcript.push(openai_responses.HistoryEntry { role: "user", content: res_entry })
                 McpToolInvocation.reply_and_release(move inv, out_s, is_tool_error_output(out_s))
             },
             .None => { remaining.push(mcp_inv_to_pending_call(inv)); Vec.push_linear(mut batch, move inv) },
@@ -220,24 +230,25 @@ priv fn process_acp_transport_line(
     else { process_acp_stdout_line(mut tr.direct[0], prompt_id, line, registered_tools, ev_tx, mut counters) }
 }
 
-priv fn resolve_requested_acp_effort(req_effort: Option<str>, suffix_eff: Option<str>, empty_fallback: Option<str>) -> Option<str> {
-    let .Some(e) = req_effort else { return suffix_eff.clone() }
-    if e.trim().is_empty() { return suffix_eff.clone() }
-    let norm = bloodgate_core.normalize_acp_thought_level(e)
-    if norm.is_empty() { empty_fallback.clone() } else { .Some(norm) }
+priv fn resolve_requested_acp_effort(req_effort: Option<str>, suffix_eff: Option<str>) -> Option<str> {
+    if req_effort is .Some(e) {
+        let norm = bloodgate_core.normalize_acp_thought_level(e)
+        if !norm.is_empty() { return .Some(norm) }
+    }
+    suffix_eff.clone()
 }
 
 priv fn resolve_effective_effort(
     backend: bloodgate_core.BackendKind, req_effort: Option<str>, suffix_eff: Option<str>,
     cur_thought: str, base_model: str, fallback_default: Option<str>, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
 ) -> Option<str> {
-    if resolve_requested_acp_effort(req_effort, suffix_eff, .Some("low")) is .Some(eff) { return .Some(eff) }
+    if resolve_requested_acp_effort(req_effort, suffix_eff) is .Some(eff) { return .Some(eff) }
     if cur_thought.is_empty() { return .None }
     let def_opt: Option<str> = match resolve_default_effort_from_meta(backend, base_model, acp_meta) { .Some(d) => .Some(d), .None => fallback_default.clone() }
     if def_opt is .Some(def) && cur_thought != def { .Some(def) } else { .None }
 }
 
-priv fn acp_apply_config_pairs(mut tr: AcpTurnTransport, sid: str, pairs: Vec<(str, str)>) -> Option<Vec<bool>> needs { std.sys.Clock } {
+priv fn acp_apply_config_pairs(mut tr: AcpTurnTransport, sid: str, pairs: Vec<(str, str)>) -> Option<Vec<Option<str>>> needs { std.sys.Clock } {
     if pairs.is_empty() { return .Some([]) }
     if !tr_is_mux(tr) {
         let ids: Vec<u64> = Vec.with_capacity(pairs.len())
@@ -248,29 +259,65 @@ priv fn acp_apply_config_pairs(mut tr: AcpTurnTransport, sid: str, pairs: Vec<(s
             ids.push(id)
         }
         let .Ok(res_map) = try acp_wait_for_responses(mut tr.direct[0], ids, 10_000u64) else { return .None }
-        let oks: Vec<bool> = Vec.with_capacity(ids.len())
-        for i in 0u64..ids.len() { oks.push(res_map.lookup(ids[i]) is .Some(.Ok(_))) }
-        return .Some(oks)
+        let errs: Vec<Option<str>> = Vec.with_capacity(ids.len())
+        for i in 0u64..ids.len() {
+            let err_opt: Option<str> = match res_map.lookup(ids[i]) {
+                .Some(.Ok(_)) => .None,
+                .Some(.Err(emsg)) => .Some(emsg.clone()),
+                .None => .Some("missing JSON-RPC response"),
+            }
+            errs.push(err_opt)
+        }
+        return .Some(errs)
     }
-    let oks: Vec<bool> = Vec.with_capacity(pairs.len())
+    let errs: Vec<Option<str>> = Vec.with_capacity(pairs.len())
     let sp = tr.mux[0].spawn.clone()
     for i in 0u64..pairs.len() {
         let (k, v) = pairs[i]
         let id = acp_mux_alloc_id(tr.mux[0].mux_state)
-        let ok: bool = try {
+        let err_opt: Option<str> = try {
             let _ = acp_mux_call_rpc(tr.mux[0].mux_tx, tr.mux[0].mux_state, sp.cli_bin, sp.cfg, sp.cached_agy_dir, id, bloodgate_core.encode_acp_set_config_json(id, sid, k, v), 10_000u64)?
-            true
+            .None
         } catch {
             bloodgate_core.AcpError.Closed { .. } | bloodgate_core.AcpError.Io { .. } | bloodgate_core.AcpError.Spawn { .. } => return .None,
-            err => { let d = err.detail(); if d.contains("host") || d.contains("exited") || d.contains("closed") { return .None }; false },
+            err => { let d = err.detail(); if d.contains("host") || d.contains("exited") || d.contains("closed") { return .None }; .Some(d) },
         }
-        oks.push(ok)
+        errs.push(err_opt)
     }
-    .Some(oks)
+    .Some(errs)
 }
+
+priv enum AcpConfigApplyResult { Ok, TransportError, Rejected { key: str, value: str, detail: str } }
 
 priv struct AcpConfigPlan {
     desired_model: str = "", desired_effort: str = "", desired_fast: bool = false, fallback_model: Option<str> = .None,
+}
+
+priv fn resolve_grok_model_and_fast(
+    trimmed: str, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
+) -> (str, Option<str>, bool) {
+    let lower = std.text.ascii_lower_str(trimmed)
+    let ends_fast = lower.ends_with("-fast") && trimmed.len() > 5u64
+    let no_fast = if ends_fast { trimmed[0u64..(trimmed.len() - 5u64)].clone() } else { trimmed.clone() }
+    let (has_cat, direct_map, fast_alias_map): (bool, Option<str>, Option<str>) = std.sync.Shared.with_mutex(acp_meta) { mut st =>
+        if st.catalogs.get_view_str("grok") is .Some(cat) && !cat.wire_model_map.is_empty() {
+            let d = cat.wire_model_map.get_cloned_str(trimmed)
+            let (b, _) = bloodgate_core.split_trailing_effort_suffix(no_fast)
+            let fa: Option<str> = if ends_fast { cat.wire_model_map.get_cloned_str("${b}-fast") } else { Option.None }
+            (true, d, fa)
+        } else { (false, .None, .None) }
+    }
+    if has_cat {
+        if direct_map is .Some(mapped) { return (mapped.clone(), .None, ends_fast && mapped != trimmed) }
+        if ends_fast && fast_alias_map is .Some(mapped) {
+            let (_, suf) = bloodgate_core.split_trailing_effort_suffix(no_fast)
+            return (mapped, suf, true)
+        }
+        let (base, suf) = bloodgate_core.split_trailing_effort_suffix(trimmed)
+        return (resolve_wire_model_from_meta(.Grok, base, acp_meta), suf, false)
+    }
+    let (base, suf) = bloodgate_core.split_trailing_effort_suffix(no_fast)
+    (resolve_wire_model_from_meta(.Grok, base, acp_meta), suf, ends_fast)
 }
 
 priv fn plan_acp_session_config(
@@ -288,18 +335,16 @@ priv fn plan_acp_session_config(
             let (stripped, suf) = bloodgate_core.split_trailing_effort_suffix(trimmed)
             let direct = resolve_wire_model_from_meta(.CursorAcp, trimmed, acp_meta)
             let base_wire = if direct == trimmed && suf.is_some() { resolve_wire_model_from_meta(.CursorAcp, stripped, acp_meta) } else { direct }
-            let desired = match resolve_requested_acp_effort(req.reasoning_effort, suf, .None) {
+            let desired = match resolve_requested_acp_effort(req.reasoning_effort, suf) {
                 .Some(eff) => bloodgate_core.rewrite_cursor_acp_effort(base_wire, eff),
                 .None => base_wire.clone(),
             }
             AcpConfigPlan { desired_model: desired.clone(), desired_fast: cur_fast, fallback_model: if desired != base_wire { .Some(base_wire) } else { .None } }
         },
         .Grok => {
-            let want_fast = std.text.ascii_lower_str(trimmed).ends_with("-fast") && trimmed.len() > 5u64
-            let no_fast = if want_fast { trimmed[0u64..(trimmed.len() - 5u64)].clone() } else { trimmed.clone() }
-            let (base, suf) = bloodgate_core.split_trailing_effort_suffix(no_fast)
-            let eff = resolve_effective_effort(.Grok, req.reasoning_effort, suf, cur_thought, base, .None, acp_meta) ?? ""
-            AcpConfigPlan { desired_model: resolve_wire_model_from_meta(.Grok, base, acp_meta), desired_effort: eff, desired_fast: want_fast }
+            let (wire_model, suf, want_fast) = resolve_grok_model_and_fast(trimmed, acp_meta)
+            let eff = resolve_effective_effort(.Grok, req.reasoning_effort, suf, cur_thought, wire_model, .None, acp_meta) ?? ""
+            AcpConfigPlan { desired_model: wire_model, desired_effort: eff, desired_fast: want_fast }
         },
         .Custom(_) => AcpConfigPlan { desired_model: trimmed, desired_fast: cur_fast },
         .Cursor => AcpConfigPlan { desired_fast: cur_fast },
@@ -324,11 +369,16 @@ priv fn push_config_if_changed(mut pairs: Vec<(str, str)>, key: str, cur: str, d
     .Some(idx)
 }
 
+priv fn reject_acp_config(backend: bloodgate_core.BackendKind, key: str, value: str, detail: str) -> AcpConfigApplyResult needs { std.Log } {
+    log_event(.Warn, "acp", "${backend.slug()} rejected config ${key}='${value}': ${detail}")
+    .Rejected { key: key.clone(), value: value.clone(), detail: detail.clone() }
+}
+
 priv fn apply_acp_session_config(
     backend: bloodgate_core.BackendKind, mut tr: AcpTurnTransport, sid: str,
     req: openai_responses.ResponsesRequest, acp_meta: view std.sync.Shared<std.sync.Mutex<AcpMetaState>>,
-) -> bool needs { std.sys.Clock } {
-    if backend is .Cursor { return true }
+) -> AcpConfigApplyResult needs { std.Log, std.sys.Clock } {
+    if backend is .Cursor { return .Ok }
     let (cur_model, cur_thought, cur_fast) = if tr_is_mux(tr) {
         (tr.mux[0].cur_model.clone(), tr.mux[0].cur_thought.clone(), false)
     } else {
@@ -337,23 +387,31 @@ priv fn apply_acp_session_config(
     let plan = plan_acp_session_config(backend, req, cur_thought, cur_fast, acp_meta)
     let pairs: Vec<(str, str)> = []
     let m_idx = push_config_if_changed(mut pairs, "model", cur_model, plan.desired_model)
+    let model_changed = m_idx.is_some()
     let eff_key = if backend is .Grok { "reasoning_effort" } else { "thought_level" }
-    let e_idx = push_config_if_changed(mut pairs, eff_key, cur_thought, plan.desired_effort)
-    let f_idx: Option<u64> = if backend is .Grok && cur_fast != plan.desired_fast {
+    let e_idx = push_config_if_changed(mut pairs, eff_key, if model_changed && (backend is .Grok) { "" } else { cur_thought }, plan.desired_effort)
+    let f_idx: Option<u64> = if backend is .Grok && (if model_changed { plan.desired_fast } else { cur_fast != plan.desired_fast }) {
         let i = pairs.len(); pairs.push(("fast", if plan.desired_fast { "true" } else { "false" })); .Some(i)
     } else { .None }
-    let .Some(oks) = acp_apply_config_pairs(mut tr, sid, pairs) else { return false }
+    let .Some(errs) = acp_apply_config_pairs(mut tr, sid, pairs) else { return .TransportError }
     let mut_model: Option<str> = .None
     if m_idx is .Some(mi) {
-        if oks[mi] {
-            mut_model = .Some(plan.desired_model)
-        } else if plan.fallback_model is .Some(fb) {
-            let .Some(fb_oks) = acp_apply_config_pairs(mut tr, sid, [("model", fb.clone())]) else { return false }
-            if fb_oks[0] { mut_model = .Some(fb) }
+        match errs[mi] {
+            .None => mut_model = .Some(plan.desired_model.clone()),
+            .Some(detail) => match plan.fallback_model {
+                .Some(fb) => {
+                    let .Some(fb_errs) = acp_apply_config_pairs(mut tr, sid, [("model", fb.clone())]) else { return .TransportError }
+                    if fb_errs[0] is .Some(fb_detail) { return reject_acp_config(backend, "model", fb, fb_detail) }
+                    mut_model = .Some(fb)
+                },
+                .None => return reject_acp_config(backend, "model", plan.desired_model, detail),
+            },
         }
     }
-    let applied_eff: Option<str> = if e_idx is .Some(ei) && oks[ei] { .Some(plan.desired_effort) } else { .None }
-    let applied_fast: Option<bool> = if f_idx is .Some(fi) && oks[fi] { .Some(plan.desired_fast) } else { .None }
+    if e_idx is .Some(ei) && errs[ei] is .Some(detail) { return reject_acp_config(backend, eff_key, plan.desired_effort, detail) }
+    if f_idx is .Some(fi) && errs[fi] is .Some(detail) { return reject_acp_config(backend, "fast", if plan.desired_fast { "true" } else { "false" }, detail) }
+    let applied_eff: Option<str> = if e_idx.is_some() { .Some(plan.desired_effort) } else if model_changed && (backend is .Grok) { .Some("") } else { .None }
+    let applied_fast: Option<bool> = if f_idx.is_some() { .Some(plan.desired_fast) } else if model_changed && (backend is .Grok) { .Some(false) } else { .None }
     commit_acp_config_state(mut tr, mut_model, applied_eff, applied_fast)
-    true
+    .Ok
 }

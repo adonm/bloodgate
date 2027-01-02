@@ -88,16 +88,27 @@ pub fn encode_acp_session_close_json(req_id: u64, session_id: str) -> str {
     encode_acp_client_request_json(req_id, .CloseSession { request: acp.CloseSessionRequest { session_id: session_id.clone(), meta: .None } })
 }
 
-pub fn parse_acp_init_supports_session_close(init_result_json: str) -> bool {
+@derive(Copy, Eq, Show)
+pub struct AcpSessionCapabilities { pub close: bool = false, pub resume: bool = false }
+
+priv fn acp_cap_enabled(scaps: std.json.Cursor, field: str) -> bool {
+    let .Some(c) = json_opt_field(scaps, field) else { return false }
+    let raw = json_raw_str(c, "null").trim()
+    !raw.is_empty() && raw != "null" && raw != "false"
+}
+
+pub fn parse_acp_init_session_capabilities(init_result_json: str) -> AcpSessionCapabilities {
     let cur = std.json.Cursor.new(init_result_json)
     let caps = match json_opt_field(cur, "agentCapabilities") {
         .Some(c) => c,
-        .None => match json_opt_field(cur, "capabilities") { .Some(c) => c, .None => return false },
+        .None => match json_opt_field(cur, "capabilities") { .Some(c) => c, .None => return AcpSessionCapabilities {} },
     }
-    let .Some(scaps) = json_opt_field(caps, "sessionCapabilities") else { return false }
-    let .Some(c) = json_opt_field(scaps, "close") else { return false }
-    let raw = json_raw_str(c, "null").trim()
-    !raw.is_empty() && raw != "null" && raw != "false"
+    let .Some(scaps) = json_opt_field(caps, "sessionCapabilities") else { return AcpSessionCapabilities {} }
+    AcpSessionCapabilities { close: acp_cap_enabled(scaps, "close"), resume: acp_cap_enabled(scaps, "resume") }
+}
+
+pub fn parse_acp_init_supports_session_close(init_result_json: str) -> bool {
+    parse_acp_init_session_capabilities(init_result_json).close
 }
 
 pub fn encode_acp_set_config_json(req_id: u64, session_id: str, config_id: str, value: str) -> str {
@@ -136,6 +147,9 @@ pub fn classify_acp_error_typed(backend: BackendKind, err: AcpError) -> openai_r
 pub fn classify_acp_error(backend: BackendKind, msg: str) -> openai_responses.HttpErrorResponse {
     let (slug, lower) = (backend.slug(), std.text.ascii_lower_str(msg))
     if is_context_overflow(lower) { return bad_request_error("context_length_exceeded", msg) }
+    if str_contains_any(lower, ["invalid params", "cannot use this model", "unknown config option", "does not list ", "method not found"]) {
+        return bad_request_error("${slug}_invalid_request", msg)
+    }
     if acp_msg_has_http_status(lower, "429") || str_contains_any(lower, ["quota", "rate limit", "rate_limit", "too many requests", "resource exhausted", "exhausted"]) {
         return http_err(429u16, "${slug}_quota_exceeded", msg)
     }

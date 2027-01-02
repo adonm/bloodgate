@@ -104,10 +104,12 @@ priv fn recv_body_step(
     fd: std.os.Fd, mut poller_opt: Option<std.sys.Poller>, mut poll_events: Vec<std.sys.PollEvent>,
     mut rx: std.bytes.Bytes, max_bytes: u64, eof_msg: str, deadline_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<(), ReadHttpResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(wait_ms) = deadline_remaining_ms(deadline_ms, http_now_ms()) else { return .Err(.Timeout) }
+    let .Some(wait_ms) = deadline_remaining_ms(deadline_ms, http_now_ms()) else {
+        return .Err(.Error { status: 408u16, code: "request_body_timeout", message: "Request body timed out" })
+    }
     match recv_with_poller(fd, mut poller_opt, mut poll_events, mut rx, max_bytes, wait_ms, stop) {
         .Bytes(_) => .Ok(()),
-        .Timeout => .Err(.Timeout),
+        .Timeout => .Err(.Error { status: 408u16, code: "request_body_timeout", message: "Request body timed out" }),
         .Shutdown | .Error => .Err(.Eof),
         .Eof => .Err(.Error { status: 400u16, code: "truncated_body", message: eof_msg.clone() }),
     }
@@ -178,6 +180,7 @@ priv fn read_fixed_http_body(
 priv fn read_http_request(
     fd: std.os.Fd, mut poller_opt: Option<std.sys.Poller>, mut poll_events: Vec<std.sys.PollEvent>,
     mut rx: std.bytes.Bytes, first_byte_timeout_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    body_timeout_ms: u64 = HTTP_BODY_TIMEOUT_MS,
 ) -> ReadHttpResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     ensures { res => match res { .Ok(req) => req.body.len() <= MAX_BODY_BYTES, _ => true } } {
@@ -193,7 +196,7 @@ priv fn read_http_request(
         return .Error { status: 413u16, code: "payload_too_large", message: "Request body exceeds maximum size" }
     }
     if head.expect_continue && (head.chunked || head.content_length > 0u64) && !send_raw(fd, b"HTTP/1.1 100 Continue\r\n\r\n") { return .Eof }
-    let body_deadline_ms = http_deadline_ms(http_now_ms(), HTTP_BODY_TIMEOUT_MS)
+    let body_deadline_ms = http_deadline_ms(http_now_ms(), body_timeout_ms)
     let (body, consumed): (Vec<u8>, u64) = if head.chunked {
         match read_chunked_http_body(fd, mut poller_opt, mut poll_events, mut rx, header_end, body_deadline_ms, stop) { .Ok(p) => p, .Err(e) => return e }
     } else if head.content_length > 0u64 {

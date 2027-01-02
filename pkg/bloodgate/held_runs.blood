@@ -46,8 +46,8 @@ priv fn compute_history_fingerprint(history: Vec<openai_responses.HistoryEntry>,
     if n == 0u64 { return 0u64 }
     let h = std.crypto.Sha256.new()
     for i in 0..n {
-        h.update(std.bytes.of_str(history[i].role).view_of()); h.update(b"\x00")
-        h.update(std.bytes.of_str(history[i].content).view_of()); h.update(b"\x1f")
+        h.update(history[i].role); h.update(b"\x00")
+        h.update(history[i].content); h.update(b"\x1f")
     }
     let digest: [u8; 32] = h.finish()
     let v: u64 = 0u64
@@ -232,7 +232,7 @@ pub linear struct ProxyHandles {
     pub state: std.sync.Shared<std.sync.Mutex<ProxyState>>, pub auth: std.sync.Shared<std.sync.Mutex<AuthState>>,
     pub held: std.sync.Shared<std.sync.Mutex<HeldRunPool>>,
     pub spawn_tx: std.sync.Sink<SpawnRunRequest>, pub persist_tx: std.sync.Sink<PersistJob>,
-    pub catalog_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    pub catalog_sf: std.sync.SingleFlight<str, bloodgate_core.ModelCatalog, openai_responses.HttpErrorResponse>,
     pub acp_meta: std.sync.Shared<std.sync.Mutex<AcpMetaState>>, pub acp_idle: std.sync.Shared<std.sync.Mutex<AcpIdlePool>>,
     pub acp_mcp: std.sync.Shared<std.sync.Mutex<McpBridgeRegistry>>,
     pub acp_spawn_tx: std.sync.Sink<SpawnAcpRunRequest>, pub acp_mux_tx: std.sync.Sink<AcpMuxCmd>,
@@ -245,7 +245,7 @@ priv fn share_proxy_handles(h: view ProxyHandles) -> ProxyHandles {
         config: std.sync.Shared.share(h.config), atomics: std.sync.Shared.share(h.atomics),
         state: std.sync.Shared.share(h.state), auth: std.sync.Shared.share(h.auth),
         held: std.sync.Shared.share(h.held), spawn_tx: std.sync.Sink.share(h.spawn_tx),
-        persist_tx: std.sync.Sink.share(h.persist_tx), catalog_lock: std.sync.Shared.share(h.catalog_lock),
+        persist_tx: std.sync.Sink.share(h.persist_tx), catalog_sf: std.sync.SingleFlight.share(h.catalog_sf),
         acp_meta: std.sync.Shared.share(h.acp_meta), acp_idle: std.sync.Shared.share(h.acp_idle),
         acp_mcp: std.sync.Shared.share(h.acp_mcp), acp_spawn_tx: std.sync.Sink.share(h.acp_spawn_tx),
         acp_mux_tx: std.sync.Sink.share(h.acp_mux_tx), acp_mux_state: std.sync.Shared.share(h.acp_mux_state),
@@ -254,12 +254,12 @@ priv fn share_proxy_handles(h: view ProxyHandles) -> ProxyHandles {
 }
 
 pub fn ProxyHandles.release(move h: ProxyHandles) needs { std.sys.Process } {
-    let ProxyHandles { config, atomics, state, auth, held, spawn_tx, persist_tx, catalog_lock, acp_meta, acp_idle, acp_mcp, acp_spawn_tx, acp_mux_tx, acp_mux_state, metrics, rate_limiter, otel } = move h
+    let ProxyHandles { config, atomics, state, auth, held, spawn_tx, persist_tx, catalog_sf, acp_meta, acp_idle, acp_mcp, acp_spawn_tx, acp_mux_tx, acp_mux_state, metrics, rate_limiter, otel } = move h
     OtelSpanBridge.release(move otel); std.sync.Shared.release(move rate_limiter); metrics.close()
     std.sync.Shared.release_mutex(move acp_mux_state); std.sync.Sink.release(move acp_mux_tx); std.sync.Sink.release(move acp_spawn_tx)
     std.sync.Shared.release_mutex_with(move acp_mcp) { move reg => McpBridgeRegistry.release_all(move reg) }
     std.sync.Shared.release_mutex_with(move acp_idle) { move pool => AcpIdlePool.release_all(move pool) }
-    std.sync.Shared.release_mutex(move acp_meta); std.sync.Shared.release_mutex(move catalog_lock)
+    std.sync.Shared.release_mutex(move acp_meta); std.sync.SingleFlight.release(move catalog_sf)
     std.sync.Sink.release(move persist_tx); std.sync.Sink.release(move spawn_tx)
     std.sync.Shared.release_mutex_with(move held) { move pool => HeldRunPool.release_all(move pool) }
     std.sync.Shared.release_mutex(move auth); std.sync.Shared.release_mutex(move state)
