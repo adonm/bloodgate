@@ -121,9 +121,16 @@ priv fn run_cli_serve(cfg: bloodgate_core.ProxyConfig) -> u8
     0u8
 }
 
-priv fn run_main_cli() -> u8
+priv fn live_http_client_config(cfg: bloodgate_core.ProxyConfig, action: CliAction) -> http.ClientReactorConfig {
+    let allow_local = cfg.allow_insecure_local || (action is .Doctor)
+    let c = http.ClientReactorConfig.default()
+        .with_allow_http(allow_local)
+        .with_allow_private_ips(allow_local)
+    if action is .Doctor { c.with_max_idle_per_host(0u64) } else { c }
+}
+
+priv fn run_main_cli(cfg: bloodgate_core.ProxyConfig, action: CliAction) -> u8
     needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls, AuthStore, Upstream, AcpRuntime } {
-    let (cfg, action) = parse_cli(std.os.args())
     match action {
         .Version => { write_stdout_line("bloodgate ${BLOODGATE_VERSION}"); 0u8 },
         .Help => { print_usage(); 0u8 },
@@ -147,11 +154,13 @@ priv fn run_main_cli() -> u8
 }
 
 pub fn main() -> u8 {
-    provide { tls.Unaudited, http.Client.Host, GatewayServices.Live } {
-        provide { std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let (cfg, action) = parse_cli(std.os.args())
+        let client_cfg = live_http_client_config(cfg, action)
+        provide { http.Client.Reactor(client_cfg), GatewayServices.Live, std.Log.Null } {
             match configured_stderr_log() {
-                .None => run_main_cli(),
-                .Some(log_cfg) => provide { log.Stderr(log_cfg) } { run_main_cli() },
+                .None => run_main_cli(cfg, action),
+                .Some(log_cfg) => provide { log.Stderr(log_cfg) } { run_main_cli(cfg, action) },
             }
         }
     }
@@ -178,3 +187,4 @@ test "parse cli subcommands for auth, usage, skill, setup, and serve" {
         assert parse_cli(["setup", "opencode", "--format=bogus"]).1 is .CliError && parse_cli(["logout", "--backend", "grok"]).1 is .CliError
     }
 }
+

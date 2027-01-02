@@ -1,0 +1,123 @@
+namespace bloodgate
+
+priv fn doc_live_acp_stub() -> AcpRuntimeStubConfig {
+    AcpRuntimeStubConfig {
+        bins: Map.new(), versions: Map.new(),
+        agy_usage: .Err(.Usage { detail: "unused" }), grok_usage_raw: .Err(.Usage { detail: "unused" }),
+    }
+}
+
+priv fn doc_live_probe_cfg(host: str, port: u16) -> bloodgate_core.ProxyConfig {
+    bloodgate_core.ProxyConfig {
+        host: host.clone(), port,
+        auth_file_override: .Some("/tmp/nonexistent-bloodgate-live-doctor-auth.json"),
+        cache_dir_override: .Some("off"),
+        cursor_enabled: false, antigravity_enabled: false, cursor_acp_enabled: false, grok_enabled: false,
+    }
+}
+
+priv fn serve_loopback_health_requests(
+    move listener: std.os.Fd,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    hits: view std.sync.Shared<std.sync.Mutex<u64>>,
+    body: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = (try std.sys.Net.set_nonblocking(listener, true)).is_ok()
+    let .Ok(poller) = (try std.sys.Poll.open()) else { return }
+    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+    let _ = (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: keep-alive\r\n\r\n${body}"
+    while !(stop.with { a => a.load(.Acquire) }) {
+        if ((try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).ok() ?? 0u64) == 0u64 { continue }
+        let .Ok(cfd) = (try std.sys.Net.accept(listener)) else { continue }
+        defer std.sys.Net.close_quiet(move cfd)
+        let _ = (try std.sys.Net.set_nonblocking(cfd, false)).is_ok()
+        std.sync.Shared.with_mutex(hits) { mut n => n += 1u64 }
+        let req_buf = std.bytes.Bytes.with_capacity(1_024u64)
+        while req_buf.len() < 4_096u64 {
+            let .Ok(n) = (try std.sys.Net.recv_upto(cfd, mut req_buf, 1_024u64)) else { break }
+            if n == 0u64 || find_header_end(req_buf.view_of()) is .Some(_) { break }
+        }
+        let _ = (try std.sys.Net.send(cfd, resp)).is_ok()
+    }
+}
+
+test "doctor: live_http_client_config policy and loopback /health probe through run_main_cli" {
+    let base_cfg = bloodgate_core.ProxyConfig {}
+    let serve_def = live_http_client_config(base_cfg, .Serve)
+    assert !serve_def.allow_http && !serve_def.allow_private_ips
+    let doc_cfg_pol = live_http_client_config(base_cfg, .Doctor { json: false })
+    assert doc_cfg_pol.allow_http && doc_cfg_pol.allow_private_ips && doc_cfg_pol.max_idle_per_host == 0u64
+    let insecure_cfg = bloodgate_core.ProxyConfig { allow_insecure_local: true }
+    let serve_insec = live_http_client_config(insecure_cfg, .Serve)
+    assert serve_insec.allow_http && serve_insec.allow_private_ips
+    let usage_def = live_http_client_config(base_cfg, .Usage { backend: .Cursor, json: false })
+    let usage_insec = live_http_client_config(insecure_cfg, .Usage { backend: .Cursor, json: false })
+    assert !usage_def.allow_http && !usage_def.allow_private_ips && usage_insec.allow_http && usage_insec.allow_private_ips
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, std.Log.Null, Upstream.Stub(UpstreamStubConfig {}) } {
+        let listener = bind_proxy_listener("127.0.0.1", 0u16)?
+        let port = try { std.sys.Net.local_port(listener)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        if listener_ch.try_send(move listener) is .Err(se) {
+            match move se { .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item) }
+            assert false
+        }
+
+        let closed_port = {
+            let closed_listener = bind_proxy_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move closed_listener)
+            std.sys.Net.local_port(closed_listener)?
+        }
+
+        let stop = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move stop)
+        let hits = std.sync.Shared.new_mutex<u64>(0u64); defer std.sync.Shared.release_mutex(move hits)
+        let health_body = "{\"status\":\"ok\",\"service\":\"bloodgate\",\"version\":\"${BLOODGATE_VERSION}\",\"runtime\":{\"acp_mux_alive\":true,\"acp_mux_resident_sessions\":2,\"held_runs\":0,\"acp_active_sessions\":1}}"
+        let probe_cfg = doc_live_probe_cfg("127.0.0.1", port)
+        let wild_cfg = doc_live_probe_cfg("0.0.0.0", port)
+        let closed_cfg = doc_live_probe_cfg("127.0.0.1", closed_port)
+        let isolated_env = std.sys.EnvMap.from([("HOME", "/tmp/nonexistent-bloodgate-doctor-test-home")])?
+
+        scope {
+            let srv = fork {
+                let st_srv = std.sync.Shared.share(stop); defer std.sync.Shared.release_atomic(move st_srv)
+                let hits_srv = std.sync.Shared.share(hits); defer std.sync.Shared.release_mutex(move hits_srv)
+                if (try listener_ch.recv()) is .Ok(lfd) { serve_loopback_health_requests(move lfd, st_srv, hits_srv, health_body) }
+            }
+            defer { stop.with { a => a.store(true, .Release) }; std.tasks.Task.join_ok(move srv) }
+
+            provide { std.sys.Env.Fixed(isolated_env) } {
+                // Fail-closed default client (Serve) rejects cleartext loopback HTTP probes without dialing.
+                provide { http.Client.Reactor(live_http_client_config(probe_cfg, .Serve)), AuthStore.Live, AcpRuntime.Stub(doc_live_acp_stub()) } {
+                    let blocked = run_doctor_checks(probe_cfg)
+                    assert !blocked.daemon_running && blocked.checks[0].status == "info"
+                }
+                assert std.sync.Shared.with_mutex(hits) { mut n => n } == 0u64
+
+                // Doctor client policy probes live loopback HTTP/1.1 /health via run_main_cli (127.0.0.1, 0.0.0.0 wildcard, closed port).
+                provide { std.sys.Stdio.Capture, http.Client.Reactor(live_http_client_config(probe_cfg, .Doctor { json: false })), AuthStore.Live, AcpRuntime.Stub(doc_live_acp_stub()) } {
+                    assert run_main_cli(probe_cfg, .Version) == 0u8
+                    assert take_stdout()?.contains("bloodgate ${BLOODGATE_VERSION}")
+                    assert run_main_cli(probe_cfg, .CliError { message: "bad flag" }) == 2u8
+                    assert take_stderr()?.contains("bloodgate: bad flag")
+
+                    assert run_main_cli(probe_cfg, .Doctor { json: false }) == 1u8
+                    let doc_out = take_stdout()?
+                    assert doc_out.contains("[OK]   daemon: reachable at http://127.0.0.1:${port}/health (v${BLOODGATE_VERSION}")
+                    assert doc_out.contains("acp_mux_alive=true") && doc_out.contains("acp_mux_resident_sessions=2")
+
+                    let rep_wild = run_doctor_checks(wild_cfg)
+                    assert rep_wild.daemon_running && rep_wild.checks[0].status == "ok"
+
+                    let rep_closed = run_doctor_checks(closed_cfg)
+                    assert !rep_closed.daemon_running && rep_closed.checks[0].status == "info"
+                }
+                assert std.sync.Shared.with_mutex(hits) { mut n => n } == 2u64
+            }
+
+        }
+    }
+}
