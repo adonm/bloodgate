@@ -4,6 +4,13 @@ All notable changes to `bloodgate` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2027-01-02
+
+### Fixed
+- **`bloodgate doctor` loopback `/health` probing:** Replaced the static fail-closed `http.Client.Host` wiring in `main.blood` with CLI-aware `http.Client.Reactor(live_http_client_config(cfg, action))` so `bloodgate doctor` permits cleartext loopback `/health` probes (with `max_idle_per_host: 0`) and `--allow-insecure-local` propagates to `http.Client.Reactor`, while default `serve`/`usage`/`login`/`spike` remain fail-closed (`allow_http: false`, `allow_private_ips: false`).
+
+### Added
+- **Live loopback doctor integration test:** Added `pkg/bloodgate/doctor_live_tests.blood` covering `live_http_client_config` policy, fail-closed `.Serve` rejection (`0` dials), live `127.0.0.1` and `0.0.0.0` `/health` probing through `run_main_cli(..., .Doctor)` with `Stdio.Capture`, and closed-port handling (`123` total tests across `91` `.blood` files).
 ## [0.5.1] - 2027-01-02
 
 ### Fixed
