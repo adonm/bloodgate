@@ -1,12 +1,12 @@
 ---
 title: Roadmap
-description: Completed v0.1.0–v0.5.0 milestones (Waves 1–5 plus Blood 0.0.30 hardening) and upstream Blood platform tracking toward v1.0.0.
+description: Completed v0.1.0–v0.5.1 milestones (Waves 1–5 plus Blood 0.0.30 hardening) and upstream Blood platform tracking toward v1.0.0.
 icon: check
 ---
 
 `0.x` tracks backend reliability, OpenCode V2 parity, and deep **Blood `0.0.30`** architectural alignment. **`1.0.0`** is reserved for a pure-core workspace split, zero Bandage baseline findings, full ACP/H2 formal verification, and audited TLS/crypto.
 
-## Completed Milestones (`v0.1.0` – `v0.5.0`)
+## Completed Milestones (`v0.1.0` – `v0.5.1`)
 
 - **v0.1.0 – v0.2.2:** Native pure-Blood HTTP/2 Connect-RPC Cursor backend, official ACP backends (`antigravity`, `cursor-acp`, `grok`) with loopback HTTP MCP bridge and isolated `agy --gemini-dir`, held-run tool continuation, standalone Cursor OAuth PKCE & multi-account CLI, `bloodgate setup opencode`, and bundled `SKILL.md`.
 - **v0.2.3 – v0.2.4:** Security/conformance pass, structured `log_event`, `x-request-id` correlation, `SIGINT`/`SIGTERM` graceful shutdown draining, and Blood `0.0.23` upgrade.
@@ -16,6 +16,7 @@ icon: check
 - **v0.3.4:** Upgraded to Blood `0.0.26`, eliminated all `blood-lint.json` suppressions (`{}`), added `17` `linear` types, and added `protocol_pbt_tests.blood` (`14` PBT + `2` `@budget`) & `state_machine_verify_tests.blood` (`3` stateful specs, `14` `verify.breaks` mutation gates).
 - **Blood `0.0.28` & Bloody Docs:** Upgraded toolchain and official `.Blood` packages to `0.0.28` (explicit `tls.Tls` / `tls.Unaudited` capability wiring, `bsqlite` `.Random`, root `Grant` `source: .Blood`) and added this in-repo Bloody documentation site.
 - **v0.5.0:** Blood `0.0.30` toolchain and 19 official package upgrades, typed `Blood-Libs/acp` wire encoders, RFC 6455 WebSocket fragmentation/UTF-8/idle-ping hardening, absolute HTTP read deadlines and HTTP/1.0 framing fixes, seeded PBT/fuzz/campaign lanes, and expanded `pkg/verify` mutation gates.
+- **v0.5.1:** Grok MCP permission approval & `_meta` usage, ACP effort/config/resume hardening and full tool-continuation transcript persistence, HTTP `408` body timeout & MCP keep-alive reuse, WS idle/active-turn probing, hot-path parse/clone reductions, and `std.sync.SingleFlight` / `http.Client` / wide-math cleanups.
 
 ## Wave 1 — Security, Capability Pinning & Resource Hygiene (`v0.4.0` — Complete)
 

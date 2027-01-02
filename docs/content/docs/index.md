@@ -30,7 +30,7 @@ Each backend mounts on its own isolated `/<backend>/v1` prefix and **lazy-loads 
 - **Held-Run tool continuation:** Parks live Cursor HTTP/2 Runs (3 s exec heartbeats, KV blobs) and suspends ACP MCP tool calls (dedicated loopback MCP listener/worker pool, 15 s SSE `: keepalive`) across multi-step tool loops, including OpenCode Code Mode continuations with `store: false`.
 - **Accurate token accounting:** Decodes Cursor `Checkpoint` field `#5` (`ConversationTokenDetails`) and diffs cumulative ACP `_meta.antigravity.turnUsage` / `result.usage` per step (`AcpUsageTracker`) so `cached_tokens` never clamps `input_tokens` to `0`.
 - **Restart-resilient cache & multi-account failover:** Persists `0600` atomic `.pb.gz` snapshots, KV blobs, and `acp-resp-*.json` transcripts under `~/.cache/bloodgate/sessions/`, with sticky / round-robin / fill-first Cursor account pools and automatic cooldown failover.
-- **Pure Blood `0.0.30` architecture:** `19.4k` LOC across `90` `.blood` files (**every file ≤ 537 LOC**) in a 4-package workspace (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` — all `caps: []` — plus `pkg/bloodgate` shell), zero `blood lint` suppressions, zero Bandage errors/warnings/advice, `118` tests including `pkg/verify` property/state-machine suites, W3C `traceparent` + opt-in OTLP/HTTP export, opt-in rate limiting, and Prometheus `/metrics`.
+- **Pure Blood `0.0.30` architecture:** `20.0k` LOC across `90` `.blood` files (**every file ≤ 537 LOC**) in a 4-package workspace (`pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core` — all `caps: []` — plus `pkg/bloodgate` shell), zero `blood lint` suppressions, zero Bandage errors/warnings/advice, `122` tests including `pkg/verify` property/state-machine suites, W3C `traceparent` + opt-in OTLP/HTTP export, opt-in rate limiting, and Prometheus `/metrics`.
 
 ## Explore the Docs
 
@@ -46,5 +46,5 @@ One-command `bloodgate setup opencode`, OpenRouter vs LiteLLM discovery, and Cod
 ::card[API Surface](./reference/api-surface.md){icon=terminal}
 Complete reference for `/health`, `/metrics`, `/<backend>/v1/responses` (HTTP, SSE, WebSockets), and `/usage`.
 ::card[Roadmap](./reference/roadmap.md){icon=list}
-Completed `v0.1.0`–`v0.5.0` milestones (Waves 1–5 plus Blood 0.0.30 hardening) and upstream Blood platform tracking toward `v1.0.0`.
+Completed `v0.1.0`–`v0.5.1` milestones (Waves 1–5 plus Blood 0.0.30 hardening) and upstream Blood platform tracking toward `v1.0.0`.
 :::

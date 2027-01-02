@@ -4,6 +4,18 @@ All notable changes to `bloodgate` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2027-01-02
+
+### Fixed
+- **Grok ACP permissions, SSE ordering & usage:** Auto-approve `bloodgate__*` MCP bridge tool permissions on Grok, enforce monotonic OpenAI Responses SSE sequence ordering, and read `_meta` token usage counters.
+- **ACP protocol, session config & resume:** Preserve distinct `none`/`minimal`/`max` reasoning efforts, traverse nested `configOptions` choice groups, parse `sessionCapabilities.resume` during ACP `initialize` for generic session resume, classify rejected config/param errors as HTTP `400`, reset Grok session config on model switch, distinguish warm vs. cold retry, and preserve non-`end_turn` stop reasons (including `max_turn_requests`).
+- **ACP multi-step transcript persistence:** Emit `RunStepEvent.Transcript` so multi-step ACP tool continuations persist full conversation transcripts for fresh-session `previous_response_id` replay.
+- **HTTP/MCP/WebSocket transport reliability:** Return HTTP `408 request_body_timeout` on stalled request bodies, enable loopback MCP keep-alive connection reuse, refresh WebSocket idle activity timestamps on received bytes, and probe WebSocket client frames non-blockingly during active turns.
+
+### Changed
+- **Performance & hot-path allocations:** Added a fast-path `input` parser in `pkg/openai-responses`, cached auth pool account listings by file stat signature, and removed redundant request, history, and checkpoint clones.
+- **Stdlib & API cleanups:** Replaced the manual catalog refresh spin-lock with `std.sync.SingleFlight`, replaced the raw-socket `bloodgate doctor` health probe with `http.Client`, switched proportional usage rounding to `std.u64.mul_wide`/`div_rem_wide`, and consolidated 401 refresh retries, `CursorRetryBudget`, `StreamDriverOptions`, accept-loop enums, `handle_internal_mcp_request`, and `bloodgate_core.format_url_host` (`19,954` LOC across `90` `.blood` files, `122` tests = `45` VM + `77` native).
+
 ## [0.5.0] - 2027-01-01
 
 ### Added

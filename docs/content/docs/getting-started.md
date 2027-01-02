@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | s
 Pin a release tag or custom install directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.5.0 --dir ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/adonm/bloodgate/main/install.sh | sh -s -- --version v0.5.1 --dir ~/.local/bin
 ```
 
 `install.sh` also installs `SKILL.md` to `~/.config/opencode/skills/bloodgate/SKILL.md` automatically (pass `--no-skill` to skip or `--skill-dir DIR` to customize).

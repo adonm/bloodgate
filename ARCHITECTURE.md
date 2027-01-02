@@ -1,6 +1,6 @@
 # bloodgate Architecture
 
-`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** structured as a **4-package Blood `0.0.30` workspace** (`workspace.blood`: `pkg/connect-rpc` [`caps: []`, `382` LOC] + `pkg/openai-responses` [`caps: []`, `1.0k` LOC] + `pkg/bloodgate-core` [`caps: []`, `4.6k` LOC] + `pkg/bloodgate` [`13.3k` LOC]; `19.4k` LOC total across `90` `.blood` files, **every file ≤ 537 LOC**, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage errors/warnings/advice/baseline**). (See also the in-repo [Bloody documentation site](docs/).) It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only (HTTP/1.1 + SSE, RFC 6455 WebSockets, HTTP/2 Connect-RPC, ACP stdio JSON-RPC, and Streamable HTTP MCP).
+`bloodgate` is a **100% pure-Blood local multi-backend OpenAI Responses API gateway** structured as a **4-package Blood `0.0.30` workspace** (`workspace.blood`: `pkg/connect-rpc` [`caps: []`, `380` LOC] + `pkg/openai-responses` [`caps: []`, `1.1k` LOC] + `pkg/bloodgate-core` [`caps: []`, `4.8k` LOC] + `pkg/bloodgate` [`13.7k` LOC]; `20.0k` LOC total across `90` `.blood` files, **every file ≤ 537 LOC**, **zero `unsafe`**, **zero `extern`/FFI**, **zero `blood lint` suppressions**, **zero Bandage errors/warnings/advice/baseline**). (See also the in-repo [Bloody documentation site](docs/).) It bridges OpenCode V2 and any standard OpenAI Responses client to four built-in agent backends (`cursor`, `antigravity`, `cursor-acp`, `grok`) plus user-defined `custom_acp_backends` using standard protocols only (HTTP/1.1 + SSE, RFC 6455 WebSockets, HTTP/2 Connect-RPC, ACP stdio JSON-RPC, and Streamable HTTP MCP).
 
 ---
 
@@ -20,7 +20,7 @@
   <img src="docs/assets/architecture.svg" alt="bloodgate System Architecture" width="100%" />
 </p>
 
-*(Both `docs/assets/architecture.svg` and the Mermaid topology below reflect the current Blood `0.0.30` 4-package `v0.5.0` runtime including `pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core`, `AcpMuxHost`, `AcpIdlePool`, `AccountPoolState`, `pkg/pool`, `pkg/ratelimit`, `pkg/otel.http`, `std.cli`, `custom_acp_backends`, W3C `traceparent`/`x-request-id` propagation, and `/health` + `/metrics`.)*
+*(Both `docs/assets/architecture.svg` and the Mermaid topology below reflect the current Blood `0.0.30` 4-package `v0.5.1` runtime including `pkg/connect-rpc`, `pkg/openai-responses`, `pkg/bloodgate-core`, `AcpMuxHost`, `AcpIdlePool`, `AccountPoolState`, `pkg/pool`, `pkg/ratelimit`, `pkg/otel.http`, `std.cli`, `custom_acp_backends`, W3C `traceparent`/`x-request-id` propagation, and `/health` + `/metrics`.)*
 
 ```mermaid
 flowchart TB
@@ -81,14 +81,14 @@ flowchart TB
 
 ## 5. 4-Package Workspace & Module Map
 
-Root `workspace.blood` (`toolchain: "0.0.30"`) splits the codebase into four capability-isolated packages enforced by Blood's capability checker and `bandage.toml` `[[boundary]]` rules (`90` `.blood` files, `19,559` LOC):
+Root `workspace.blood` (`toolchain: "0.0.30"`) splits the codebase into four capability-isolated packages enforced by Blood's capability checker and `bandage.toml` `[[boundary]]` rules (`90` `.blood` files, `19,954` LOC):
 
 | Package | Caps & Dependencies | Files | LOC | Test Cohort |
 | --- | --- | --- | ---: | --- |
-| **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` (strictly pure; dep: `proto`; test dep: `verify`) | `framing.blood`, `framing_tests.blood`, `package.blood` | 382 | Pure VM tests (`BLOOD_TEST_VM=1`, `@budget` guarded) |
-| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` (strictly pure; dep: `pdf`; test dep: `verify`) | `types.blood`, `parse.blood`, `stream.blood`, `sse.blood`, `parse_tests.blood`, `stream_verify_tests.blood`, `package.blood` | 1,068 | Pure VM tests (`BLOOD_TEST_VM=1`, `pkg/verify` + `@budget`) |
-| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` (strictly pure; deps: `connect_rpc`, `openai_responses`, `proto`, `cache`, `jsonrpc`, `blood-jsonc`; test dep: `verify`) | 24 decomposed modules (production ≤ 406 LOC; tests ≤ 535 LOC): `types`, `tracing`, `json_helpers`, `errors`, `headers`, `blobs`, `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `auth_pool`, `config`, `setup`, `usage_codec`, `bench`, tests | 4,813 | **44 total pure VM tests** across the 3 `caps: []` packages |
-| **`pkg/bloodgate`** (`bloodgate`, `entry: "bloodgate.main"`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (deps: 3 pure workspace pkgs, `acp`, `proto`, `tls`, `http`, `bsqlite`, `cache`, `pool`, `ratelimit`, `metrics`, `jsonrpc`, `schedule`, `log`, `otel`, `otel.http`; test dep: `verify`) | 55 decomposed modules (≤ 537 LOC each): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `http_codec`, `run_manager`, `cursor_*`, `stream_driver`, `held_runs`, `transport`, `h2_client`, `auth*`, `cache_store`, `usage`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `skill`, `bench`, tests | 13,282 | **74 native tests** (50 fast unit/service/CLI/PBT/verify + 23 `@tag("slow")` E2E) |
+| **`pkg/connect-rpc`** (`connect_rpc`) | `caps: []` (strictly pure; dep: `proto`; test dep: `verify`) | `framing.blood`, `framing_tests.blood`, `package.blood` | 380 | Pure VM tests (`BLOOD_TEST_VM=1`, `@budget` guarded) |
+| **`pkg/openai-responses`** (`openai_responses`) | `caps: []` (strictly pure; dep: `pdf`; test dep: `verify`) | `types.blood`, `parse.blood`, `stream.blood`, `sse.blood`, `responses_tests.blood`, `stream_verify_tests.blood`, `package.blood` | 1,082 | Pure VM tests (`BLOOD_TEST_VM=1`, `pkg/verify` + `@budget`) |
+| **`pkg/bloodgate-core`** (`bloodgate_core`) | `caps: []` (strictly pure; deps: `connect_rpc`, `openai_responses`, `proto`, `cache`, `jsonrpc`, `blood-jsonc`; test dep: `verify`) | 24 decomposed modules (production ≤ 397 LOC; tests ≤ 537 LOC): `types`, `tracing`, `json_helpers`, `errors`, `headers`, `blobs`, `cursor_proto*`, `models*`, `acp_proto`, `acp_models`, `acp_rpc`, `auth_pool`, `config`, `setup`, `usage_codec`, `bench`, tests | 4,828 | **45 total pure VM tests** across the 3 `caps: []` packages |
+| **`pkg/bloodgate`** (`bloodgate`, `entry: "bloodgate.main"`) | `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (deps: 3 pure workspace pkgs, `acp`, `proto`, `tls`, `http`, `bsqlite`, `cache`, `pool`, `ratelimit`, `metrics`, `jsonrpc`, `schedule`, `log`, `otel`, `otel.http`; test dep: `verify`) | 55 decomposed modules (≤ 537 LOC each): `main`, `cli`, `cli_commands`, `server`, `server_routes`, `ws_channel`, `ws_session`, `http_codec`, `run_manager`, `cursor_*`, `stream_driver`, `held_runs`, `transport`, `h2_client`, `auth*`, `cache_store`, `usage`, `acp*`, `observability`, `telemetry_ext`, `doctor`, `services`, `skill`, `bench`, tests | 13,652 | **77 native tests** (53 fast unit/service/CLI/PBT/verify + 24 `@tag("slow")` E2E) |
 
 ### Architecture Boundary Enforcement
 - **Zero OS capabilities in pure packages:** `pkg/connect-rpc`, `pkg/openai-responses`, and `pkg/bloodgate-core` all declare `caps: []`, and `pkg/bloodgate/package.blood` imports them via `caps: []`.
@@ -98,7 +98,7 @@ Root `workspace.blood` (`toolchain: "0.0.30"`) splits the codebase into four cap
 
 ## 6. Verification, Testing & Static Analysis
 
-- **Test Suite (`118` tests across `90` workspace files):** `44` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core`) + `74` native tests (`blood test pkg/bloodgate`, including in-process service-layer tests, `Stdio.Capture` CLI/help-sync tests, OTel/rate-limiter tests, and `23` `@tag("slow")` loopback E2E tests).
+- **Test Suite (`122` tests across `90` workspace files):** `45` pure VM tests (`BLOOD_TEST_VM=1 blood test pkg/connect-rpc pkg/openai-responses pkg/bloodgate-core`) + `77` native tests (`blood test pkg/bloodgate`, including in-process service-layer tests, `Stdio.Capture` CLI/help-sync tests, OTel/rate-limiter tests, and `24` `@tag("slow")` loopback E2E tests).
   - `pkg/bloodgate-core/protocol_pbt_tests.blood` + `pkg/bloodgate/runtime_pbt_tests.blood`: `25` `verify.property` suites (`21` pure VM + `4` runtime), `3` raw-tape `fuzz:` roots, `25` `@tag("pbt")` tests, and `6` `@budget` guards including `ResponseStreamBuilder` delta and `FrameBuffer` decode.
   - `pkg/bloodgate-core/state_machine_verify_tests.blood` + `pkg/bloodgate/state_machine_verify_tests.blood`: `3` stateful `pkg/verify` specs (`AccountPoolState` in pure VM core; `HeldRunPool` + linearizability in runtime shell) with seeded campaigns and `verify.breaks()` mutation gates.
   - App-level `service`/`layer` seams (`AuthStore`, `Upstream`, `AcpRuntime` in `services.blood`) plus stdlib fake layers (`MemFs`, `Clock.Test`, `Env.Fixed`, `Env.Test`, `Random.Fixed`, `http.Client.Stub`, linear `TempDir`) cover auth, usage pagination, health/setup/doctor, cache store, skill installer, and account pool tests in-process.
